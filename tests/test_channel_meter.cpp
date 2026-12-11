@@ -448,13 +448,11 @@ BOOST_FIXTURE_TEST_CASE(EvictsAfterChannelDies, NetBillFixture) {
   // Drop the local stream ref so the peer's destructor runs cleanly.
   stream.reset();
 
-  // Give the wire a moment to deliver HS_CLOSE.
-  std::this_thread::sleep_for(std::chrono::milliseconds(200));
-
-  // Trigger a tick on the server's billing — it should evict.
+  // Wait for HS_CLOSE to reach the server and evict the channel from the meter.
+  BOOST_CHECK(ces::waitUntil(
+    [&] { return server->_channelMeter()->snapshot().empty(); }));
   server->_channelMeter()->_runTick();
-  auto rows = server->_channelMeter()->snapshot();
-  BOOST_CHECK_EQUAL(rows.size(), 0u);
+  BOOST_CHECK_EQUAL(server->_channelMeter()->snapshot().size(), 0u);
 }
 
 // 4b. A channel that closes between two ticks pays for its last stretch at
@@ -571,32 +569,37 @@ BOOST_FIXTURE_TEST_CASE(TrackIgnoresAGoneChannel, NetBillFixture) {
 BOOST_FIXTURE_TEST_CASE(EvictsOnInsufficientFunds, NetBillFixture) {
   // Use a fresh key (NOT testKey, which the fixture funds heavily).
   ces::KeyPair brokeKey;
-  // Fund 10 raw, far below the tick debit. Throughput is metered per KiB
-  // (~50 raw/KiB at stock), so a multi-KiB round-trip debits hundreds of raw,
-  // well above the funding.
-  server->_brr(brokeKey.getPublicKeyAsHash(), 10);
+  // Fund 1 raw. NetBillFixture sets feeFileRent = 1, which floors
+  // feeNetKiBSent / feeNetKiBReceived to 1 raw/KiB. A 4 KiB round-trip
+  // (EchoHandler's max) moves >= 8 KiB total (>= 8 raw), strictly exceeding
+  // the 1-raw balance even when deltaAgeSec == 0.
+  server->_brr(brokeKey.getPublicKeyAsHash(), 1);
 
   NbTestPeer peer;
   BOOST_REQUIRE(peer.start() != 0);
   auto stream = peer.selectAndOpen(rpcPort, "/ces/test/echo/1", brokeKey);
   BOOST_REQUIRE(stream != nullptr);
 
-  // Confirm tracked + drive a multi-KiB round-trip so the byte deltas accrue
-  // well past the 100-credit balance.
+  // Drive a 4 KiB round-trip so the byte deltas strictly exceed 1 raw.
   auto reply = peer.echo(stream, std::string(4096, 'x'));
   BOOST_REQUIRE_EQUAL(reply, std::string(4096, 'x'));
 
-  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  // Drain boot tasks (deployBuiltinVmPrograms) and _brr(brokeKey, 1) on the
+  // logic strand before triggering the billing tick.
+  server->_drainLogic();
 
-  // Trigger a tick — debit will exceed the 100-credit balance, so
-  // ChannelMeter closeChannels the channel (the bound payer
-  // can't cover the per-tick cost).
+  // Trigger a tick — debit (>= 8 raw) exceeds the 1-raw balance, so
+  // ChannelMeter posts an insufficient-funds close back to rpcTaskIO_.
   server->_channelMeter()->_runTick();
 
-  // Give the closeChannel time to process + fire onClosed.
-  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  // Wait deterministically for the debit on logicStrand and its closeChannel
+  // callback on rpcTaskIO_ (instead of a fixed wall-clock sleep).
+  server->_drainLogic();
+  ces::runSync(server->_rpcTaskIOExecutor(), [] {});
+  BOOST_REQUIRE(ces::waitUntil(
+    [&] { return server->_channelMeter()->snapshot().empty(); }));
 
-  // A second tick walks the bill map; the now-dead channel evicts.
+  // A second tick walks the bill map; the now-dead channel stays evicted.
   server->_channelMeter()->_runTick();
   auto rows = server->_channelMeter()->snapshot();
   BOOST_CHECK_EQUAL(rows.size(), 0u);
