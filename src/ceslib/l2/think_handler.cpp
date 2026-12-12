@@ -351,6 +351,7 @@ ThinkHandler::ThinkHandler(CesServer* server) : server_(server) {
   hc.apiKey = std::move(key);
   hc.model = cfg.thinkModel;
   hc.reasoning = cfg.thinkReasoning;
+  hc.reasoningEffort = cfg.thinkReasoningEffort;
   hc.timeout = std::chrono::seconds(cfg.thinkTimeoutSecs);
   auto b = std::make_shared<ThinkHttpsBackend>(std::move(hc));
   if (!b->valid()) {

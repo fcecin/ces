@@ -588,6 +588,7 @@ struct CesConfig {
   std::string thinkModel = DEFAULT_THINK_MODEL;
   std::string thinkApiKeyFile;
   bool        thinkReasoning = false;
+  std::string thinkReasoningEffort;
   uint64_t    thinkFeeIn = 0;
   uint64_t    thinkFeeCachedIn = 0;
   uint64_t    thinkFeeOut = 0;

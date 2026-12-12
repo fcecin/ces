@@ -106,7 +106,8 @@ class ThinkBackend {
 //   {"role":"system","content":S}      {"role":"user","content":S}
 //   {"role":"assistant","content":S|null?,"reasoning_content":S?,
 //    "tool_calls":[{"id":S,"type":"function",
-//                   "function":{"name":N,"arguments":S}}, ...]?}
+//                   "function":{"name":N,"arguments":S},
+//                   "extra_content":{...}?}, ...]?}
 //   {"role":"tool","tool_call_id":S,"content":S}
 // An assistant message has content or tool calls. A name N has 1 to 64
 // letters, digits, '_' and '-'. Other fields make the check fail.
@@ -115,10 +116,16 @@ bool thinkChatCheck(std::string_view request, std::string& out,
 
 // The chat-completions request body of one call. It has the configured
 // model, the messages of the input (one user message for a prompt),
-// max_tokens, and streaming with usage. `reasoning` sets the DeepSeek
-// "thinking" field, which other OpenAI-format servers ignore.
+// max_tokens, and streaming with usage.
+// Reasoning controls follow the endpoint:
+// - non-empty `reasoningEffort` sets OpenAI/Gemini "reasoning_effort".
+// - DeepSeek URLs (or empty `baseUrl`) set DeepSeek "thinking.type".
+// - other OpenAI-format URLs (e.g. Gemini, local servers) omit "thinking"
+//   and set "reasoning_effort":"medium" only when `reasoning` is true.
 std::string thinkRequestJson(const std::string& model, const ThinkInput& input,
-                             uint32_t maxOut, bool reasoning);
+                             uint32_t maxOut, bool reasoning,
+                             const std::string& baseUrl = {},
+                             const std::string& reasoningEffort = {});
 
 // The end of a chat reply as the CHAT verb sends it, one JSON object
 // {"tool_calls":[...],"reasoning_content":S,"finish_reason":S}. It has
@@ -163,7 +170,7 @@ class ThinkSseParser {
 
  private:
   struct ToolCall {
-    std::string id, type, name, arguments;
+    std::string id, type, name, arguments, extraContent;
   };
   bool event(std::string_view data,
              const std::function<bool(std::string_view)>& onText);

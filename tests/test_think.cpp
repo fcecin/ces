@@ -387,10 +387,42 @@ BOOST_AUTO_TEST_CASE(RequestJson_FieldsAndEscapes) {
               std::string::npos);
 }
 
+BOOST_AUTO_TEST_CASE(RequestJson_GeminiAndOpenAiDialects) {
+  const std::string gemini = "https://generativelanguage.googleapis.com/v1beta/openai";
+  const std::string deepseek = "https://api.deepseek.com";
+  const std::string local = "http://127.0.0.1:8080/v1";
+
+  // DeepSeek keeps its "thinking" object.
+  std::string ds = thinkRequestJson("deepseek-chat", {"hi"}, 32, false, deepseek);
+  BOOST_CHECK(ds.find("\"thinking\":{\"type\":\"disabled\"}") != std::string::npos);
+  BOOST_CHECK(ds.find("\"reasoning_effort\"") == std::string::npos);
+
+  // Gemini and generic OpenAI endpoints omit DeepSeek's "thinking" field.
+  std::string g0 = thinkRequestJson("gemini-2.5-flash", {"hi"}, 32, false, gemini);
+  BOOST_CHECK(g0.find("\"thinking\"") == std::string::npos);
+  BOOST_CHECK(g0.find("\"reasoning_effort\"") == std::string::npos);
+
+  // reasoning=true maps to standard reasoning_effort on non-DeepSeek endpoints.
+  std::string g1 = thinkRequestJson("gemini-2.5-pro", {"hi"}, 32, true, gemini);
+  BOOST_CHECK(g1.find("\"thinking\"") == std::string::npos);
+  BOOST_CHECK(g1.find("\"reasoning_effort\":\"medium\"") != std::string::npos);
+
+  // Explicit reasoning_effort overrides everything cleanly.
+  std::string g2 = thinkRequestJson("gemini-3-pro", {"hi"}, 32, false, gemini, "low");
+  BOOST_CHECK(g2.find("\"thinking\"") == std::string::npos);
+  BOOST_CHECK(g2.find("\"reasoning_effort\":\"low\"") != std::string::npos);
+
+  std::string loc = thinkRequestJson("qwen", {"hi"}, 32, false, local);
+  BOOST_CHECK(loc.find("\"thinking\"") == std::string::npos);
+}
+
 BOOST_AUTO_TEST_CASE(ErrorMessage_JsonOrRaw) {
   BOOST_CHECK_EQUAL(
     thinkErrorMessage("{\"error\":{\"message\":\"bad key\",\"type\":\"x\"}}"),
     "bad key");
+  BOOST_CHECK_EQUAL(
+    thinkErrorMessage("[{\"error\":{\"code\":400,\"message\":\"Unknown name\"}}]"),
+    "Unknown name");
   BOOST_CHECK_EQUAL(thinkErrorMessage("plain text"), "plain text");
 }
 
@@ -493,6 +525,36 @@ BOOST_AUTO_TEST_CASE(Sse_JoinsToolCalls) {
   BOOST_CHECK(e.toolCalls.empty());
   BOOST_CHECK_EQUAL(e.reasoning, "We need");
   BOOST_CHECK_EQUAL(e.finishReason, "stop");
+}
+
+BOOST_AUTO_TEST_CASE(Sse_PreservesExtraContentThoughtSignature) {
+  const std::string sse =
+    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_g1\","
+    "\"type\":\"function\",\"function\":{\"name\":\"shell\",\"arguments\":\"{\\\"command\\\":\\\"ls\\\"}\"},"
+    "\"extra_content\":{\"google\":{\"thought_signature\":\"SIG123\"}}}]},\"finish_reason\":\"tool_calls\"}]}\n\n"
+    "data: [DONE]\n\n";
+  ThinkSseParser p;
+  BOOST_REQUIRE(p.feed(sse, [](std::string_view) { return true; }));
+  BOOST_CHECK(p.done());
+  const ThinkChatEnd end = p.chatEnd();
+  BOOST_CHECK(end.toolCalls.find("\"extra_content\":{\"google\":{\"thought_signature\":\"SIG123\"}}") !=
+              std::string::npos);
+  // Round-trip through thinkChatCheck and thinkRequestJson.
+  const std::string nextReq =
+    R"({"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":null,"tool_calls":)" +
+    end.toolCalls + R"(},{"role":"tool","tool_call_id":"call_g1","content":"ok"}]})";
+  std::string clean, why;
+  BOOST_REQUIRE_MESSAGE(thinkChatCheck(nextReq, clean, &why), why);
+  BOOST_CHECK(clean.find("\"extra_content\":{\"google\":{\"thought_signature\":\"SIG123\"}}") !=
+              std::string::npos);
+  const std::string body = thinkRequestJson("gemini-3-pro", {clean, true}, 64, false,
+    "https://generativelanguage.googleapis.com/v1beta/openai");
+  BOOST_CHECK(body.find("\"thought_signature\":\"SIG123\"") != std::string::npos);
+  BOOST_CHECK(body.find("\"thinking\"") == std::string::npos);
+  // Non-object extra_content is rejected.
+  BOOST_CHECK(!thinkChatCheck(
+    R"({"messages":[{"role":"assistant","content":null,"tool_calls":[{"id":"c1","function":{"name":"shell","arguments":"{}"},"extra_content":"bad"}]}]})",
+    clean, &why));
 }
 
 BOOST_AUTO_TEST_CASE(Sse_BadToolDeltaIsMalformed) {

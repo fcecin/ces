@@ -6,6 +6,7 @@
 
 #include <boost/json.hpp>
 
+#include <cctype>
 #include <cstring>
 #include <initializer_list>
 
@@ -44,14 +45,18 @@ bool onlyKeys(const json::object& o, std::initializer_list<const char*> keys) {
 std::string checkToolCall(const json::value& v, json::object& out) {
   if (!v.is_object()) return "a tool call is not an object";
   const json::object& o = v.as_object();
-  if (!onlyKeys(o, {"id", "type", "function"})) return "a tool call has an unknown field";
+  if (!onlyKeys(o, {"id", "type", "function", "extra_content"}))
+    return "a tool call has an unknown field";
   const json::value* id = o.if_contains("id");
   const json::value* type = o.if_contains("type");
   const json::value* fn = o.if_contains("function");
+  const json::value* extra = o.if_contains("extra_content");
   if (!isString(id) || id->as_string().empty()) return "a tool call has no id";
   if (type && !(type->is_string() && type->as_string() == "function"))
     return "a tool call's type is not \"function\"";
   if (!fn || !fn->is_object()) return "a tool call has no function";
+  if (extra && !extra->is_object())
+    return "a tool call's extra_content is not an object";
   const json::object& f = fn->as_object();
   if (!onlyKeys(f, {"name", "arguments"})) return "a tool call's function has an unknown field";
   if (!goodName(f.if_contains("name"))) return "a tool call's function has a bad name";
@@ -59,6 +64,7 @@ std::string checkToolCall(const json::value& v, json::object& out) {
   out["id"] = *id;
   out["type"] = "function";
   out["function"] = json::object{{"name", f.at("name")}, {"arguments", f.at("arguments")}};
+  if (extra) out["extra_content"] = *extra;
   return {};
 }
 
@@ -159,6 +165,19 @@ std::string checkToolChoice(const json::value& v, json::value& out) {
   return {};
 }
 
+bool isDeepSeekBaseUrl(const std::string& baseUrl) {
+  if (baseUrl.empty()) return true;
+  bool tls = false;
+  std::string host, port, prefix;
+  if (!thinkParseBaseUrl(baseUrl, tls, host, port, prefix)) return false;
+  for (char& c : host)
+    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  const std::string suffix = ".deepseek.com";
+  return host == "deepseek.com" ||
+         (host.size() >= suffix.size() &&
+          host.compare(host.size() - suffix.size(), suffix.size(), suffix) == 0);
+}
+
 }  // namespace
 
 bool thinkChatCheck(std::string_view request, std::string& out,
@@ -208,7 +227,9 @@ bool thinkChatCheck(std::string_view request, std::string& out,
 }
 
 std::string thinkRequestJson(const std::string& model, const ThinkInput& input,
-                             uint32_t maxOut, bool reasoning) {
+                             uint32_t maxOut, bool reasoning,
+                             const std::string& baseUrl,
+                             const std::string& reasoningEffort) {
   json::object req;
   req["model"] = model;
   if (input.chat) {
@@ -224,7 +245,13 @@ std::string thinkRequestJson(const std::string& model, const ThinkInput& input,
   req["max_tokens"] = maxOut;
   req["stream"] = true;
   req["stream_options"] = json::object{{"include_usage", true}};
-  req["thinking"] = json::object{{"type", reasoning ? "enabled" : "disabled"}};
+  if (!reasoningEffort.empty()) {
+    req["reasoning_effort"] = reasoningEffort;
+  } else if (isDeepSeekBaseUrl(baseUrl)) {
+    req["thinking"] = json::object{{"type", reasoning ? "enabled" : "disabled"}};
+  } else if (reasoning) {
+    req["reasoning_effort"] = "medium";
+  }
   return json::serialize(req);
 }
 
@@ -422,6 +449,11 @@ bool ThinkSseParser::toolDeltas(const json::value* v) {
     };
     if (auto id = text(o, "id"); id && !id->empty()) call.id = std::string(*id);
     if (auto type = text(o, "type"); type && !type->empty()) call.type = std::string(*type);
+    if (const json::value* extra = o.if_contains("extra_content"); extra && !extra->is_null()) {
+      if (!extra->is_object()) return false;
+      call.extraContent = json::serialize(*extra);
+      toolBytes_ += call.extraContent.size();
+    }
     const json::value* fn = o.if_contains("function");
     if (fn && fn->is_object()) {
       if (auto name = text(fn->as_object(), "name")) {
@@ -444,10 +476,16 @@ ThinkChatEnd ThinkSseParser::chatEnd() const {
   json::array a;
   for (const ToolCall& c : calls_) {
     if (c.id.empty() && c.name.empty() && c.arguments.empty()) continue;   // an unused index
-    a.push_back(json::object{
+    json::object item{
         {"id", c.id},
         {"type", c.type.empty() ? "function" : c.type},
-        {"function", json::object{{"name", c.name}, {"arguments", c.arguments}}}});
+        {"function", json::object{{"name", c.name}, {"arguments", c.arguments}}}};
+    if (!c.extraContent.empty()) {
+      boost::system::error_code ec;
+      json::value ev = json::parse(c.extraContent, ec);
+      if (!ec && ev.is_object()) item["extra_content"] = std::move(ev);
+    }
+    a.push_back(std::move(item));
   }
   if (!a.empty()) end.toolCalls = json::serialize(a);
   return end;
@@ -458,6 +496,10 @@ std::string thinkErrorMessage(std::string_view body) {
   json::value v = json::parse(body, ec);
   if (!ec && v.is_object()) {
     std::string err = errorOf(v.as_object());
+    if (!err.empty()) return err;
+  } else if (!ec && v.is_array() && !v.as_array().empty() &&
+             v.as_array()[0].is_object()) {
+    std::string err = errorOf(v.as_array()[0].as_object());
     if (!err.empty()) return err;
   }
   return std::string(body.substr(0, 200));

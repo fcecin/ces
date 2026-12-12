@@ -23,10 +23,11 @@
 namespace ces {
 
 struct ThinkHttpsConfig {
-  std::string baseUrl;    // e.g. "https://api.deepseek.com"
-  std::string apiKey;     // sent as "Authorization: Bearer <key>"
+  std::string baseUrl;          // e.g. "https://api.deepseek.com"
+  std::string apiKey;           // sent as "Authorization: Bearer <key>"
   std::string model;
   bool reasoning = false;
+  std::string reasoningEffort;  // optional OpenAI/Gemini reasoning_effort
   std::chrono::seconds timeout{300};
 };
 

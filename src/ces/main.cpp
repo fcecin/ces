@@ -359,6 +359,7 @@ fee_file_read  = -1   # when -1: fee_file_rent / 8       (read, per KB)
 # think_model           = ")" << DEFAULT_THINK_MODEL << R"("
 # think_api_key_file    = ""        # e.g. "/opt/ces/think.key" (mode 600)
 # think_reasoning       = false     # model reasoning: slower, more tokens
+# think_reasoning_effort = ""       # OpenAI/Gemini reasoning_effort (low/medium/high/xhigh/none)
 # think_fee_in          = 0         # per 1M input tokens not in the cache
 # think_fee_cached_in   = 0         # per 1M input tokens from the cache
 # think_fee_out         = 0         # per 1M output tokens
@@ -543,6 +544,7 @@ int main(int argc, char* argv[]) {
   std::string optThinkModel = DEFAULT_THINK_MODEL;
   std::string optThinkApiKeyFile;
   bool        optThinkReasoning = false;
+  std::string optThinkReasoningEffort;
   uint64_t    optThinkFeeIn = 0, optThinkFeeCachedIn = 0, optThinkFeeOut = 0;
   uint32_t    optThinkMaxOutTokens = DEFAULT_THINK_MAX_OUT_TOKENS;
   uint32_t    optThinkMaxInputBytes = DEFAULT_THINK_MAX_INPUT_BYTES;
@@ -752,6 +754,9 @@ int main(int argc, char* argv[]) {
       ->default_val("");
     app.add_option("--thinkreasoning", optThinkReasoning,
       "Turn on model reasoning for builtin:think")->default_val("false");
+    app.add_option("--thinkreasoningeffort", optThinkReasoningEffort,
+      "OpenAI/Gemini reasoning_effort for builtin:think (empty = auto)")
+      ->default_val("");
     app.add_option("--thinkfeein", optThinkFeeIn,
       "Raw credits per 1M uncached input tokens (0 = THINK off)")
       ->default_val("0");
@@ -1069,6 +1074,8 @@ int main(int argc, char* argv[]) {
       applyIfDefault("think_api_key_file", optThinkApiKeyFile,
                      "--thinkapikeyfile");
       applyIfDefault("think_reasoning", optThinkReasoning, "--thinkreasoning");
+      applyIfDefault("think_reasoning_effort", optThinkReasoningEffort,
+                     "--thinkreasoningeffort");
       applyIfDefault("think_fee_in", optThinkFeeIn, "--thinkfeein");
       applyIfDefault("think_fee_cached_in", optThinkFeeCachedIn,
                      "--thinkfeecachedin");
@@ -1323,6 +1330,7 @@ int main(int argc, char* argv[]) {
   config.thinkModel         = optThinkModel;
   config.thinkApiKeyFile    = optThinkApiKeyFile;
   config.thinkReasoning     = optThinkReasoning;
+  config.thinkReasoningEffort = optThinkReasoningEffort;
   config.thinkFeeIn         = optThinkFeeIn;
   config.thinkFeeCachedIn   = optThinkFeeCachedIn;
   config.thinkFeeOut        = optThinkFeeOut;

@@ -292,7 +292,8 @@ ThinkOutcome ThinkHttpsBackend::run(
       ioc,
       callAsync(*impl_, impl_->ctx.get(), deadline,
                 "Bearer " + cfg_.apiKey,
-                thinkRequestJson(cfg_.model, input, maxOut, cfg_.reasoning),
+                thinkRequestJson(cfg_.model, input, maxOut, cfg_.reasoning,
+                                 cfg_.baseUrl, cfg_.reasoningEffort),
                 c),
       [&c, deadline](std::exception_ptr e) {
         c.finished = true;

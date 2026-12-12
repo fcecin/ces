@@ -7602,6 +7602,8 @@ std::string CesServer::_exportConfig(std::string* errReason) {
     if (!cfg_.thinkApiKeyFile.empty())
       o << "think_api_key_file = " << q(cfg_.thinkApiKeyFile) << "\n";
     o << "think_reasoning = " << (cfg_.thinkReasoning ? "true" : "false") << "\n";
+    if (!cfg_.thinkReasoningEffort.empty())
+      o << "think_reasoning_effort = " << q(cfg_.thinkReasoningEffort) << "\n";
     o << "think_fee_in = " << cfg_.thinkFeeIn << "\n";
     o << "think_fee_cached_in = " << cfg_.thinkFeeCachedIn << "\n";
     o << "think_fee_out = " << cfg_.thinkFeeOut << "\n";
