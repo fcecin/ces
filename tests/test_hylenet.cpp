@@ -676,20 +676,30 @@ BOOST_AUTO_TEST_CASE(NetRentStarvesAKeyAndAnyoneReapsIt) {
   // A rip needs no signature, sequence, or funds -- the culler is a stranger who never paid.
   ces::KeyPair cullerCes = ces::KeyPair::generate();
   hyle::KeyPair culler = hyleKeyOf(cullerCes);
-  // Each try submits a rip on one node, then reads the entry on another until
-  // the chain commits it.
+  // A rip is admitted only once the node it reaches already sees the entry as
+  // starved (rent_owed >= balance); before that the node refuses it as "bad
+  // shape". Submit, wait for that tx to apply, and retry while rent accrues. A
+  // not_found read on another node is not a reap signal: it is also not_found
+  // before that node has replicated the put.
   const bool reaped = waitUntil([&] {
-    nc.cmd(0, "submit " + encEntry(hyle::services::make_entry_rip(sv("doomed"), culler.pub)));
-    return waitUntil([&] { return nc.cmd(3, "entry doomed") == "err not_found"; },
-                     std::chrono::seconds(1), std::chrono::milliseconds(50));
+    const std::string r =
+      nc.cmd(0, "submit " + encEntry(hyle::services::make_entry_rip(sv("doomed"), culler.pub)));
+    if (r.rfind("ok ", 0) != 0) return false;
+    const std::string txid = r.substr(3);
+    const auto deadline = std::chrono::steady_clock::now() + kTestWaitLimit;
+    for (;;) {
+      const std::string tr = nc.cmd(0, "txr " + txid);
+      if (tr.rfind("ok ", 0) == 0) return field(tr, "applied") == "1";
+      if (std::chrono::steady_clock::now() >= deadline) return false;
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
   }, kTestWaitLimit, std::chrono::milliseconds(250));
   BOOST_REQUIRE_MESSAGE(reaped, "the starved entry was never reaped");
-  // The rip and its bounty land in the same block. Read the bounty on the SAME node that saw the
-  // reap (node 3) so both reflect one committed view, and poll: a cross-node read can lag a block
-  // under load (node 0 may not have applied the rip block node 3 already committed).
+  // The rip and its bounty land in the same block. Read the bounty on node 0,
+  // where the tx applied, and poll because the account read may race the block.
   uint64_t bounty = 0;
   for (int j = 0; j < 200 && bounty == 0; j++) {
-    bounty = nc.balOf(3, culler.pub);
+    bounty = nc.balOf(0, culler.pub);
     if (bounty == 0) std::this_thread::sleep_for(std::chrono::milliseconds(50));
   }
   BOOST_TEST(bounty == 10u);  // rip_bounty, to a key that never signed or paid
