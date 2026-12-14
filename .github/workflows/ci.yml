@@ -25,7 +25,7 @@ jobs:
       - name: Build (debug, --hyle --mail) + unit + integration tests
         run: >
           ./build.sh debug --hyle --mail --test
-          '!CesqtApi:!CeshE2E:!CeshProxyE2E:!CeshDialE2E:!SigtermPersistence'
+          '!*E2E*:!CesqtApi:!SigtermPersistence'
 
   # The portable contract: CES_CLIENT_ONLY builds ceslib alone (keys/protocol/
   # client, CesPlexClient, L2 file+compute clients, utils) with no LuaJIT, Qt,
