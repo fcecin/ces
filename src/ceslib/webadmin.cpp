@@ -2507,8 +2507,12 @@ table.data tr:hover td{background:rgba(86,168,255,.04)}
   <div class="tab" data-tab="file">File</div>
   <div class="tab" data-tab="compute">Compute</div>
   <div class="tab" data-tab="extensions">Extensions</div>
-  <div class="tab" data-tab="agents" style="display:none">Agent</div>
-  <div class="tab" data-tab="logs">Logs</div>
+)DASH"
+#ifdef CES_AGENT
+R"DASH(  <div class="tab" data-tab="agents" style="display:none">Agent</div>
+)DASH"
+#endif
+R"DASH(  <div class="tab" data-tab="logs">Logs</div>
   <div class="tab" data-tab="config">Config</div>
 </nav>
 
@@ -2766,7 +2770,9 @@ table.data tr:hover td{background:rgba(86,168,255,.04)}
     <div id="extList"></div>
   </section>
 
-  <!-- AGENT -->
+)DASH"
+#ifdef CES_AGENT
+R"DASH(  <!-- AGENT -->
   <section class="panel" id="panel-agents">
     <div id="agSummary" class="grid cards" style="margin-bottom:10px"></div>
     <div id="agHint" class="hint" style="margin-bottom:12px"></div>
@@ -2811,7 +2817,9 @@ table.data tr:hover td{background:rgba(86,168,255,.04)}
     </div>
   </section>
 
-  <!-- CONFIG -->
+)DASH"
+#endif
+R"DASH(  <!-- CONFIG -->
   <section class="panel" id="panel-config">
     <div class="row" style="align-items:stretch;gap:14px;flex-wrap:wrap;margin-bottom:18px">
     <div class="section" style="flex:1;min-width:300px;margin:0">
@@ -2881,7 +2889,11 @@ function setLive(ok){const d=$('#liveDot');d.className='dot'+(ok?' ok':'');$('#l
 
 /* tabs */
 let activeTab='overview',timer=null,extStatusTimer=null;
-const REFRESH={overview:2000,peers:5000,wallet:3000,billing:3000,fees:3000,file:4000,compute:3000,extensions:3000,agents:3000,logs:1500};
+const REFRESH={overview:2000,peers:5000,wallet:3000,billing:3000,fees:3000,file:4000,compute:3000,extensions:3000,)DASH"
+#ifdef CES_AGENT
+R"DASH(agents:3000,)DASH"
+#endif
+R"DASH(logs:1500};
 function showTab(n){activeTab=n;try{history.replaceState(null,'','#'+n);}catch(e){}
   $$('.tab').forEach(t=>t.classList.toggle('active',t.dataset.tab===n));
   $$('.panel').forEach(p=>p.classList.toggle('active',p.id==='panel-'+n));
@@ -2894,7 +2906,11 @@ function showTab(n){activeTab=n;try{history.replaceState(null,'','#'+n);}catch(e
   // iterates extExpanded). A collapsed or unseen card is never polled.
   if(n==='extensions')extStatusTimer=setInterval(extPollStatus,500);
   wsLogsSync();wsViewSync();}
-function loadTab(n){({overview:loadOverview,peers:loadPeers,wallet:loadWallet,lookup:loadLookup,billing:loadBilling,fees:loadFees,file:loadFile,compute:loadCompute,extensions:loadExtensions,agents:loadAgents,logs:pollLogs,config:loadConfig}[n]||(()=>{}))();}
+function loadTab(n){({overview:loadOverview,peers:loadPeers,wallet:loadWallet,lookup:loadLookup,billing:loadBilling,fees:loadFees,file:loadFile,compute:loadCompute,extensions:loadExtensions,)DASH"
+#ifdef CES_AGENT
+R"DASH(agents:loadAgents,)DASH"
+#endif
+R"DASH(logs:pollLogs,config:loadConfig}[n]||(()=>{}))();}
 $('#tabs').addEventListener('click',e=>{const t=e.target.closest('.tab');if(t)showTab(t.dataset.tab);});
 
 /* header + overview */
@@ -2911,9 +2927,13 @@ function setHeader(s){
   $('#srvVer').textContent=s.version?('v '+s.version):'';
   $('#srvPorts').textContent='udp '+s.port+(s.rpcPort?(' · rpc '+s.rpcPort):'');
   $('#upPill').textContent='up '+fmtDur(s.uptime);
-  const agTab=document.querySelector('[data-tab="agents"]');
+)DASH"
+#ifdef CES_AGENT
+R"DASH(  const agTab=document.querySelector('[data-tab="agents"]');
   if(agTab&&s.features) agTab.style.display=s.features.agent?'':'none';
-  const ms=$('#minerState');
+)DASH"
+#endif
+R"DASH(  const ms=$('#minerState');
   if(ms){
     if(s.miningActive){
       const done=s.hashesTried||0, exp=s.expectedHashes||0, el=s.miningElapsedSecs;
@@ -3205,7 +3225,11 @@ function wsLogsSync(){
 }
 // Same idea for the pushed tab views: subscribe the visible one, drop the
 // rest. The server builds a view only while someone watches it.
-const WS_VIEWS=['peers','billing','compute','agents'];
+const WS_VIEWS=['peers','billing','compute')DASH"
+#ifdef CES_AGENT
+R"DASH(,'agents')DASH"
+#endif
+R"DASH(];
 function wsViewSync(){
   if(!wsOk)return;
   for(const v of WS_VIEWS)
@@ -3449,8 +3473,12 @@ function wsConnect(){
     else if(d.type==='view'&&d.view==='peers')renderPeers(d.data);
     else if(d.type==='view'&&d.view==='billing')renderBilling(d.data);
     else if(d.type==='view'&&d.view==='compute')renderCompute(d.data.cp,d.data.cfg);
-    else if(d.type==='view'&&d.view==='agents')renderAgents(d.data);
-  };
+)DASH"
+#ifdef CES_AGENT
+R"DASH(    else if(d.type==='view'&&d.view==='agents')renderAgents(d.data);
+)DASH"
+#endif
+R"DASH(  };
   s.onclose=()=>{if(ws===s){ws=null;wsOk=false;}setTimeout(wsConnect,2000);};
   s.onerror=()=>{try{s.close();}catch(e){}};
 }
@@ -3595,7 +3623,9 @@ async function fileQuarAct(name,action,after){
   }catch(e){toast('server error','err');}
 }
 
-/* agent (in-process content monitor) */
+)DASH"
+#ifdef CES_AGENT
+R"DASH(/* agent (in-process content monitor) */
 let agLoaded=false;
 async function loadAgents(){
   if(wsOk&&agLoaded)return;
@@ -3705,7 +3735,13 @@ function agSavePolicy(){
   agCmd('save_policy',ta.value);
 }
 
-const TABS=['overview','peers','inspect','wallet','lookup','billing','fees','file','compute','extensions','agents','logs','config'];
+)DASH"
+#endif
+R"DASH(const TABS=['overview','peers','inspect','wallet','lookup','billing','fees','file','compute','extensions',)DASH"
+#ifdef CES_AGENT
+R"DASH('agents',)DASH"
+#endif
+R"DASH('logs','config'];
 const initTab=(location.hash||'').slice(1);
 showTab(TABS.includes(initTab)?initTab:'overview');
 // Liveness heartbeat: always on, independent of the selected tab — 1 user on 1

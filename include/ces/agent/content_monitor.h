@@ -214,6 +214,7 @@ class ContentMonitor {
 
   void loadPersistentState();
   void saveRulesFile();
+  void flushVerdictCache(bool force);
   void savePolicyFile(const std::string& text);
   void logActivity(const std::string& msg);
   void appendAuditLog(const ScanRecord& rec);
@@ -252,6 +253,7 @@ class ContentMonitor {
   std::deque<ChatMessage> chatHistory_;
 
   std::mutex diskMu_;
+  std::chrono::steady_clock::time_point lastCacheFlush_{};
   mutable std::mutex queueMu_;
   std::condition_variable queueCv_;
   std::deque<std::string> pendingReleases_;

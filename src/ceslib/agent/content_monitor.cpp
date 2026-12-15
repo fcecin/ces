@@ -6,7 +6,9 @@
 #if defined(CES_THINK) || defined(CES_THINK_HTTPS)
 #include <ces/l2/think_https.h>
 #endif
+#include <ces/ramfilestore.h>
 #include <ces/server.h>
+#include <ces/util/hex.h>
 #include <minx/blog.h>
 
 #include <algorithm>
@@ -50,6 +52,12 @@ std::string readTextFile(const std::filesystem::path& p) {
   std::ostringstream ss;
   ss << f.rdbuf();
   return ss.str();
+}
+
+std::string policySha256Hex(const std::string& text) {
+  minx::Hash h = ces::sha256(reinterpret_cast<const uint8_t*>(text.data()),
+                             text.size());
+  return ces::bytesToHex(std::span<const uint8_t>(h.data(), h.size()));
 }
 
 const char* imageMimeForKind(const std::string& kind) {
@@ -330,7 +338,7 @@ std::string buildDefaultPolicy(const ContentMonitorConfig& cfg,
   o << "- **Action:** `" << cfg.action << "` (threshold: "
     << cfg.scoreThreshold << "/1000)\n\n"
     << "## Baseline Acceptable Use Policy\n"
-    << "Apply strict EU/Hetzner-grade acceptable-use standards to ALL uploaded\n"
+    << "Apply strict acceptable-use standards to ALL uploaded\n"
     << "text, KV stores, images, videos, PDFs, and archives:\n\n"
     << "1. **Severe illegal content (score 900-1000):** CSAM/CSEM, terrorism or\n"
     << "   violent extremist propaganda, illegal weapons/explosives manuals,\n"
@@ -427,6 +435,14 @@ void ContentMonitor::loadPersistentState() {
     policy_ = buildDefaultPolicy(cfg_, backend_->serverName());
     savePolicyFile(policy_);
   }
+  if (!dir.empty()) {
+    std::error_code ec;
+    auto cachePath = dir / "verdict_cache.json";
+    if (std::filesystem::exists(cachePath, ec)) {
+      stage0_.loadCacheFile(cachePath.string(), policySha256Hex(policy_));
+    }
+  }
+  lastCacheFlush_ = std::chrono::steady_clock::now();
   const std::string llmLabel =
       backend_->hasBackend()
           ? (backend_->modelName().empty() ? "ready" : backend_->modelName())
@@ -438,6 +454,31 @@ void ContentMonitor::loadPersistentState() {
 void ContentMonitor::saveRulesFile() {
   if (cfg_.workDir.empty()) return;
   stage0_.saveFile((std::filesystem::path(cfg_.workDir) / "rules.json").string());
+  flushVerdictCache(/*force=*/true);
+}
+
+void ContentMonitor::flushVerdictCache(bool force) {
+  if (cfg_.workDir.empty() || !stage0_.cacheDirty()) return;
+  const auto now = std::chrono::steady_clock::now();
+  if (!force) {
+    bool periodic = false;
+    {
+      std::lock_guard<std::mutex> dlk(diskMu_);
+      periodic = (now - lastCacheFlush_) >= std::chrono::seconds(30);
+    }
+    if (!periodic && stage0_.cacheWritesSinceSave() < 16 && pendingCount() > 0)
+      return;
+  }
+  std::string polCopy;
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    polCopy = policy_;
+  }
+  auto path = (std::filesystem::path(cfg_.workDir) / "verdict_cache.json").string();
+  if (stage0_.saveCacheFile(path, policySha256Hex(polCopy))) {
+    std::lock_guard<std::mutex> dlk(diskMu_);
+    lastCacheFlush_ = now;
+  }
 }
 
 void ContentMonitor::savePolicyFile(const std::string& text) {
@@ -510,6 +551,7 @@ void ContentMonitor::stop() {
   }
   requestStop();
   if (workerThread_.joinable()) workerThread_.join();
+  flushVerdictCache(/*force=*/true);
 }
 
 void ContentMonitor::enqueueFile(const std::string& path, uint32_t debounceMs) {
@@ -920,6 +962,7 @@ ScanRecord ContentMonitor::finishScan(ScanRecord rec) {
     ++scannedCount_;
   }
   appendAuditLog(rec);
+  flushVerdictCache(/*force=*/false);
   notifyChanged();
   return rec;
 }

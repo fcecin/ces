@@ -463,6 +463,8 @@ void Stage0Filter::storeCache(const std::string& sha256Hex,
   if (it != cacheIdx_.end()) {
     it->second->second = v;
     cacheLru_.splice(cacheLru_.begin(), cacheLru_, it->second);
+    cacheDirty_ = true;
+    ++cacheWritesSinceSave_;
     return;
   }
   if (cacheLru_.size() >= kMaxCacheEntries) {
@@ -471,13 +473,98 @@ void Stage0Filter::storeCache(const std::string& sha256Hex,
   }
   cacheLru_.emplace_front(key, v);
   cacheIdx_[key] = cacheLru_.begin();
+  cacheDirty_ = true;
+  ++cacheWritesSinceSave_;
 }
 
 void Stage0Filter::clearCache() {
   std::lock_guard<std::mutex> lk(mu_);
+  cacheDirty_ = true;
+  ++cacheWritesSinceSave_;
   cacheLru_.clear();
   cacheIdx_.clear();
   flaggedPHashes_.clear();
+}
+
+bool Stage0Filter::loadCacheFile(const std::string& path,
+                                 const std::string& expectedPolicySha256) {
+  std::ifstream f(path);
+  if (!f) return false;
+  std::ostringstream ss;
+  ss << f.rdbuf();
+  boost::system::error_code ec;
+  json::value v = json::parse(ss.str(), ec);
+  if (ec || !v.is_object()) return false;
+  const json::object& o = v.as_object();
+  const std::string savedPolicySha = detail::jStr(o, "policy_sha256");
+  if (expectedPolicySha256.empty() || savedPolicySha != expectedPolicySha256)
+    return false;
+
+  std::lock_guard<std::mutex> lk(mu_);
+  cacheLru_.clear();
+  cacheIdx_.clear();
+  if (const auto* arr = o.if_contains("entries"); arr && arr->is_array()) {
+    for (const auto& item : arr->as_array()) {
+      if (cacheLru_.size() >= kMaxCacheEntries) break;
+      if (!item.is_object()) continue;
+      const auto& eo = item.as_object();
+      std::string key = detail::lowerAscii(detail::jStr(eo, "sha256"));
+      if (key.empty() || cacheIdx_.count(key)) continue;
+      CachedVerdict cv;
+      cv.score = static_cast<uint32_t>(
+          std::clamp<int64_t>(detail::jI64(eo, "score", 0), 0, 1000));
+      cv.category =
+          detail::sanitizeSingleLine(detail::jStr(eo, "category", "clean"), 64);
+      cv.reason = detail::sanitizeSingleLine(detail::jStr(eo, "reason"), 240);
+      cv.flagged = detail::jBool(eo, "flagged", false);
+      // Saved in MRU-to-LRU order; emplace_back preserves exact LRU ordering.
+      cacheLru_.emplace_back(key, std::move(cv));
+      auto it = std::prev(cacheLru_.end());
+      cacheIdx_[it->first] = it;
+    }
+  }
+  cacheDirty_ = false;
+  cacheWritesSinceSave_ = 0;
+  return true;
+}
+
+bool Stage0Filter::saveCacheFile(const std::string& path,
+                                 const std::string& policySha256) {
+  std::lock_guard<std::mutex> saveLk(cacheSaveMu_);
+  std::string serialized;
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    json::object o;
+    o["policy_sha256"] = policySha256;
+    json::array arr;
+    for (const auto& [sha, cv] : cacheLru_) {
+      arr.push_back(json::object{{"sha256", sha},
+                                 {"score", cv.score},
+                                 {"category", cv.category},
+                                 {"reason", cv.reason},
+                                 {"flagged", cv.flagged}});
+    }
+    o["entries"] = std::move(arr);
+    serialized = json::serialize(o) + "\n";
+    cacheDirty_ = false;
+    cacheWritesSinceSave_ = 0;
+  }
+  const bool ok = detail::writeFileAtomic(path, serialized);
+  if (!ok) {
+    std::lock_guard<std::mutex> lk(mu_);
+    cacheDirty_ = true;
+  }
+  return ok;
+}
+
+bool Stage0Filter::cacheDirty() const {
+  std::lock_guard<std::mutex> lk(mu_);
+  return cacheDirty_;
+}
+
+uint64_t Stage0Filter::cacheWritesSinceSave() const {
+  std::lock_guard<std::mutex> lk(mu_);
+  return cacheWritesSinceSave_;
 }
 
 bool Stage0Filter::lookupFlaggedPHash(const std::string& phashHex,
@@ -522,6 +609,8 @@ bool Stage0Filter::allowOperatorReleased(const std::string& sha256Hex,
     if (it != cacheIdx_.end()) {
       cacheLru_.erase(it->second);
       cacheIdx_.erase(it);
+      cacheDirty_ = true;
+      ++cacheWritesSinceSave_;
     }
     // Remove any matching sha256_block rule so operator Release always wins.
     auto beforeErase = rules_.size();
@@ -585,6 +674,10 @@ std::string Stage0Filter::addRule(Stage0Rule rule) {
   rule.score = std::min<uint32_t>(rule.score, 1000u);
   std::string id = rule.id;
   rules_.push_back(std::move(rule));
+  if (!cacheLru_.empty()) {
+    cacheDirty_ = true;
+    ++cacheWritesSinceSave_;
+  }
   cacheLru_.clear();
   cacheIdx_.clear();
   return id;
@@ -596,6 +689,10 @@ bool Stage0Filter::removeRule(const std::string& id) {
                            [&](const Stage0Rule& r) { return r.id == id; });
   if (it == rules_.end()) return false;
   rules_.erase(it, rules_.end());
+  if (!cacheLru_.empty()) {
+    cacheDirty_ = true;
+    ++cacheWritesSinceSave_;
+  }
   cacheLru_.clear();
   cacheIdx_.clear();
   return true;
@@ -609,6 +706,10 @@ std::vector<Stage0Rule> Stage0Filter::rules() const {
 void Stage0Filter::setFlagPublicExecutables(bool on) {
   std::lock_guard<std::mutex> lk(mu_);
   flagPublicExecutables_ = on;
+  if (!cacheLru_.empty()) {
+    cacheDirty_ = true;
+    ++cacheWritesSinceSave_;
+  }
   cacheLru_.clear();
   cacheIdx_.clear();
 }

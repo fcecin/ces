@@ -80,6 +80,15 @@ class Stage0Filter {
   bool lookupCache(const std::string& sha256Hex, CachedVerdict& out);
   void storeCache(const std::string& sha256Hex, const CachedVerdict& v);
   void clearCache();
+  // Persist/restore the bounded LRU SHA-256 verdict cache keyed to the active
+  // POLICY.md SHA-256. A mismatched policy hash automatically discards stale
+  // entries on load (including after offline manual edits to POLICY.md).
+  bool loadCacheFile(const std::string& path,
+                     const std::string& expectedPolicySha256);
+  bool saveCacheFile(const std::string& path,
+                     const std::string& policySha256);
+  bool cacheDirty() const;
+  uint64_t cacheWritesSinceSave() const;
 
   // Perceptual 256-bit dHash cache for flagged images (Hamming <= maxDist).
   // Deliberately stores NO untrusted LLM text — only hash, score, category.
@@ -118,6 +127,7 @@ class Stage0Filter {
 
   mutable std::mutex mu_;
   mutable std::mutex saveMu_;
+  mutable std::mutex cacheSaveMu_;
   bool flagPublicExecutables_ = true;
   std::optional<uint32_t> persistedThreshold_;
   std::vector<Stage0Rule> rules_;
@@ -128,6 +138,8 @@ class Stage0Filter {
   std::unordered_map<std::string,
                      std::list<std::pair<std::string, CachedVerdict>>::iterator>
       cacheIdx_;
+  bool cacheDirty_ = false;
+  uint64_t cacheWritesSinceSave_ = 0;
 
   std::vector<FlaggedPHash> flaggedPHashes_;
 };

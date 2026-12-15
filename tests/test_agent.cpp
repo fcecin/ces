@@ -1204,6 +1204,47 @@ BOOST_AUTO_TEST_CASE(ContentMonitorDataAndControlPlaneSeparation) {
     BOOST_CHECK(drawn != sorted);
   }
 
+  // Persistent SHA-256 verdict cache: survives restart with 0 extra LLM calls,
+  // and auto-invalidates if POLICY.md is edited offline while stopped.
+  {
+    auto cacheDir = dir / "cache_persist";
+    ContentMonitorConfig cCfg = cfg;
+    cCfg.workDir = cacheDir.string();
+    BOOST_CHECK(buildDefaultPolicy(cCfg).find("Hetzner") == std::string::npos);
+
+    int callsBefore = bk.thinkCalls;
+    {
+      ContentMonitor m1(cCfg, bk);
+      m1._testSetTools(ToolCapabilities{});
+      auto r1 = m1.scanFileNow("/p/good.txt");
+      BOOST_CHECK_EQUAL(r1.stage, "stage2");
+      BOOST_CHECK_EQUAL(r1.actionTaken, "pass");
+      BOOST_CHECK_EQUAL(bk.thinkCalls, callsBefore + 1);
+      BOOST_CHECK(fs::exists(cacheDir / "verdict_cache.json"));
+    }
+    // Fresh ContentMonitor instance on same workDir hits persisted cache (0 LLM calls).
+    {
+      ContentMonitor m2(cCfg, bk);
+      m2._testSetTools(ToolCapabilities{});
+      auto r2 = m2.scanFileNow("/p/good.txt");
+      BOOST_CHECK_EQUAL(r2.stage, "cache");
+      BOOST_CHECK_EQUAL(r2.actionTaken, "pass");
+      BOOST_CHECK_EQUAL(bk.thinkCalls, callsBefore + 1);
+    }
+    // Offline manual edit to POLICY.md invalidates persisted verdict_cache.json.
+    {
+      std::ofstream pf(cacheDir / "POLICY.md", std::ios::app);
+      pf << "\n- Extra offline rule.\n";
+    }
+    {
+      ContentMonitor m3(cCfg, bk);
+      m3._testSetTools(ToolCapabilities{});
+      auto r3 = m3.scanFileNow("/p/good.txt");
+      BOOST_CHECK_EQUAL(r3.stage, "stage2");
+      BOOST_CHECK_EQUAL(bk.thinkCalls, callsBefore + 2);
+    }
+  }
+
   fs::remove_all(dir);
 }
 
