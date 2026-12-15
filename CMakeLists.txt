@@ -386,18 +386,24 @@ endif()
 # still builds and mounts, but has no backend and answers DISABLED.
 option(CES_THINK "Enable the builtin:think HTTPS backend (OpenSSL)" OFF)
 if(CES_THINK AND NOT CES_CLIENT_ONLY)
-  find_package(OpenSSL REQUIRED)
-  target_link_libraries(ceslib PUBLIC OpenSSL::SSL OpenSSL::Crypto)
   target_compile_definitions(ceslib PUBLIC CES_THINK=1)
   message(STATUS "CES_THINK ON: builtin:think HTTPS backend (OpenSSL)")
 endif()
 
 # Operator content-moderation agent (in-process behind CES_AGENT). Off by
-# default; build.sh --agent. Reuses builtin:think transparently without
-# charging CES credits, under a daily token budget.
+# default; build.sh --agent. Uses its own independent ThinkHttpsBackend
+# instance (configured under [agent]), completely separate from builtin:think.
 if(CES_AGENT AND NOT CES_CLIENT_ONLY)
   target_compile_definitions(ceslib PUBLIC CES_AGENT=1)
   message(STATUS "CES_AGENT ON: building in-process operator content-moderation agent")
+endif()
+
+# Shared OpenAI-format HTTP/HTTPS backend (ThinkHttpsBackend) used by
+# builtin:think (CES_THINK) and/or the content-moderation agent (CES_AGENT).
+if((CES_THINK OR CES_AGENT) AND NOT CES_CLIENT_ONLY)
+  find_package(OpenSSL REQUIRED)
+  target_link_libraries(ceslib PUBLIC OpenSSL::SSL OpenSSL::Crypto)
+  target_compile_definitions(ceslib PUBLIC CES_THINK_HTTPS=1)
 endif()
 
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/QtDiscovery.cmake)

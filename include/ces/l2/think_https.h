@@ -1,7 +1,10 @@
-// think_https.h - the real backend of builtin:think: one OpenAI-format
+// think_https.h - OpenAI-format HTTP/HTTPS chat-completions backend: one
 // POST <base>/chat/completions per call, streamed (SSE), over HTTPS with
 // certificate and host name checks (plain http:// is accepted for a local
-// model server). Built only with CES_THINK (needs OpenSSL).
+// model server). Built when CES_THINK or CES_AGENT is enabled (needs OpenSSL).
+//
+// Shared by builtin:think and the in-process content-moderation agent; each
+// instantiates its own independent backend with its own config.
 //
 // The model's context window comes from GET <base>/models, asked once (see
 // contextWindow).
@@ -11,11 +14,12 @@
 
 #pragma once
 
-#ifdef CES_THINK
+#if defined(CES_THINK) || defined(CES_THINK_HTTPS)
 
 #include <ces/l2/think_backend.h>
 
 #include <chrono>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -59,6 +63,16 @@ class ThinkHttpsBackend : public ThinkBackend {
   std::chrono::steady_clock::time_point windowAskedAt_{};
 };
 
+// Shared factory used by both builtin:think and the content-moderation agent.
+// Returns nullptr when `baseUrl` is empty, when a non-loopback URL has no
+// `apiKeyFile` (loopback plain http:// works without a key file), when
+// `apiKeyFile` is unreadable/empty, or when URL/TLS setup fails.
+std::shared_ptr<ThinkHttpsBackend> makeThinkHttpsBackend(
+    const std::string& baseUrl, const std::string& model,
+    const std::string& apiKeyFile, bool reasoning,
+    const std::string& reasoningEffort, uint32_t timeoutSecs,
+    const char* logTag);
+
 }  // namespace ces
 
-#endif  // CES_THINK
+#endif  // CES_THINK || CES_THINK_HTTPS

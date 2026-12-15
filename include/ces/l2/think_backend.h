@@ -50,11 +50,6 @@ struct ThinkReport {
 struct ThinkInput {
   std::string text;
   bool chat = false;
-  // Optional per-call reasoning override for internal operator calls:
-  // -1 = use server config default, 0 = force off, 1 = force on.
-  int8_t reasoningOverride = -1;
-  // Optional per-call model override for internal operator calls (empty = server think_model).
-  std::string modelOverride{};
 };
 
 // The parts of a chat reply other than its text.

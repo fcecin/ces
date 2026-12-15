@@ -1646,14 +1646,6 @@ uint16_t CesServer::start(uint16_t serverPort) {
   return boundPort;
 }
 
-ThinkHandler* CesServer::ensureThinkHandler() {
-  std::lock_guard<std::mutex> lk(thinkHandlerMu_);
-  if (!thinkHandler_) {
-    thinkHandler_ = std::make_unique<ThinkHandler>(this, /*publicMounted=*/false);
-  }
-  return thinkHandler_.get();
-}
-
 void CesServer::stop(bool flushEvents) {
   if (!running_)
     return;
@@ -1661,14 +1653,7 @@ void CesServer::stop(bool flushEvents) {
   receiving_ = false;
   // End the builtin:think calls in flight first, while the logic strand
   // takes their refunds and the rpc port still carries their last replies.
-  {
-    ThinkHandler* th = nullptr;
-    {
-      std::lock_guard<std::mutex> lk(thinkHandlerMu_);
-      th = thinkHandler_.get();
-    }
-    if (th) th->stop();
-  }
+  if (thinkHandler_) thinkHandler_->stop();
   endL2Calls();   // the paid calls too, for the same reason
   const int maxCtrlCCount = 5;
   // Without a usable PoW engine verifyPoWs() bails before popping work, so
@@ -1803,14 +1788,7 @@ void CesServer::stop(bool flushEvents) {
     // CesPlex, and no RudpStream outlives its Rudp. Compute unbind
     // must run BEFORE its rpcTaskIO_ executor goes away — it cancels
     // the supervisor timer and SIGKILLs live instances.
-    {
-      ThinkHandler* th = nullptr;
-      {
-        std::lock_guard<std::mutex> lk(thinkHandlerMu_);
-        th = thinkHandler_.get();
-      }
-      if (th) th->stop();   // no-op: stopped above
-    }
+    if (thinkHandler_) thinkHandler_->stop();   // no-op: stopped above
     if (peerHandler_) peerHandler_->stop();
     if (luaHandler_) luaHandler_->stop();
     if (computeHandler_) {
@@ -1819,10 +1797,7 @@ void CesServer::stop(bool flushEvents) {
     }
     if (fileHandler_) fileHandler_->stop();   // after compute (depends on file)
     cesplex_.reset();
-    {
-      std::lock_guard<std::mutex> lk(thinkHandlerMu_);
-      thinkHandler_.reset();
-    }
+    thinkHandler_.reset();
     peerHandler_.reset();
     luaHandler_.reset();
     computeHandler_.reset();
@@ -1831,13 +1806,6 @@ void CesServer::stop(bool flushEvents) {
     rpcRudp_.reset();
     rpcMinx_.reset();
     rpcBoundPort_ = 0;
-  }
-  {
-    std::lock_guard<std::mutex> lk(thinkHandlerMu_);
-    if (thinkHandler_) {
-      thinkHandler_->stop();
-      thinkHandler_.reset();
-    }
   }
 
   if (flushEvents) {
@@ -7685,8 +7653,16 @@ std::string CesServer::_exportConfig(std::string* errReason) {
       o << "chunk_bytes = " << cfg_.agent.chunkBytes << "\n";
       o << "score_threshold = " << cfg_.agent.scoreThreshold << "\n";
       o << "vision_enabled = " << (cfg_.agent.visionEnabled ? "true" : "false") << "\n";
+      if (!cfg_.agent.baseUrl.empty())
+        o << "base_url = " << q(cfg_.agent.baseUrl) << "\n";
       if (!cfg_.agent.model.empty())
         o << "model = " << q(cfg_.agent.model) << "\n";
+      if (!cfg_.agent.apiKeyFile.empty())
+        o << "api_key_file = " << q(cfg_.agent.apiKeyFile) << "\n";
+      o << "reasoning = " << (cfg_.agent.reasoning ? "true" : "false") << "\n";
+      if (!cfg_.agent.reasoningEffort.empty())
+        o << "reasoning_effort = " << q(cfg_.agent.reasoningEffort) << "\n";
+      o << "timeout_secs = " << cfg_.agent.timeoutSecs << "\n";
       if (!cfg_.agent.workDir.empty())
         o << "work_dir = " << q(cfg_.agent.workDir) << "\n";
       o << "quarantine_ttl_hours = " << cfg_.agent.quarantineTtlHours << "\n";

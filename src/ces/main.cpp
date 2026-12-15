@@ -429,8 +429,9 @@ channel_idle_secs = )" << DEFAULT_RPC_RUDP_CHANNEL_IDLE_SECS << R"(
 #ifdef CES_AGENT
        << R"(
 # Operator content-moderation agent (built with ./build.sh --agent).
-# Runs in-process, reuses builtin:think (self-use, zero CES credits) under a
-# daily token budget, and is managed from WebAdmin -> Agent.
+# Runs in-process with its own independent OpenAI-format LLM backend (completely
+# separate from builtin:think), auditing file writes post-facto in a deduplicated
+# random-order pending bag without blocking uploads. Managed from WebAdmin -> Agent.
 # [agent]
 # enabled = true
 # action = "quarantine"           # report | quarantine | delete
@@ -440,7 +441,12 @@ channel_idle_secs = )" << DEFAULT_RPC_RUDP_CHANNEL_IDLE_SECS << R"(
 # chunk_bytes = )" << DEFAULT_AGENT_CHUNK_BYTES << R"(             # page size per Stage-2 classification call
 # score_threshold = )" << DEFAULT_AGENT_SCORE_THRESHOLD << R"(           # 0..1000 score triggering action
 # vision_enabled = true           # send images/contact-sheets to multimodal model
-# model = ""                      # optional model override (empty = think_model)
+# base_url = ""                   # e.g. "http://127.0.0.1:8081/v1" (llama-server --reasoning off)
+# model = ""                      # e.g. "qwen4-35b-a3b-tablefree"
+# api_key_file = ""               # optional for loopback http://; required for remote APIs
+# reasoning = false               # default off for fast JSON verdicts
+# reasoning_effort = ""           # optional OpenAI/Gemini reasoning_effort
+# timeout_secs = )" << DEFAULT_THINK_TIMEOUT_SECS << R"(              # per-call HTTP timeout
 # work_dir = ""                   # empty = <data_dir>/agent
 # quarantine_ttl_hours = )" << DEFAULT_AGENT_QUARANTINE_TTL_HOURS << R"(        # max hours before quarantined file auto-deletes (0 = rent only)
 )"
@@ -1202,7 +1208,19 @@ int main(int argc, char* argv[]) {
             optAgent.scoreThreshold = static_cast<uint32_t>(*n);
         if (auto b = (*agTbl)["vision_enabled"].value<bool>())
           optAgent.visionEnabled = *b;
+        if (auto s = (*agTbl)["base_url"].value<std::string>())
+          optAgent.baseUrl = *s;
         if (auto s = (*agTbl)["model"].value<std::string>()) optAgent.model = *s;
+        if (auto s = (*agTbl)["api_key_file"].value<std::string>())
+          optAgent.apiKeyFile = *s;
+        if (auto b = (*agTbl)["reasoning"].value<bool>())
+          optAgent.reasoning = *b;
+        if (auto s = (*agTbl)["reasoning_effort"].value<std::string>())
+          optAgent.reasoningEffort = *s;
+        if (auto n = (*agTbl)["timeout_secs"].value<int64_t>())
+          if (*n > 0)
+            optAgent.timeoutSecs = static_cast<uint32_t>(
+                std::clamp<int64_t>(*n, 5, 3600));
         if (auto s = (*agTbl)["work_dir"].value<std::string>()) optAgent.workDir = *s;
         if (auto n = (*agTbl)["quarantine_ttl_hours"].value<int64_t>())
           if (*n >= 0)
@@ -1220,8 +1238,9 @@ int main(int argc, char* argv[]) {
         }
         static const std::set<std::string> kAgentKeys = {
             "enabled", "action", "daily_token_budget", "max_scan_bytes",
-            "chunk_bytes", "score_threshold", "vision_enabled", "model",
-            "work_dir", "quarantine_ttl_hours", "zones"};
+            "chunk_bytes", "score_threshold", "vision_enabled", "base_url",
+            "model", "api_key_file", "reasoning", "reasoning_effort",
+            "timeout_secs", "work_dir", "quarantine_ttl_hours", "zones"};
         for (const auto& [k, v] : *agTbl) {
           if (!kAgentKeys.count(std::string(k.str()))) {
             std::cerr << "Warning: the [agent] config key \"" << k.str()
@@ -1625,7 +1644,6 @@ int main(int argc, char* argv[]) {
 #ifdef CES_AGENT
   std::unique_ptr<ces::agent::ContentMonitor> contentMonitor;
   if (config.agent.enabled) {
-    server->ensureThinkHandler();
     contentMonitor = std::make_unique<ces::agent::ContentMonitor>(*server);
     server->setContentMonitor(contentMonitor.get());
     contentMonitor->start();
@@ -1670,11 +1688,9 @@ int main(int argc, char* argv[]) {
 #ifdef CES_AGENT
   if (contentMonitor) {
     contentMonitor->setChangeCallback(nullptr);
-  }
-  // Cancel any in-flight operator LLM HTTP calls before webadmin->stop()
-  // joins chat workers and contentMonitor->stop() joins its scanner thread.
-  if (auto* th = server->thinkHandler()) {
-    th->stop();
+    // Cancel any in-flight agent LLM HTTP calls before webadmin->stop()
+    // joins chat workers and contentMonitor->stop() joins its scanner thread.
+    contentMonitor->requestStop();
   }
 #endif
   if (webadmin) {

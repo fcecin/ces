@@ -17,12 +17,14 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <random>
 #include <string>
 #include <thread>
 #include <vector>
 
 namespace ces {
 class CesServer;
+class ThinkBackend;
 }
 
 namespace ces::agent {
@@ -38,19 +40,18 @@ struct ThinkCallResult {
   uint64_t outputTokens = 0;
 };
 
-// Abstract backend for ContentMonitor: production uses CesServer directly
-// (zero UDS/base64 copies); unit tests inject a lightweight deterministic fake.
+// Abstract backend for ContentMonitor: production owns its own independent
+// ThinkHttpsBackend instance and reads/quarantines files directly via CesServer;
+// unit tests inject a lightweight deterministic fake.
 class AgentBackend {
  public:
   virtual ~AgentBackend() = default;
 
-  virtual ThinkCallResult think(const std::string& chatJson, uint32_t maxOut,
-                                bool reasoning,
-                                const std::string& modelOverride) = 0;
-  virtual bool hasThinkBackend() const = 0;
+  virtual ThinkCallResult think(const std::string& chatJson, uint32_t maxOut) = 0;
+  virtual bool hasBackend() const = 0;
   virtual std::string serverName() const = 0;
-  virtual std::string thinkModel() const = 0;
-  virtual std::string thinkBaseUrl() const = 0;
+  virtual std::string modelName() const = 0;
+  virtual std::string baseUrl() const = 0;
 
   virtual bool fileList(const std::vector<std::string>& zones,
                         bool onlyQuarantined,
@@ -72,7 +73,12 @@ struct ContentMonitorConfig {
   uint32_t chunkBytes = 32'768;
   uint32_t scoreThreshold = 700;
   bool visionEnabled = true;
-  std::string model;                  // optional override (empty = server think_model)
+  std::string baseUrl;                // independent OpenAI-format API URL (empty = Stage-0 only)
+  std::string model;                  // model name for the agent's backend
+  std::string apiKeyFile;             // optional for loopback http://
+  bool reasoning = false;             // default off for fast JSON verdicts
+  std::string reasoningEffort;        // optional OpenAI/Gemini reasoning_effort
+  uint32_t timeoutSecs = 300;         // per-call HTTP timeout
   std::string workDir;                // persistent POLICY.md / rules.json / budget.toml / audit.jsonl
 };
 
@@ -119,17 +125,22 @@ class ContentMonitor {
   ~ContentMonitor();
 
   void start();
+  // Signal cancellation of in-flight LLM calls and wake the worker early
+  // (non-blocking; call before stopping WebAdmin so chat handlers unwind).
+  void requestStop();
   void stop();
 
   void setChangeCallback(std::function<void()> cb);
 
-  // Enqueue one path with a short write debounce so multi-chunk uploads finish
-  // before scanning once.
+  // Add/refresh one path in the deduplicated pending audit bag with a short
+  // write debounce (capped so continuous trickle writes cannot starve auditing).
   void enqueueFile(const std::string& path, uint32_t debounceMs = 400);
   // Scan one file synchronously (used by worker thread & unit tests).
   ScanRecord scanFileNow(const std::string& path);
-  // Queue every non-quarantined file in configured zones. Returns count queued.
+  // Add every non-quarantined file in configured zones to the pending bag.
   size_t enqueueBacklog();
+  // Number of deduplicated files currently waiting in the pending bag.
+  size_t pendingCount() const;
   // Called when an operator releases a quarantined file so it isn't
   // immediately re-quarantined on future scans.
   void onOperatorRelease(const std::string& path);
@@ -147,6 +158,9 @@ class ContentMonitor {
   AgentBudgetTracker& budget() { return *budget_; }
   const ToolCapabilities& tools() const { return tools_; }
   void _testSetTools(ToolCapabilities t) { tools_ = std::move(t); }
+  void _testSetThinkBackend(std::shared_ptr<ThinkBackend> backend);
+  // Test helper: pop one ready path uniformly at random from the pending bag.
+  std::string _testPickNextPending();
   std::string _testControlSystemPrompt() const { return buildControlSystemPrompt(); }
 
  private:
@@ -209,10 +223,12 @@ class ContentMonitor {
   std::string buildRuntimeStatusNote() const;
 
   CesServer* server_ = nullptr;
-  std::unique_ptr<AgentBackend> ownedBackend_;
-  AgentBackend* backend_ = nullptr;
   ContentMonitorConfig cfg_;
+  std::atomic<bool> stop_{false};
   std::unique_ptr<AgentBudgetTracker> budget_;
+  std::unique_ptr<AgentBackend> ownedBackend_;
+  std::function<void(std::shared_ptr<ThinkBackend>)> setThinkBackendFn_;
+  AgentBackend* backend_ = nullptr;
   Stage0Filter stage0_;
   ToolCapabilities tools_;
   uint64_t fileHookId_ = 0;
@@ -236,12 +252,24 @@ class ContentMonitor {
   std::deque<ChatMessage> chatHistory_;
 
   std::mutex diskMu_;
-  std::mutex queueMu_;
+  mutable std::mutex queueMu_;
   std::condition_variable queueCv_;
   std::deque<std::string> pendingReleases_;
-  std::map<std::string, std::chrono::steady_clock::time_point> pendingScans_;
-  std::atomic<bool> stop_{false};
+  struct PendingScan {
+    std::chrono::steady_clock::time_point firstSeen;
+    std::chrono::steady_clock::time_point readyAt;
+  };
+  // Deduplicated pending audit bag: next ready entry is chosen uniformly at
+  // random so an upload burst cannot bury malicious content at the tail.
+  std::map<std::string, PendingScan> pendingScans_;
+  std::mt19937_64 rng_;
   std::thread workerThread_;
+
+  // Pick and erase one ready path uniformly at random (queueMu_ held).
+  // Sets `nextReadyOut` to the earliest future readyAt when none are ready yet.
+  std::string pickReadyPendingLocked(
+      std::chrono::steady_clock::time_point now,
+      std::chrono::steady_clock::time_point* nextReadyOut);
 };
 
 }  // namespace ces::agent

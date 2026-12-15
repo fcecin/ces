@@ -3608,10 +3608,10 @@ function renderAgents(d){
   const q=d.quarantine||[], st=d.stats||{}, b=d.budget||{};
   const used=Number(b.used||0), lim=Number(b.limit||0), pct=lim?Math.min(100,Math.round(used*100/lim)):0;
   const status=d.status||(d.enabled?'running':'disabled');
-  const thinkTxt=d.think_has_backend?(d.model||'ready'):'disabled';
+  const llmTxt=d.backend_ready?(d.model||'ready'):'disabled';
   $('#agSummary').innerHTML=[
     ['Status',status,status==='running'||status==='scanning'?'green':(status==='paused'?'warn':'')],
-    ['Think model',thinkTxt,d.think_has_backend?'green':''],
+    ['Agent LLM',llmTxt,d.backend_ready?'green':''],
     ['Daily tokens',fmtNum(used)+' / '+fmtNum(lim)+' ('+pct+'%)',''],
     ['Quarantined',String(q.length),q.length?'warn':'']
   ].map(c=>`<div class="card"><h3>${c[0]}</h3><div class="stat ${c[2]}">${esc(c[1])}</div></div>`).join('');
@@ -3624,7 +3624,7 @@ function renderAgents(d){
     return;
   }
   if(wb)wb.style.display='';
-  $('#agHint').innerHTML='In-process moderator &middot; model <span class="mono">'+esc(d.model||'-')+'</span> @ <span class="mono">'+esc(d.think_base_url||'-')+'</span> &middot; action <span class="mono">'+esc(d.action||'quarantine')+'</span> &middot; self-use (zero CES credits).';
+  $('#agHint').innerHTML='In-process moderator &middot; model <span class="mono">'+esc(d.model||'-')+'</span> @ <span class="mono">'+esc(d.base_url||'-')+'</span> &middot; action <span class="mono">'+esc(d.action||'quarantine')+'</span> &middot; pending <span class="mono">'+esc(String(d.queue_depth||0))+'</span> (random-order audit bag).';
 
   const stEl=$('#agStat');
   if(stEl){

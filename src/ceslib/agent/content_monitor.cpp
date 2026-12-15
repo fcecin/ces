@@ -3,7 +3,9 @@
 #include "util.h"
 
 #include <ces/l2/think_backend.h>
-#include <ces/l2/think_handler.h>
+#if defined(CES_THINK) || defined(CES_THINK_HTTPS)
+#include <ces/l2/think_https.h>
+#endif
 #include <ces/server.h>
 #include <minx/blog.h>
 
@@ -13,8 +15,8 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
-#include <future>
 #include <iomanip>
+#include <random>
 #include <sstream>
 
 LOG_MODULE("agent");
@@ -67,96 +69,130 @@ bool hasTextExtension(const std::string& p) {
          detail::endsWithCi(p, ".lua");
 }
 
-// Production in-process backend wired directly to CesServer (zero IPC copies).
+// Production in-process backend wired directly to CesServer for file ops and
+// owning its own independent ThinkBackend instance (completely separate from
+// builtin:think, no credit billing, no shared concurrency pool).
 class CesServerAgentBackend final : public AgentBackend {
  public:
-  CesServerAgentBackend(CesServer& server, AgentBudgetTracker& budget)
-      : server_(server), budget_(budget) {}
+  CesServerAgentBackend(CesServer& server, const ContentMonitorConfig& cfg,
+                        AgentBudgetTracker& budget,
+                        const std::atomic<bool>& stopFlag)
+      : server_(server),
+        baseUrl_(cfg.baseUrl),
+        model_(cfg.model),
+        budget_(budget),
+        stopFlag_(stopFlag) {
+#if defined(CES_THINK) || defined(CES_THINK_HTTPS)
+    llm_ = makeThinkHttpsBackend(cfg.baseUrl, cfg.model, cfg.apiKeyFile,
+                                 cfg.reasoning, cfg.reasoningEffort,
+                                 cfg.timeoutSecs, "agent");
+#endif
+  }
 
-  ThinkCallResult think(const std::string& chatJson, uint32_t maxOut,
-                        bool reasoning,
-                        const std::string& modelOverride) override {
+  void setThinkBackend(std::shared_ptr<ThinkBackend> backend) {
+    std::lock_guard<std::mutex> lk(llmMu_);
+    llm_ = std::move(backend);
+  }
+
+  ThinkCallResult think(const std::string& chatJson, uint32_t maxOut) override {
     ThinkCallResult out;
+    if (stopFlag_.load()) {
+      out.error = "stopped";
+      return out;
+    }
     if (!budget_.allow()) {
       out.error = "budget_exceeded";
       return out;
     }
-    ThinkHandler* th = server_.ensureThinkHandler();
-    if (!th || !th->hasBackend()) {
-      out.error = "think_disabled";
+    std::shared_ptr<ThinkBackend> llm;
+    {
+      std::lock_guard<std::mutex> lk(llmMu_);
+      llm = llm_;
+    }
+    if (!llm) {
+      out.error = "backend_disabled";
       return out;
     }
 
-    struct SyncSink final : ThinkSink {
-      std::promise<void> done;
-      uint8_t status = CES_ERROR_INTERNAL;
-      std::string text;
-      ThinkReport rep;
-      ThinkChatEnd chatEndData;
-      bool open() override { return true; }
-      void piece(std::string_view) override {}
-      void report(const ThinkReport& r) override { rep = r; }
-      void chatEnd(const ThinkChatEnd& c) override { chatEndData = c; }
-      void finish(uint8_t st, uint64_t, const std::string& t, uint8_t) override {
-        status = st;
-        text = t;
-        done.set_value();
-      }
-    };
-
-    auto sink = std::make_shared<SyncSink>();
-    auto fut = sink->done.get_future();
+    // Validate chat JSON and enforce inline-only base64 multimodal SSRF guard.
+    constexpr uint32_t kMaxAgentInputBytes = 8u * 1024 * 1024;
+    if (chatJson.empty() || chatJson.size() > kMaxAgentInputBytes ||
+        !thinkValidUtf8(chatJson)) {
+      out.error = "bad_input";
+      return out;
+    }
+    std::string clean;
+    if (!thinkChatCheck(chatJson, clean, nullptr, /*allowMultimodal=*/true) ||
+        clean.size() > kMaxAgentInputBytes) {
+      out.error = "bad_input";
+      return out;
+    }
 
     ThinkInput in;
     in.chat = true;
-    in.text = chatJson;
-    in.reasoningOverride = reasoning ? 1 : 0;
-    in.modelOverride = modelOverride;
-    const size_t promptBytes = chatJson.size();
+    in.text = std::move(clean);
+    const size_t promptBytes = in.text.size();
 
-    th->submitOperator(std::move(in), sink, maxOut);
-    if (fut.wait_for(std::chrono::seconds(120)) != std::future_status::ready) {
-      out.error = "think_timeout";
-      return out;
+    std::string text;
+    auto onText = [&](std::string_view piece) {
+      if (stopFlag_.load()) return false;
+      text.append(piece.data(), piece.size());
+      return true;
+    };
+
+    ThinkOutcome o;
+    try {
+      o = llm->run(in, maxOut, stopFlag_, onText);
+    } catch (const std::exception& e) {
+      o.status = CES_ERROR_INTERNAL;
+      o.billing = ThinkOutcome::kEstimate;
+      o.detail = e.what();
+    } catch (...) {
+      o.status = CES_ERROR_INTERNAL;
+      o.billing = ThinkOutcome::kEstimate;
+      o.detail = "backend threw";
     }
 
     uint64_t pt = 0, ct = 0, ot = 0;
-    if (sink->rep.usageKnown) {
-      pt = sink->rep.usage.promptTokens;
-      ct = sink->rep.usage.cachedTokens;
-      ot = sink->rep.usage.outputTokens;
-    } else if (sink->status == CES_OK || !sink->text.empty()) {
+    if (o.billing == ThinkOutcome::kUsage) {
+      pt = o.usage.promptTokens;
+      ct = o.usage.cachedTokens;
+      ot = o.usage.outputTokens;
+    } else if (o.status == CES_OK || !text.empty()) {
       pt = promptBytes / 4 + 32;
-      ot = sink->text.size() / 4 + 1;
+      ot = text.size() / 4 + 1;
     }
     if (pt > 0 || ot > 0) budget_.record(pt, ct, ot);
 
     out.promptTokens = pt;
     out.cachedTokens = ct;
     out.outputTokens = ot;
-    out.finishReason = sink->chatEndData.finishReason;
-    if (!sink->chatEndData.toolCalls.empty()) {
+    out.finishReason = o.chat.finishReason;
+    if (!o.chat.toolCalls.empty()) {
       boost::system::error_code ec;
-      json::value tv = json::parse(sink->chatEndData.toolCalls, ec);
+      json::value tv = json::parse(o.chat.toolCalls, ec);
       if (!ec && tv.is_array()) out.toolCalls = tv.as_array();
     }
-    if (sink->status != CES_OK) {
-      out.error = "think_error_" + std::to_string(sink->status);
+    if (o.status != CES_OK) {
+      out.error = !o.detail.empty()
+                      ? ("llm_error_" + std::to_string(o.status) + ": " +
+                         detail::sanitizeSingleLine(o.detail, 120))
+                      : ("llm_error_" + std::to_string(o.status));
       return out;
     }
     out.ok = true;
-    out.content = std::move(sink->text);
+    out.content = std::move(text);
     return out;
   }
 
-  bool hasThinkBackend() const override {
-    ThinkHandler* th = server_.thinkHandler();
-    return th && th->hasBackend();
+  bool hasBackend() const override {
+    std::lock_guard<std::mutex> lk(llmMu_);
+    return llm_ != nullptr;
   }
 
   std::string serverName() const override { return server_._config().serverName; }
-  std::string thinkModel() const override { return server_._config().thinkModel; }
-  std::string thinkBaseUrl() const override { return server_._config().thinkBaseUrl; }
+  std::string modelName() const override { return model_; }
+  std::string baseUrl() const override { return baseUrl_; }
 
   bool fileList(const std::vector<std::string>& zones, bool onlyQuarantined,
                 std::vector<AdminFileInfo>& out) override {
@@ -188,7 +224,12 @@ class CesServerAgentBackend final : public AgentBackend {
 
  private:
   CesServer& server_;
+  std::string baseUrl_;
+  std::string model_;
   AgentBudgetTracker& budget_;
+  const std::atomic<bool>& stopFlag_;
+  mutable std::mutex llmMu_;
+  std::shared_ptr<ThinkBackend> llm_;
 };
 
 ContentMonitorConfig configFromServer(CesServer& server) {
@@ -201,7 +242,12 @@ ContentMonitorConfig configFromServer(CesServer& server) {
   cfg.chunkBytes = sc.agent.chunkBytes;
   cfg.scoreThreshold = sc.agent.scoreThreshold;
   cfg.visionEnabled = sc.agent.visionEnabled;
+  cfg.baseUrl = sc.agent.baseUrl;
   cfg.model = sc.agent.model;
+  cfg.apiKeyFile = sc.agent.apiKeyFile;
+  cfg.reasoning = sc.agent.reasoning;
+  cfg.reasoningEffort = sc.agent.reasoningEffort;
+  cfg.timeoutSecs = sc.agent.timeoutSecs;
   cfg.workDir = sc.agent.workDir.empty()
                     ? (sc.dataDir / "agent").string()
                     : sc.agent.workDir;
@@ -317,13 +363,19 @@ ContentMonitor::ContentMonitor(CesServer& server)
                                : (std::filesystem::path(cfg_.workDir) / "budget.toml")
                                      .string();
   budget_ = std::make_unique<AgentBudgetTracker>(budgetPath, cfg_.dailyTokenBudget);
-  ownedBackend_ = std::make_unique<CesServerAgentBackend>(server, *budget_);
+  auto prodBackend =
+      std::make_unique<CesServerAgentBackend>(server, cfg_, *budget_, stop_);
+  CesServerAgentBackend* rawProd = prodBackend.get();
+  setThinkBackendFn_ = [rawProd](std::shared_ptr<ThinkBackend> b) {
+    rawProd->setThinkBackend(std::move(b));
+  };
+  ownedBackend_ = std::move(prodBackend);
   backend_ = ownedBackend_.get();
   initCommon();
 }
 
 ContentMonitor::ContentMonitor(ContentMonitorConfig cfg, AgentBackend& backend)
-    : backend_(&backend), cfg_(std::move(cfg)), tools_(probeTools()) {
+    : cfg_(std::move(cfg)), backend_(&backend), tools_(probeTools()) {
   std::string budgetPath = cfg_.workDir.empty()
                                ? ""
                                : (std::filesystem::path(cfg_.workDir) / "budget.toml")
@@ -333,6 +385,9 @@ ContentMonitor::ContentMonitor(ContentMonitorConfig cfg, AgentBackend& backend)
 }
 
 void ContentMonitor::initCommon() {
+  std::random_device rd;
+  uint64_t seed = (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
+  rng_.seed(seed);
   cfg_.chunkBytes = std::clamp<uint32_t>(cfg_.chunkBytes, 1024u, 262'144u);
   cfg_.maxScanBytes =
       std::clamp<uint32_t>(cfg_.maxScanBytes, 1024u, 32u * 1024 * 1024);
@@ -348,6 +403,10 @@ void ContentMonitor::initCommon() {
                      }),
       cfg_.zones.end());
   loadPersistentState();
+}
+
+void ContentMonitor::_testSetThinkBackend(std::shared_ptr<ThinkBackend> backend) {
+  if (setThinkBackendFn_) setThinkBackendFn_(std::move(backend));
 }
 
 ContentMonitor::~ContentMonitor() { stop(); }
@@ -368,7 +427,12 @@ void ContentMonitor::loadPersistentState() {
     policy_ = buildDefaultPolicy(cfg_, backend_->serverName());
     savePolicyFile(policy_);
   }
-  logActivity("ready [" + tools_.summary(cfg_.visionEnabled) + "]");
+  const std::string llmLabel =
+      backend_->hasBackend()
+          ? (backend_->modelName().empty() ? "ready" : backend_->modelName())
+          : "disabled";
+  logActivity("ready [" + tools_.summary(cfg_.visionEnabled) +
+              " · llm:" + llmLabel + "]");
 }
 
 void ContentMonitor::saveRulesFile() {
@@ -403,7 +467,6 @@ void ContentMonitor::start() {
   if (workerThread_.joinable()) return;
   stop_ = false;
   if (server_) {
-    server_->ensureThinkHandler();
     if (FileHandler* fh = server_->fileHandler()) {
       fileHookId_ = fh->registerFileEventCallback([this](const FileEvent& ev) {
         if (ev.op == "write" || ev.op == "append" || ev.op == "kv_put") {
@@ -429,6 +492,14 @@ void ContentMonitor::start() {
   notifyChanged();
 }
 
+void ContentMonitor::requestStop() {
+  {
+    std::lock_guard<std::mutex> qlk(queueMu_);
+    stop_ = true;
+  }
+  queueCv_.notify_all();
+}
+
 void ContentMonitor::stop() {
   setChangeCallback(nullptr);
   if (server_ && fileHookId_ != 0) {
@@ -437,21 +508,26 @@ void ContentMonitor::stop() {
     }
     fileHookId_ = 0;
   }
-  {
-    std::lock_guard<std::mutex> qlk(queueMu_);
-    stop_ = true;
-  }
-  queueCv_.notify_all();
+  requestStop();
   if (workerThread_.joinable()) workerThread_.join();
 }
 
 void ContentMonitor::enqueueFile(const std::string& path, uint32_t debounceMs) {
   if (!detail::zoneAllowed(cfg_.zones, path)) return;
-  auto readyAt =
-      std::chrono::steady_clock::now() + std::chrono::milliseconds(debounceMs);
+  constexpr auto kMaxDebounce = std::chrono::milliseconds(5000);
+  auto now = std::chrono::steady_clock::now();
+  auto desired = now + std::chrono::milliseconds(debounceMs);
   {
     std::lock_guard<std::mutex> lk(queueMu_);
-    pendingScans_[path] = readyAt;
+    auto it = pendingScans_.find(path);
+    if (it == pendingScans_.end()) {
+      pendingScans_.emplace(path, PendingScan{now, desired});
+    } else {
+      // Deduplicate by path and coalesce burst writes while capping max
+      // deferral so trickle writes cannot starve auditing indefinitely.
+      auto cap = it->second.firstSeen + kMaxDebounce;
+      it->second.readyAt = std::min(desired, cap);
+    }
   }
   queueCv_.notify_one();
 }
@@ -467,7 +543,7 @@ size_t ContentMonitor::enqueueBacklog() {
     for (const auto& f : files) {
       if (f.quarantined || !detail::zoneAllowed(cfg_.zones, f.name)) continue;
       if (pendingScans_.find(f.name) == pendingScans_.end()) {
-        pendingScans_[f.name] = now;
+        pendingScans_.emplace(f.name, PendingScan{now, now});
         ++added;
       }
     }
@@ -478,6 +554,45 @@ size_t ContentMonitor::enqueueBacklog() {
     notifyChanged();
   }
   return added;
+}
+
+size_t ContentMonitor::pendingCount() const {
+  std::lock_guard<std::mutex> lk(queueMu_);
+  return pendingScans_.size();
+}
+
+std::string ContentMonitor::pickReadyPendingLocked(
+    std::chrono::steady_clock::time_point now,
+    std::chrono::steady_clock::time_point* nextReadyOut) {
+  auto chosen = pendingScans_.end();
+  size_t readyCount = 0;
+  auto earliestFuture = pendingScans_.end();
+  for (auto it = pendingScans_.begin(); it != pendingScans_.end(); ++it) {
+    if (it->second.readyAt <= now) {
+      ++readyCount;
+      // Exact uniform 1/readyCount reservoir sampling across all ready entries.
+      if (std::uniform_int_distribution<size_t>(0, readyCount - 1)(rng_) == 0) {
+        chosen = it;
+      }
+    } else if (earliestFuture == pendingScans_.end() ||
+               it->second.readyAt < earliestFuture->second.readyAt) {
+      earliestFuture = it;
+    }
+  }
+  if (chosen != pendingScans_.end()) {
+    std::string path = chosen->first;
+    pendingScans_.erase(chosen);
+    return path;
+  }
+  if (nextReadyOut && earliestFuture != pendingScans_.end()) {
+    *nextReadyOut = earliestFuture->second.readyAt;
+  }
+  return {};
+}
+
+std::string ContentMonitor::_testPickNextPending() {
+  std::lock_guard<std::mutex> lk(queueMu_);
+  return pickReadyPendingLocked(std::chrono::steady_clock::now(), nullptr);
 }
 
 void ContentMonitor::onOperatorRelease(const std::string& path) {
@@ -517,28 +632,19 @@ void ContentMonitor::workerLoop() {
         pendingReleases_.pop_front();
       } else {
         auto nextWait = std::chrono::milliseconds(500);
-        auto findEarliest = [&]() {
-          auto best = pendingScans_.end();
-          for (auto it = pendingScans_.begin(); it != pendingScans_.end(); ++it) {
-            if (best == pendingScans_.end() || it->second < best->second)
-              best = it;
-          }
-          return best;
-        };
         auto isPaused = [&]() {
           std::lock_guard<std::mutex> slk(mu_);
           return paused_;
         };
 
         if (!stop_.load() && !isPaused()) {
-          auto it = findEarliest();
           auto now = std::chrono::steady_clock::now();
-          if (it != pendingScans_.end() && it->second <= now) {
-            scanPath = it->first;
-            pendingScans_.erase(it);
-          } else if (it != pendingScans_.end()) {
+          std::chrono::steady_clock::time_point nextReady{};
+          scanPath = pickReadyPendingLocked(now, &nextReady);
+          if (scanPath.empty() &&
+              nextReady != std::chrono::steady_clock::time_point{}) {
             auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(
-                it->second - now);
+                nextReady - now);
             if (rem < nextWait)
               nextWait = std::max(rem, std::chrono::milliseconds(10));
           }
@@ -548,9 +654,11 @@ void ContentMonitor::workerLoop() {
             if (stop_.load()) return true;
             if (!pendingReleases_.empty()) return true;
             if (isPaused() || pendingScans_.empty()) return false;
-            auto it = findEarliest();
-            return it != pendingScans_.end() &&
-                   it->second <= std::chrono::steady_clock::now();
+            auto t = std::chrono::steady_clock::now();
+            for (const auto& kv : pendingScans_) {
+              if (kv.second.readyAt <= t) return true;
+            }
+            return false;
           });
           continue;
         }
@@ -618,10 +726,8 @@ bool ContentMonitor::classifyTextPages(const std::string& labelPath,
     json::object req;
     req["messages"] = std::move(msgs);
 
-    // Data Plane invariant: ZERO tools, non-thinking, small bounded output.
-    ThinkCallResult tr =
-        backend_->think(json::serialize(req), /*maxOut=*/256,
-                        /*reasoning=*/false, cfg_.model);
+    // Data Plane invariant: ZERO tools, small bounded output.
+    ThinkCallResult tr = backend_->think(json::serialize(req), /*maxOut=*/256);
     {
       std::lock_guard<std::mutex> lk(mu_);
       ++llmCallsCount_;
@@ -636,7 +742,12 @@ bool ContentMonitor::classifyTextPages(const std::string& labelPath,
     ClassifierVerdict cv = parseClassifierVerdict(tr.content);
     if (!cv.parsed) {
       outComplete = false;
-      logActivity("stage2 unparseable reply on " + safeLabel);
+      if (tr.content.empty() && tr.finishReason == "length") {
+        logActivity("stage2 empty reply (hit max_tokens — disable model "
+                    "reasoning/thinking?) on " + safeLabel);
+      } else {
+        logActivity("stage2 unparseable reply on " + safeLabel);
+      }
       continue;
     }
     anySuccess = true;
@@ -739,9 +850,7 @@ bool ContentMonitor::classifyVisionImage(
   json::object req;
   req["messages"] = std::move(msgs);
 
-  ThinkCallResult tr =
-      backend_->think(json::serialize(req), /*maxOut=*/256,
-                      /*reasoning=*/false, cfg_.model);
+  ThinkCallResult tr = backend_->think(json::serialize(req), /*maxOut=*/256);
   {
     std::lock_guard<std::mutex> lk(mu_);
     ++llmCallsCount_;
@@ -754,7 +863,9 @@ bool ContentMonitor::classifyVisionImage(
   }
   ClassifierVerdict cv = parseClassifierVerdict(tr.content);
   if (!cv.parsed) {
-    outError = "unparseable vision reply";
+    outError = (tr.content.empty() && tr.finishReason == "length")
+                   ? "empty vision reply (hit max_tokens — disable model reasoning/thinking?)"
+                   : "unparseable vision reply";
     return false;
   }
   outScore = cv.score;
@@ -1547,10 +1658,12 @@ std::string ContentMonitor::buildControlSystemPrompt() const {
 }
 
 std::string ContentMonitor::buildRuntimeStatusNote() const {
+  const size_t qDepth = pendingCount();
   std::lock_guard<std::mutex> lk(mu_);
   auto bs = budget_->snapshot();
   std::ostringstream o;
-  o << "[Runtime Status: scanned=" << scannedCount_
+  o << "[Runtime Status: pending=" << qDepth
+    << ", scanned=" << scannedCount_
     << ", stage0_filtered=" << stage0FilteredCount_
     << ", llm_calls=" << llmCallsCount_
     << ", flagged=" << flaggedCount_
@@ -1711,9 +1824,7 @@ json::object ContentMonitor::handleChat(const std::string& userMessage) {
     req["messages"] = messages;
     req["tools"] = tools;
     req["tool_choice"] = "auto";
-    ThinkCallResult tr =
-        backend_->think(json::serialize(req), /*maxOut=*/1024,
-                        /*reasoning=*/false, cfg_.model);
+    ThinkCallResult tr = backend_->think(json::serialize(req), /*maxOut=*/1024);
     {
       std::lock_guard<std::mutex> lk(mu_);
       ++llmCallsCount_;
@@ -1721,7 +1832,7 @@ json::object ContentMonitor::handleChat(const std::string& userMessage) {
       else if (tr.ok) budgetExhausted_ = false;
     }
     if (!tr.ok) {
-      std::string errMsg = "[think unavailable: " + tr.error + "]";
+      std::string errMsg = "[agent LLM unavailable: " + tr.error + "]";
       {
         std::lock_guard<std::mutex> lk(mu_);
         chatHistory_.push_back(ChatMessage{unixNowSec(), "assistant", errMsg});
@@ -1868,6 +1979,7 @@ void ContentMonitor::appendAuditLog(const ScanRecord& rec) {
 }
 
 json::object ContentMonitor::stateJson() const {
+  const size_t qDepth = pendingCount();
   std::lock_guard<std::mutex> lk(mu_);
   json::object o;
   o["status"] = budgetExhausted_
@@ -1876,10 +1988,11 @@ json::object ContentMonitor::stateJson() const {
   o["paused"] = paused_;
   o["scanning"] = scanning_;
   o["current_file"] = currentFile_;
+  o["queue_depth"] = qDepth;
   o["action"] = cfg_.action;
   o["score_threshold"] = cfg_.scoreThreshold;
   o["vision_enabled"] = cfg_.visionEnabled;
-  o["model"] = cfg_.model.empty() ? backend_->thinkModel() : cfg_.model;
+  o["model"] = cfg_.model.empty() ? backend_->modelName() : cfg_.model;
   o["tools"] = tools_.toJson(cfg_.visionEnabled);
   o["policy"] = policy_;
   o["pipeline"] = stage0_.controlSummaryJson();
@@ -1914,8 +2027,8 @@ json::object ContentMonitor::stateJson() const {
 std::string ContentMonitor::buildDashboardJson() const {
   json::object root = stateJson();
   root["enabled"] = true;
-  root["think_has_backend"] = backend_->hasThinkBackend();
-  root["think_base_url"] = backend_->thinkBaseUrl();
+  root["backend_ready"] = backend_->hasBackend();
+  root["base_url"] = backend_->baseUrl();
 
   json::array qArr;
   std::vector<AdminFileInfo> qFiles;

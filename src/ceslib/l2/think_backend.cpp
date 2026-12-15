@@ -316,15 +316,11 @@ std::string thinkRequestJson(const std::string& model, const ThinkInput& input,
   req["max_tokens"] = maxOut;
   req["stream"] = true;
   req["stream_options"] = json::object{{"include_usage", true}};
-  const bool effReasoning =
-      input.reasoningOverride < 0 ? reasoning : (input.reasoningOverride != 0);
-  const std::string effEffort =
-      input.reasoningOverride == 0 ? std::string() : reasoningEffort;
-  if (!effEffort.empty()) {
-    req["reasoning_effort"] = effEffort;
+  if (!reasoningEffort.empty()) {
+    req["reasoning_effort"] = reasoningEffort;
   } else if (isDeepSeekBaseUrl(baseUrl)) {
-    req["thinking"] = json::object{{"type", effReasoning ? "enabled" : "disabled"}};
-  } else if (effReasoning) {
+    req["thinking"] = json::object{{"type", reasoning ? "enabled" : "disabled"}};
+  } else if (reasoning) {
     req["reasoning_effort"] = "medium";
   }
   return json::serialize(req);

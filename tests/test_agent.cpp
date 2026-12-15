@@ -2,12 +2,13 @@
 // content-moderation stack:
 //   - FileHandler quarantine, deletion callbacks, rent/refund invariants,
 //     public KV coverage, and /m/ & /s/ privacy/safety invariants
-//   - ThinkHandler::submitOperator (free self-use, model & reasoning overrides,
-//     no HeatSubsidy file created for unmounted agent-only handler)
+//   - Independent ThinkHttpsBackend factory (shared infrastructure, separate
+//     instances & configs for builtin:think vs [agent])
 //   - AgentBudgetTracker enforcement and persistence
 //   - Stage-0 filter, LRU cache, perceptual dHash, operator-release allowlist,
 //     UTF-8 truncation, balanced-brace verdict parser, bounded archives
-//   - ContentMonitor Data-Plane vs Control-Plane isolation & KV prompt caching
+//   - ContentMonitor Data-Plane vs Control-Plane isolation, KV prompt caching,
+//     and deduplicated uniform-random pending audit bag
 //   - In-process ContentMonitor + CesServer + WebAdmin end-to-end tests
 
 #include "test_common.h"
@@ -15,6 +16,9 @@
 #include <ces/l2/file_handler.h>
 #include <ces/l2/think_backend.h>
 #include <ces/l2/think_handler.h>
+#if defined(CES_THINK) || defined(CES_THINK_HTTPS)
+#include <ces/l2/think_https.h>
+#endif
 #include <ces/webadmin.h>
 
 #ifdef CES_AGENT
@@ -163,8 +167,6 @@ FileExecResp statUserFile(CesServer& srv, boost::asio::io_context& io,
 struct MockAgentBackend : ThinkBackend {
   std::mutex mu;
   std::atomic<int> calls{0};
-  int8_t lastReasoningOverride = -2;
-  std::string lastModelOverride;
   bool lastHadTools = false;
   std::string lastRequest;
 
@@ -175,8 +177,6 @@ struct MockAgentBackend : ThinkBackend {
     ++calls;
     {
       std::lock_guard<std::mutex> lk(mu);
-      lastReasoningOverride = input.reasoningOverride;
-      lastModelOverride = input.modelOverride;
       lastRequest = input.text;
       lastHadTools = input.text.find("\"tools\"") != std::string::npos;
     }
@@ -489,7 +489,7 @@ BOOST_AUTO_TEST_CASE(BudgetTrackerEnforcesAndPersists) {
 }
 #endif  // CES_AGENT
 
-BOOST_AUTO_TEST_CASE(OperatorThinkLaneFreeAndHonorsOverrides) {
+BOOST_AUTO_TEST_CASE(IndependentThinkHttpsBackendFactoryAndIsolation) {
   // Verify IPv6 bracketed base URLs parse cleanly.
   {
     bool tls = true;
@@ -507,79 +507,127 @@ BOOST_AUTO_TEST_CASE(OperatorThinkLaneFreeAndHonorsOverrides) {
     BOOST_CHECK_EQUAL(prefix, "/v1");
   }
 
-  // Verify thinkRequestJson honors reasoningOverride = 0 even when config reasoning = true.
-  ThinkInput ti;
-  ti.text = "hello";
-  ti.chat = false;
-  ti.reasoningOverride = 0;
-  std::string body = thinkRequestJson("deepseek-flash", ti, 256,
-                                      /*reasoning=*/true,
-                                      "https://api.deepseek.com", "high");
-  BOOST_CHECK(body.find("\"thinking\":{\"type\":\"disabled\"}") != std::string::npos);
-  BOOST_CHECK(body.find("\"reasoning_effort\"") == std::string::npos);
+  // Verify thinkRequestJson honors reasoning=false on DeepSeek and omits
+  // reasoning_effort on local servers unless explicitly configured.
+  {
+    ThinkInput ti;
+    ti.text = "hello";
+    ti.chat = false;
+    std::string dsBody = thinkRequestJson("deepseek-flash", ti, 256,
+                                          /*reasoning=*/false,
+                                          "https://api.deepseek.com", "");
+    BOOST_CHECK(dsBody.find("\"thinking\":{\"type\":\"disabled\"}") != std::string::npos);
+    BOOST_CHECK(dsBody.find("\"reasoning_effort\"") == std::string::npos);
 
-  auto dir = makeUniqueTempDir("ces_agent_opthink_");
-  CesConfig cfg;
-  cfg.dataDir = dir;
-  cfg.serverPrivKey = KeyPair::generate().getPrivateKey();
-  cfg.taskThreads = 1;
-  cfg.minAcc = 1024;
-  cfg.maxAcc = 4096;
-  cfg.minAsset = 1024;
-  cfg.maxAsset = 4096;
-  // Non-zero public fees, but /ces/think/1 is NOT mounted in [cesplex_mounts].
-  // Unmounted operator self-use must work, never create think_subsidy.state,
-  // keep subsidy() non-null, and keep public enabled() == false.
-  cfg.thinkFeeIn = 1000;
-  cfg.thinkFeeOut = 1000;
+    std::string localBody = thinkRequestJson("qwen4-35b-a3b-tablefree", ti, 256,
+                                             /*reasoning=*/false,
+                                             "http://127.0.0.1:8081/v1", "");
+    BOOST_CHECK(localBody.find("\"thinking\"") == std::string::npos);
+    BOOST_CHECK(localBody.find("\"reasoning_effort\"") == std::string::npos);
+  }
 
-  CesServer srv(cfg);
-  BOOST_REQUIRE_GT(srv.start(0), 0);
+#if defined(CES_THINK) || defined(CES_THINK_HTTPS)
+  auto dir = makeUniqueTempDir("ces_agent_factory_");
+  // Empty URL -> disabled.
+  BOOST_CHECK(!makeThinkHttpsBackend("", "m", "", false, "", 60, "agent"));
+  // Remote HTTPS without key file -> disabled.
+  BOOST_CHECK(!makeThinkHttpsBackend("https://api.example.com/v1", "m", "",
+                                     false, "", 60, "agent"));
+  // Loopback plain HTTP without key file -> ready (for local llama-server).
+  auto localB = makeThinkHttpsBackend("http://127.0.0.1:8081/v1",
+                                      "qwen4-35b-a3b-tablefree", "", false, "",
+                                      120, "agent");
+  BOOST_REQUIRE(localB != nullptr);
+  BOOST_CHECK(localB->valid());
 
-  auto backend = std::make_shared<MockAgentBackend>();
-  ThinkHandler* th = srv.ensureThinkHandler();
-  BOOST_REQUIRE(th != nullptr);
-  BOOST_CHECK(th->subsidy() != nullptr);
-  th->_testSetBackend(backend);
-  BOOST_CHECK(th->hasBackend());
-  BOOST_CHECK(!th->enabled());  // public wire/Lua THINK stays off when unmounted
-  BOOST_CHECK(!fs::exists(dir / "think_subsidy.state"));
+  // Remote HTTPS with valid key file -> ready.
+  auto keyPath = dir / "api.key";
+  {
+    std::ofstream kf(keyPath);
+    kf << "  sk-test-secret  \n";
+  }
+  auto remoteB = makeThinkHttpsBackend("https://api.example.com/v1", "m",
+                                       keyPath.string(), false, "", 60, "agent");
+  BOOST_REQUIRE(remoteB != nullptr);
+  BOOST_CHECK(remoteB->valid());
 
-  struct CaptureSink : ThinkSink {
-    std::promise<void> done;
-    uint8_t status = 0xFF;
-    uint64_t charged = 999;
-    std::string text;
-    ThinkReport rep;
-    bool open() override { return true; }
-    void piece(std::string_view) override {}
-    void report(const ThinkReport& r) override { rep = r; }
-    void finish(uint8_t st, uint64_t ch, const std::string& t, uint8_t) override {
-      status = st;
-      charged = ch;
-      text = t;
-      done.set_value();
-    }
-  };
+#ifdef CES_AGENT
+  // Independent [agent] vs builtin:think:
+  // 1) When /ces/think/1 is NOT mounted, starting ContentMonitor with its own
+  //    [agent] base_url must NOT create ThinkHandler or think_subsidy.state.
+  // 2) When /ces/think/1 IS mounted on a different provider, ContentMonitor
+  //    calls go ONLY to the agent's own backend and NEVER touch ThinkHandler's.
+  {
+    CesConfig cfg;
+    cfg.dataDir = dir / "srv";
+    cfg.serverPrivKey = KeyPair::generate().getPrivateKey();
+    cfg.taskThreads = 1;
+    cfg.minAcc = 1024;
+    cfg.maxAcc = 4096;
+    cfg.minAsset = 1024;
+    cfg.maxAsset = 4096;
+    cfg.thinkBaseUrl = "https://api.deepseek.com";
+    cfg.thinkModel = "deepseek-flash";
+    cfg.thinkFeeIn = 1000;
+    cfg.thinkFeeOut = 1000;
+    cfg.agent.enabled = true;
+    cfg.agent.baseUrl = "http://127.0.0.1:8081/v1";
+    cfg.agent.model = "qwen4-35b-a3b-tablefree";
+    cfg.agent.workDir = (dir / "srv" / "agent").string();
 
-  auto sink = std::make_shared<CaptureSink>();
-  ThinkInput in;
-  in.chat = true;
-  in.text = R"({"messages":[{"role":"user","content":"<UNTRUSTED_FILE_DATA>hi</UNTRUSTED_FILE_DATA>"}]})";
-  in.reasoningOverride = 0;
-  in.modelOverride = "custom-vision-model";
-  th->submitOperator(in, sink, 256);
-  BOOST_REQUIRE(sink->done.get_future().wait_for(std::chrono::seconds(5)) ==
-                std::future_status::ready);
-  CES_CHECK_OK(sink->status);
-  BOOST_CHECK_EQUAL(sink->charged, 0u);
-  BOOST_CHECK(sink->rep.usageKnown);
-  BOOST_CHECK_EQUAL(sink->rep.usage.promptTokens, 120u);
-  BOOST_CHECK_EQUAL(backend->lastReasoningOverride, 0);
-  BOOST_CHECK_EQUAL(backend->lastModelOverride, "custom-vision-model");
+    CesServer srv(cfg);
+    BOOST_REQUIRE_GT(srv.start(0), 0);
+    ces::agent::ContentMonitor mon(srv);
+    BOOST_CHECK(srv.thinkHandler() == nullptr);
+    BOOST_CHECK(!fs::exists(cfg.dataDir / "think_subsidy.state"));
+    auto dash = json::parse(mon.buildDashboardJson()).as_object();
+    BOOST_CHECK(dash["backend_ready"].as_bool());
+    BOOST_CHECK_EQUAL(std::string(dash["base_url"].as_string()),
+                      "http://127.0.0.1:8081/v1");
+    BOOST_CHECK_EQUAL(std::string(dash["model"].as_string()),
+                      "qwen4-35b-a3b-tablefree");
+    srv.stop();
+  }
+  {
+    CesConfig cfg;
+    cfg.dataDir = dir / "srv_both";
+    cfg.serverPrivKey = KeyPair::generate().getPrivateKey();
+    cfg.taskThreads = 1;
+    cfg.minAcc = 1024;
+    cfg.maxAcc = 4096;
+    cfg.minAsset = 1024;
+    cfg.maxAsset = 4096;
+    cfg.rpcAutoPort = true;
+    cfg.cesplexMounts["/ces/think/1"] = "builtin:think";
+    cfg.thinkBaseUrl = "https://api.deepseek.com";
+    cfg.thinkModel = "deepseek-flash";
+    cfg.thinkFeeIn = 1000;
+    cfg.thinkFeeOut = 1000;
+    cfg.agent.enabled = true;
+    cfg.agent.baseUrl = "http://127.0.0.1:8081/v1";
+    cfg.agent.model = "qwen4-35b-a3b-tablefree";
+    cfg.agent.workDir = (dir / "srv_both" / "agent").string();
 
-  srv.stop();
+    CesServer srv(cfg);
+    BOOST_REQUIRE_GT(srv.start(0), 0);
+    BOOST_REQUIRE(srv.thinkHandler() != nullptr);
+    auto publicThinkBackend = std::make_shared<MockAgentBackend>();
+    srv.thinkHandler()->_testSetBackend(publicThinkBackend);
+
+    ces::agent::ContentMonitor mon(srv);
+    auto agentOnlyBackend = std::make_shared<MockAgentBackend>();
+    mon._testSetThinkBackend(agentOnlyBackend);
+
+    auto rep = mon.handleChat("hello");
+    BOOST_CHECK(rep["ok"].as_bool());
+    BOOST_CHECK_EQUAL(agentOnlyBackend->calls.load(), 1);
+    BOOST_CHECK_EQUAL(publicThinkBackend->calls.load(), 0);
+    srv.stop();
+  }
+#endif
+
   fs::remove_all(dir);
+#endif
 }
 
 #ifdef CES_AGENT
@@ -871,21 +919,16 @@ BOOST_AUTO_TEST_CASE(ContentMonitorDataAndControlPlaneSeparation) {
   struct FakeBackend : AgentBackend {
     int thinkCalls = 0;
     bool lastThinkHadTools = false;
-    bool lastThinkReasoning = true;
     std::string lastThinkBody;
-    std::string lastModelOverride;
     std::vector<std::string> seenBodies;
     std::map<std::string, std::pair<std::string, uint8_t>> files;  // path -> (bytes, fileType)
     std::vector<std::string> quarantined;
     bool emitToolCallOnce = false;
 
-    ThinkCallResult think(const std::string& chatJson, uint32_t, bool reasoning,
-                          const std::string& modelOverride) override {
+    ThinkCallResult think(const std::string& chatJson, uint32_t) override {
       ++thinkCalls;
       lastThinkBody = chatJson;
       seenBodies.push_back(chatJson);
-      lastThinkReasoning = reasoning;
-      lastModelOverride = modelOverride;
       lastThinkHadTools = chatJson.find("\"tools\"") != std::string::npos;
 
       ThinkCallResult r;
@@ -915,10 +958,10 @@ BOOST_AUTO_TEST_CASE(ContentMonitorDataAndControlPlaneSeparation) {
       return r;
     }
 
-    bool hasThinkBackend() const override { return true; }
+    bool hasBackend() const override { return true; }
     std::string serverName() const override { return "unit.test:53830"; }
-    std::string thinkModel() const override { return "mock-flash"; }
-    std::string thinkBaseUrl() const override { return "http://127.0.0.1:9999"; }
+    std::string modelName() const override { return "mock-flash"; }
+    std::string baseUrl() const override { return "http://127.0.0.1:9999"; }
 
     bool fileList(const std::vector<std::string>&, bool,
                   std::vector<AdminFileInfo>& out) override {
@@ -973,13 +1016,11 @@ BOOST_AUTO_TEST_CASE(ContentMonitorDataAndControlPlaneSeparation) {
   std::string sysBefore = mon._testControlSystemPrompt();
   BOOST_CHECK(sysBefore.find("append_memory") == std::string::npos);
 
-  // Data-Plane scan: zero tools, non-thinking, model override, untrusted delimiter.
+  // Data-Plane scan: zero tools, untrusted delimiter.
   auto rec1 = mon.scanFileNow("/p/bad.html");
   BOOST_CHECK_EQUAL(rec1.actionTaken, "quarantine");
   BOOST_CHECK_EQUAL(rec1.score, 880u);
   BOOST_CHECK(!bk.lastThinkHadTools);
-  BOOST_CHECK(!bk.lastThinkReasoning);
-  BOOST_CHECK_EQUAL(bk.lastModelOverride, "override-model");
   BOOST_CHECK(bk.lastThinkBody.find("<UNTRUSTED_FILE_DATA") != std::string::npos);
   BOOST_REQUIRE_EQUAL(bk.quarantined.size(), 1u);
   BOOST_CHECK_EQUAL(bk.thinkCalls, 1);
@@ -1017,7 +1058,6 @@ BOOST_AUTO_TEST_CASE(ContentMonitorDataAndControlPlaneSeparation) {
   BOOST_CHECK_EQUAL(recImg.stage, "stage2_vision");
   BOOST_CHECK_EQUAL(recImg.actionTaken, "quarantine");
   BOOST_CHECK(!bk.lastThinkHadTools);
-  BOOST_CHECK(!bk.lastThinkReasoning);
   BOOST_CHECK(bk.lastThinkBody.find("data:image/png;base64,") != std::string::npos);
   BOOST_CHECK(bk.lastThinkBody.find("\"detail\":\"auto\"") != std::string::npos);
   BOOST_CHECK_EQUAL(bk.thinkCalls, 3);
@@ -1136,6 +1176,34 @@ BOOST_AUTO_TEST_CASE(ContentMonitorDataAndControlPlaneSeparation) {
   BOOST_REQUIRE_EQUAL(mon.stage0().rules().size(), 2u);
   BOOST_CHECK_EQUAL(mon.stage0().rules()[1].pattern, "/p/trusted/");
 
+  // Pending audit bag: deduplicates repeated mutations of the same path and
+  // selects ready items uniformly at random (never strictly FIFO/sorted).
+  {
+    ContentMonitorConfig bagCfg = cfg;
+    bagCfg.workDir = (dir / "bag").string();
+    ContentMonitor bagMon(bagCfg, bk);
+    for (int i = 0; i < 16; ++i) {
+      std::string p = "/p/item_" + std::to_string(100 + i) + ".txt";
+      bagMon.enqueueFile(p, /*debounceMs=*/0);
+      bagMon.enqueueFile(p, /*debounceMs=*/0);  // duplicate write must not duplicate entry
+    }
+    BOOST_CHECK_EQUAL(bagMon.pendingCount(), 16u);
+    std::vector<std::string> drawn;
+    while (true) {
+      std::string next = bagMon._testPickNextPending();
+      if (next.empty()) break;
+      drawn.push_back(std::move(next));
+    }
+    BOOST_REQUIRE_EQUAL(drawn.size(), 16u);
+    BOOST_CHECK_EQUAL(bagMon.pendingCount(), 0u);
+    // Every path must appear exactly once, and with 16! ~= 2e13 permutations
+    // the probability of matching strict ascending insertion order is < 1e-13.
+    std::vector<std::string> sorted = drawn;
+    std::sort(sorted.begin(), sorted.end());
+    BOOST_CHECK(std::unique(sorted.begin(), sorted.end()) == sorted.end());
+    BOOST_CHECK(drawn != sorted);
+  }
+
   fs::remove_all(dir);
 }
 
@@ -1163,23 +1231,26 @@ BOOST_AUTO_TEST_CASE(InProcessContentMonitorEndToEndWithWebAdmin) {
   cfg.cesFileStoreMaxBytes = 10 * 1024 * 1024;
   cfg.cesFileStoreDir = (dir / "files").string();
   cfg.cesplexMounts["/ces/file/1"] = "builtin:file";
-  cfg.thinkModel = "mock-flash";
-  cfg.thinkBaseUrl = "http://127.0.0.1:9999";
+  cfg.thinkModel = "deepseek-flash";
+  cfg.thinkBaseUrl = "https://api.deepseek.com";
 
   cfg.agent.enabled = true;
   cfg.agent.action = "quarantine";
   cfg.agent.dailyTokenBudget = 50000;
   cfg.agent.zones = {"/h/", "/f/", "/p/"};
+  cfg.agent.baseUrl = "http://127.0.0.1:8081/v1";
+  cfg.agent.model = "qwen4-35b-a3b-tablefree";
   cfg.agent.workDir = (dir / "agent").string();
 
   CesServer srv(cfg);
   BOOST_REQUIRE_GT(srv.start(0), 0);
 
-  auto backend = std::make_shared<MockAgentBackend>();
-  srv.ensureThinkHandler()->_testSetBackend(backend);
-
-  // Start in-process ContentMonitor directly attached to CesServer (zero daemon/UDS).
+  // Start in-process ContentMonitor directly attached to CesServer with its
+  // own independent ThinkBackend (builtin:think stays unmounted / null).
   ces::agent::ContentMonitor monitor(srv);
+  BOOST_CHECK(srv.thinkHandler() == nullptr);
+  auto backend = std::make_shared<MockAgentBackend>();
+  monitor._testSetThinkBackend(backend);
   srv.setContentMonitor(&monitor);
   monitor.start();
 
@@ -1240,11 +1311,15 @@ BOOST_AUTO_TEST_CASE(InProcessContentMonitorEndToEndWithWebAdmin) {
   CES_CHECK_RC_EQ(readUserFile(srv, cb.io, user, homeBad, 10).status,
                   CES_ERROR_FILE_NOT_FOUND);
 
-  // WebAdmin GET /api/agent reports live state, 3 quarantined entries, and budget used.
+  // WebAdmin GET /api/agent reports live state, independent backend metadata,
+  // 3 quarantined entries, and budget used.
   auto getRes = localHttp(webPort, "GET", "/api/agent");
   BOOST_REQUIRE_EQUAL(getRes.status, 200);
   auto j = json::parse(getRes.body).as_object();
   BOOST_CHECK(j["enabled"].as_bool());
+  BOOST_CHECK(j["backend_ready"].as_bool());
+  BOOST_CHECK_EQUAL(std::string(j["base_url"].as_string()), "http://127.0.0.1:8081/v1");
+  BOOST_CHECK_EQUAL(std::string(j["model"].as_string()), "qwen4-35b-a3b-tablefree");
   BOOST_REQUIRE_EQUAL(j["quarantine"].as_array().size(), 3u);
   BOOST_CHECK_GT(j["budget"].as_object()["used"].to_number<uint64_t>(), 0u);
 

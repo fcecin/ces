@@ -621,9 +621,10 @@ struct CesConfig {
   uint16_t    thinkSubsidyFloorBp = DEFAULT_THINK_SUBSIDY_FLOOR_BP;
 
   // --- Operator content-moderation agent (--agent build, [agent] table) ---
-  // Runs in-process inside ces behind CES_AGENT, reusing builtin:think
-  // transparently (zero CES credits) under a daily token budget, and sandboxing
-  // external media/AV extractors via execv + RLIMIT subprocesses.
+  // Runs in-process inside ces behind CES_AGENT with its own independent
+  // ThinkHttpsBackend instance (completely separate from builtin:think), under
+  // a daily token budget, sandboxing external media/AV extractors via execv +
+  // RLIMIT subprocesses.
   struct AgentConfig {
     bool enabled = false;
     std::string action = "quarantine";         // report | quarantine | delete
@@ -632,8 +633,13 @@ struct CesConfig {
     uint32_t maxScanBytes = DEFAULT_AGENT_MAX_SCAN_BYTES;
     uint32_t chunkBytes = DEFAULT_AGENT_CHUNK_BYTES;
     uint32_t scoreThreshold = DEFAULT_AGENT_SCORE_THRESHOLD;
-    bool visionEnabled = true;                 // set false for text-only think_model
-    std::string model;                         // optional override (empty = think_model)
+    bool visionEnabled = true;                 // set false for text-only model
+    std::string baseUrl;                       // e.g. "http://127.0.0.1:8081/v1" (empty = Stage-0 only)
+    std::string model;                         // e.g. "qwen4-35b-a3b-tablefree"
+    std::string apiKeyFile;                    // optional for loopback http://
+    bool reasoning = false;                    // default off for fast JSON verdicts
+    std::string reasoningEffort;               // optional OpenAI/Gemini reasoning_effort
+    uint32_t timeoutSecs = DEFAULT_THINK_TIMEOUT_SECS;
     std::string workDir;                       // default: <data_dir>/agent
     uint32_t quarantineTtlHours = DEFAULT_AGENT_QUARANTINE_TTL_HOURS;
   };
@@ -1053,13 +1059,7 @@ public:
 #ifdef CES_MAIL
   MailHandler* mailHandler() { return mailHandler_.get(); }
 #endif
-  ThinkHandler* thinkHandler() {
-    std::lock_guard<std::mutex> lk(thinkHandlerMu_);
-    return thinkHandler_.get();
-  }
-  // Lazily construct thinkHandler_ for private server-side self-use (operator
-  // agent) even when /ces/think/1 is not publicly mounted in [cesplex_mounts].
-  ThinkHandler* ensureThinkHandler();
+  ThinkHandler* thinkHandler() { return thinkHandler_.get(); }
 #ifdef CES_AGENT
   agent::ContentMonitor* contentMonitor() { return contentMonitor_; }
   void setContentMonitor(agent::ContentMonitor* mon) { contentMonitor_ = mon; }
@@ -2034,7 +2034,6 @@ private:
 #ifdef CES_MAIL
   std::unique_ptr<MailHandler> mailHandler_;
 #endif
-  std::mutex thinkHandlerMu_;
   std::unique_ptr<ThinkHandler> thinkHandler_;
 #ifdef CES_AGENT
   agent::ContentMonitor* contentMonitor_ = nullptr;

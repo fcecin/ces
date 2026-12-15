@@ -1,10 +1,11 @@
 // think_https.cpp - see think_https.h.
 
-#ifdef CES_THINK
+#if defined(CES_THINK) || defined(CES_THINK_HTTPS)
 
 #include <ces/l2/think_https.h>
 
 #include <ces/types.h>
+#include <ces/util/log.h>
 
 #include <boost/asio/as_tuple.hpp>
 #include <boost/asio/co_spawn.hpp>
@@ -19,6 +20,11 @@
 
 #include <openssl/err.h>
 #include <openssl/ssl.h>
+
+#include <fstream>
+#include <sstream>
+
+LOG_MODULE("think")
 
 namespace ces {
 
@@ -293,9 +299,7 @@ ThinkOutcome ThinkHttpsBackend::run(
       ioc,
       callAsync(*impl_, impl_->ctx.get(), deadline,
                 cfg_.apiKey.empty() ? std::string() : ("Bearer " + cfg_.apiKey),
-                thinkRequestJson(input.modelOverride.empty() ? cfg_.model
-                                                             : input.modelOverride,
-                                 input, maxOut, cfg_.reasoning,
+                thinkRequestJson(cfg_.model, input, maxOut, cfg_.reasoning,
                                  cfg_.baseUrl, cfg_.reasoningEffort),
                 c),
       [&c, deadline](std::exception_ptr e) {
@@ -331,6 +335,65 @@ ThinkOutcome ThinkHttpsBackend::run(
   return c.out;
 }
 
+namespace {
+
+std::string readThinkKeyFile(const std::string& path) {
+  std::ifstream f(path);
+  if (!f) return {};
+  std::stringstream ss;
+  ss << f.rdbuf();
+  std::string k = ss.str();
+  const char* ws = " \t\r\n";
+  size_t a = k.find_first_not_of(ws);
+  if (a == std::string::npos) return {};
+  size_t b = k.find_last_not_of(ws);
+  return k.substr(a, b - a + 1);
+}
+
+}  // namespace
+
+std::shared_ptr<ThinkHttpsBackend> makeThinkHttpsBackend(
+    const std::string& baseUrl, const std::string& model,
+    const std::string& apiKeyFile, bool reasoning,
+    const std::string& reasoningEffort, uint32_t timeoutSecs,
+    const char* logTag) {
+  const char* tag = (logTag && *logTag) ? logTag : "think";
+  if (baseUrl.empty()) return nullptr;
+  bool urlTls = true;
+  std::string urlHost, urlPort, urlPrefix;
+  const bool parsedUrl =
+      thinkParseBaseUrl(baseUrl, urlTls, urlHost, urlPort, urlPrefix);
+  const bool isLocalHttp =
+      parsedUrl && !urlTls &&
+      (urlHost == "127.0.0.1" || urlHost == "localhost" || urlHost == "::1");
+  if (apiKeyFile.empty() && !isLocalHttp) return nullptr;
+
+  std::string key;
+  if (!apiKeyFile.empty()) {
+    key = readThinkKeyFile(apiKeyFile);
+    if (key.empty()) {
+      LOGWARNING << tag << ": API key file unreadable or empty; backend disabled"
+                 << SVAR(apiKeyFile);
+      return nullptr;
+    }
+  }
+  ThinkHttpsConfig hc;
+  hc.baseUrl = baseUrl;
+  hc.apiKey = std::move(key);
+  hc.model = model;
+  hc.reasoning = reasoning;
+  hc.reasoningEffort = reasoningEffort;
+  hc.timeout = std::chrono::seconds(timeoutSecs > 0 ? timeoutSecs : 300);
+  auto b = std::make_shared<ThinkHttpsBackend>(std::move(hc));
+  if (!b->valid()) {
+    LOGWARNING << tag << ": bad base_url or TLS init failed; backend disabled"
+               << SVAR(baseUrl);
+    return nullptr;
+  }
+  LOGINFO << tag << ": backend ready" << SVAR(baseUrl) << SVAR(model);
+  return b;
+}
+
 }  // namespace ces
 
-#endif  // CES_THINK
+#endif  // CES_THINK || CES_THINK_HTTPS
