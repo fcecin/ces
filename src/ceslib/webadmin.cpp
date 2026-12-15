@@ -7,6 +7,9 @@
 
 #include <ces/webadmin.h>
 
+#ifdef CES_AGENT
+#include <ces/agent/content_monitor.h>
+#endif
 #include <ces/cesplex/meter.h>
 #include <ces/extension_manager.h>
 #include <ces/feemult.h>
@@ -204,25 +207,52 @@ void removeLogSink() {
 
 uint64_t g_webStartUnix = 0;
 
-// Worker threads for the blocking remote ops (inspect/mine). They hold a
-// CesServer& and a session shared_ptr, so they must finish before the server
-// is torn down — joined in WebAdmin::stop() rather than detached. A mine
-// respects ces::notInterrupted(), so a Ctrl-C unwinds these promptly.
+// Worker threads for the blocking remote ops (inspect/mine/agent_chat). They
+// hold a CesServer& and a session shared_ptr, so they must finish before the
+// server is torn down — joined in WebAdmin::stop() rather than detached.
+// Finished slots are reaped on every addWorker() so long-running daemons never
+// accumulate exited std::thread handles.
+struct WorkerSlot {
+  std::thread thread;
+  std::atomic<bool> done{false};
+};
 std::mutex g_workerMu;
-std::vector<std::thread> g_workers;
+std::vector<std::unique_ptr<WorkerSlot>> g_workers;
 
-void addWorker(std::thread t) {
-  std::lock_guard lock(g_workerMu);
-  g_workers.push_back(std::move(t));
+void reapWorkersLocked() {
+  for (auto it = g_workers.begin(); it != g_workers.end();) {
+    if ((*it)->done.load(std::memory_order_acquire)) {
+      if ((*it)->thread.joinable()) (*it)->thread.join();
+      it = g_workers.erase(it);
+    } else {
+      ++it;
+    }
+  }
 }
+
+void addWorker(std::function<void()> fn) {
+  std::lock_guard lock(g_workerMu);
+  reapWorkersLocked();
+  auto slot = std::make_unique<WorkerSlot>();
+  WorkerSlot* raw = slot.get();
+  slot->thread = std::thread([raw, fn = std::move(fn)]() mutable {
+    struct DoneGuard {
+      std::atomic<bool>& flag;
+      ~DoneGuard() { flag.store(true, std::memory_order_release); }
+    } doneGuard{raw->done};
+    fn();
+  });
+  g_workers.push_back(std::move(slot));
+}
+
 void joinWorkers() {
-  std::vector<std::thread> ws;
+  std::vector<std::unique_ptr<WorkerSlot>> ws;
   {
     std::lock_guard lock(g_workerMu);
     ws.swap(g_workers);
   }
-  for (auto& t : ws)
-    if (t.joinable()) t.join();
+  for (auto& s : ws)
+    if (s && s->thread.joinable()) s->thread.join();
 }
 
 // ---------------------------------------------------------------------------
@@ -436,7 +466,13 @@ std::string buildStatus(CesServer& s) {
     << ",\"file\":" << (s.fileHandler() != nullptr ? "true" : "false")
     << ",\"compute\":" << (s.computeHandler() != nullptr ? "true" : "false")
     << ",\"peering\":" << (s._peerTarget() > 0 ? "true" : "false")
-    << ",\"powReady\":" << (s.isPoWEngineReady() ? "true" : "false") << "}";
+    << ",\"powReady\":" << (s.isPoWEngineReady() ? "true" : "false")
+#ifdef CES_AGENT
+    << ",\"agent\":" << (s.contentMonitor() != nullptr ? "true" : "false")
+#else
+    << ",\"agent\":false"
+#endif
+    << "}";
   o << ",\"peerCount\":" << s._peerSnapshot().size();
   o << ",\"peerTarget\":" << s._peerTarget();
   appendMinerActivityJson(o, s);
@@ -582,7 +618,7 @@ std::string buildConfig(CesServer& s) {
   return o.str();
 }
 
-// File-store monitoring: feature flag, cap, and live usage from .store.toml.
+// File-store monitoring: feature flag, cap, live usage, and quarantine queue.
 std::string buildFileStore(CesServer& s) {
   const CesConfig& c = s._config();
   std::ostringstream o;
@@ -595,7 +631,20 @@ std::string buildFileStore(CesServer& s) {
     << ",\"maxBytes\":" << c.cesFileStoreMaxBytes
     << ",\"totalFiles\":" << files
     << ",\"totalBytes\":" << bytes
-    << ",\"dir\":" << jstr(c.cesFileStoreDir) << "}";
+    << ",\"dir\":" << jstr(c.cesFileStoreDir)
+    << ",\"quarantine\":[";
+  if (enabled) {
+    auto q = s.fileHandler()->listFiles({}, /*onlyQuarantined=*/true, 200);
+    for (size_t i = 0; i < q.size(); ++i) {
+      if (i) o << ",";
+      o << "{\"name\":" << jstr(q[i].name)
+        << ",\"size\":" << q[i].size
+        << ",\"quarantine_reason\":" << jstr(q[i].quarantineReason)
+        << ",\"quarantine_category\":" << jstr(q[i].quarantineCategory)
+        << ",\"quarantined_us\":" << q[i].quarantinedUs << "}";
+    }
+  }
+  o << "]}";
   return o.str();
 }
 
@@ -1032,6 +1081,16 @@ void WebAdminSession::route(const std::string& method, const std::string& path,
     if (path == "/api/filestore") { respondJson(buildFileStore(server_)); return; }
     if (path == "/api/compute") { respondJson(buildCompute(server_)); return; }
     if (path == "/api/extensions") { respondJson(buildExtensions(server_)); return; }
+#ifdef CES_AGENT
+    if (path == "/api/agent") {
+      if (auto* cm = server_.contentMonitor()) {
+        respondJson(cm->buildDashboardJson());
+      } else {
+        respondJson("{\"enabled\":false,\"error\":\"agent not enabled\"}");
+      }
+      return;
+    }
+#endif
     if (path == "/api/funding") { respondJson(buildFunding(server_)); return; }
     if (path == "/api/extension_status") {
       respondJson(buildExtensionStatus(server_, getParam(parseKV(query), "name")));
@@ -1345,6 +1404,71 @@ void WebAdminSession::route(const std::string& method, const std::string& path,
       });
       return;
     }
+
+#ifdef CES_AGENT
+    if (path == "/api/agent_chat") {
+      std::string message = getParam(form, "message");
+      if (message.empty()) {
+        respondJson("{\"ok\":false,\"error\":\"message required\"}");
+        return;
+      }
+      runAsync([&server = server_, message]() -> std::string {
+        auto* cm = server.contentMonitor();
+        if (!cm) return "{\"ok\":false,\"error\":\"agent not enabled\"}";
+        return boost::json::serialize(cm->handleChat(message));
+      });
+      return;
+    }
+
+    if (path == "/api/agent_cmd") {
+      std::string cmd = getParam(form, "cmd");
+      std::string arg = getParam(form, "arg");
+      if (cmd.empty()) {
+        respondJson("{\"ok\":false,\"error\":\"cmd required\"}");
+        return;
+      }
+      runAsync([&server = server_, cmd, arg]() -> std::string {
+        auto* cm = server.contentMonitor();
+        if (!cm) return "{\"ok\":false,\"error\":\"agent not enabled\"}";
+        return boost::json::serialize(cm->handleCommand(cmd, arg));
+      });
+      return;
+    }
+#endif
+
+    if (path == "/api/file_quarantine_action") {
+      std::string name = getParam(form, "name");
+      std::string action = getParam(form, "action");
+      if (name.empty()) {
+        respondJson("{\"ok\":false,\"error\":\"name missing\"}");
+        return;
+      }
+      if (action != "release" && action != "delete") {
+        respondJson("{\"ok\":false,\"error\":\"action must be release or delete\"}");
+        return;
+      }
+      runAsync([&server = server_, &admin = admin_, name, action]() -> std::string {
+        FileHandler* fh = server.fileHandler();
+        if (!fh) return "{\"ok\":false,\"error\":\"file handler missing\"}";
+        bool ok = false;
+        if (action == "release") {
+          ok = fh->unquarantineFile(name);
+#ifdef CES_AGENT
+          if (ok) {
+            if (auto* cm = server.contentMonitor()) cm->onOperatorRelease(name);
+          }
+#endif
+        } else {
+          ok = fh->adminDeleteFile(name);
+        }
+#ifdef CES_AGENT
+        if (ok) admin.pushViewNow("agents");
+#endif
+        return ok ? "{\"ok\":true}"
+                  : "{\"ok\":false,\"error\":\"quarantine action failed\"}";
+      });
+      return;
+    }
   }
 
   respond(404, "application/json", "{\"error\":\"not found\"}");
@@ -1352,14 +1476,14 @@ void WebAdminSession::route(const std::string& method, const std::string& path,
 
 void WebAdminSession::runAsync(std::function<std::string()> work) {
   auto self = shared_from_this();
-  addWorker(std::thread([this, self, work = std::move(work)]() {
+  addWorker([this, self, work = std::move(work)]() {
     std::string body;
     try {
       body = work();
     } catch (std::exception& e) {
       body = std::string("{\"error\":") + jstr(e.what()) + "}";
     } catch (...) {
-      // A detached worker must never std::terminate the whole server.
+      // A worker must never std::terminate the whole server.
       body = "{\"error\":\"internal error\"}";
     }
     // Marshal the reply back onto the session's executor (the web io thread),
@@ -1368,7 +1492,7 @@ void WebAdminSession::runAsync(std::function<std::string()> work) {
       [this, self, body = std::move(body)]() {
         respond(200, "application/json", body);
       });
-  }));
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -1478,7 +1602,7 @@ void WebAdminSession::wsUpgrade() {
     "Upgrade: websocket\r\n"
     "Connection: Upgrade\r\n"
     "Sec-WebSocket-Accept: " + wsAcceptKey(key) + "\r\n\r\n";
-  ws_ = true;
+  ws_.store(true, std::memory_order_release);
   responded_ = true;              // the HTTP phase is over for this session
   // Bytes the client sent after the handshake are the start of the WS stream.
   wsIn_ = request_.substr(headerEnd_ + contentLength_);
@@ -1504,7 +1628,12 @@ void WebAdminSession::wsRead() {
       wsIn_.append(readChunk_.data(), n);
       if (wsIn_.size() > 4 * 1024 * 1024) { wsClose(); return; }
       if (!wsProcessBuffer()) { wsClose(); return; }
-      if (!wsClosed_) wsRead();
+      bool closed = false;
+      {
+        std::lock_guard<std::mutex> lk(wsSessionMu_);
+        closed = wsClosed_;
+      }
+      if (!closed) wsRead();
     });
 }
 
@@ -1559,15 +1688,12 @@ bool WebAdminSession::wsProcessBuffer() {
         break;
       }
       case 0x9:   // ping -> pong
-        wsOutQ_.push_back(wsBuildFrame(0xA, payload));
-        if (!wsWriting_) wsWriteNext();
+        wsQueueFrame(wsBuildFrame(0xA, payload));
         break;
       case 0xA:   // pong
         break;
       case 0x8:   // close: echo, flush, then close
-        wsOutQ_.push_back(wsBuildFrame(0x8, payload));
-        wsClosed_ = true;   // stop reading; wsWriteNext closes after the flush
-        if (!wsWriting_) wsWriteNext();
+        wsQueueFrame(wsBuildFrame(0x8, payload), /*closeAfter=*/true);
         return true;
       default:
         return false;
@@ -1609,12 +1735,16 @@ void WebAdminSession::wsHandleMessage(const std::string& text) {
     // (so a reconnect doesn't replay what it already renders).
     uint64_t since = 0;
     parseU64(wireField(text, "since"), since);
-    wsLogsSub_ = true;
-    wsLogsSeq_ = since;
+    {
+      std::lock_guard<std::mutex> lk(wsSessionMu_);
+      wsLogsSub_ = true;
+      wsLogsSeq_ = since;
+    }
     wsPushLogs();   // immediate catch-up
     return;
   }
   if (type == "logs-off") {
+    std::lock_guard<std::mutex> lk(wsSessionMu_);
     wsLogsSub_ = false;
     return;
   }
@@ -1624,8 +1754,11 @@ void WebAdminSession::wsHandleMessage(const std::string& text) {
     std::string v = wireField(text, "view");
     std::string data = admin_.viewData(v);
     if (!data.empty()) {
-      wsViews_.insert(v);
-      wsViewHash_.erase(v);
+      {
+        std::lock_guard<std::mutex> lk(wsSessionMu_);
+        wsViews_.insert(v);
+        wsViewHash_.erase(v);
+      }
       wsPushView(v, "{\"type\":\"view\",\"view\":\"" + v + "\",\"data\":" +
                       data + "}",
                  std::hash<std::string>{}(data));
@@ -1633,48 +1766,97 @@ void WebAdminSession::wsHandleMessage(const std::string& text) {
     return;
   }
   if (type == "view-off") {
+    std::lock_guard<std::mutex> lk(wsSessionMu_);
     wsViews_.erase(wireField(text, "view"));
     return;
   }
 }
 
+bool WebAdminSession::wsHasSub(const std::string& ext) const {
+  std::lock_guard<std::mutex> lk(wsSessionMu_);
+  return wsSubs_.count(ext) > 0;
+}
+
+bool WebAdminSession::wsAddSub(const std::string& ext) {
+  std::lock_guard<std::mutex> lk(wsSessionMu_);
+  return wsSubs_.insert(ext).second;
+}
+
+bool WebAdminSession::wsRemoveSub(const std::string& ext) {
+  std::lock_guard<std::mutex> lk(wsSessionMu_);
+  return wsSubs_.erase(ext) > 0;
+}
+
+std::vector<std::string> WebAdminSession::wsTakeSubs() {
+  std::lock_guard<std::mutex> lk(wsSessionMu_);
+  std::vector<std::string> out(wsSubs_.begin(), wsSubs_.end());
+  wsSubs_.clear();
+  return out;
+}
+
+bool WebAdminSession::wsWatchesView(const std::string& v) const {
+  std::lock_guard<std::mutex> lk(wsSessionMu_);
+  return wsViews_.count(v) > 0;
+}
+
 void WebAdminSession::wsPushView(const std::string& view,
                                  const std::string& msg, size_t hash) {
-  auto it = wsViewHash_.find(view);
-  if (it != wsViewHash_.end() && it->second == hash) return;
-  wsViewHash_[view] = hash;
+  {
+    std::lock_guard<std::mutex> lk(wsSessionMu_);
+    auto it = wsViewHash_.find(view);
+    if (it != wsViewHash_.end() && it->second == hash) return;
+    wsViewHash_[view] = hash;
+  }
   wsSend(msg);
 }
 
 void WebAdminSession::wsPushLogs() {
-  if (!wsLogsSub_ || wsClosed_) return;
-  uint64_t hi = wsLogsSeq_;
-  std::string data = buildLogsSince(wsLogsSeq_, &hi);
-  if (hi == wsLogsSeq_) return;   // nothing new
+  uint64_t since = 0;
+  {
+    std::lock_guard<std::mutex> lk(wsSessionMu_);
+    if (!wsLogsSub_ || wsClosed_) return;
+    since = wsLogsSeq_;
+  }
+  uint64_t hi = since;
+  std::string data = buildLogsSince(since, &hi);
+  if (hi == since) return;   // nothing new
+  {
+    std::lock_guard<std::mutex> lk(wsSessionMu_);
+    if (hi > wsLogsSeq_) wsLogsSeq_ = hi;
+  }
   wsSend("{\"type\":\"logs\",\"data\":" + data + "}");
-  wsLogsSeq_ = hi;
+}
+
+void WebAdminSession::wsQueueFrame(std::string frame, bool closeAfter) {
+  std::shared_ptr<std::string> toWrite;
+  bool overflow = false;
+  {
+    std::lock_guard<std::mutex> lk(wsSessionMu_);
+    if (wsClosed_) return;
+    if (closeAfter) wsClosed_ = true;
+    if (!closeAfter && wsOutQ_.size() >= 1024) {
+      overflow = true;
+    } else {
+      wsOutQ_.push_back(std::move(frame));
+      if (!wsWriting_) {
+        wsWriting_ = true;
+        toWrite = std::make_shared<std::string>(std::move(wsOutQ_.front()));
+        wsOutQ_.pop_front();
+      }
+    }
+  }
+  if (overflow) {
+    wsClose();
+    return;
+  }
+  if (toWrite) wsWriteFrame(std::move(toWrite));
 }
 
 void WebAdminSession::wsSend(const std::string& text) {
-  if (wsClosed_) return;
-  // Backpressure: a client that stopped reading (dead tunnel) must not
-  // accumulate frames without bound. Frames are periodic or change-driven,
-  // so a healthy client's queue stays near-empty; hitting the cap means the
-  // peer is gone — drop the connection (the browser auto-reconnects).
-  if (wsOutQ_.size() >= 1024) { wsClose(); return; }
-  wsOutQ_.push_back(wsBuildFrame(0x1, text));
-  if (!wsWriting_) wsWriteNext();
+  wsQueueFrame(wsBuildFrame(0x1, text));
 }
 
-void WebAdminSession::wsWriteNext() {
-  if (wsOutQ_.empty()) {
-    wsWriting_ = false;
-    if (wsClosed_) wsClose();
-    return;
-  }
-  wsWriting_ = true;
-  auto out = std::make_shared<std::string>(std::move(wsOutQ_.front()));
-  wsOutQ_.pop_front();
+void WebAdminSession::wsWriteFrame(std::shared_ptr<std::string> out) {
   auto self = shared_from_this();
   boost::asio::async_write(socket_, boost::asio::buffer(*out),
     [this, self, out](boost::system::error_code ec, size_t) {
@@ -1683,13 +1865,36 @@ void WebAdminSession::wsWriteNext() {
     });
 }
 
+void WebAdminSession::wsWriteNext() {
+  std::shared_ptr<std::string> next;
+  bool shouldClose = false;
+  {
+    std::lock_guard<std::mutex> lk(wsSessionMu_);
+    if (wsOutQ_.empty()) {
+      wsWriting_ = false;
+      shouldClose = wsClosed_;
+    } else {
+      next = std::make_shared<std::string>(std::move(wsOutQ_.front()));
+      wsOutQ_.pop_front();
+    }
+  }
+  if (next) {
+    wsWriteFrame(std::move(next));
+  } else if (shouldClose) {
+    wsClose();
+  }
+}
+
 void WebAdminSession::wsClose() {
-  if (!ws_) return;
+  if (!ws_.load(std::memory_order_acquire)) return;
+  {
+    std::lock_guard<std::mutex> lk(wsSessionMu_);
+    wsClosed_ = true;
+  }
   admin_.wsUnregister(this);
   boost::system::error_code ic;
   socket_.shutdown(boost::asio::ip::tcp::socket::shutdown_both, ic);
   socket_.close(ic);
-  wsClosed_ = true;
 }
 
 void WebAdminSession::respondJson(const std::string& json) {
@@ -1766,15 +1971,33 @@ bool WebAdmin::listen(const std::string& bindAddr, uint16_t port,
     acceptor_->bind(ep);
     acceptor_->listen();
     boundPort_ = acceptor_->local_endpoint().port();
+    {
+      std::lock_guard<std::mutex> lk(wsMu_);
+      stopping_ = false;
+    }
+    alive_->store(true, std::memory_order_release);
+    started_.store(true, std::memory_order_release);
     g_webStartUnix = minx::getSecsSinceEpoch();
     installLogSink();
     logSinkInstalled_ = true;
     // Receive unsolicited extension panel frames (mene push bridge /
     // change-detect tick) and fan them out to watching WebSocket clients.
+    std::weak_ptr<std::atomic<bool>> wAlive = alive_;
     server_.setExtPanelPushHandler(
-      [this](const std::string& name, const std::string& frame) {
+      [this, wAlive](const std::string& name, const std::string& frame) {
+        auto al = wAlive.lock();
+        if (!al || !al->load(std::memory_order_acquire)) return;
         panelPush(name, frame);
       });
+#ifdef CES_AGENT
+    if (auto* cm = server_.contentMonitor()) {
+      cm->setChangeCallback([this, wAlive]() {
+        auto al = wAlive.lock();
+        if (!al || !al->load(std::memory_order_acquire)) return;
+        pushViewNow("agents");
+      });
+    }
+#endif
     LOGINFO << "web dashboard listening (NO AUTH)"
             << SVAR(bindAddr) << VAR(port);
     doAccept();
@@ -1788,30 +2011,54 @@ bool WebAdmin::listen(const std::string& bindAddr, uint16_t port,
 }
 
 void WebAdmin::stop() {
-  // Unhook the push sink first: no new frames land while tearing down.
+  // Flip alive_ first so any callback already executing on another thread
+  // short-circuits immediately before touching `this`.
+  if (alive_) alive_->store(false, std::memory_order_release);
+  // Idempotent: if never started or already stopped, do not touch `io_`
+  // (callers may destroy `io_` after calling stop() and before ~WebAdmin()).
+  if (!started_.exchange(false, std::memory_order_acq_rel)) return;
+  // Unhook the push sinks first: no new frames land while tearing down.
   server_.setExtPanelPushHandler(nullptr);
-  // Close WS sessions + timer on the io thread (their owner). Synchronize:
+#ifdef CES_AGENT
+  if (auto* cm = server_.contentMonitor()) {
+    cm->setChangeCallback(nullptr);
+  }
+#endif
+  // Close acceptor, WS sessions, and timer on the io thread. Synchronize:
   // this runs off-io (main), so wait for the posted teardown.
-  std::promise<void> done;
-  boost::asio::post(io_, [this, &done]() {
-    stopping_ = true;
-    if (statusTimer_) statusTimer_->cancel();
-    auto sessions = wsSessions_;   // wsClose mutates the map
-    for (auto& [ptr, weak] : sessions) {
-      if (auto s = weak.lock()) s->wsClose();
+  auto done = std::make_shared<std::promise<void>>();
+  auto fut = done->get_future();
+  boost::asio::post(io_, [this, done]() {
+    std::vector<std::shared_ptr<WebAdminSession>> toClose;
+    {
+      std::lock_guard<std::mutex> lk(wsMu_);
+      stopping_ = true;
+      if (statusTimer_) statusTimer_->cancel();
+      if (acceptor_) {
+        boost::system::error_code ec;
+        acceptor_->close(ec);
+        acceptor_.reset();
+      }
+      for (auto& [ptr, weak] : wsSessions_) {
+        if (auto s = weak.lock()) toClose.push_back(std::move(s));
+      }
     }
-    done.set_value();
+    for (auto& s : toClose) s->wsClose();
+    done->set_value();
   });
   // Bounded wait: if the io thread is already gone (some tests stop it before
   // the dashboard), don't hang shutdown.
-  done.get_future().wait_for(std::chrono::seconds(2));
-  if (acceptor_) {
-    boost::system::error_code ec;
-    acceptor_->close(ec);
-    acceptor_.reset();
+  if (fut.wait_for(std::chrono::seconds(2)) != std::future_status::ready) {
+    std::lock_guard<std::mutex> lk(wsMu_);
+    stopping_ = true;
+    if (acceptor_) {
+      boost::system::error_code ec;
+      acceptor_->close(ec);
+      acceptor_.reset();
+    }
   }
-  // Join any in-flight inspect/mine workers before the server they reference
-  // is destroyed (main stops the dashboard before CesServer::stop()).
+  // Join any in-flight inspect/mine/agent workers before the server they
+  // reference is destroyed (main stops the dashboard before CesServer::stop()).
   joinWorkers();
   if (logSinkInstalled_) {
     removeLogSink();
@@ -1819,74 +2066,117 @@ void WebAdmin::stop() {
   }
 }
 
-// ---- WebSocket registry / push fan-out (io thread) -------------------------
+// ---- WebSocket registry / push fan-out (thread-safe across webIO) ----------
 
 void WebAdmin::wsRegister(const std::shared_ptr<WebAdminSession>& s) {
-  wsSessions_[s.get()] = s;
+  {
+    std::lock_guard<std::mutex> lk(wsMu_);
+    if (stopping_) return;
+    wsSessions_[s.get()] = s;
+  }
   armStatusTimer();
 }
 
 void WebAdmin::wsUnregister(WebAdminSession* s) {
-  auto it = wsSessions_.find(s);
-  if (it == wsSessions_.end()) return;
-  // Release this client's panel watches.
-  for (const auto& ext : s->wsSubs()) {
-    auto w = wsWatch_.find(ext);
-    if (w != wsWatch_.end() && --w->second <= 0) {
-      wsWatch_.erase(w);
-      extensionPanelWatch(&server_, ext, false);
+  std::vector<std::string> unwatchExts;
+  {
+    std::lock_guard<std::mutex> lk(wsMu_);
+    auto it = wsSessions_.find(s);
+    if (it == wsSessions_.end()) return;
+    wsSessions_.erase(it);
+    for (const auto& ext : s->wsTakeSubs()) {
+      auto w = wsWatch_.find(ext);
+      if (w != wsWatch_.end() && --w->second <= 0) {
+        wsWatch_.erase(w);
+        unwatchExts.push_back(ext);
+      }
     }
   }
-  wsSessions_.erase(it);
+  for (const auto& ext : unwatchExts) {
+    extensionPanelWatch(&server_, ext, false);
+  }
 }
 
 void WebAdmin::wsSubscribe(WebAdminSession* s, const std::string& ext) {
-  auto it = wsSessions_.find(s);
-  if (it == wsSessions_.end()) return;
-  auto sp = it->second.lock();
-  if (!sp) return;
-  if (sp->wsSubs().insert(ext).second) {
-    if (++wsWatch_[ext] == 1) extensionPanelWatch(&server_, ext, true);
+  bool firstWatcher = false;
+  {
+    std::lock_guard<std::mutex> lk(wsMu_);
+    auto it = wsSessions_.find(s);
+    if (it == wsSessions_.end()) return;
+    auto sp = it->second.lock();
+    if (!sp) return;
+    if (sp->wsAddSub(ext)) {
+      firstWatcher = (++wsWatch_[ext] == 1);
+    }
   }
+  if (firstWatcher) extensionPanelWatch(&server_, ext, true);
 }
 
 void WebAdmin::wsUnsubscribe(WebAdminSession* s, const std::string& ext) {
-  auto it = wsSessions_.find(s);
-  if (it == wsSessions_.end()) return;
-  auto sp = it->second.lock();
-  if (!sp) return;
-  if (sp->wsSubs().erase(ext) > 0) {
-    auto w = wsWatch_.find(ext);
-    if (w != wsWatch_.end() && --w->second <= 0) {
-      wsWatch_.erase(w);
-      extensionPanelWatch(&server_, ext, false);
+  bool lastWatcher = false;
+  {
+    std::lock_guard<std::mutex> lk(wsMu_);
+    auto it = wsSessions_.find(s);
+    if (it == wsSessions_.end()) return;
+    auto sp = it->second.lock();
+    if (!sp) return;
+    if (sp->wsRemoveSub(ext)) {
+      auto w = wsWatch_.find(ext);
+      if (w != wsWatch_.end() && --w->second <= 0) {
+        wsWatch_.erase(w);
+        lastWatcher = true;
+      }
     }
   }
+  if (lastWatcher) extensionPanelWatch(&server_, ext, false);
 }
 
 void WebAdmin::panelPush(const std::string& name, const std::string& frame) {
-  boost::asio::post(io_, [this, name, frame]() {
-    if (stopping_ || wsSessions_.empty()) return;
+  std::weak_ptr<std::atomic<bool>> wAlive = alive_;
+  boost::asio::post(io_, [this, wAlive, name, frame]() {
+    auto al = wAlive.lock();
+    if (!al || !al->load(std::memory_order_acquire)) return;
+    std::vector<std::shared_ptr<WebAdminSession>> targets;
+    {
+      std::lock_guard<std::mutex> lk(wsMu_);
+      if (stopping_ || wsSessions_.empty()) return;
+      for (auto it = wsSessions_.begin(); it != wsSessions_.end();) {
+        auto sp = it->second.lock();
+        if (!sp) { it = wsSessions_.erase(it); continue; }
+        if (sp->wsHasSub(name)) targets.push_back(std::move(sp));
+        ++it;
+      }
+    }
+    if (targets.empty()) return;
     std::string msg = "{\"type\":\"panel\",\"ext\":" + jstr(name) +
                       ",\"frame\":" + frame + "}";
-    for (auto it = wsSessions_.begin(); it != wsSessions_.end();) {
-      auto sp = it->second.lock();
-      if (!sp) { it = wsSessions_.erase(it); continue; }
-      if (sp->wsSubs().count(name)) sp->wsSend(msg);
-      ++it;
-    }
+    for (auto& sp : targets) sp->wsSend(msg);
   });
 }
 
 void WebAdmin::armStatusTimer() {
+  std::weak_ptr<std::atomic<bool>> wAlive = alive_;
+  std::lock_guard<std::mutex> lk(wsMu_);
   if (stopping_ || statusTimer_) return;
   statusTimer_ = std::make_unique<boost::asio::steady_timer>(io_);
   statusTimer_->expires_after(std::chrono::seconds(1));
-  statusTimer_->async_wait([this](boost::system::error_code ec) {
-    statusTimer_.reset();
-    if (ec || stopping_) return;
+  statusTimer_->async_wait([this, wAlive](boost::system::error_code ec) {
+    auto al = wAlive.lock();
+    if (!al || !al->load(std::memory_order_acquire)) return;
+    bool stopped = false;
+    {
+      std::lock_guard<std::mutex> lk2(wsMu_);
+      statusTimer_.reset();
+      stopped = stopping_;
+    }
+    if (ec || stopped) return;
     statusTick();
-    if (!wsSessions_.empty()) armStatusTimer();
+    bool hasSessions = false;
+    {
+      std::lock_guard<std::mutex> lk2(wsMu_);
+      hasSessions = !stopping_ && !wsSessions_.empty();
+    }
+    if (hasSessions) armStatusTimer();
   });
 }
 
@@ -1900,54 +2190,109 @@ std::string WebAdmin::viewData(const std::string& view) {
     return "{\"cp\":" + buildCompute(server_) +
            ",\"cfg\":" + buildConfig(server_) + "}";
   }
+#ifdef CES_AGENT
+  if (view == "agents") {
+    if (auto* cm = server_.contentMonitor()) return cm->buildDashboardJson();
+    return "";
+  }
+#endif
   return "";
 }
 
-void WebAdmin::viewsTick() {
-  static const char* kViews[] = {"peers", "billing", "compute"};
-  for (const char* v : kViews) {
-    bool watched = false;
-    for (auto& [ptr, weak] : wsSessions_) {
-      auto sp = weak.lock();
-      if (sp && sp->wsWatchesView(v)) { watched = true; break; }
+void WebAdmin::pushViewNow(const std::string& view) {
+  std::weak_ptr<std::atomic<bool>> wAlive = alive_;
+  boost::asio::post(io_, [this, wAlive, view]() {
+    auto al = wAlive.lock();
+    if (!al || !al->load(std::memory_order_acquire)) return;
+    std::vector<std::shared_ptr<WebAdminSession>> targets;
+    {
+      std::lock_guard<std::mutex> lk(wsMu_);
+      if (stopping_ || wsSessions_.empty()) return;
+      for (auto it = wsSessions_.begin(); it != wsSessions_.end();) {
+        auto sp = it->second.lock();
+        if (!sp) { it = wsSessions_.erase(it); continue; }
+        if (sp->wsWatchesView(view)) targets.push_back(std::move(sp));
+        ++it;
+      }
     }
-    if (!watched) continue;   // nobody looking = the view is never built
+    if (targets.empty()) return;
+    std::string data = viewData(view);
+    if (data.empty()) return;
+    size_t h = std::hash<std::string>{}(data);
+    std::string msg = "{\"type\":\"view\",\"view\":" + jstr(view) +
+                      ",\"data\":" + data + "}";
+    for (auto& sp : targets) sp->wsPushView(view, msg, h);
+  });
+}
+
+void WebAdmin::viewsTick() {
+  static const char* kViews[] = {
+      "peers", "billing", "compute"
+#ifdef CES_AGENT
+      , "agents"
+#endif
+  };
+  for (const char* v : kViews) {
+    std::vector<std::shared_ptr<WebAdminSession>> targets;
+    {
+      std::lock_guard<std::mutex> lk(wsMu_);
+      for (auto it = wsSessions_.begin(); it != wsSessions_.end();) {
+        auto sp = it->second.lock();
+        if (!sp) { it = wsSessions_.erase(it); continue; }
+        if (sp->wsWatchesView(v)) targets.push_back(std::move(sp));
+        ++it;
+      }
+    }
+    if (targets.empty()) continue;   // nobody looking = the view is never built
     std::string data = viewData(v);
+    if (data.empty()) continue;
     size_t h = std::hash<std::string>{}(data);
     std::string msg = std::string("{\"type\":\"view\",\"view\":\"") + v +
                       "\",\"data\":" + data + "}";
-    for (auto it = wsSessions_.begin(); it != wsSessions_.end();) {
-      auto sp = it->second.lock();
-      if (!sp) { it = wsSessions_.erase(it); continue; }
-      if (sp->wsWatchesView(v)) sp->wsPushView(v, msg, h);
-      ++it;
-    }
+    for (auto& sp : targets) sp->wsPushView(v, msg, h);
   }
 }
 
 void WebAdmin::statusTick() {
-  if (wsSessions_.empty()) return;
+  std::vector<std::shared_ptr<WebAdminSession>> sessions;
+  std::vector<std::string> watchedExts;
+  {
+    std::lock_guard<std::mutex> lk(wsMu_);
+    if (stopping_ || wsSessions_.empty()) return;
+    for (auto it = wsSessions_.begin(); it != wsSessions_.end();) {
+      auto sp = it->second.lock();
+      if (!sp) { it = wsSessions_.erase(it); continue; }
+      sessions.push_back(std::move(sp));
+      ++it;
+    }
+    for (const auto& [ext, count] : wsWatch_) {
+      if (count > 0) watchedExts.push_back(ext);
+    }
+  }
+  if (sessions.empty()) return;
   // Status push replaces the browser's HTTP heartbeat while the socket is up.
   std::string msg = "{\"type\":\"status\",\"data\":" + buildStatus(server_) + "}";
-  for (auto it = wsSessions_.begin(); it != wsSessions_.end();) {
-    auto sp = it->second.lock();
-    if (!sp) { it = wsSessions_.erase(it); continue; }
+  for (auto& sp : sessions) {
     sp->wsSend(msg);
     sp->wsPushLogs();   // change-driven: sends only when new lines exist
-    ++it;
   }
   viewsTick();          // change-driven tab tables for their subscribers
   // Re-assert panel watches (idempotent): a relaunched extension child lost
   // its watch flag; this heals it within a tick.
-  for (const auto& [ext, count] : wsWatch_) {
-    if (count > 0) extensionPanelWatch(&server_, ext, true);
+  for (const auto& ext : watchedExts) {
+    extensionPanelWatch(&server_, ext, true);
   }
 }
 
 void WebAdmin::doAccept() {
+  std::weak_ptr<std::atomic<bool>> wAlive = alive_;
+  std::lock_guard<std::mutex> lk(wsMu_);
+  if (stopping_ || !acceptor_) return;
   acceptor_->async_accept(
-    [this](boost::system::error_code ec,
-           boost::asio::ip::tcp::socket socket) {
+    [this, wAlive](boost::system::error_code ec,
+                   boost::asio::ip::tcp::socket socket) {
+      auto al = wAlive.lock();
+      if (!al || !al->load(std::memory_order_acquire)) return;
       if (ec) {
         if (ec != boost::asio::error::operation_aborted) {
           LOGDEBUG << "web accept error" << SVAR(ec.message());
@@ -2162,6 +2507,7 @@ table.data tr:hover td{background:rgba(86,168,255,.04)}
   <div class="tab" data-tab="file">File</div>
   <div class="tab" data-tab="compute">Compute</div>
   <div class="tab" data-tab="extensions">Extensions</div>
+  <div class="tab" data-tab="agents" style="display:none">Agent</div>
   <div class="tab" data-tab="logs">Logs</div>
   <div class="tab" data-tab="config">Config</div>
 </nav>
@@ -2368,6 +2714,10 @@ table.data tr:hover td{background:rgba(86,168,255,.04)}
       <div id="fileCapEdit"></div>
       <table class="kvtable" id="fileCap"></table>
     </div>
+    <div class="section" id="fileQuarSec" style="display:none">
+      <h2>Quarantine queue <span class="sub">hidden from wire until released or deleted</span></h2>
+      <div style="overflow:auto"><table class="data" id="fileQuarTbl"></table></div>
+    </div>
   </section>
 
   <!-- COMPUTE -->
@@ -2414,6 +2764,51 @@ table.data tr:hover td{background:rgba(86,168,255,.04)}
     </div>
     </div>
     <div id="extList"></div>
+  </section>
+
+  <!-- AGENT -->
+  <section class="panel" id="panel-agents">
+    <div id="agSummary" class="grid cards" style="margin-bottom:10px"></div>
+    <div id="agHint" class="hint" style="margin-bottom:12px"></div>
+    <div class="section" id="agWorkerBox" style="display:none">
+      <div class="row" style="align-items:center;justify-content:space-between;margin-bottom:8px">
+        <div><b style="font-size:15px">Content Monitor</b> <span id="agStat" class="badge">…</span> <span id="agZones" class="muted mono" style="margin-left:8px;font-size:12px"></span></div>
+        <div class="row" style="gap:6px">
+          <button class="green sm" onclick="agCmd('scan_now','')">Scan now</button>
+          <button class="sm" id="agPauseBtn" onclick="agTogglePause()">Pause</button>
+          <button class="ghost sm" onclick="agCmd('clear_chat','')">Clear chat</button>
+        </div>
+      </div>
+      <div id="agMeta" class="grid cards" style="margin-bottom:10px"></div>
+      <div id="agTools" class="muted mono" style="font-size:11px;margin-bottom:10px;display:flex;flex-wrap:wrap;gap:6px;align-items:center"></div>
+      <div class="row" style="align-items:stretch;gap:14px;flex-wrap:wrap">
+        <div style="flex:1.2;min-width:300px;display:flex;flex-direction:column">
+          <h3 style="margin:0 0 6px;font-size:12px;color:var(--muted);text-transform:uppercase">Talk to moderator</h3>
+          <div id="agChat" style="background:#080c14;border:1px solid var(--bd);border-radius:6px;padding:10px;height:240px;overflow-y:auto;font-size:13px;line-height:1.45;margin-bottom:8px"></div>
+          <div class="row" style="gap:6px">
+            <input type="text" id="agInput" placeholder="Ask about policy, add a Stage-0 rule, or inspect stats…" style="flex:1" onkeydown="if(event.key==='Enter')agSendChat()">
+            <button class="green sm" id="agSendBtn" onclick="agSendChat()">Send</button>
+          </div>
+        </div>
+        <div style="flex:1;min-width:280px;display:flex;flex-direction:column">
+          <h3 style="margin:0 0 6px;font-size:12px;color:var(--muted);text-transform:uppercase">Live activity</h3>
+          <div id="agAct" class="mono" style="background:#080c14;border:1px solid var(--bd);border-radius:6px;padding:10px;height:276px;overflow-y:auto;font-size:11px;line-height:1.5;white-space:pre-wrap"></div>
+        </div>
+      </div>
+      <details style="margin-top:12px">
+        <summary style="cursor:pointer;color:var(--muted);font-size:12px">Policy (POLICY.md) &amp; Stage-0 Pipeline</summary>
+        <textarea id="agPol" rows="9" spellcheck="false" style="margin-top:8px;width:100%;font-family:var(--mono);font-size:12px"></textarea>
+        <div class="row" style="margin-top:6px;gap:8px">
+          <button class="green sm" onclick="agSavePolicy()">Save POLICY.md</button>
+          <button class="ghost sm" onclick="agCmd('reset_policy','')">Reset default policy</button>
+          <span id="agPipe" class="muted mono" style="font-size:11px;margin-left:auto"></span>
+        </div>
+      </details>
+    </div>
+    <div class="section">
+      <h2>Quarantine queue <span class="sub">hidden from wire until released or deleted</span></h2>
+      <div style="overflow:auto"><table class="data" id="agQuarTbl"></table></div>
+    </div>
   </section>
 
   <!-- CONFIG -->
@@ -2486,7 +2881,7 @@ function setLive(ok){const d=$('#liveDot');d.className='dot'+(ok?' ok':'');$('#l
 
 /* tabs */
 let activeTab='overview',timer=null,extStatusTimer=null;
-const REFRESH={overview:2000,peers:5000,wallet:3000,billing:3000,fees:3000,file:4000,compute:3000,extensions:3000,logs:1500};
+const REFRESH={overview:2000,peers:5000,wallet:3000,billing:3000,fees:3000,file:4000,compute:3000,extensions:3000,agents:3000,logs:1500};
 function showTab(n){activeTab=n;try{history.replaceState(null,'','#'+n);}catch(e){}
   $$('.tab').forEach(t=>t.classList.toggle('active',t.dataset.tab===n));
   $$('.panel').forEach(p=>p.classList.toggle('active',p.id==='panel-'+n));
@@ -2499,7 +2894,7 @@ function showTab(n){activeTab=n;try{history.replaceState(null,'','#'+n);}catch(e
   // iterates extExpanded). A collapsed or unseen card is never polled.
   if(n==='extensions')extStatusTimer=setInterval(extPollStatus,500);
   wsLogsSync();wsViewSync();}
-function loadTab(n){({overview:loadOverview,peers:loadPeers,wallet:loadWallet,lookup:loadLookup,billing:loadBilling,fees:loadFees,file:loadFile,compute:loadCompute,extensions:loadExtensions,logs:pollLogs,config:loadConfig}[n]||(()=>{}))();}
+function loadTab(n){({overview:loadOverview,peers:loadPeers,wallet:loadWallet,lookup:loadLookup,billing:loadBilling,fees:loadFees,file:loadFile,compute:loadCompute,extensions:loadExtensions,agents:loadAgents,logs:pollLogs,config:loadConfig}[n]||(()=>{}))();}
 $('#tabs').addEventListener('click',e=>{const t=e.target.closest('.tab');if(t)showTab(t.dataset.tab);});
 
 /* header + overview */
@@ -2516,6 +2911,8 @@ function setHeader(s){
   $('#srvVer').textContent=s.version?('v '+s.version):'';
   $('#srvPorts').textContent='udp '+s.port+(s.rpcPort?(' · rpc '+s.rpcPort):'');
   $('#upPill').textContent='up '+fmtDur(s.uptime);
+  const agTab=document.querySelector('[data-tab="agents"]');
+  if(agTab&&s.features) agTab.style.display=s.features.agent?'':'none';
   const ms=$('#minerState');
   if(ms){
     if(s.miningActive){
@@ -2808,7 +3205,7 @@ function wsLogsSync(){
 }
 // Same idea for the pushed tab views: subscribe the visible one, drop the
 // rest. The server builds a view only while someone watches it.
-const WS_VIEWS=['peers','billing','compute'];
+const WS_VIEWS=['peers','billing','compute','agents'];
 function wsViewSync(){
   if(!wsOk)return;
   for(const v of WS_VIEWS)
@@ -2895,7 +3292,14 @@ async function loadFile(){let fs,cfg;try{fs=await api('/api/filestore');cfg=awai
     if(fs.enabled){$('#fileCapEdit').innerHTML=capEditorHtml('cesFileStoreMaxBytes','capFileMax','applyFileCap');$('#capFileMax').value=fs.maxBytes;}
     else $('#fileCapEdit').innerHTML='<p class="hint">file handler not mounted — wire <span class="mono">/ces/file/1 = builtin:file</span> in <span class="mono">[cesplex_mounts]</span> and restart.</p>';
     fileReady=true;}
-  $('#fileCap').innerHTML=[['store dir',esc(fs.dir||'—')]].map(r=>`<tr><td class="mono">${r[0]}</td><td class="num">${r[1]}</td></tr>`).join('');}
+  $('#fileCap').innerHTML=[['store dir',esc(fs.dir||'—')]].map(r=>`<tr><td class="mono">${r[0]}</td><td class="num">${r[1]}</td></tr>`).join('');
+  const fq=fs.quarantine||[];
+  const fqSec=$('#fileQuarSec');
+  if(fqSec){
+    fqSec.style.display=fq.length?'':'none';
+    $('#fileQuarTbl').innerHTML=renderQuarTable(fq,'loadFile');
+  }
+}
 async function loadCompute(){
   if(wsOk)return;  // pushed as a view (live cp + cfg) over the WebSocket
   let cp,cfg;try{cp=await api('/api/compute');cfg=await api('/api/config');}catch(e){return;}
@@ -3045,6 +3449,7 @@ function wsConnect(){
     else if(d.type==='view'&&d.view==='peers')renderPeers(d.data);
     else if(d.type==='view'&&d.view==='billing')renderBilling(d.data);
     else if(d.type==='view'&&d.view==='compute')renderCompute(d.data.cp,d.data.cfg);
+    else if(d.type==='view'&&d.view==='agents')renderAgents(d.data);
   };
   s.onclose=()=>{if(ws===s){ws=null;wsOk=false;}setTimeout(wsConnect,2000);};
   s.onerror=()=>{try{s.close();}catch(e){}};
@@ -3166,7 +3571,141 @@ async function extConfigReset(name){
   catch(e){toast('server error','err');}
 }
 
-const TABS=['overview','peers','inspect','wallet','lookup','billing','fees','file','compute','extensions','logs','config'];
+/* quarantine table (shared by File and Agent tabs) */
+function renderQuarTable(q,after){
+  return `<tr><th>path</th><th>size</th><th>category</th><th>reason</th><th>actions</th></tr>`+
+    (q.length?q.map(f=>`<tr>
+      <td class="mono">${esc(f.name)}</td>
+      <td class="num">${fmtBytes(f.size)}</td>
+      <td><span class="badge">${esc(f.quarantine_category||'policy')}</span></td>
+      <td>${esc(f.quarantine_reason||'')}</td>
+      <td style="white-space:nowrap">
+        <button class="green sm" onclick="fileQuarAct('${jsq(f.name)}','release','${after}')">Release</button>
+        <button class="danger sm" onclick="fileQuarAct('${jsq(f.name)}','delete','${after}')">Delete</button>
+      </td></tr>`).join('')
+     :`<tr><td colspan="5" class="muted" style="text-align:center;padding:18px">no quarantined files</td></tr>`);
+}
+async function fileQuarAct(name,action,after){
+  if(action==='delete'&&!confirm('Permanently delete '+name+'?'))return;
+  try{
+    const r=await post('/api/file_quarantine_action',{name,action});
+    toast(r.ok?(action==='release'?'file released':'file deleted'):(r.error||'failed'),r.ok?'ok':'err');
+    if(after==='loadFile')loadFile();
+    else if(!wsOk)loadAgents();
+  }catch(e){toast('server error','err');}
+}
+
+/* agent (in-process content monitor) */
+let agLoaded=false;
+async function loadAgents(){
+  if(wsOk&&agLoaded)return;
+  let d;try{d=await api('/api/agent');}catch(e){return;}
+  renderAgents(d);
+}
+function renderAgents(d){
+  if(!d)return;
+  agLoaded=true;
+  const q=d.quarantine||[], st=d.stats||{}, b=d.budget||{};
+  const used=Number(b.used||0), lim=Number(b.limit||0), pct=lim?Math.min(100,Math.round(used*100/lim)):0;
+  const status=d.status||(d.enabled?'running':'disabled');
+  const thinkTxt=d.think_has_backend?(d.model||'ready'):'disabled';
+  $('#agSummary').innerHTML=[
+    ['Status',status,status==='running'||status==='scanning'?'green':(status==='paused'?'warn':'')],
+    ['Think model',thinkTxt,d.think_has_backend?'green':''],
+    ['Daily tokens',fmtNum(used)+' / '+fmtNum(lim)+' ('+pct+'%)',''],
+    ['Quarantined',String(q.length),q.length?'warn':'']
+  ].map(c=>`<div class="card"><h3>${c[0]}</h3><div class="stat ${c[2]}">${esc(c[1])}</div></div>`).join('');
+
+  const wb=$('#agWorkerBox');
+  if(!d.enabled){
+    if(wb)wb.style.display='none';
+    $('#agHint').innerHTML='Enable <span class="mono">[agent]</span> (<span class="mono">enabled = true</span>) in your server TOML config and restart.';
+    $('#agQuarTbl').innerHTML=renderQuarTable(q,'loadAgents');
+    return;
+  }
+  if(wb)wb.style.display='';
+  $('#agHint').innerHTML='In-process moderator &middot; model <span class="mono">'+esc(d.model||'-')+'</span> @ <span class="mono">'+esc(d.think_base_url||'-')+'</span> &middot; action <span class="mono">'+esc(d.action||'quarantine')+'</span> &middot; self-use (zero CES credits).';
+
+  const stEl=$('#agStat');
+  if(stEl){
+    stEl.textContent=status;
+    stEl.style.color=status==='running'||status==='scanning'?'var(--accent)':(status==='paused'?'var(--warn)':'var(--danger)');
+  }
+  const zEl=$('#agZones');
+  if(zEl)zEl.textContent='zones: '+(d.zones||[]).join(', ');
+  const pBtn=$('#agPauseBtn');
+  if(pBtn){pBtn.dataset.paused=d.paused?'1':'0';pBtn.textContent=d.paused?'Resume':'Pause';}
+
+  $('#agMeta').innerHTML=[
+    ['Scanned / Stage-0 fast',fmtNum(st.scanned||0)+' / '+fmtNum(st.stage0_filtered||0)],
+    ['LLM calls',fmtNum(st.llm_calls||0)],
+    ['Flagged',fmtNum(st.flagged||0)],
+    ['Quarantined / Deleted',fmtNum(st.quarantined||0)+' / '+fmtNum(st.deleted||0)]
+  ].map(c=>`<div class="card"><h3>${c[0]}</h3><div class="stat" style="font-size:15px">${esc(c[1])}</div></div>`).join('');
+
+  const chatEl=$('#agChat');
+  if(chatEl){
+    const msgs=d.chat||[];
+    const atBot=chatEl.scrollHeight-chatEl.scrollTop-chatEl.clientHeight<40;
+    chatEl.innerHTML=msgs.length?msgs.map(m=>`<div style="margin-bottom:8px"><span class="mono" style="color:${m.role==='user'?'var(--accent)':'#7dd3fc'};font-weight:600">${m.role==='user'?'you':'moderator'}:</span> <span style="white-space:pre-wrap">${esc(m.content)}</span></div>`).join(''):'<span class="muted">Say hello — ask about the active policy, inspect stats, or add a Stage-0 filter rule.</span>';
+    if(atBot)chatEl.scrollTop=chatEl.scrollHeight;
+  }
+  const actEl=$('#agAct');
+  if(actEl){
+    const lines=d.activity||[];
+    actEl.textContent=lines.length?lines.join('\n'):'(no activity yet)';
+    actEl.scrollTop=actEl.scrollHeight;
+  }
+  const polEl=$('#agPol');
+  if(polEl&&document.activeElement!==polEl&&d.policy!==undefined&&polEl.value!==d.policy){
+    polEl.value=d.policy;
+  }
+  const pipeEl=$('#agPipe');
+  if(pipeEl&&d.pipeline){
+    const rules=(d.pipeline.rules||[]).length;
+    const ph=d.pipeline.flagged_phash_count||0;
+    pipeEl.textContent='stage0 rules: '+rules+' · cache: '+(d.pipeline.cache_entries||0)+' · phash: '+ph+' · threshold: '+(d.score_threshold!=null?d.score_threshold:700)+'/1000';
+  }
+  const toolsEl=$('#agTools');
+  if(toolsEl&&d.tools){
+    const t=d.tools;
+    const pill=(lbl,on)=>`<span class="badge" style="color:${on?'var(--accent)':'var(--muted)'};border-color:${on?'var(--accent)':'var(--bd)'}">${esc(lbl)}: ${on?'ON':'OFF'}</span>`;
+    const missing=!t.ffmpeg||(!t.pdftotext&&!t.pdftoppm);
+    toolsEl.innerHTML='<span>Extractors:</span>'+pill('zip/gzip',true)+pill('vision',!!t.vision_inline)+pill('video/resize/phash (ffmpeg)',!!t.ffmpeg)+pill('pdf (poppler)',!!(t.pdftotext||t.pdftoppm))+pill('av (clamav)',!!t.clamav)+(missing?'<span class="muted"> — install optional tools via <code>./tools/install-agent-tools.sh</code></span>':'');
+  }
+  $('#agQuarTbl').innerHTML=renderQuarTable(q,'loadAgents');
+}
+async function agSendChat(){
+  const inp=$('#agInput'), btn=$('#agSendBtn');
+  if(!inp||!inp.value.trim())return;
+  const msg=inp.value.trim(); inp.value='';
+  if(btn){btn.disabled=true;btn.textContent='Thinking…';}
+  try{
+    const r=await post('/api/agent_chat',{message:msg},130000);
+    if(!r.ok)toast(r.error||'chat failed','err');
+    if(!wsOk)loadAgents();
+  }catch(e){toast('agent chat failed','err');}
+  finally{if(btn){btn.disabled=false;btn.textContent='Send';}}
+}
+async function agCmd(cmd,arg){
+  try{
+    const r=await post('/api/agent_cmd',{cmd,arg:arg||''},35000);
+    toast(r.ok?(cmd+' ok'):(r.error||cmd+' failed'),r.ok?'ok':'err');
+    if(!wsOk)loadAgents();
+  }catch(e){toast('agent command failed','err');}
+}
+function agTogglePause(){
+  const btn=$('#agPauseBtn');
+  const paused=btn&&btn.dataset.paused==='1';
+  agCmd(paused?'resume':'pause','');
+}
+function agSavePolicy(){
+  const ta=$('#agPol');
+  if(!ta)return;
+  agCmd('save_policy',ta.value);
+}
+
+const TABS=['overview','peers','inspect','wallet','lookup','billing','fees','file','compute','extensions','agents','logs','config'];
 const initTab=(location.hash||'').slice(1);
 showTab(TABS.includes(initTab)?initTab:'overview');
 // Liveness heartbeat: always on, independent of the selected tab — 1 user on 1

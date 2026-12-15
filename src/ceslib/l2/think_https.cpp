@@ -68,7 +68,7 @@ asio::awaitable<void> exchange(Stream& s, const ThinkHttpsBackend::Impl& im,
                                const std::string& body, Call& c) {
   http::request<http::string_body> req{http::verb::post, im.target, 11};
   req.set(http::field::host, im.host);
-  req.set(http::field::authorization, auth);
+  if (!auth.empty()) req.set(http::field::authorization, auth);
   req.set(http::field::content_type, "application/json");
   req.set(http::field::accept, "text/event-stream");
   req.set(http::field::user_agent, "ces-think");
@@ -188,7 +188,7 @@ asio::awaitable<void> getOn(Stream& s, const ThinkHttpsBackend::Impl& im,
                             unsigned& code, std::string& out) {
   http::request<http::empty_body> req{http::verb::get, target, 11};
   req.set(http::field::host, im.host);
-  req.set(http::field::authorization, auth);
+  if (!auth.empty()) req.set(http::field::authorization, auth);
   req.set(http::field::accept, "application/json");
   req.set(http::field::user_agent, "ces-think");
   co_await http::async_write(s, req, asio::use_awaitable);
@@ -241,9 +241,10 @@ uint32_t ThinkHttpsBackend::contextWindow() {
   unsigned code = 0;
   std::string body;
   bool failed = false;
+  const std::string auth = cfg_.apiKey.empty() ? std::string() : ("Bearer " + cfg_.apiKey);
   asio::co_spawn(ioc,
                  getAsync(*impl_, impl_->ctx.get(), now + std::chrono::seconds(5),
-                          impl_->prefix + "/models", "Bearer " + cfg_.apiKey, code,
+                          impl_->prefix + "/models", auth, code,
                           body),
                  [&failed](std::exception_ptr e) { failed = e != nullptr; });
   ioc.run();
@@ -291,8 +292,10 @@ ThinkOutcome ThinkHttpsBackend::run(
   asio::co_spawn(
       ioc,
       callAsync(*impl_, impl_->ctx.get(), deadline,
-                "Bearer " + cfg_.apiKey,
-                thinkRequestJson(cfg_.model, input, maxOut, cfg_.reasoning,
+                cfg_.apiKey.empty() ? std::string() : ("Bearer " + cfg_.apiKey),
+                thinkRequestJson(input.modelOverride.empty() ? cfg_.model
+                                                             : input.modelOverride,
+                                 input, maxOut, cfg_.reasoning,
                                  cfg_.baseUrl, cfg_.reasoningEffort),
                 c),
       [&c, deadline](std::exception_ptr e) {

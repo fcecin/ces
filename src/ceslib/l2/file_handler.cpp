@@ -70,6 +70,7 @@
 #include <cstring>
 #include <algorithm>
 #include <filesystem>
+#include <future>
 #include <optional>
 #include <fstream>
 #include <limits>
@@ -103,6 +104,39 @@ void notifyDeletion(CesServer* server, const std::string& name) {
   }
   for (auto& cb : cbs) {
     try { cb(name); } catch (...) {}
+  }
+}
+
+bool isMailZone(const std::string& name) {
+  return name.size() >= 3 && name[0] == '/' && name[1] == 'm' && name[2] == '/';
+}
+
+void notifyFileEvent(CesServer* server, const std::string& op,
+                     const std::string& name, uint64_t size,
+                     const std::string& ownerHex = "") {
+  if (isMailZone(name)) return;   // Hard invariant: never emit /m/ private mail events
+  FileHandler* fh = server ? server->fileHandler() : nullptr;
+  if (!fh || !fh->fileEventsEnabled_.load(std::memory_order_relaxed)) return;
+  FileEvent ev;
+  std::vector<std::function<void(const FileEvent&)>> cbs;
+  {
+    std::lock_guard lk(fh->fileEventsMutex_);
+    ev.seq = fh->nextFileEventSeq_++;
+    ev.tsUs = ces::getMicrosSinceEpoch();
+    ev.op = op;
+    ev.name = name;
+    ev.size = size;
+    ev.ownerHex = ownerHex;
+    fh->fileEventsRing_.push_back(ev);
+    constexpr size_t kFileEventRingCap = 1000;
+    while (fh->fileEventsRing_.size() > kFileEventRingCap)
+      fh->fileEventsRing_.pop_front();
+    cbs.reserve(fh->fileEventCallbacks_.size());
+    for (const auto& entry : fh->fileEventCallbacks_)
+      cbs.push_back(entry.second);
+  }
+  for (auto& cb : cbs) {
+    try { cb(ev); } catch (...) {}
   }
 }
 
@@ -556,6 +590,13 @@ struct Sidecar {
   // content path is a directory). Optional in the sidecar; sidecars written
   // before this field load as flat.
   uint8_t type = kFileTypeFlat;
+  // Optional operator quarantine metadata (written only when quarantined).
+  // When true, wire/program READ/STAT/WRITE/APPEND/RESIZE/KV return
+  // FILE_NOT_FOUND while admin inspection/release/delete remain available.
+  bool quarantined = false;
+  std::string quarantine_reason;
+  std::string quarantine_category;
+  uint64_t quarantined_us = 0;
 };
 
 bool writeSidecar(const std::filesystem::path& path, const Sidecar& s) {
@@ -582,9 +623,19 @@ bool writeSidecar(const std::filesystem::path& path, const Sidecar& s) {
   tbl.insert_or_assign("program_hash",
                        hexOf(s.program_hash.data(), s.program_hash.size()));
   tbl.insert_or_assign("type", static_cast<int64_t>(s.type));
+  if (s.quarantined) {
+    tbl.insert_or_assign("quarantined", true);
+    if (!s.quarantine_reason.empty())
+      tbl.insert_or_assign("quarantine_reason", s.quarantine_reason);
+    if (!s.quarantine_category.empty())
+      tbl.insert_or_assign("quarantine_category", s.quarantine_category);
+    tbl.insert_or_assign("quarantined_us",
+                         static_cast<int64_t>(s.quarantined_us));
+  }
 
+  static std::atomic<uint64_t> tmpSeq{1};
   std::filesystem::path tmp = path;
-  tmp += ".tmp";
+  tmp += ".tmp." + std::to_string(tmpSeq.fetch_add(1, std::memory_order_relaxed));
   {
     std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
     if (!f) return false;
@@ -594,6 +645,7 @@ bool writeSidecar(const std::filesystem::path& path, const Sidecar& s) {
   }
   std::error_code ec;
   std::filesystem::rename(tmp, path, ec);
+  if (ec) std::filesystem::remove(tmp, ec);
   return !ec;
 }
 
@@ -656,6 +708,12 @@ bool readSidecar(const std::filesystem::path& path, Sidecar& s) {
   uint64_t typeVal = kFileTypeFlat;
   getU64("type", typeVal);
   s.type = static_cast<uint8_t>(typeVal);
+  s.quarantined = tbl["quarantined"].value_or<bool>(false);
+  if (s.quarantined) {
+    getStr("quarantine_reason", s.quarantine_reason);
+    getStr("quarantine_category", s.quarantine_category);
+    getU64("quarantined_us", s.quarantined_us);
+  }
   s.version = kSidecarVersion;
   return true;
 }
@@ -990,11 +1048,10 @@ bool chargeRentOrDelete(CesServer* server,
   if (isServerZone(sc.name)) return true;
   // kv files pay rent per cell (the daily sweep counts down each cell's prepaid
   // header), not per whole-file byte, and have no program account to debit.
-  // They never accrue whole-file rent here, and never die of it.
   if (sc.type == kFileTypeKv) return true;
   uint64_t now = getMicrosSinceEpoch();
   // The elapsed rent follows the multiplier over the elapsed time.
-  const uint64_t indexNow = server && server->fileHandler()
+  uint64_t indexNow = server && server->fileHandler()
       ? server->fileHandler()->rentIndex() : RentIndex::fresh(now).index;
   uint64_t owed = owedRentOf(sc, feeRent, now, indexNow);
   if (owed == 0) return true;
@@ -1004,20 +1061,21 @@ bool chargeRentOrDelete(CesServer* server,
   std::memcpy(pubkey.data(), sc.program_pubkey.data(), 32);
   auto r = server->_l2DebitProgramAccountSync(
     pubkey, static_cast<int64_t>(owed));
-  bool dead = !r.ok;
-  // A call in flight holds credits of this account that come back when it
-  // ends. When they cover the shortfall, the rent waits: it stays owed and
-  // the next charge takes it.
-  if (dead && static_cast<uint64_t>(std::max<int64_t>(r.newBalance, 0)) +
-                  heldFor(server, sc) >= owed)
-    return true;
-
-  if (dead) {
-    // Dead. Delete and bump meta.
+  if (!r.ok) {
+    // A call in flight holds credits of this account that come back when it
+    // ends. When they cover the shortfall, the rent waits: it stays owed and
+    // the next charge takes it.
+    if (static_cast<uint64_t>(std::max<int64_t>(r.newBalance, 0)) +
+        heldFor(server, sc) >= owed)
+      return true;
+    // Exhausted. Delete content + sidecar, update store meta, and notify.
     std::error_code ec;
-    if (sc.type == kFileTypeKv) std::filesystem::remove_all(cPath, ec);
-    else                        std::filesystem::remove(cPath, ec);
+    std::filesystem::remove(cPath, ec);
     std::filesystem::remove(sPath, ec);
+    if (server->fileHandler()) {
+      std::lock_guard qlk(server->fileHandler()->quarantineIndexMutex_);
+      server->fileHandler()->quarantinedFiles_.erase(sc.name);
+    }
     // Best-effort rmdir of empty parents.
     {
       std::filesystem::path p = cPath.parent_path();
@@ -1037,6 +1095,37 @@ bool chargeRentOrDelete(CesServer* server,
   }
   markRentCharged(sc, now, indexNow);
   return true;
+}
+
+std::string truncateUtf8Copy(std::string_view s, size_t maxBytes) {
+  if (s.size() <= maxBytes) return std::string(s);
+  size_t n = maxBytes;
+  while (n > 0 && (static_cast<unsigned char>(s[n]) & 0xC0u) == 0x80u) --n;
+  return std::string(s.substr(0, n));
+}
+
+bool isQuarantineTtlExpired(const Sidecar& sc, uint64_t nowUs,
+                            CesServer* server) {
+  if (!sc.quarantined || sc.quarantined_us == 0 || !server) return false;
+  uint64_t ttlH = std::min<uint64_t>(
+      server->_config().agent.quarantineTtlHours, 876'000ULL);
+  if (ttlH == 0) return false;
+  uint64_t ttlUs = ttlH * 3600ULL * 1'000'000ULL;
+  return nowUs >= sc.quarantined_us && (nowUs - sc.quarantined_us) >= ttlUs;
+}
+
+void refundProgramAccountToOwner(CesServer* server, const Sidecar& sc) {
+  if (!server || sc.type != kFileTypeFlat) return;
+  minx::Hash prog{}, owner{};
+  std::memcpy(prog.data(), sc.program_pubkey.data(), 32);
+  std::memcpy(owner.data(), sc.owner_pubkey.data(), 32);
+  server->_l2Transact([&](ces::LedgerTxn& t) {
+    int64_t bal = t.balance(prog);
+    if (bal > 0) {
+      t.debitAccount(prog, static_cast<uint64_t>(bal));
+      t.credit(owner, bal);
+    }
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -1426,6 +1515,8 @@ CreateOutcome createCore(CesServer* server, const std::string& name,
         static_cast<int64_t>(type == kFileTypeKv ? kKvCompactFloorBytes : size));
   }
   noteServerZoneMutation(server, name);
+  notifyFileEvent(server, "create", name, s.size,
+                  hexOf(s.owner_pubkey.data(), s.owner_pubkey.size()));
   return { CES_OK, programAccountInitial, costDebited };
 }
 
@@ -1515,6 +1606,7 @@ WriteOutcome writeCore(CesServer* server, const std::string& name,
   auto cPath = resolveContentPath(cfg.cesFileStoreDir, name);
   Sidecar sc{};
   if (!readSidecar(sPath, sc)) return { CES_ERROR_FILE_NOT_FOUND, 0 };
+  if (sc.quarantined) return { CES_ERROR_FILE_NOT_FOUND, 0 };
   if (!chargeRentOrDelete(server, cPath, sPath, sc, cfg.feeFileRent, cfg.cesFileStoreDir))
     return { CES_ERROR_FILE_NOT_FOUND, 0 };
   if (std::memcmp(sc.owner_pubkey.data(), caller.data(), 32) != 0)
@@ -1555,6 +1647,8 @@ WriteOutcome writeCore(CesServer* server, const std::string& name,
     sc2.modified_us = getMicrosSinceEpoch();
     sc2.program_hash.fill(0);    // content changed -> invalidate cached hash
     if (!writeSidecar(sPath, sc2)) return { CES_ERROR_INTERNAL, 0 };
+    notifyFileEvent(server, "write", name, sc2.size,
+                    hexOf(sc2.owner_pubkey.data(), sc2.owner_pubkey.size()));
   }
   return { CES_OK, newBal };
 }
@@ -1636,6 +1730,7 @@ ReadOutcome readCore(CesServer* server, const std::string& name,
   auto cPath = resolveContentPath(cfg.cesFileStoreDir, name);
   Sidecar sc{};
   if (!loadSidecar(server, cfg.cesFileStoreDir, name, sc)) return { CES_ERROR_FILE_NOT_FOUND, {} };
+  if (sc.quarantined) return { CES_ERROR_FILE_NOT_FOUND, {} };
   if (!chargeRentOrDelete(server, cPath, sPath, sc, cfg.feeFileRent, cfg.cesFileStoreDir))
     return { CES_ERROR_FILE_NOT_FOUND, {} };
   writeSidecar(sPath, sc);
@@ -1722,6 +1817,7 @@ DepositOutcome depositCore(CesServer* server, const std::string& name,
   auto sPath = resolveSidecarPath(cfg.cesFileStoreDir, name);
   Sidecar sc{};
   if (!readSidecar(sPath, sc)) return { CES_ERROR_FILE_NOT_FOUND, 0 };
+  if (sc.quarantined) return { CES_ERROR_FILE_NOT_FOUND, 0 };
   minx::Hash prog{};
   std::memcpy(prog.data(), sc.program_pubkey.data(), 32);
   const uint64_t cost = addAmounts(cfg.feeQuery, amount);
@@ -1791,6 +1887,7 @@ WithdrawOutcome withdrawCore(CesServer* server, const std::string& name,
   auto cPath = resolveContentPath(cfg.cesFileStoreDir, name);
   Sidecar sc{};
   if (!readSidecar(sPath, sc)) return { CES_ERROR_FILE_NOT_FOUND, 0 };
+  if (sc.quarantined) return { CES_ERROR_FILE_NOT_FOUND, 0 };
   if (!chargeRentOrDelete(server, cPath, sPath, sc, cfg.feeFileRent, cfg.cesFileStoreDir))
     return { CES_ERROR_FILE_NOT_FOUND, 0 };
   writeSidecar(sPath, sc);
@@ -1867,6 +1964,7 @@ SetPriceOutcome setPriceCore(CesServer* server, const std::string& name,
   auto cPath = resolveContentPath(cfg.cesFileStoreDir, name);
   Sidecar sc{};
   if (!readSidecar(sPath, sc)) return { CES_ERROR_FILE_NOT_FOUND, 0 };
+  if (sc.quarantined) return { CES_ERROR_FILE_NOT_FOUND, 0 };
   if (!chargeRentOrDelete(server, cPath, sPath, sc, cfg.feeFileRent, cfg.cesFileStoreDir))
     return { CES_ERROR_FILE_NOT_FOUND, 0 };
   writeSidecar(sPath, sc);
@@ -1945,6 +2043,8 @@ StatOutcome statCore(CesServer* server, const std::string& name,
   auto cPath = resolveContentPath(cfg.cesFileStoreDir, name);
   Sidecar sc{};
   if (!loadSidecar(server, cfg.cesFileStoreDir, name, sc))
+    return { CES_ERROR_FILE_NOT_FOUND, {}, 0, 0, 0, 0, 0 };
+  if (sc.quarantined)
     return { CES_ERROR_FILE_NOT_FOUND, {}, 0, 0, 0, 0, 0 };
   if (!chargeRentOrDelete(server, cPath, sPath, sc, cfg.feeFileRent, cfg.cesFileStoreDir))
     return { CES_ERROR_FILE_NOT_FOUND, {}, 0, 0, 0, 0, 0 };
@@ -2032,6 +2132,7 @@ DeleteOutcome deleteCore(CesServer* server, const std::string& name,
   auto cPath = resolveContentPath(cfg.cesFileStoreDir, name);
   Sidecar sc{};
   if (!readSidecar(sPath, sc)) return { CES_ERROR_FILE_NOT_FOUND, 0 };
+  if (sc.quarantined) return { CES_ERROR_FILE_NOT_FOUND, 0 };
   if (!chargeRentOrDelete(server, cPath, sPath, sc, cfg.feeFileRent, cfg.cesFileStoreDir))
     return { CES_ERROR_FILE_NOT_FOUND, 0 };
   writeSidecar(sPath, sc);
@@ -2072,6 +2173,8 @@ DeleteOutcome deleteCore(CesServer* server, const std::string& name,
     }
     notifyDeletion(server, name);
     noteServerZoneMutation(server, name);
+    notifyFileEvent(server, "delete", name, size,
+                    hexOf(sc.owner_pubkey.data(), sc.owner_pubkey.size()));
   }
   return { CES_OK, refund };
 }
@@ -2135,6 +2238,7 @@ AppendOutcome appendCore(CesServer* server, const std::string& name,
   auto cPath = resolveContentPath(cfg.cesFileStoreDir, name);
   Sidecar sc{};
   if (!readSidecar(sPath, sc)) return { CES_ERROR_FILE_NOT_FOUND, 0, 0 };
+  if (sc.quarantined) return { CES_ERROR_FILE_NOT_FOUND, 0, 0 };
   if (!chargeRentOrDelete(server, cPath, sPath, sc, cfg.feeFileRent, cfg.cesFileStoreDir))
     return { CES_ERROR_FILE_NOT_FOUND, 0, 0 };
   writeSidecar(sPath, sc);
@@ -2195,6 +2299,8 @@ AppendOutcome appendCore(CesServer* server, const std::string& name,
     std::lock_guard lk(server->fileHandler()->storeMetaMutex_);
     adjustStoreMeta(server->fileHandler(), cfg.cesFileStoreDir, 0, static_cast<int64_t>(length));
   }
+  notifyFileEvent(server, "append", name, sc2.size,
+                  hexOf(sc2.owner_pubkey.data(), sc2.owner_pubkey.size()));
   return { CES_OK, newBal, sc2.size };
 }
 
@@ -2268,6 +2374,7 @@ ResizeOutcome resizeCore(CesServer* server, const std::string& name,
   auto cPath = resolveContentPath(cfg.cesFileStoreDir, name);
   Sidecar sc{};
   if (!readSidecar(sPath, sc)) return { CES_ERROR_FILE_NOT_FOUND, 0, 0 };
+  if (sc.quarantined) return { CES_ERROR_FILE_NOT_FOUND, 0, 0 };
   if (!chargeRentOrDelete(server, cPath, sPath, sc, cfg.feeFileRent, cfg.cesFileStoreDir))
     return { CES_ERROR_FILE_NOT_FOUND, 0, 0 };
   writeSidecar(sPath, sc);
@@ -2323,6 +2430,8 @@ ResizeOutcome resizeCore(CesServer* server, const std::string& name,
     std::lock_guard lk(server->fileHandler()->storeMetaMutex_);
     adjustStoreMeta(server->fileHandler(), cfg.cesFileStoreDir, 0, bytesDelta);
   }
+  notifyFileEvent(server, "resize", name, sc2.size,
+                  hexOf(sc2.owner_pubkey.data(), sc2.owner_pubkey.size()));
   return { CES_OK, sc2.size, bal };
 }
 
@@ -2459,6 +2568,7 @@ KvPutOutcome kvPutCore(CesServer* server, const std::string& name,
   auto sPath = resolveSidecarPath(cfg.cesFileStoreDir, name);
   Sidecar sc{};
   if (!readSidecar(sPath, sc)) return { CES_ERROR_FILE_NOT_FOUND, 0, 0 };
+  if (sc.quarantined) return { CES_ERROR_FILE_NOT_FOUND, 0, 0 };
   if (sc.type != kFileTypeKv) return { CES_ERROR_BAD_INPUT, 0, 0 };
   if (std::memcmp(sc.owner_pubkey.data(), caller.data(), 32) != 0)
     return { CES_ERROR_NOT_OWNER, 0, 0 };
@@ -2467,50 +2577,53 @@ KvPutOutcome kvPutCore(CesServer* server, const std::string& name,
   logkv::Bytes k = toLogkvBytes(key);
   uint64_t now = getMicrosSinceEpoch();
 
-  std::lock_guard<std::mutex> kvLk(server->fileHandler()->kv_->mutex);
-  KvStore* st = kvStoreOpenLocked(server, cfg.cesFileStoreDir, name);
-  if (!st) return { CES_ERROR_INTERNAL, 0, 0 };
+  uint64_t cellBalance = 0, lastCharged = now, oldStored = 0, live = 0;
+  {
+    std::lock_guard<std::mutex> kvLk(server->fileHandler()->kv_->mutex);
+    KvStore* st = kvStoreOpenLocked(server, cfg.cesFileStoreDir, name);
+    if (!st) return { CES_ERROR_INTERNAL, 0, 0 };
 
-  uint64_t cellBalance = 0, lastCharged = now, oldStored = 0;
-  { auto it = st->find(k);
-    if (it != st->end()) {
-      KvCell c{};
-      if (kvCellParse(it->second, c)) { cellBalance = c.balance; lastCharged = c.lastChargedUs; }
-      oldStored = key.size() + it->second.size();
-    } }
-  uint64_t newStored = key.size() + kKvHeaderLen + value.size();
-  int64_t storedDelta = static_cast<int64_t>(newStored) - static_cast<int64_t>(oldStored);
-  uint64_t grow = storedDelta > 0 ? static_cast<uint64_t>(storedDelta) : 0;
+    { auto it = st->find(k);
+      if (it != st->end()) {
+        KvCell c{};
+        if (kvCellParse(it->second, c)) { cellBalance = c.balance; lastCharged = c.lastChargedUs; }
+        oldStored = key.size() + it->second.size();
+      } }
+    uint64_t newStored = key.size() + kKvHeaderLen + value.size();
+    int64_t storedDelta = static_cast<int64_t>(newStored) - static_cast<int64_t>(oldStored);
+    uint64_t grow = storedDelta > 0 ? static_cast<uint64_t>(storedDelta) : 0;
 
-  if (grow > 0 && !serverZone) {
-    std::lock_guard<std::mutex> mlk(server->fileHandler()->storeMetaMutex_);
-    uint8_t capRc = checkCapAndMaybeGc(server, cfg.cesFileStoreDir, cfg.cesFileStoreMaxBytes,
-                                       cfg.feeFileRent, grow);
-    if (capRc != CES_OK) return { capRc, 0, 0 };
+    if (grow > 0 && !serverZone) {
+      std::lock_guard<std::mutex> mlk(server->fileHandler()->storeMetaMutex_);
+      uint8_t capRc = checkCapAndMaybeGc(server, cfg.cesFileStoreDir, cfg.cesFileStoreMaxBytes,
+                                         cfg.feeFileRent, grow);
+      if (capRc != CES_OK) return { capRc, 0, 0 };
+    }
+    uint64_t writeCost = serverZone ? 0 : kbCeil(value.size()) * uint64_t(cfg.feeFileWrite);
+
+    uint8_t status = CES_ERROR_INTERNAL;
+    bool duplicate = false;
+    server->_l2Transact([&](ces::LedgerTxn& t) {
+      L2ChargeResult c = bill(t, addAmounts(writeCost, deposit));
+      if (c.rc != CES_OK) { status = c.rc; return; }
+      if (c.duplicate) { duplicate = true; status = CES_OK; return; }
+      // The deposit is burned here (charged via bill, never credited to any
+      // account), exactly like writeCost; the cell header below holds it as
+      // prepaid rent.
+      status = CES_OK;
+    });
+    if (status != CES_OK) return { status, 0, 0 };
+    if (duplicate) return { CES_OK, cellBalance, sc.size };
+
+    cellBalance = addAmounts(cellBalance, deposit);
+    logkv::Bytes nv = kvCellBuild(cellBalance, lastCharged,
+        reinterpret_cast<const char*>(value.data()), value.size());
+    st->update(k, nv);
+    st->flush(true);
+    live = kvOnMutationLocked(server, cfg.cesFileStoreDir, name, st, storedDelta);
   }
-  uint64_t writeCost = serverZone ? 0 : kbCeil(value.size()) * uint64_t(cfg.feeFileWrite);
-
-  uint8_t status = CES_ERROR_INTERNAL;
-  bool duplicate = false;
-  server->_l2Transact([&](ces::LedgerTxn& t) {
-    L2ChargeResult c = bill(t, addAmounts(writeCost, deposit));
-    if (c.rc != CES_OK) { status = c.rc; return; }
-    if (c.duplicate) { duplicate = true; status = CES_OK; return; }
-    // The deposit is burned here (charged via bill, never credited to any
-    // account), exactly like writeCost; the cell header below holds it as
-    // prepaid rent.
-    status = CES_OK;
-  });
-  if (status != CES_OK) return { status, 0, 0 };
-  if (duplicate) return { CES_OK, cellBalance, sc.size };
-
-  cellBalance = addAmounts(cellBalance, deposit);
-  logkv::Bytes nv = kvCellBuild(cellBalance, lastCharged,
-      reinterpret_cast<const char*>(value.data()), value.size());
-  st->update(k, nv);
-  st->flush(true);
-  uint64_t live =
-      kvOnMutationLocked(server, cfg.cesFileStoreDir, name, st, storedDelta);
+  notifyFileEvent(server, "kv_put", name, live,
+                  hexOf(sc.owner_pubkey.data(), sc.owner_pubkey.size()));
   return { CES_OK, cellBalance, live };
 }
 
@@ -2528,6 +2641,7 @@ KvDepositOutcome kvDepositCore(CesServer* server, const std::string& name,
   auto sPath = resolveSidecarPath(cfg.cesFileStoreDir, name);
   Sidecar sc{};
   if (!readSidecar(sPath, sc)) return { CES_ERROR_FILE_NOT_FOUND, 0 };
+  if (sc.quarantined) return { CES_ERROR_FILE_NOT_FOUND, 0 };
   if (sc.type != kFileTypeKv) return { CES_ERROR_BAD_INPUT, 0 };
   logkv::Bytes k = toLogkvBytes(key);
 
@@ -2573,6 +2687,7 @@ KvGetOutcome kvGetCore(CesServer* server, const std::string& name,
   auto sPath = resolveSidecarPath(cfg.cesFileStoreDir, name);
   Sidecar sc{};
   if (!readSidecar(sPath, sc)) return { CES_ERROR_FILE_NOT_FOUND, {}, false };
+  if (sc.quarantined) return { CES_ERROR_FILE_NOT_FOUND, {}, false };
   if (sc.type != kFileTypeKv) return { CES_ERROR_BAD_INPUT, {}, false };
 
   std::lock_guard<std::mutex> kvLk(server->fileHandler()->kv_->mutex);
@@ -2598,6 +2713,7 @@ KvEraseOutcome kvEraseCore(CesServer* server, const std::string& name,
   auto sPath = resolveSidecarPath(cfg.cesFileStoreDir, name);
   Sidecar sc{};
   if (!readSidecar(sPath, sc)) return { CES_ERROR_FILE_NOT_FOUND, 0 };
+  if (sc.quarantined) return { CES_ERROR_FILE_NOT_FOUND, 0 };
   if (sc.type != kFileTypeKv) return { CES_ERROR_BAD_INPUT, 0 };
   if (std::memcmp(sc.owner_pubkey.data(), caller.data(), 32) != 0)
     return { CES_ERROR_NOT_OWNER, 0 };
@@ -2632,6 +2748,7 @@ KvIterOutcome kvIterCore(CesServer* server, const std::string& name,
   auto sPath = resolveSidecarPath(cfg.cesFileStoreDir, name);
   Sidecar sc{};
   if (!readSidecar(sPath, sc)) return { CES_ERROR_FILE_NOT_FOUND, {} };
+  if (sc.quarantined) return { CES_ERROR_FILE_NOT_FOUND, {} };
   if (sc.type != kFileTypeKv) return { CES_ERROR_BAD_INPUT, {} };
 
   std::lock_guard<std::mutex> kvLk(server->fileHandler()->kv_->mutex);
@@ -2658,6 +2775,7 @@ KvRangeOutcome kvRangeCore(CesServer* server, const std::string& name,
   auto sPath = resolveSidecarPath(cfg.cesFileStoreDir, name);
   Sidecar sc{};
   if (!readSidecar(sPath, sc)) return { CES_ERROR_FILE_NOT_FOUND, {}, {}, {} };
+  if (sc.quarantined) return { CES_ERROR_FILE_NOT_FOUND, {}, {}, {} };
   if (sc.type != kFileTypeKv) return { CES_ERROR_BAD_INPUT, {}, {}, {} };
 
   if (maxBytes == 0 || maxBytes > kKvRangeMaxBytes) maxBytes = kKvRangeMaxBytes;
@@ -2781,15 +2899,26 @@ uint64_t gcReclaim(CesServer* server, const std::string& dir, int64_t feeRent,
       if (isServerZone(s.name)) return;
       // The same price as the rent charge (owedRentOf), and the credits
       // that a call in flight holds for the account count as its own.
+      // Flat quarantined files past quarantine_ttl_hours are also reaped
+      // (with remaining prepaid balance refunded to owner). KV stores are
+      // reaped in sweepQuarantine() rather than here so we never acquire
+      // kv_->mutex under storeMetaMutex_.
+      const bool ttlDead = (s.type == kFileTypeFlat) &&
+                           isQuarantineTtlExpired(s, now, server);
       uint64_t owed = owedRentOf(s, feeRent, now, indexNow);
       uint64_t bal = server ? readProgramAccountBalance(server, s) : 0;
-      if (owed > bal + heldFor(server, s)) {
+      if (ttlDead || owed > bal + heldFor(server, s)) {
+        if (ttlDead) refundProgramAccountToOwner(server, s);
         // Dead. Delete content + sidecar. Best-effort rmdir of
         // empty parents.
         std::error_code ec;
         if (s.type == kFileTypeKv) std::filesystem::remove_all(cp, ec);
         else                       std::filesystem::remove(cp, ec);
         std::filesystem::remove(sp, ec);
+        if (server && server->fileHandler()) {
+          std::lock_guard qlk(server->fileHandler()->quarantineIndexMutex_);
+          server->fileHandler()->quarantinedFiles_.erase(s.name);
+        }
         std::filesystem::path p = cp.parent_path();
         std::filesystem::path base = dir;
         while (p != base) {
@@ -2801,6 +2930,8 @@ uint64_t gcReclaim(CesServer* server, const std::string& dir, int64_t feeRent,
         files_delta -= 1;
         bytes_delta -= static_cast<int64_t>(s.size);
         notifyDeletion(server, s.name);
+        notifyFileEvent(server, "delete", s.name, s.size,
+                        hexOf(s.owner_pubkey.data(), s.owner_pubkey.size()));
       }
       // Live files: leave alone. Their rent advances on next touch.
     });
@@ -2854,6 +2985,7 @@ uint8_t resolveSourceForBilling(CesServer* server, const std::string& sourceName
   auto cPath = resolveContentPath(cfg.cesFileStoreDir, sourceName);
   Sidecar sc{};
   if (!readSidecar(sPath, sc)) return CES_ERROR_FILE_NOT_FOUND;
+  if (sc.quarantined) return CES_ERROR_FILE_NOT_FOUND;
   if (!chargeRentOrDelete(server, cPath, sPath, sc, cfg.feeFileRent, cfg.cesFileStoreDir))
     return CES_ERROR_FILE_NOT_FOUND;
   writeSidecar(sPath, sc);
@@ -3438,6 +3570,7 @@ bool FileHandler::readOwnerAndBalance(
   auto cPath = resolveContentPath(cfg.cesFileStoreDir, name);
   Sidecar sc{};
   if (!loadSidecar(server, cfg.cesFileStoreDir, name, sc)) return false;
+  if (sc.quarantined) return false;
   if (!chargeRentOrDelete(server, cPath, sPath, sc, cfg.feeFileRent,
                           cfg.cesFileStoreDir)) {
     // chargeRentOrDelete already fired notifyDeletion + removed disk.
@@ -3462,6 +3595,7 @@ bool FileHandler::creditBalance(const std::string& name, uint64_t amount) {
   auto cPath = resolveContentPath(cfg.cesFileStoreDir, name);
   Sidecar sc{};
   if (!readSidecar(sPath, sc)) return false;
+  if (sc.quarantined) return false;
   if (!chargeRentOrDelete(server, cPath, sPath, sc, cfg.feeFileRent,
                           cfg.cesFileStoreDir)) {
     return false; // chargeRentOrDelete already notified
@@ -3482,6 +3616,7 @@ bool FileHandler::getProgramHash(
   auto cPath = resolveContentPath(cfg.cesFileStoreDir, name);
   Sidecar sc{};
   if (!readSidecar(sPath, sc)) return false;
+  if (sc.quarantined) return false;
   if (!chargeRentOrDelete(server, cPath, sPath, sc, cfg.feeFileRent,
                           cfg.cesFileStoreDir)) {
     return false;
@@ -3543,6 +3678,7 @@ bool FileHandler::debitBalance(const std::string& name, uint64_t amount,
   auto cPath = resolveContentPath(cfg.cesFileStoreDir, name);
   Sidecar sc{};
   if (!readSidecar(sPath, sc)) return false;
+  if (sc.quarantined) return false;
   if (!chargeRentOrDelete(server, cPath, sPath, sc, cfg.feeFileRent,
                           cfg.cesFileStoreDir)) {
     return false; // chargeRentOrDelete already notified
@@ -3590,6 +3726,396 @@ void FileHandler::registerDeletionCallback(
   if (!cb) return;
   std::lock_guard lk(deletionCallbacksMutex_);
   deletionCallbacks_.push_back(std::move(cb));
+}
+
+uint64_t FileHandler::registerFileEventCallback(
+    std::function<void(const FileEvent&)> cb) {
+  if (!cb) return 0;
+  std::lock_guard lk(fileEventsMutex_);
+  uint64_t id = nextFileEventCbId_++;
+  fileEventCallbacks_.emplace_back(id, std::move(cb));
+  fileEventsEnabled_.store(true, std::memory_order_relaxed);
+  return id;
+}
+
+void FileHandler::unregisterFileEventCallback(uint64_t id) {
+  if (id == 0) return;
+  std::lock_guard lk(fileEventsMutex_);
+  fileEventCallbacks_.erase(
+      std::remove_if(fileEventCallbacks_.begin(), fileEventCallbacks_.end(),
+                     [id](const auto& e) { return e.first == id; }),
+      fileEventCallbacks_.end());
+  if (fileEventCallbacks_.empty())
+    fileEventsEnabled_.store(false, std::memory_order_relaxed);
+}
+
+std::vector<FileEvent> FileHandler::fileEventsSince(uint64_t sinceSeq,
+                                                    uint64_t& outHi) {
+  std::lock_guard lk(fileEventsMutex_);
+  outHi = nextFileEventSeq_ > 0 ? nextFileEventSeq_ - 1 : 0;
+  std::vector<FileEvent> out;
+  for (const auto& ev : fileEventsRing_) {
+    if (ev.seq > sinceSeq) out.push_back(ev);
+  }
+  return out;
+}
+
+namespace {
+
+AdminFileInfo sidecarToAdminInfo(const Sidecar& s) {
+  AdminFileInfo info;
+  info.name = s.name;
+  info.size = s.size;
+  info.createdUs = s.created_us;
+  info.modifiedUs = s.modified_us;
+  info.ownerHex = hexOf(s.owner_pubkey.data(), s.owner_pubkey.size());
+  info.type = s.type;
+  info.quarantined = s.quarantined;
+  info.quarantineReason = s.quarantine_reason;
+  info.quarantineCategory = s.quarantine_category;
+  info.quarantinedUs = s.quarantined_us;
+  return info;
+}
+
+template <typename Fn>
+bool runSerializedOnRpcTask(CesServer* server, std::atomic<bool>& stopped,
+                            Fn&& fn) {
+  if (!server || stopped.load()) return false;
+  auto ex = server->_rpcTaskIOExecutor();
+  if (!ex) return false;
+  auto pr = std::make_shared<std::promise<bool>>();
+  auto fut = pr->get_future();
+  boost::asio::post(ex, [pr, f = std::forward<Fn>(fn)]() mutable {
+    try {
+      pr->set_value(f());
+    } catch (...) {
+      pr->set_value(false);
+    }
+  });
+  if (fut.wait_for(std::chrono::seconds(10)) != std::future_status::ready)
+    return false;
+  return fut.get();
+}
+
+}  // namespace
+
+std::vector<AdminFileInfo> FileHandler::listFiles(
+    const std::vector<std::string>& zones, bool onlyQuarantined, size_t limit) {
+  std::vector<AdminFileInfo> out;
+  if (!server_) return out;
+  auto zoneAllowed = [&](const std::string& name) -> bool {
+    if (isMailZone(name)) return false;   // Hard invariant: never expose /m/
+    if (zones.empty()) return onlyQuarantined || !isServerZone(name);
+    for (const auto& z : zones) {
+      if (z.empty() || z.rfind("/m", 0) == 0) continue;
+      if (z.back() == '/') {
+        if (name.rfind(z, 0) == 0) return true;
+      } else {
+        if (name == z || name.rfind(z + "/", 0) == 0) return true;
+      }
+    }
+    return false;
+  };
+
+  // Fast O(Q) in-memory index for quarantine views (avoids walking disk on 1s ticks).
+  if (onlyQuarantined) {
+    std::lock_guard lk(quarantineIndexMutex_);
+    for (const auto& [k, info] : quarantinedFiles_) {
+      if (!zoneAllowed(info.name)) continue;
+      out.push_back(info);
+    }
+    std::sort(out.begin(), out.end(),
+              [](const AdminFileInfo& a, const AdminFileInfo& b) {
+                return a.quarantinedUs > b.quarantinedUs;
+              });
+    if (limit > 0 && out.size() > limit) out.resize(limit);
+    return out;
+  }
+
+  const std::string& dir = server_->_config().cesFileStoreDir;
+  if (dir.empty()) return out;
+  walkFileStore(std::filesystem::path(dir),
+    [&](const std::filesystem::path&, const std::filesystem::path&, Sidecar& s) {
+      if (!zoneAllowed(s.name)) return;
+      out.push_back(sidecarToAdminInfo(s));
+    });
+  std::sort(out.begin(), out.end(),
+            [](const AdminFileInfo& a, const AdminFileInfo& b) {
+              return a.modifiedUs > b.modifiedUs;
+            });
+  if (limit > 0 && out.size() > limit) out.resize(limit);
+  return out;
+}
+
+bool FileHandler::adminReadFile(const std::string& name, uint64_t maxBytes,
+                                ces::Bytes& outData, uint64_t& outTotalSize,
+                                std::string& outSha256Hex,
+                                uint8_t& outFileType) {
+  outData.clear();
+  outTotalSize = 0;
+  outSha256Hex.clear();
+  outFileType = kFileTypeFlat;
+  if (!server_ || validateCesFileName(name) != CES_OK) return false;
+  if (isMailZone(name)) return false;   // Hard invariant: never read /m/
+  const std::string& dir = server_->_config().cesFileStoreDir;
+  if (dir.empty()) return false;
+  auto sPath = resolveSidecarPath(dir, name);
+  auto cPath = resolveContentPath(dir, name);
+  Sidecar sc{};
+  if (!readSidecar(sPath, sc)) return false;
+  outFileType = sc.type;
+
+  // Public KV store: serialize bounded "key: value\n" text and hash in one pass.
+  if (sc.type == kFileTypeKv) {
+    if (!kv_) return false;
+    std::lock_guard<std::mutex> kvLk(kv_->mutex);
+    KvStore* st = kvStoreOpenLocked(server_, dir, name);
+    if (!st) return false;
+    CryptoPP::SHA256 hasher;
+    const uint64_t cap = std::min<uint64_t>(maxBytes, 1024ull * 1024);
+    for (const auto& entry : st->getObjects()) {
+      KvCell c{};
+      if (!kvCellParse(entry.second, c)) continue;
+      if (outData.size() >= cap) break;
+      auto appendBounded = [&](const uint8_t* p, size_t n) {
+        if (n == 0 || outData.size() >= cap) return;
+        size_t take = std::min<size_t>(n, static_cast<size_t>(cap - outData.size()));
+        outData.insert(outData.end(), p, p + take);
+        hasher.Update(p, take);
+      };
+      appendBounded(reinterpret_cast<const uint8_t*>(entry.first.data()),
+                    entry.first.size());
+      static constexpr uint8_t kSep[2] = {':', ' '};
+      appendBounded(kSep, 2);
+      appendBounded(reinterpret_cast<const uint8_t*>(c.user), c.userLen);
+      static constexpr uint8_t kNl[1] = {'\n'};
+      appendBounded(kNl, 1);
+    }
+    outTotalSize = outData.size();
+    uint8_t digest[32];
+    hasher.Final(digest);
+    outSha256Hex = hexOf(digest, sizeof(digest));
+    return true;
+  }
+
+  // Flat file: single streaming pass computes SHA-256 (up to 64 MiB) while
+  // capturing up to maxBytes directly with zero base64 or sidecar reparsing.
+  std::ifstream f(cPath, std::ios::binary);
+  if (!f) return false;
+  outTotalSize = sc.size;
+  constexpr uint64_t kHashCap = 64ull * 1024 * 1024;
+  const uint64_t readCap = std::min<uint64_t>(maxBytes, kHashCap);
+  if (readCap > 0 && outTotalSize > 0)
+    outData.reserve(static_cast<size_t>(std::min<uint64_t>(readCap, outTotalSize)));
+
+  CryptoPP::SHA256 hasher;
+  uint64_t pos = 0;
+  uint8_t buf[32768];
+  while (pos < kHashCap) {
+    f.read(reinterpret_cast<char*>(buf), sizeof(buf));
+    std::streamsize got = f.gcount();
+    if (got <= 0) break;
+    uint64_t n = static_cast<uint64_t>(got);
+    hasher.Update(buf, static_cast<size_t>(n));
+    if (pos < readCap) {
+      uint64_t end = std::min<uint64_t>(n, readCap - pos);
+      outData.insert(outData.end(), buf, buf + end);
+    }
+    pos += n;
+  }
+  if (outTotalSize <= kHashCap) {
+    uint8_t digest[32];
+    hasher.Final(digest);
+    outSha256Hex = hexOf(digest, sizeof(digest));
+  }
+  return true;
+}
+
+bool FileHandler::quarantineFile(const std::string& name,
+                                 const std::string& reason,
+                                 const std::string& category) {
+  if (!server_ || validateCesFileName(name) != CES_OK) return false;
+  // Hard invariant: never quarantine /s/ server files or /m/ private mail.
+  if (isServerZone(name) || isMailZone(name)) return false;
+  const std::string& dir = server_->_config().cesFileStoreDir;
+  if (dir.empty()) return false;
+  return runSerializedOnRpcTask(server_, stopped_, [=, this]() -> bool {
+    auto sPath = resolveSidecarPath(dir, name);
+    Sidecar sc{};
+    if (!readSidecar(sPath, sc)) return false;
+    sc.quarantined = true;
+    sc.quarantine_reason = truncateUtf8Copy(reason, 512);
+    sc.quarantine_category = truncateUtf8Copy(category, 64);
+    sc.quarantined_us = getMicrosSinceEpoch();
+    if (!writeSidecar(sPath, sc)) return false;
+    {
+      std::lock_guard lk(quarantineIndexMutex_);
+      quarantinedFiles_[name] = sidecarToAdminInfo(sc);
+    }
+    // Terminate any running compute (cesluajitd) instances sourced from this file.
+    notifyDeletion(server_, name);
+    LOGWARNING << "file: quarantined" << SVAR(name) << SVAR(sc.quarantine_category)
+               << SVAR(sc.quarantine_reason);
+    notifyFileEvent(server_, "quarantine", name, sc.size,
+                    hexOf(sc.owner_pubkey.data(), sc.owner_pubkey.size()));
+    return true;
+  });
+}
+
+bool FileHandler::unquarantineFile(const std::string& name) {
+  if (!server_ || validateCesFileName(name) != CES_OK) return false;
+  if (isServerZone(name) || isMailZone(name)) return false;
+  const std::string& dir = server_->_config().cesFileStoreDir;
+  if (dir.empty()) return false;
+  return runSerializedOnRpcTask(server_, stopped_, [=, this]() -> bool {
+    auto sPath = resolveSidecarPath(dir, name);
+    Sidecar sc{};
+    if (!readSidecar(sPath, sc)) return false;
+    if (!sc.quarantined) {
+      std::lock_guard lk(quarantineIndexMutex_);
+      quarantinedFiles_.erase(name);
+      return true;
+    }
+    sc.quarantined = false;
+    sc.quarantine_reason.clear();
+    sc.quarantine_category.clear();
+    sc.quarantined_us = 0;
+    if (!writeSidecar(sPath, sc)) return false;
+    {
+      std::lock_guard lk(quarantineIndexMutex_);
+      quarantinedFiles_.erase(name);
+    }
+    LOGINFO << "file: unquarantined" << SVAR(name);
+    notifyFileEvent(server_, "unquarantine", name, sc.size,
+                    hexOf(sc.owner_pubkey.data(), sc.owner_pubkey.size()));
+    return true;
+  });
+}
+
+bool FileHandler::adminDeleteFile(const std::string& name) {
+  if (!server_ || validateCesFileName(name) != CES_OK) return false;
+  // Hard invariant: never admin-delete /s/ server files or /m/ private mail.
+  if (isServerZone(name) || isMailZone(name)) return false;
+  const std::string& dir = server_->_config().cesFileStoreDir;
+  if (dir.empty()) return false;
+  return runSerializedOnRpcTask(server_, stopped_, [=, this]() -> bool {
+    auto sPath = resolveSidecarPath(dir, name);
+    auto cPath = resolveContentPath(dir, name);
+    Sidecar sc{};
+    if (!readSidecar(sPath, sc)) return false;
+    uint64_t size = sc.size;
+    std::string ownerHex = hexOf(sc.owner_pubkey.data(), sc.owner_pubkey.size());
+    // Refund any remaining prepaid rent balance from the file's program account
+    // back to its owner so credits are never permanently orphaned in the ledger.
+    refundProgramAccountToOwner(server_, sc);
+    if (sc.type == kFileTypeKv && kv_) {
+      std::lock_guard<std::mutex> klk(kv_->mutex);
+      std::string key = cPath.string();
+      kv_->stores.erase(key);
+      kv_->liveBytes.erase(key);
+      kv_->reservedBytes.erase(key);
+    }
+    std::error_code ec;
+    if (sc.type == kFileTypeKv) std::filesystem::remove_all(cPath, ec);
+    else                        std::filesystem::remove(cPath, ec);
+    std::filesystem::remove(sPath, ec);
+    {
+      std::lock_guard lk(quarantineIndexMutex_);
+      quarantinedFiles_.erase(name);
+    }
+    {
+      std::lock_guard lk(storeMetaMutex_);
+      adjustStoreMeta(this, dir, -1, -static_cast<int64_t>(size));
+    }
+    std::filesystem::path p = cPath.parent_path();
+    std::filesystem::path base = dir;
+    while (p != base) {
+      std::error_code rmec;
+      if (!std::filesystem::remove(p, rmec)) break;
+      p = p.parent_path();
+    }
+    notifyDeletion(server_, name);
+    notifyFileEvent(server_, "delete", name, size, ownerHex);
+    LOGWARNING << "file: admin deleted" << SVAR(name) << VAR(size);
+    return true;
+  });
+}
+
+size_t FileHandler::sweepQuarantine() {
+  if (!server_) return 0;
+  const auto& cfg = server_->_config();
+  const std::string& dir = cfg.cesFileStoreDir;
+  if (dir.empty()) return 0;
+
+  std::vector<std::string> names;
+  {
+    std::lock_guard lk(quarantineIndexMutex_);
+    names.reserve(quarantinedFiles_.size());
+    for (const auto& [k, _] : quarantinedFiles_) names.push_back(k);
+  }
+  if (names.empty()) return 0;
+
+  const uint64_t now = getMicrosSinceEpoch();
+  const uint64_t indexNow = rentIndex();
+  const int64_t feeRent = cfg.feeFileRent;
+  size_t reaped = 0;
+
+  for (const auto& name : names) {
+    if (isServerZone(name) || isMailZone(name)) continue;
+    auto sPath = resolveSidecarPath(dir, name);
+    auto cPath = resolveContentPath(dir, name);
+    Sidecar sc{};
+    if (!readSidecar(sPath, sc) || !sc.quarantined) {
+      std::lock_guard lk(quarantineIndexMutex_);
+      quarantinedFiles_.erase(name);
+      continue;
+    }
+
+    const bool ttlDead = isQuarantineTtlExpired(sc, now, server_);
+    bool rentDead = false;
+    if (!ttlDead && sc.type == kFileTypeFlat) {
+      uint64_t owed = owedRentOf(sc, feeRent, now, indexNow);
+      uint64_t bal = readProgramAccountBalance(server_, sc);
+      rentDead = (owed > bal + heldFor(server_, sc));
+    }
+    if (!ttlDead && !rentDead) continue;
+
+    uint64_t size = sc.size;
+    std::string ownerHex = hexOf(sc.owner_pubkey.data(), sc.owner_pubkey.size());
+    if (ttlDead) refundProgramAccountToOwner(server_, sc);
+    if (sc.type == kFileTypeKv && kv_) {
+      std::lock_guard<std::mutex> klk(kv_->mutex);
+      std::string key = cPath.string();
+      kv_->stores.erase(key);
+      kv_->liveBytes.erase(key);
+      kv_->reservedBytes.erase(key);
+    }
+    std::error_code ec;
+    if (sc.type == kFileTypeKv) std::filesystem::remove_all(cPath, ec);
+    else                        std::filesystem::remove(cPath, ec);
+    std::filesystem::remove(sPath, ec);
+    {
+      std::lock_guard lk(quarantineIndexMutex_);
+      quarantinedFiles_.erase(name);
+    }
+    {
+      std::lock_guard lk(storeMetaMutex_);
+      adjustStoreMeta(this, dir, -1, -static_cast<int64_t>(size));
+    }
+    std::filesystem::path p = cPath.parent_path();
+    std::filesystem::path base = dir;
+    while (p != base) {
+      std::error_code rmec;
+      if (!std::filesystem::remove(p, rmec)) break;
+      p = p.parent_path();
+    }
+    notifyDeletion(server_, name);
+    notifyFileEvent(server_, "delete", name, size, ownerHex);
+    LOGINFO << "file: quarantined file expired" << SVAR(name)
+            << VAR(ttlDead) << VAR(rentDead);
+    ++reaped;
+  }
+  return reaped;
 }
 
 void FileHandler::exec(
@@ -3788,13 +4314,20 @@ void FileHandler::startupReconcile() {
   // whatever the operator dropped. Runtime /s/ changes keep it current after.
   regenerateServerIndex(server, dir);
   StoreMeta m{};
-  walkFileStore(dir, [&m](const std::filesystem::path&,
-                          const std::filesystem::path&, Sidecar& s) {
+  std::map<std::string, AdminFileInfo> qIndex;
+  walkFileStore(dir, [&m, &qIndex](const std::filesystem::path&,
+                                   const std::filesystem::path&, Sidecar& s) {
     // /s/ files live outside the cap - don't count them.
     if (isServerZone(s.name)) return;
     m.total_files += 1;
     m.total_bytes += s.size;
+    if (s.quarantined && !isMailZone(s.name))
+      qIndex[s.name] = sidecarToAdminInfo(s);
   });
+  {
+    std::lock_guard qlk(quarantineIndexMutex_);
+    quarantinedFiles_ = std::move(qIndex);
+  }
   std::lock_guard lk(server->fileHandler()->storeMetaMutex_);
   writeStoreMeta(server->fileHandler(), storeMetaPath(dir), m);
   LOGINFO << "store reconciled"
@@ -3820,9 +4353,12 @@ std::string FileHandler::readServerFile(const std::string& name) {
 bool FileHandler::attachmentSize(const std::string& name, uint64_t& outSize) {
   CesServer* server = server_;
   if (!server || validateCesFileName(name) != CES_OK) return false;
+  const std::string& dir = server->_config().cesFileStoreDir;
+  Sidecar sc{};
+  if (readSidecar(resolveSidecarPath(dir, name), sc) && sc.quarantined)
+    return false;
   std::error_code ec;
-  auto sz = std::filesystem::file_size(
-      resolveContentPath(server->_config().cesFileStoreDir, name), ec);
+  auto sz = std::filesystem::file_size(resolveContentPath(dir, name), ec);
   if (ec) return false;
   outSize = sz;
   return true;
@@ -3833,7 +4369,11 @@ uint8_t FileHandler::readAttachment(const std::string& name, uint64_t maxBytes,
   CesServer* server = server_;
   if (!server) return CES_ERROR_INTERNAL;
   if (uint8_t rc = validateCesFileName(name); rc != CES_OK) return rc;
-  auto cPath = resolveContentPath(server->_config().cesFileStoreDir, name);
+  const std::string& dir = server->_config().cesFileStoreDir;
+  Sidecar sc{};
+  if (readSidecar(resolveSidecarPath(dir, name), sc) && sc.quarantined)
+    return CES_ERROR_FILE_NOT_FOUND;
+  auto cPath = resolveContentPath(dir, name);
   std::error_code ec;
   auto sz = std::filesystem::file_size(cPath, ec);
   if (ec) return CES_ERROR_FILE_NOT_FOUND;

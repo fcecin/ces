@@ -1646,6 +1646,14 @@ uint16_t CesServer::start(uint16_t serverPort) {
   return boundPort;
 }
 
+ThinkHandler* CesServer::ensureThinkHandler() {
+  std::lock_guard<std::mutex> lk(thinkHandlerMu_);
+  if (!thinkHandler_) {
+    thinkHandler_ = std::make_unique<ThinkHandler>(this, /*publicMounted=*/false);
+  }
+  return thinkHandler_.get();
+}
+
 void CesServer::stop(bool flushEvents) {
   if (!running_)
     return;
@@ -1653,7 +1661,14 @@ void CesServer::stop(bool flushEvents) {
   receiving_ = false;
   // End the builtin:think calls in flight first, while the logic strand
   // takes their refunds and the rpc port still carries their last replies.
-  if (thinkHandler_) thinkHandler_->stop();
+  {
+    ThinkHandler* th = nullptr;
+    {
+      std::lock_guard<std::mutex> lk(thinkHandlerMu_);
+      th = thinkHandler_.get();
+    }
+    if (th) th->stop();
+  }
   endL2Calls();   // the paid calls too, for the same reason
   const int maxCtrlCCount = 5;
   // Without a usable PoW engine verifyPoWs() bails before popping work, so
@@ -1788,7 +1803,14 @@ void CesServer::stop(bool flushEvents) {
     // CesPlex, and no RudpStream outlives its Rudp. Compute unbind
     // must run BEFORE its rpcTaskIO_ executor goes away — it cancels
     // the supervisor timer and SIGKILLs live instances.
-    if (thinkHandler_) thinkHandler_->stop();   // no-op: stopped above
+    {
+      ThinkHandler* th = nullptr;
+      {
+        std::lock_guard<std::mutex> lk(thinkHandlerMu_);
+        th = thinkHandler_.get();
+      }
+      if (th) th->stop();   // no-op: stopped above
+    }
     if (peerHandler_) peerHandler_->stop();
     if (luaHandler_) luaHandler_->stop();
     if (computeHandler_) {
@@ -1797,7 +1819,10 @@ void CesServer::stop(bool flushEvents) {
     }
     if (fileHandler_) fileHandler_->stop();   // after compute (depends on file)
     cesplex_.reset();
-    thinkHandler_.reset();
+    {
+      std::lock_guard<std::mutex> lk(thinkHandlerMu_);
+      thinkHandler_.reset();
+    }
     peerHandler_.reset();
     luaHandler_.reset();
     computeHandler_.reset();
@@ -1806,6 +1831,13 @@ void CesServer::stop(bool flushEvents) {
     rpcRudp_.reset();
     rpcMinx_.reset();
     rpcBoundPort_ = 0;
+  }
+  {
+    std::lock_guard<std::mutex> lk(thinkHandlerMu_);
+    if (thinkHandler_) {
+      thinkHandler_->stop();
+      thinkHandler_.reset();
+    }
   }
 
   if (flushEvents) {
@@ -5646,6 +5678,7 @@ void CesServer::dailyTaskTick(const boost::system::error_code& ec) {
       boost::asio::post(ex, [this]() {
         fileHandler_->sweepKvRent();
         fileHandler_->sweepExtensionBudget();
+        fileHandler_->sweepQuarantine();
       });
     }
   }
@@ -7641,6 +7674,30 @@ std::string CesServer::_exportConfig(std::string* errReason) {
     o << "max_reorder_msgs_per_channel = "
       << cfg_.rpcRudpMaxReorderMsgsPerChannel << "\n";
     o << "channel_idle_secs = " << cfg_.rpcRudpChannelIdleSecs << "\n\n";
+
+#ifdef CES_AGENT
+    if (cfg_.agent.enabled) {
+      o << "[agent]\n";
+      o << "enabled = true\n";
+      o << "action = " << q(cfg_.agent.action) << "\n";
+      o << "daily_token_budget = " << cfg_.agent.dailyTokenBudget << "\n";
+      o << "max_scan_bytes = " << cfg_.agent.maxScanBytes << "\n";
+      o << "chunk_bytes = " << cfg_.agent.chunkBytes << "\n";
+      o << "score_threshold = " << cfg_.agent.scoreThreshold << "\n";
+      o << "vision_enabled = " << (cfg_.agent.visionEnabled ? "true" : "false") << "\n";
+      if (!cfg_.agent.model.empty())
+        o << "model = " << q(cfg_.agent.model) << "\n";
+      if (!cfg_.agent.workDir.empty())
+        o << "work_dir = " << q(cfg_.agent.workDir) << "\n";
+      o << "quarantine_ttl_hours = " << cfg_.agent.quarantineTtlHours << "\n";
+      o << "zones = [";
+      for (size_t i = 0; i < cfg_.agent.zones.size(); ++i) {
+        if (i) o << ", ";
+        o << q(cfg_.agent.zones[i]);
+      }
+      o << "]\n\n";
+    }
+#endif
 
     o << "# The [extension] enabled set + [[peers]] are dynamic (dashboard /\n";
     o << "# peerdata.toml) and not captured here; peers reload from\n";

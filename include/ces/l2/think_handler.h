@@ -168,8 +168,10 @@ class ThinkHandler : public CesPlexHandler {
  public:
   // Builds the backend from the server config: in a CES_THINK build, the
   // HTTPS backend when think_api_key_file names a readable key. Else none,
-  // and THINK answers CES_ERROR_DISABLED.
-  explicit ThinkHandler(CesServer* server);
+  // and THINK answers CES_ERROR_DISABLED. When `publicMounted` is false
+  // (unmounted operator self-use), public wire/Lua THINK stays disabled and
+  // no think_subsidy.state file is created on disk.
+  explicit ThinkHandler(CesServer* server, bool publicMounted = true);
   ~ThinkHandler() override;
 
   void serve(std::shared_ptr<minx::RudpStream> stream,
@@ -182,9 +184,20 @@ class ThinkHandler : public CesPlexHandler {
   // Stop new calls, stop the calls in flight, and join their threads.
   void stop();
 
-  // True when THINK can serve: a backend is set and the input and output
-  // prices are not zero.
+  // True when THINK can serve public paid requests: a backend is set and the
+  // input and output prices are not zero.
   bool enabled() const;
+
+  // True when a backend is ready (HTTPS/local HTTP or test backend), even if
+  // public fees are 0 (operator self-use).
+  bool hasBackend() const;
+
+  // Run one operator self-use call (zero CES credit billing, no ledger hold,
+  // no subsidy draw). Still validates input, honors think_max_concurrent and
+  // think_max_input_bytes, and reports exact token usage via sink->report().
+  // Caller (e.g. agent::ContentMonitor) enforces external token budgets.
+  void submitOperator(ThinkInput input, std::shared_ptr<ThinkSink> sink,
+                      uint32_t maxOutOverride = 0);
 
   // Calls in flight.
   size_t active();
@@ -228,6 +241,7 @@ class ThinkHandler : public CesPlexHandler {
                              uint64_t& charge);
 
   CesServer* server_ = nullptr;
+  bool publicMounted_ = true;
   std::atomic<bool> stopped_{false};
   mutable std::mutex mu_;              // backend_ and jobs_
   std::shared_ptr<ThinkBackend> backend_;

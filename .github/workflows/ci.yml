@@ -22,9 +22,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y pkg-config libboost-all-dev libicu-dev \
             libluajit-5.1-dev libssl-dev
-      - name: Build (debug, --hyle --mail) + unit + integration tests
+      - name: Build (debug, --hyle --mail --think --agent) + unit + integration tests
         run: >
-          ./build.sh debug --hyle --mail --test
+          ./build.sh debug --hyle --mail --think --agent --test
           '!*E2E*:!CesqtApi:!SigtermPersistence'
 
   # The portable contract: CES_CLIENT_ONLY builds ceslib alone (keys/protocol/

@@ -68,7 +68,64 @@ std::string checkToolCall(const json::value& v, json::object& out) {
   return {};
 }
 
-std::string checkMessage(const json::value& v, json::object& out) {
+bool isAllowedImageDataUrl(std::string_view url) {
+  static constexpr std::string_view kPrefixes[] = {
+      "data:image/png;base64,",
+      "data:image/jpeg;base64,",
+      "data:image/gif;base64,",
+      "data:image/webp;base64,",
+  };
+  for (std::string_view p : kPrefixes) {
+    if (url.size() > p.size() && url.substr(0, p.size()) == p) return true;
+  }
+  return false;
+}
+
+std::string checkUserContentPart(const json::value& v, json::object& out) {
+  if (!v.is_object()) return "a content part is not an object";
+  const json::object& o = v.as_object();
+  const json::value* type = o.if_contains("type");
+  if (!isString(type)) return "a content part has no type";
+  const json::string& t = type->as_string();
+  if (t == "text") {
+    if (!onlyKeys(o, {"type", "text"}))
+      return "a text content part has an unknown field";
+    const json::value* txt = o.if_contains("text");
+    if (!isString(txt)) return "a text content part has no text";
+    out["type"] = "text";
+    out["text"] = *txt;
+    return {};
+  }
+  if (t == "image_url") {
+    if (!onlyKeys(o, {"type", "image_url"}))
+      return "an image_url content part has an unknown field";
+    const json::value* iu = o.if_contains("image_url");
+    if (!iu || !iu->is_object())
+      return "an image_url content part has no image_url object";
+    const json::object& iuo = iu->as_object();
+    if (!onlyKeys(iuo, {"url", "detail"}))
+      return "an image_url object has an unknown field";
+    const json::value* url = iuo.if_contains("url");
+    if (!isString(url) || !isAllowedImageDataUrl(url->as_string()))
+      return "an image_url must be an inline base64 png/jpeg/gif/webp data URI";
+    json::object cleanIu;
+    cleanIu["url"] = *url;
+    if (const json::value* det = iuo.if_contains("detail")) {
+      if (!isString(det)) return "image_url detail is not text";
+      const json::string& ds = det->as_string();
+      if (ds != "low" && ds != "high" && ds != "auto")
+        return "image_url detail must be low, high, or auto";
+      cleanIu["detail"] = *det;
+    }
+    out["type"] = "image_url";
+    out["image_url"] = std::move(cleanIu);
+    return {};
+  }
+  return "a content part has an unsupported type";
+}
+
+std::string checkMessage(const json::value& v, json::object& out,
+                         bool allowMultimodal) {
   if (!v.is_object()) return "a message is not an object";
   const json::object& o = v.as_object();
   const json::value* role = o.if_contains("role");
@@ -78,9 +135,23 @@ std::string checkMessage(const json::value& v, json::object& out) {
   out["role"] = r;
   if (r == "system" || r == "user") {
     if (!onlyKeys(o, {"role", "content"})) return "a " + std::string(r) + " message has an unknown field";
-    if (!isString(content)) return "a " + std::string(r) + " message has no content text";
-    out["content"] = *content;
-    return {};
+    if (isString(content)) {
+      out["content"] = *content;
+      return {};
+    }
+    if (allowMultimodal && r == "user" && content && content->is_array() &&
+        !content->as_array().empty()) {
+      json::array parts;
+      for (const json::value& p : content->as_array()) {
+        json::object cp;
+        std::string e = checkUserContentPart(p, cp);
+        if (!e.empty()) return e;
+        parts.push_back(std::move(cp));
+      }
+      out["content"] = std::move(parts);
+      return {};
+    }
+    return "a " + std::string(r) + " message has no content text";
   }
   if (r == "tool") {
     if (!onlyKeys(o, {"role", "tool_call_id", "content"})) return "a tool message has an unknown field";
@@ -181,7 +252,7 @@ bool isDeepSeekBaseUrl(const std::string& baseUrl) {
 }  // namespace
 
 bool thinkChatCheck(std::string_view request, std::string& out,
-                    std::string* why) {
+                    std::string* why, bool allowMultimodal) {
   auto fail = [&](std::string e) {
     if (why) *why = std::move(e);
     return false;
@@ -200,7 +271,7 @@ bool thinkChatCheck(std::string_view request, std::string& out,
   json::array ms;
   for (const json::value& m : messages->as_array()) {
     json::object c;
-    std::string e = checkMessage(m, c);
+    std::string e = checkMessage(m, c, allowMultimodal);
     if (!e.empty()) return fail(e);
     ms.push_back(std::move(c));
   }
@@ -245,11 +316,15 @@ std::string thinkRequestJson(const std::string& model, const ThinkInput& input,
   req["max_tokens"] = maxOut;
   req["stream"] = true;
   req["stream_options"] = json::object{{"include_usage", true}};
-  if (!reasoningEffort.empty()) {
-    req["reasoning_effort"] = reasoningEffort;
+  const bool effReasoning =
+      input.reasoningOverride < 0 ? reasoning : (input.reasoningOverride != 0);
+  const std::string effEffort =
+      input.reasoningOverride == 0 ? std::string() : reasoningEffort;
+  if (!effEffort.empty()) {
+    req["reasoning_effort"] = effEffort;
   } else if (isDeepSeekBaseUrl(baseUrl)) {
-    req["thinking"] = json::object{{"type", reasoning ? "enabled" : "disabled"}};
-  } else if (reasoning) {
+    req["thinking"] = json::object{{"type", effReasoning ? "enabled" : "disabled"}};
+  } else if (effReasoning) {
     req["reasoning_effort"] = "medium";
   }
   return json::serialize(req);
@@ -521,15 +596,32 @@ bool thinkParseBaseUrl(const std::string& url, bool& tls, std::string& host,
   std::string hostPort = rest.substr(0, slash);
   prefix = slash == std::string::npos ? "" : rest.substr(slash);
   while (!prefix.empty() && prefix.back() == '/') prefix.pop_back();
-  size_t colon = hostPort.rfind(':');
-  if (colon != std::string::npos && hostPort.find(']') == std::string::npos) {
-    host = hostPort.substr(0, colon);
-    port = hostPort.substr(colon + 1);
-    if (port.empty() || port.find_first_not_of("0123456789") != std::string::npos)
+  if (!hostPort.empty() && hostPort.front() == '[') {
+    size_t close = hostPort.find(']');
+    if (close == std::string::npos || close == 1) return false;
+    host = hostPort.substr(1, close - 1);
+    if (close + 1 == hostPort.size()) {
+      port = tls ? "443" : "80";
+    } else if (hostPort[close + 1] == ':') {
+      port = hostPort.substr(close + 2);
+      if (port.empty() ||
+          port.find_first_not_of("0123456789") != std::string::npos)
+        return false;
+    } else {
       return false;
+    }
   } else {
-    host = hostPort;
-    port = tls ? "443" : "80";
+    size_t colon = hostPort.rfind(':');
+    if (colon != std::string::npos) {
+      host = hostPort.substr(0, colon);
+      port = hostPort.substr(colon + 1);
+      if (port.empty() ||
+          port.find_first_not_of("0123456789") != std::string::npos)
+        return false;
+    } else {
+      host = hostPort;
+      port = tls ? "443" : "80";
+    }
   }
   return !host.empty();
 }

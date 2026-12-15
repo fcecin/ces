@@ -26,6 +26,7 @@
 #include <boost/asio.hpp>
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -79,19 +80,22 @@ public:
   void start();
 
   // ---- WebSocket mode (after a GET /ws upgrade) ----
-  // Queue one TEXT frame for delivery. io thread only.
+  // Queue one TEXT frame for delivery. Thread-safe.
   void wsSend(const std::string& text);
-  // Close the socket and unregister (idempotent). io thread only.
+  // Close the socket and unregister (idempotent). Thread-safe.
   void wsClose();
-  bool isWs() const { return ws_; }
-  std::set<std::string>& wsSubs() { return wsSubs_; }
+  bool isWs() const { return ws_.load(std::memory_order_acquire); }
+  bool wsHasSub(const std::string& ext) const;
+  bool wsAddSub(const std::string& ext);
+  bool wsRemoveSub(const std::string& ext);
+  std::vector<std::string> wsTakeSubs();
   // Push new log lines (> the client's last seq) if this client subscribed
   // with logs-on. Called from WebAdmin's 1s tick; sends only when there is
-  // something new. io thread only.
+  // something new.
   void wsPushLogs();
-  // View-table subscriptions (peers/billing/compute tabs). A subscribed view's
-  // payload is pushed when its hash changed for this client. io thread only.
-  bool wsWatchesView(const std::string& v) const { return wsViews_.count(v) > 0; }
+  // View-table subscriptions (peers/billing/compute/agents tabs). A subscribed
+  // view's payload is pushed when its hash changed for this client.
+  bool wsWatchesView(const std::string& v) const;
   void wsPushView(const std::string& view, const std::string& msg, size_t hash);
 
 private:
@@ -115,6 +119,8 @@ private:
   // Consume complete frames from wsIn_; false = protocol error (close).
   bool wsProcessBuffer();
   void wsHandleMessage(const std::string& text);
+  void wsQueueFrame(std::string frame, bool closeAfter = false);
+  void wsWriteFrame(std::shared_ptr<std::string> out);
   void wsWriteNext();
 
   Socket socket_;
@@ -126,7 +132,8 @@ private:
   size_t contentLength_ = 0;
   bool responded_ = false;
 
-  bool ws_ = false;             // session upgraded to WebSocket
+  std::atomic<bool> ws_{false}; // session upgraded to WebSocket
+  mutable std::mutex wsSessionMu_;
   bool wsClosed_ = false;
   std::string wsIn_;            // raw bytes not yet framed
   std::string wsFrag_;          // fragmented-message assembly
@@ -172,9 +179,12 @@ public:
   // (posts onto the io thread).
   void panelPush(const std::string& name, const std::string& frame);
 
-  // Payload for a pushed tab view ("peers"/"billing"/"compute"; "" = unknown).
+  // Payload for a pushed tab view ("peers"/"billing"/"compute"/"agents"; "" = unknown).
   // io thread only (same builders the GET endpoints run on this thread).
   std::string viewData(const std::string& view);
+  // Trigger an immediate hash-gated push of one view to subscribed clients.
+  // Any thread (posts onto the io thread).
+  void pushViewNow(const std::string& view);
 
 private:
   void doAccept();
@@ -194,11 +204,15 @@ private:
   uint16_t boundPort_ = 0;
   bool logSinkInstalled_ = false;
 
-  // WS state. io thread only (sessions live on the one io_context).
+  // WS state (guarded by wsMu_ so multi-threaded webIO contexts stay safe).
+  mutable std::mutex wsMu_;
   std::map<WebAdminSession*, std::weak_ptr<WebAdminSession>> wsSessions_;
   std::map<std::string, int> wsWatch_;   // ext -> subscriber count
   std::unique_ptr<boost::asio::steady_timer> statusTimer_;
   bool stopping_ = false;
+  std::atomic<bool> started_{false};
+  std::shared_ptr<std::atomic<bool>> alive_ =
+      std::make_shared<std::atomic<bool>>(false);
 };
 
 } // namespace ces

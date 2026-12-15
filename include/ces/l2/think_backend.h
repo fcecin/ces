@@ -50,6 +50,11 @@ struct ThinkReport {
 struct ThinkInput {
   std::string text;
   bool chat = false;
+  // Optional per-call reasoning override for internal operator calls:
+  // -1 = use server config default, 0 = force off, 1 = force on.
+  int8_t reasoningOverride = -1;
+  // Optional per-call model override for internal operator calls (empty = server think_model).
+  std::string modelOverride{};
 };
 
 // The parts of a chat reply other than its text.
@@ -111,8 +116,12 @@ class ThinkBackend {
 //   {"role":"tool","tool_call_id":S,"content":S}
 // An assistant message has content or tool calls. A name N has 1 to 64
 // letters, digits, '_' and '-'. Other fields make the check fail.
+// When `allowMultimodal` is true (operator self-use lane), user messages may
+// also carry an array of {"type":"text",...} and inline base64 data-URI
+// {"type":"image_url",...} parts (external URLs are always refused).
 bool thinkChatCheck(std::string_view request, std::string& out,
-                    std::string* why = nullptr);
+                    std::string* why = nullptr,
+                    bool allowMultimodal = false);
 
 // The chat-completions request body of one call. It has the configured
 // model, the messages of the input (one user message for a prompt),

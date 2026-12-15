@@ -42,6 +42,11 @@ namespace ces {
 // Forward declaration — defined in ces/cesplex/mux.h. CesServer holds
 // a unique_ptr to one; the full type is only needed in server.cpp.
 class CesPlex;
+#ifdef CES_AGENT
+namespace agent {
+class ContentMonitor;
+}
+#endif
 
 // Forward declaration — defined in ces/cesplex/session.h. A PendingL2Call
 // bound to a client CALL verb holds one as its reply sink; the full type is
@@ -178,6 +183,11 @@ constexpr uint64_t DEFAULT_EXT_LOCAL_BUDGET          = 100'000'000'000; // 1000 
 constexpr uint64_t DEFAULT_COMPUTE_PROCESS_MEM_MAX   = 268435456;       // 256 MB
 constexpr uint32_t DEFAULT_COMPUTE_CLIENT_POOL_SIZE  = 4;
 constexpr const char* DEFAULT_COMPUTE_USER           = "cesluad";
+constexpr uint64_t DEFAULT_AGENT_DAILY_TOKEN_BUDGET  = 2'000'000;
+constexpr uint32_t DEFAULT_AGENT_MAX_SCAN_BYTES      = 262'144;
+constexpr uint32_t DEFAULT_AGENT_CHUNK_BYTES         = 32'768;
+constexpr uint32_t DEFAULT_AGENT_SCORE_THRESHOLD     = 700;
+constexpr uint32_t DEFAULT_AGENT_QUARANTINE_TTL_HOURS = 168;
 
 struct CesConfig {
 
@@ -610,6 +620,25 @@ struct CesConfig {
   uint64_t    thinkSubsidyTauSecs = 0;
   uint16_t    thinkSubsidyFloorBp = DEFAULT_THINK_SUBSIDY_FLOOR_BP;
 
+  // --- Operator content-moderation agent (--agent build, [agent] table) ---
+  // Runs in-process inside ces behind CES_AGENT, reusing builtin:think
+  // transparently (zero CES credits) under a daily token budget, and sandboxing
+  // external media/AV extractors via execv + RLIMIT subprocesses.
+  struct AgentConfig {
+    bool enabled = false;
+    std::string action = "quarantine";         // report | quarantine | delete
+    uint64_t dailyTokenBudget = DEFAULT_AGENT_DAILY_TOKEN_BUDGET;
+    std::vector<std::string> zones = {"/h/", "/f/", "/p/"};
+    uint32_t maxScanBytes = DEFAULT_AGENT_MAX_SCAN_BYTES;
+    uint32_t chunkBytes = DEFAULT_AGENT_CHUNK_BYTES;
+    uint32_t scoreThreshold = DEFAULT_AGENT_SCORE_THRESHOLD;
+    bool visionEnabled = true;                 // set false for text-only think_model
+    std::string model;                         // optional override (empty = think_model)
+    std::string workDir;                       // default: <data_dir>/agent
+    uint32_t quarantineTtlHours = DEFAULT_AGENT_QUARANTINE_TTL_HOURS;
+  };
+  AgentConfig agent;
+
   // L2 compute program UDP port range: [computePortBase, computePortBase
   // + computePortCount - 1]. Each launched child gets two ports that the
   // server allocates statically from this range: one for its outbound CES
@@ -1024,7 +1053,17 @@ public:
 #ifdef CES_MAIL
   MailHandler* mailHandler() { return mailHandler_.get(); }
 #endif
-  ThinkHandler* thinkHandler() { return thinkHandler_.get(); }
+  ThinkHandler* thinkHandler() {
+    std::lock_guard<std::mutex> lk(thinkHandlerMu_);
+    return thinkHandler_.get();
+  }
+  // Lazily construct thinkHandler_ for private server-side self-use (operator
+  // agent) even when /ces/think/1 is not publicly mounted in [cesplex_mounts].
+  ThinkHandler* ensureThinkHandler();
+#ifdef CES_AGENT
+  agent::ContentMonitor* contentMonitor() { return contentMonitor_; }
+  void setContentMonitor(agent::ContentMonitor* mon) { contentMonitor_ = mon; }
+#endif
   // Credits that calls in flight hold for accounts (util/account_holds.h).
   // The file store does not delete a file for exhaustion while a hold on its
   // program account covers the shortfall.
@@ -1995,7 +2034,11 @@ private:
 #ifdef CES_MAIL
   std::unique_ptr<MailHandler> mailHandler_;
 #endif
+  std::mutex thinkHandlerMu_;
   std::unique_ptr<ThinkHandler> thinkHandler_;
+#ifdef CES_AGENT
+  agent::ContentMonitor* contentMonitor_ = nullptr;
+#endif
   AccountHolds accountHolds_;
 
   // SYS_RPC dispatcher state. queueRpc runs on the logic strand

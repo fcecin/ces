@@ -329,22 +329,35 @@ uint64_t thinkExpected(const ThinkFees& fees, uint64_t promptBytes,
   return priceOf(promptBytes / 3 + kThinkPromptOverhead, 0, maxOut, fees);
 }
 
-ThinkHandler::ThinkHandler(CesServer* server) : server_(server) {
+ThinkHandler::ThinkHandler(CesServer* server, bool publicMounted)
+    : server_(server), publicMounted_(publicMounted) {
   const auto& cfg = server_->_config();
   HeatSubsidy::Config sc;
-  sc.budget = cfg.thinkSubsidyBudget;
-  sc.tauSecs = cfg.thinkSubsidyTauSecs;
-  sc.floorBp = cfg.thinkSubsidyFloorBp;
-  if (!cfg.dataDir.empty())
-    sc.statePath = (cfg.dataDir / "think_subsidy.state").string();
+  if (publicMounted_) {
+    sc.budget = cfg.thinkSubsidyBudget;
+    sc.tauSecs = cfg.thinkSubsidyTauSecs;
+    sc.floorBp = cfg.thinkSubsidyFloorBp;
+    if (!cfg.dataDir.empty())
+      sc.statePath = (cfg.dataDir / "think_subsidy.state").string();
+  }
   subsidy_ = std::make_unique<HeatSubsidy>(std::move(sc));
-  if (cfg.thinkApiKeyFile.empty()) return;
+  bool urlTls = true;
+  std::string urlHost, urlPort, urlPrefix;
+  const bool parsedUrl =
+      thinkParseBaseUrl(cfg.thinkBaseUrl, urlTls, urlHost, urlPort, urlPrefix);
+  const bool isLocalHttp =
+      parsedUrl && !urlTls &&
+      (urlHost == "127.0.0.1" || urlHost == "localhost" || urlHost == "::1");
+  if (cfg.thinkApiKeyFile.empty() && !isLocalHttp) return;
 #ifdef CES_THINK
-  std::string key = readKeyFile(cfg.thinkApiKeyFile);
-  if (key.empty()) {
-    LOGWARNING << "think: API key file unreadable or empty; THINK disabled"
-               << SVAR(cfg.thinkApiKeyFile);
-    return;
+  std::string key;
+  if (!cfg.thinkApiKeyFile.empty()) {
+    key = readKeyFile(cfg.thinkApiKeyFile);
+    if (key.empty()) {
+      LOGWARNING << "think: API key file unreadable or empty; THINK disabled"
+                 << SVAR(cfg.thinkApiKeyFile);
+      return;
+    }
   }
   ThinkHttpsConfig hc;
   hc.baseUrl = cfg.thinkBaseUrl;
@@ -377,7 +390,8 @@ void ThinkHandler::cesplexInfo(
   // now while the subsidy lasts.
   const CesConfig& c = server_->_config();
   out.emplace_back("thinkModel", c.thinkModel);
-  out.emplace_back("thinkPriceBp", std::to_string(subsidy_->multBp()));
+  out.emplace_back("thinkPriceBp",
+                   std::to_string(subsidy_ ? subsidy_->multBp() : 10000));
   out.emplace_back("thinkFeeIn", std::to_string(c.thinkFeeIn));
   out.emplace_back("thinkFeeCachedIn", std::to_string(c.thinkFeeCachedIn));
   out.emplace_back("thinkFeeOut", std::to_string(c.thinkFeeOut));
@@ -410,9 +424,108 @@ void ThinkHandler::stop() {
 }
 
 bool ThinkHandler::enabled() const {
+  if (!publicMounted_) return false;
   const auto& cfg = server_->_config();
   std::lock_guard<std::mutex> lk(mu_);
   return backend_ && cfg.thinkFeeIn > 0 && cfg.thinkFeeOut > 0;
+}
+
+bool ThinkHandler::hasBackend() const {
+  std::lock_guard<std::mutex> lk(mu_);
+  return backend_ != nullptr;
+}
+
+void ThinkHandler::submitOperator(ThinkInput input,
+                                  std::shared_ptr<ThinkSink> sink,
+                                  uint32_t maxOutOverride) {
+  const auto& cfg = server_->_config();
+  if (stopped_.load() || !hasBackend()) {
+    sink->finish(CES_ERROR_DISABLED, 0, {}, CES_OK);
+    return;
+  }
+  auto refuse = [&] { sink->finish(CES_ERROR_BAD_INPUT, 0, {}, CES_OK); };
+  // Operator self-use allows multimodal inline images up to ~4 MiB raw (~5.4 MiB base64).
+  const uint32_t opMaxInputBytes =
+      std::max<uint32_t>(cfg.thinkMaxInputBytes, 8u * 1024 * 1024);
+  if (input.text.empty() || input.text.size() > opMaxInputBytes ||
+      !thinkValidUtf8(input.text))
+    return refuse();
+  if (input.chat) {
+    std::string clean;
+    if (!thinkChatCheck(input.text, clean, nullptr, /*allowMultimodal=*/true) ||
+        clean.size() > opMaxInputBytes)
+      return refuse();
+    input.text = std::move(clean);
+  }
+  const uint32_t maxOut =
+      (maxOutOverride > 0 && maxOutOverride <= cfg.thinkMaxOutTokens)
+          ? maxOutOverride
+          : cfg.thinkMaxOutTokens;
+
+  auto job = std::make_shared<Job>();
+  std::lock_guard<std::mutex> lk(mu_);
+  reapLocked();
+  if (stopped_.load() || !backend_) {
+    sink->finish(CES_ERROR_DISABLED, 0, {}, CES_OK);
+    return;
+  }
+  if (jobs_.size() >= cfg.thinkMaxConcurrent) {
+    sink->finish(CES_ERROR_QUEUE_FULL, 0, {}, CES_OK);
+    return;
+  }
+  std::shared_ptr<ThinkBackend> backend = backend_;
+  try {
+    // Spawn while holding mu_ so stop() can never observe a half-constructed
+    // job->thread in jobs_.
+    job->thread = std::thread([this, job, sink, backend,
+                               input = std::move(input), maxOut]() mutable {
+      try {
+        std::string text;
+        auto onText = [&](std::string_view piece) {
+          if (job->stop.load() || !sink->open()) return false;
+          text.append(piece.data(), piece.size());
+          sink->piece(piece);
+          return true;
+        };
+        ThinkOutcome o;
+        if (job->stop.load()) {
+          o.status = CES_ERROR_DISABLED;
+        } else {
+          try {
+            o = backend->run(input, maxOut, job->stop, onText);
+          } catch (const std::exception& e) {
+            o.status = CES_ERROR_INTERNAL;
+            o.billing = ThinkOutcome::kEstimate;
+            o.detail = e.what();
+          } catch (...) {
+            o.status = CES_ERROR_INTERNAL;
+            o.billing = ThinkOutcome::kEstimate;
+            o.detail = "backend threw";
+          }
+        }
+        const auto& c = server_->_config();
+        ThinkReport rep;
+        rep.usageKnown = (o.billing == ThinkOutcome::kUsage);
+        if (rep.usageKnown) rep.usage = o.usage;
+        rep.maxInputBytes = c.thinkMaxInputBytes;
+        rep.maxOutTokens = maxOut;
+        rep.contextTokens = c.thinkContextTokens;
+        sink->report(rep);
+        if (input.chat) sink->chatEnd(o.chat);
+        sink->finish(o.status, 0, text, CES_OK);
+      } catch (const std::exception& e) {
+        LOGERROR << "think: operator call failed" << SVAR(e.what());
+        sink->finish(CES_ERROR_INTERNAL, 0, {}, CES_OK);
+      } catch (...) {
+        LOGERROR << "think: operator call failed";
+        sink->finish(CES_ERROR_INTERNAL, 0, {}, CES_OK);
+      }
+      job->done = true;
+    });
+    jobs_.push_back(job);
+  } catch (const std::system_error&) {
+    sink->finish(CES_ERROR_QUEUE_FULL, 0, {}, CES_OK);
+  }
 }
 
 size_t ThinkHandler::active() {

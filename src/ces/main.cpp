@@ -19,6 +19,10 @@
 #include <ces/util/server_key_file.h>
 
 #include <ces/cesco.h>
+#ifdef CES_AGENT
+#include <ces/agent/content_monitor.h>
+#include <ces/l2/think_handler.h>
+#endif
 #include <ces/webadmin.h>
 #include <ces/util/ctrlc.h>
 #include <ces/util/log.h>
@@ -421,7 +425,27 @@ channel_idle_secs = )" << DEFAULT_RPC_RUDP_CHANNEL_IDLE_SECS << R"(
 # dice = 1         # /s/dice.lua
 # discovery = 1    # /s/discovery.lua (network registry crawler)
 # chat = 1         # /s/chat.lua, etc.
-
+)"
+#ifdef CES_AGENT
+       << R"(
+# Operator content-moderation agent (built with ./build.sh --agent).
+# Runs in-process, reuses builtin:think (self-use, zero CES credits) under a
+# daily token budget, and is managed from WebAdmin -> Agent.
+# [agent]
+# enabled = true
+# action = "quarantine"           # report | quarantine | delete
+# zones = ["/h/", "/f/", "/p/"]   # zones to inspect (/m/ and /s/ are always excluded)
+# daily_token_budget = )" << DEFAULT_AGENT_DAILY_TOKEN_BUDGET << R"(   # hard daily cap (input + output tokens)
+# max_scan_bytes = )" << DEFAULT_AGENT_MAX_SCAN_BYTES << R"(         # max bytes inspected per file
+# chunk_bytes = )" << DEFAULT_AGENT_CHUNK_BYTES << R"(             # page size per Stage-2 classification call
+# score_threshold = )" << DEFAULT_AGENT_SCORE_THRESHOLD << R"(           # 0..1000 score triggering action
+# vision_enabled = true           # send images/contact-sheets to multimodal model
+# model = ""                      # optional model override (empty = think_model)
+# work_dir = ""                   # empty = <data_dir>/agent
+# quarantine_ttl_hours = )" << DEFAULT_AGENT_QUARANTINE_TTL_HOURS << R"(        # max hours before quarantined file auto-deletes (0 = rent only)
+)"
+#endif
+       << R"(
 # Peer servers
 # [[peers]]
 # key = "public_key_hex_of_peer_server"
@@ -553,6 +577,8 @@ int main(int argc, char* argv[]) {
   uint32_t    optThinkMaxConcurrent = DEFAULT_THINK_MAX_CONCURRENT;
   uint64_t    optThinkSubsidyBudget = 0, optThinkSubsidyTauSecs = 0;
   uint16_t    optThinkSubsidyFloorBp = DEFAULT_THINK_SUBSIDY_FLOOR_BP;
+  // operator content-moderation agent ([agent] table).
+  CesConfig::AgentConfig optAgent;
   // CesPlex mounts — `proto=target` pairs. Target is
   // "builtin:<name>" (statically linked handler).
   std::vector<std::string> optCesplexMounts;
@@ -1153,6 +1179,57 @@ int main(int argc, char* argv[]) {
         }
       }
 
+      // Operator content-moderation agent ([agent] table):
+      //   [agent]
+      //   enabled = true
+      //   action = "quarantine"
+      //   zones = ["/h/", "/f/", "/p/"]
+      //   daily_token_budget = 2000000
+      readKeys.insert("agent");
+      if (auto agTbl = tbl["agent"].as_table()) {
+        if (auto b = (*agTbl)["enabled"].value<bool>()) optAgent.enabled = *b;
+        if (auto s = (*agTbl)["action"].value<std::string>()) optAgent.action = *s;
+        if (auto n = (*agTbl)["daily_token_budget"].value<int64_t>())
+          if (*n >= 0) optAgent.dailyTokenBudget = static_cast<uint64_t>(*n);
+        if (auto n = (*agTbl)["max_scan_bytes"].value<int64_t>())
+          optAgent.maxScanBytes = static_cast<uint32_t>(
+              std::clamp<int64_t>(*n, 1024, 32LL * 1024 * 1024));
+        if (auto n = (*agTbl)["chunk_bytes"].value<int64_t>())
+          optAgent.chunkBytes = static_cast<uint32_t>(
+              std::clamp<int64_t>(*n, 1024, 262144));
+        if (auto n = (*agTbl)["score_threshold"].value<int64_t>())
+          if (*n >= 0 && *n <= 1000)
+            optAgent.scoreThreshold = static_cast<uint32_t>(*n);
+        if (auto b = (*agTbl)["vision_enabled"].value<bool>())
+          optAgent.visionEnabled = *b;
+        if (auto s = (*agTbl)["model"].value<std::string>()) optAgent.model = *s;
+        if (auto s = (*agTbl)["work_dir"].value<std::string>()) optAgent.workDir = *s;
+        if (auto n = (*agTbl)["quarantine_ttl_hours"].value<int64_t>())
+          if (*n >= 0)
+            optAgent.quarantineTtlHours = static_cast<uint32_t>(
+                std::clamp<int64_t>(*n, 0, 876'000));
+        if (auto arr = (*agTbl)["zones"].as_array()) {
+          optAgent.zones.clear();
+          for (auto& elem : *arr) {
+            if (auto z = elem.value<std::string>()) {
+              // Hard invariant: never allow /m/ private mail or /s/ server zone scanning.
+              if (z->rfind("/m", 0) != 0 && z->rfind("/s", 0) != 0)
+                optAgent.zones.push_back(*z);
+            }
+          }
+        }
+        static const std::set<std::string> kAgentKeys = {
+            "enabled", "action", "daily_token_budget", "max_scan_bytes",
+            "chunk_bytes", "score_threshold", "vision_enabled", "model",
+            "work_dir", "quarantine_ttl_hours", "zones"};
+        for (const auto& [k, v] : *agTbl) {
+          if (!kAgentKeys.count(std::string(k.str()))) {
+            std::cerr << "Warning: the [agent] config key \"" << k.str()
+                      << "\" has no effect in this build of ces.\n";
+          }
+        }
+      }
+
       // CesPlex mounts from config (only if no --cesplexmount on CLI).
       // TOML shape:
       //   [cesplex_mounts]
@@ -1342,6 +1419,7 @@ int main(int argc, char* argv[]) {
   config.thinkSubsidyBudget  = optThinkSubsidyBudget;
   config.thinkSubsidyTauSecs = optThinkSubsidyTauSecs;
   config.thinkSubsidyFloorBp = optThinkSubsidyFloorBp;
+  config.agent               = optAgent;
   config.extFundingPerDay     = optExtFundingPerDay;
   config.extLocalBudget       = optExtLocalBudget;
   if (optFeeFileRent  >= 0) config.feeFileRent  = optFeeFileRent;
@@ -1543,6 +1621,22 @@ int main(int argc, char* argv[]) {
     }
   }
 
+  // Start in-process content-moderation agent if [agent] enabled = true.
+#ifdef CES_AGENT
+  std::unique_ptr<ces::agent::ContentMonitor> contentMonitor;
+  if (config.agent.enabled) {
+    server->ensureThinkHandler();
+    contentMonitor = std::make_unique<ces::agent::ContentMonitor>(*server);
+    server->setContentMonitor(contentMonitor.get());
+    contentMonitor->start();
+  }
+#else
+  if (config.agent.enabled) {
+    LOGWARNING << "agent: [agent] is enabled in config, but this ces binary was "
+                  "built without --agent (build with ./build.sh --agent)";
+  }
+#endif
+
   // Start web dashboard if configured. Loopback only, no auth — reach it
   // over an SSH tunnel. Runs on its own io_context, like Cesco.
   boost::asio::io_context webIO;
@@ -1573,6 +1667,16 @@ int main(int argc, char* argv[]) {
   }
 
   LOGINFO << "ces stopping server";
+#ifdef CES_AGENT
+  if (contentMonitor) {
+    contentMonitor->setChangeCallback(nullptr);
+  }
+  // Cancel any in-flight operator LLM HTTP calls before webadmin->stop()
+  // joins chat workers and contentMonitor->stop() joins its scanner thread.
+  if (auto* th = server->thinkHandler()) {
+    th->stop();
+  }
+#endif
   if (webadmin) {
     webadmin->stop();
     webIO.stop();
@@ -1588,6 +1692,13 @@ int main(int argc, char* argv[]) {
       cescoThread.join();
     cesco.reset();
   }
+#ifdef CES_AGENT
+  if (contentMonitor) {
+    server->setContentMonitor(nullptr);
+    contentMonitor->stop();
+    contentMonitor.reset();
+  }
+#endif
   server->stop();
   LOGINFO << "ces destroying server";
   server.reset();

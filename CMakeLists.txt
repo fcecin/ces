@@ -170,9 +170,11 @@ else()
 endif()
 option(CES_CLIENT_ONLY "ceslib = client-side engine only"
        ${CES_CLIENT_ONLY_DEFAULT})
+option(CES_AGENT "Enable the in-process operator content-moderation agent" OFF)
 if(CES_CLIENT_ONLY)
   list(FILTER CESLIB_SOURCES EXCLUDE REGEX
        "src/ceslib/(server|webadmin|extension_manager|cesco|clientasync|ramfilestore|cesvm|accounts|aliases|assets|keynames)\\.cpp$")
+  list(FILTER CESLIB_SOURCES EXCLUDE REGEX "src/ceslib/agent/.*\\.cpp$")
   list(FILTER CESLIB_SOURCES EXCLUDE REGEX
        "src/ceslib/l2/.*(handler|site)\\.cpp$")
   list(FILTER CESLIB_SOURCES EXCLUDE REGEX
@@ -182,6 +184,9 @@ if(CES_CLIENT_ONLY)
 else()
   list(FILTER CESLIB_SOURCES EXCLUDE REGEX
        "src/ceslib/client_only_compat\\.cpp$")
+  if(NOT CES_AGENT)
+    list(FILTER CESLIB_SOURCES EXCLUDE REGEX "src/ceslib/agent/.*\\.cpp$")
+  endif()
 endif()
 add_library(ceslib STATIC ${CESLIB_SOURCES})
 
@@ -385,6 +390,14 @@ if(CES_THINK AND NOT CES_CLIENT_ONLY)
   target_link_libraries(ceslib PUBLIC OpenSSL::SSL OpenSSL::Crypto)
   target_compile_definitions(ceslib PUBLIC CES_THINK=1)
   message(STATUS "CES_THINK ON: builtin:think HTTPS backend (OpenSSL)")
+endif()
+
+# Operator content-moderation agent (in-process behind CES_AGENT). Off by
+# default; build.sh --agent. Reuses builtin:think transparently without
+# charging CES credits, under a daily token budget.
+if(CES_AGENT AND NOT CES_CLIENT_ONLY)
+  target_compile_definitions(ceslib PUBLIC CES_AGENT=1)
+  message(STATUS "CES_AGENT ON: building in-process operator content-moderation agent")
 endif()
 
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/QtDiscovery.cmake)

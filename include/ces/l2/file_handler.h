@@ -22,6 +22,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -116,6 +117,32 @@ struct FileExecResp {
   std::vector<ces::Bytes> values; // KV_RANGE (parallel to keys)
   ces::Bytes rangeEnd;          // KV_RANGE: == requested hi if complete, else
                                 // the next undelivered key (resume point)
+};
+
+// File mutation event delivered to operator-side subscribers (e.g. content monitor).
+// Private /m/ mail paths are never emitted here.
+struct FileEvent {
+  uint64_t seq = 0;
+  uint64_t tsUs = 0;
+  std::string op;        // create | write | append | resize | kv_put | delete | quarantine | unquarantine
+  std::string name;      // CES path (/p/..., /f/..., /h/..., /s/...)
+  uint64_t size = 0;
+  std::string ownerHex;  // 64-hex owner pubkey (empty when unknown)
+};
+
+// Operator-side file metadata returned by FileHandler::listFiles.
+// Never exposes private keys or /m/ mail entries.
+struct AdminFileInfo {
+  std::string name;
+  uint64_t size = 0;
+  uint64_t createdUs = 0;
+  uint64_t modifiedUs = 0;
+  std::string ownerHex;
+  uint8_t type = 0;
+  bool quarantined = false;
+  std::string quarantineReason;
+  std::string quarantineCategory;
+  uint64_t quarantinedUs = 0;
 };
 
 // Per-server kv-store cache (mutex + open-store map). Defined in the .cpp,
@@ -213,6 +240,32 @@ public:
   // Register a callback invoked right after a file is deleted by any internal
   // path. Fires in registration order on the deleting thread. No deregister.
   void registerDeletionCallback(std::function<void(const std::string&)> cb);
+
+  // -------------------------------------------------------------------------
+  // Operator / content-moderation primitives (never exposed on wire or Lua).
+  // All paths in /m/ (private mail) are strictly excluded. quarantineFile and
+  // adminDeleteFile also refuse /s/ (operator/server zone).
+  // -------------------------------------------------------------------------
+  uint64_t registerFileEventCallback(std::function<void(const FileEvent&)> cb);
+  void unregisterFileEventCallback(uint64_t id);
+  std::vector<FileEvent> fileEventsSince(uint64_t sinceSeq, uint64_t& outHi);
+  // limit == 0 returns all matching files (no cap).
+  std::vector<AdminFileInfo> listFiles(const std::vector<std::string>& zones,
+                                       bool onlyQuarantined = false,
+                                       size_t limit = 0);
+  // Single-pass direct read + SHA-256 for both flat files (type=0) and KV
+  // stores (type=1, serialized as bounded "key: value\n" text). Refuses /m/.
+  bool adminReadFile(const std::string& name, uint64_t maxBytes,
+                     ces::Bytes& outData, uint64_t& outTotalSize,
+                     std::string& outSha256Hex, uint8_t& outFileType);
+  bool quarantineFile(const std::string& name, const std::string& reason,
+                      const std::string& category = "");
+  bool unquarantineFile(const std::string& name);
+  bool adminDeleteFile(const std::string& name);
+  // Daily maintenance pass (runs on rpcTaskIO_): reaps quarantined files past
+  // quarantine_ttl_hours (refunding remaining flat balance to owner) or
+  // rent-exhausted flat quarantined files. Returns number of files deleted.
+  size_t sweepQuarantine();
   // The rent multiplier now, in basis points of fee_file_rent: the used
   // fraction of the metered store (total bytes / file_store_max_bytes),
   // floored at 1 bp. An empty store pays almost nothing (up to 99.99% off);
@@ -252,6 +305,15 @@ public:
   std::mutex storeMetaMutex_;
   std::mutex deletionCallbacksMutex_;
   std::vector<std::function<void(const std::string&)>> deletionCallbacks_;
+  std::atomic<bool> fileEventsEnabled_{false};
+  std::mutex fileEventsMutex_;
+  std::deque<FileEvent> fileEventsRing_;
+  uint64_t nextFileEventSeq_ = 1;
+  uint64_t nextFileEventCbId_ = 1;
+  std::vector<std::pair<uint64_t, std::function<void(const FileEvent&)>>>
+      fileEventCallbacks_;
+  std::mutex quarantineIndexMutex_;
+  std::map<std::string, AdminFileInfo> quarantinedFiles_;
   std::unique_ptr<FileKvCache> kv_;
 
 private:

@@ -28,6 +28,9 @@ print_help() {
     echo "                  system OpenSSL. Gated behind CES_MAIL; off by default."
     echo "  --think         Enable the HTTPS backend of builtin:think (an OpenAI-format"
     echo "                  chat API). Needs system OpenSSL. Gated behind CES_THINK."
+    echo "  --agent         Enable the in-process operator content-moderation agent."
+    echo "                  Gated behind CES_AGENT; off by default. Combine with"
+    echo "                  --think for HTTPS/API LLM backends."
     echo "  --test [FILTER] Runs tests after building. Optional Boost.Test filter."
     echo "                  Examples:"
     echo "                    --test                Run all tests"
@@ -39,8 +42,8 @@ print_help() {
     echo "  --help, -h      Print help and exit."
     echo ""
     echo "Commands:"
-    echo "  clean           Cleans ALL targets."
-    echo "  rm              Deletes 'build/' dir."
+    echo "  clean                Cleans ALL targets."
+    echo "  rm                   Deletes 'build/' dir."
     echo ""
     echo "Examples:"
     echo "  $0 --test --asan       Build debug with ASan and run all tests"
@@ -103,6 +106,10 @@ build_one_config() {
     local THINK_ARG="-DCES_THINK=OFF"
     [ "$ENABLE_THINK" = true ] && THINK_ARG="-DCES_THINK=ON"
 
+    # in-process operator content-moderation agent on/off.
+    local AGENT_ARG="-DCES_AGENT=OFF"
+    [ "$ENABLE_AGENT" = true ] && AGENT_ARG="-DCES_AGENT=ON"
+
     # Portable -march by default; --native pins to the build host.
     local MARCH="x86-64-v3"
     [ "$ENABLE_NATIVE" = true ] && MARCH="native"
@@ -119,6 +126,7 @@ build_one_config() {
         "$MINX_SRC_ARG" \
         $MAIL_ARG \
         $THINK_ARG \
+        $AGENT_ARG \
         $EXTRA_ARGS
 
     echo "Building ${BUILD_TYPE_CAMEL}..."
@@ -139,6 +147,7 @@ HYLE_SRC=""
 MINX_SRC=""
 ENABLE_MAIL=false
 ENABLE_THINK=false
+ENABLE_AGENT=false
 DO_DEEP_CLEAN=false
 
 # Parse arguments — --test may optionally consume the next arg as a filter
@@ -202,6 +211,9 @@ while [ $i -lt ${#ARGS[@]} ]; do
             ;;
         --think)
             ENABLE_THINK=true
+            ;;
+        --agent)
+            ENABLE_AGENT=true
             ;;
         --asan)
             ENABLE_ASAN=true
