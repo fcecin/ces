@@ -16,7 +16,6 @@ set(CES_MARCH "x86-64-v3" CACHE STRING "Target -march; empty = compiler default;
 if(MSVC)
   add_compile_options(
     $<$<COMPILE_LANGUAGE:C,CXX>:/utf-8>
-    $<$<COMPILE_LANGUAGE:C,CXX>:/Zc:preprocessor>
     $<$<COMPILE_LANGUAGE:CXX>:/bigobj>
   )
 elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
@@ -158,7 +157,8 @@ if(WIN32)
     $<$<BOOL:${MSVC}>:BOOST_ALL_NO_LIB>
   )
   if(MSVC)
-    set_target_properties(minxlib PROPERTIES COMPILE_OPTIONS "/W3;/utf-8;/Zc:preprocessor;/bigobj")
+    set_target_properties(minxlib PROPERTIES COMPILE_OPTIONS "/W3;/utf-8;/bigobj")
+    target_compile_options(minxlib PUBLIC /Zc:preprocessor)
   endif()
 endif()
 
