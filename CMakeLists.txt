@@ -357,7 +357,7 @@ if(CES_HYLE AND NOT CES_CLIENT_ONLY)
   FetchContent_Declare(
     hyle
     GIT_REPOSITORY https://github.com/fcecin/hyle.git
-    GIT_TAG        a655bb59b2e1b627f4d12ed1b7731de2c488b31a
+    GIT_TAG        a96b6ecb799821109774fe0fca74245327e6a7d2
   )
   FetchContent_MakeAvailable(hyle)
   target_link_libraries(cesluajitd PRIVATE hyle_services)
