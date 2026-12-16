@@ -6,6 +6,7 @@
 // shared client of bind_client.h.
 
 #include "dial.h"
+#include "platform.h"
 
 #include <ces/cesplex/bind_client.h>
 #include <ces/cesplex/wire.h>
@@ -23,7 +24,9 @@
 #include <boost/asio/executor_work_guard.hpp>
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/post.hpp>
+#ifndef _WIN32
 #include <boost/asio/posix/stream_descriptor.hpp>
+#endif
 #include <boost/asio/read.hpp>
 #include <boost/asio/read_until.hpp>
 #include <boost/asio/signal_set.hpp>
@@ -32,11 +35,22 @@
 #include <boost/asio/ip/address.hpp>
 #include <boost/asio/ip/udp.hpp>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <unistd.h>           // STDIN_FILENO, STDOUT_FILENO, ::write
 #include <errno.h>
 #include <termios.h>
+#endif
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <sstream>
@@ -47,6 +61,7 @@
 #include <istream>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <span>
 #include <string>
@@ -97,9 +112,9 @@ bool hexToBytes(const std::string& hex, uint8_t* out, size_t n) {
 
 std::string readControlLine() {
   std::string s;
-  char c;
+  char c = 0;
   for (;;) {
-    ssize_t r = ::read(STDIN_FILENO, &c, 1);
+    std::ptrdiff_t r = ces::platform::readStdinRaw(&c, 1);
     if (r <= 0) return s;             // EOF/error: caller treats short line as error
     if (c == '\n') break;
     if (c != '\r') s.push_back(c);
@@ -109,8 +124,7 @@ std::string readControlLine() {
 
 void writeControlLine(const std::string& s) {
   std::string o = s + "\n";
-  ssize_t w = ::write(STDOUT_FILENO, o.data(), o.size());
-  (void)w;
+  (void)ces::platform::writeAllStdoutRaw(o.data(), o.size());
 }
 
 // All BE serialization goes through ces::Buffer (see ces/buffer.h).
@@ -431,8 +445,6 @@ public:
     auto exitFut = exitCode->get_future();
     auto exitSet = std::make_shared<std::atomic<bool>>(false);
 
-    auto stdinFd = std::make_shared<
-      boost::asio::posix::stream_descriptor>(taskIO_, STDIN_FILENO);
     auto signals = std::make_shared<boost::asio::signal_set>(
       taskIO_, SIGINT, SIGTERM);
 
@@ -443,6 +455,190 @@ public:
     };
 
     auto strm = stream_;
+
+#ifdef _WIN32
+    auto stopStdin = std::make_shared<std::atomic<bool>>(false);
+    auto stdinDone = std::make_shared<std::atomic<bool>>(false);
+    HANDLE rawEv = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    auto stopEv = std::shared_ptr<void>(rawEv, [](void* h) {
+      if (h) ::CloseHandle(static_cast<HANDLE>(h));
+    });
+
+    auto signalStopStdin = [stopStdin, stopEv]() {
+      stopStdin->store(true);
+      if (stopEv) ::SetEvent(static_cast<HANDLE>(stopEv.get()));
+    };
+
+    // ---- channel -> stdout pump ----
+    auto chanBuf = std::make_shared<std::array<uint8_t, 4096>>();
+    auto readChan = std::make_shared<std::function<void()>>();
+    std::weak_ptr<std::function<void()>> readChanW = readChan;
+    *readChan = [strm, chanBuf, readChanW, signals, setExit, signalStopStdin]() {
+      strm->async_read_some(
+        boost::asio::buffer(*chanBuf),
+        [strm, chanBuf, readChanW, signals, setExit, signalStopStdin]
+        (const boost::system::error_code& ec, std::size_t n) {
+          if (ec) {
+            boost::system::error_code cec;
+            signals->cancel(cec);
+            signalStopStdin();
+            setExit(0);
+            return;
+          }
+          if (n > 0) {
+            if (!ces::platform::writeAllStdoutRaw(chanBuf->data(), n)) {
+              boost::system::error_code cec;
+              strm->close();
+              signals->cancel(cec);
+              signalStopStdin();
+              setExit(1);
+              return;
+            }
+          }
+          if (auto self = readChanW.lock()) (*self)();
+        });
+    };
+
+    // ---- signal handler ----
+    signals->async_wait(
+      [setExit, strm, signalStopStdin]
+      (const boost::system::error_code& ec, int signo) {
+        if (ec) return;
+        strm->close();
+        signalStopStdin();
+        int code = (signo == SIGTERM) ? 143 : 130;
+        setExit(code);
+      });
+
+    // ---- stdin -> channel pump (dedicated reader thread; Windows stdin is
+    // not an overlapped IOCP handle) ----
+    struct IoGate {
+      std::mutex mu;
+      boost::asio::io_context* io = nullptr;
+      bool alive = true;
+    };
+    auto ioGate = std::make_shared<IoGate>();
+    ioGate->io = &taskIO_;
+    auto threadMu = std::make_shared<std::mutex>();
+    auto threadHandle = std::make_shared<std::shared_ptr<void>>();
+    std::thread stdinThread([strm, ioGate, stopStdin, stdinDone, stopEv, threadMu, threadHandle]() {
+      {
+        HANDLE dup = nullptr;
+        if (::DuplicateHandle(::GetCurrentProcess(), ::GetCurrentThread(),
+                              ::GetCurrentProcess(), &dup,
+                              0, FALSE, DUPLICATE_SAME_ACCESS)) {
+          std::lock_guard<std::mutex> lk(*threadMu);
+          *threadHandle = std::shared_ptr<void>(dup, [](void* h) {
+            if (h) ::CloseHandle(static_cast<HANDLE>(h));
+          });
+        }
+      }
+
+      auto sendChunk = [&](std::shared_ptr<ces::Bytes> out) -> bool {
+        if (out->empty() || stopStdin->load()) return !stopStdin->load();
+        auto wrote = std::make_shared<std::promise<bool>>();
+        auto fut = wrote->get_future();
+        {
+          std::lock_guard<std::mutex> lk(ioGate->mu);
+          if (!ioGate->alive || !ioGate->io || stopStdin->load()) return false;
+          boost::asio::post(*ioGate->io, [strm, out, wrote]() {
+            boost::asio::async_write(
+              *strm, boost::asio::buffer(*out),
+              [out, wrote](const boost::system::error_code& wec, std::size_t) {
+                wrote->set_value(!wec);
+              });
+          });
+        }
+        try {
+          return fut.get();
+        } catch (const std::future_error&) {
+          return false;
+        }
+      };
+
+      HANDLE hIn = ::GetStdHandle(STD_INPUT_HANDLE);
+      DWORD cmode = 0;
+      const bool isConsole = (hIn != INVALID_HANDLE_VALUE && hIn != nullptr &&
+                              ::GetConsoleMode(hIn, &cmode) != 0);
+      const bool rawConsole = isConsole && (cmode & ENABLE_LINE_INPUT) == 0;
+      if (rawConsole) {
+        std::string chunk;
+        std::uint16_t hiSurr = 0;
+        while (!stopStdin->load()) {
+          chunk.clear();
+          int r = ces::platform::readConsoleUtf8(
+            hIn, chunk, hiSurr, -1, nullptr, stopEv.get());
+          if (r == -2) continue;
+          if (r != 1) break;
+          auto out = std::make_shared<ces::Bytes>(
+            reinterpret_cast<const uint8_t*>(chunk.data()),
+            reinterpret_cast<const uint8_t*>(chunk.data()) + chunk.size());
+          if (!sendChunk(std::move(out))) break;
+        }
+      } else {
+        std::array<uint8_t, 4096> buf{};
+        while (!stopStdin->load()) {
+          DWORD got = 0;
+          BOOL ok = (hIn != INVALID_HANDLE_VALUE && hIn != nullptr)
+            ? ::ReadFile(hIn, buf.data(), static_cast<DWORD>(buf.size()), &got, nullptr)
+            : FALSE;
+          if (!ok || got == 0) break;
+          if (stopStdin->load()) break;
+          auto out = std::make_shared<ces::Bytes>();
+          out->reserve(got);
+          if (isConsole) {
+            // Cooked Windows console emits "\r\n" on Enter; normalize to "\n"
+            // for remote line-oriented programs (pipes keep exact raw bytes).
+            for (DWORD i = 0; i < got; ++i) {
+              if (buf[i] == '\r' && i + 1 < got && buf[i + 1] == '\n') continue;
+              out->push_back(buf[i]);
+            }
+          } else {
+            out->assign(buf.begin(), buf.begin() + got);
+          }
+          if (!out->empty() && !sendChunk(std::move(out))) break;
+        }
+      }
+      stdinDone->store(true);
+    });
+
+    boost::asio::post(taskIO_, [readChan]() { (*readChan)(); });
+
+    int code = exitFut.get();
+
+    boost::system::error_code cec;
+    signals->cancel(cec);
+    {
+      std::lock_guard<std::mutex> lk(ioGate->mu);
+      ioGate->alive = false;
+      ioGate->io = nullptr;
+    }
+    // Close stream before draining stdinThread so any in-flight sendChunk
+    // async_write completes immediately instead of blocking fut.get().
+    strm->close();
+    signalStopStdin();
+    if (stdinThread.joinable()) {
+      for (int i = 0; i < 50 && !stdinDone->load(); ++i) {
+        std::shared_ptr<void> th;
+        {
+          std::lock_guard<std::mutex> lk(*threadMu);
+          th = *threadHandle;
+        }
+        if (th) ::CancelSynchronousIo(static_cast<HANDLE>(th.get()));
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      }
+      if (stdinDone->load()) {
+        stdinThread.join();
+      } else {
+        // Fallback if a host pipe handle ignores CancelSynchronousIo: all
+        // captured state is shared_ptr-owned and ioGate->alive is false.
+        stdinThread.detach();
+      }
+    }
+    return code;
+#else
+    auto stdinFd = std::make_shared<
+      boost::asio::posix::stream_descriptor>(taskIO_, STDIN_FILENO);
 
     // The two recursive pump callbacks are owned here by shared_ptr and
     // re-armed through weak_ptrs. taskIO_ keeps running until the Dialer
@@ -472,22 +668,15 @@ public:
             // Blocking write to stdout — io thread is the only writer.
             // EINTR-resume; any other write error means stdout is gone,
             // which we treat as terminal.
-            const uint8_t* p = chanBuf->data();
-            std::size_t left = n;
-            while (left > 0) {
-              ssize_t w = ::write(STDOUT_FILENO, p, left);
-              if (w < 0) {
-                if (errno == EINTR) continue;
-                // Tear down: stdout died, no point in keeping the
-                // channel up.
-                boost::system::error_code cec;
-                strm->close();
-                stdinFd->cancel(cec);
-                signals->cancel(cec);
-                setExit(1);
-                return;
-              }
-              p += w; left -= static_cast<std::size_t>(w);
+            if (!ces::platform::writeAllStdoutRaw(chanBuf->data(), n)) {
+              // Tear down: stdout died, no point in keeping the
+              // channel up.
+              boost::system::error_code cec;
+              strm->close();
+              stdinFd->cancel(cec);
+              signals->cancel(cec);
+              setExit(1);
+              return;
             }
           }
           if (auto self = readChanW.lock()) (*self)();
@@ -513,7 +702,7 @@ public:
             if (auto self = readStdinW.lock()) (*self)();
             return;
           }
-          auto out = std::make_shared<minx::Bytes>(
+          auto out = std::make_shared<ces::Bytes>(
             stdinBuf->begin(), stdinBuf->begin() + n);
           boost::asio::async_write(
             *strm, boost::asio::buffer(*out),
@@ -556,6 +745,7 @@ public:
     stdinFd->cancel(cec);
     signals->cancel(cec);
     return code;
+#endif
   }
 
   // Synchronous line I/O over the ATTACHed stream: post to taskIO_, wait on a future.
@@ -689,6 +879,24 @@ const char* attachErrorName(uint8_t s) {
 class RawTerminal {
 public:
   RawTerminal() {
+#ifdef _WIN32
+    if (!ces::platform::isStdinTty()) return;
+    hIn_ = ::GetStdHandle(STD_INPUT_HANDLE);
+    if (hIn_ != INVALID_HANDLE_VALUE && ::GetConsoleMode(hIn_, &savedIn_)) {
+      DWORD raw = (savedIn_ & ~static_cast<DWORD>(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT)) |
+                  ENABLE_VIRTUAL_TERMINAL_INPUT;
+      if (::SetConsoleMode(hIn_, raw)) {
+        inOn_ = true;
+      } else {
+        raw = savedIn_ & ~static_cast<DWORD>(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT);
+        inOn_ = ::SetConsoleMode(hIn_, raw) != 0;
+      }
+    }
+    hOut_ = ::GetStdHandle(STD_OUTPUT_HANDLE);
+    if (hOut_ != INVALID_HANDLE_VALUE && ::GetConsoleMode(hOut_, &savedOut_)) {
+      outOn_ = ::SetConsoleMode(hOut_, savedOut_ | ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0;
+    }
+#else
     if (!::isatty(STDIN_FILENO)) return;
     fd_ = ::dup(STDIN_FILENO);   // its own copy: the pump closes stdin at its end
     if (fd_ < 0 || ::tcgetattr(fd_, &saved_) != 0) return;
@@ -698,18 +906,33 @@ public:
     t.c_cc[VMIN] = 1;
     t.c_cc[VTIME] = 0;
     on_ = ::tcsetattr(fd_, TCSANOW, &t) == 0;
+#endif
   }
   ~RawTerminal() {
+#ifdef _WIN32
+    if (inOn_ && hIn_ != INVALID_HANDLE_VALUE) ::SetConsoleMode(hIn_, savedIn_);
+    if (outOn_ && hOut_ != INVALID_HANDLE_VALUE) ::SetConsoleMode(hOut_, savedOut_);
+#else
     if (on_) ::tcsetattr(fd_, TCSANOW, &saved_);
     if (fd_ >= 0) ::close(fd_);
+#endif
   }
   RawTerminal(const RawTerminal&) = delete;
   RawTerminal& operator=(const RawTerminal&) = delete;
 
 private:
+#ifdef _WIN32
+  HANDLE hIn_ = INVALID_HANDLE_VALUE;
+  HANDLE hOut_ = INVALID_HANDLE_VALUE;
+  DWORD savedIn_ = 0;
+  DWORD savedOut_ = 0;
+  bool inOn_ = false;
+  bool outOn_ = false;
+#else
   int fd_ = -1;
   termios saved_{};
   bool on_ = false;
+#endif
 };
 
 int runDial(const DialArgs& args) {
@@ -718,8 +941,8 @@ int runDial(const DialArgs& args) {
     return 1;
   }
 
-  // Unbuffered stdio. We use ::write to STDOUT_FILENO directly anyway,
-  // but flip the FILE* layer too in case a fallback path uses it.
+  // Unbuffered binary stdio so raw byte streams survive pipes on Windows too.
+  ces::platform::setStdioRawBinary();
   std::setvbuf(stdin,  nullptr, _IONBF, 0);
   std::setvbuf(stdout, nullptr, _IONBF, 0);
 
@@ -792,12 +1015,8 @@ int runDial(const DialArgs& args) {
     writeControlLine("READY");
     // The greeting rode the accept: it is the first bytes of the raw pipe,
     // exactly as if the program had sent it on open.
-    for (size_t off = 0; off < greeting.size();) {
-      ssize_t w = ::write(STDOUT_FILENO, greeting.data() + off,
-                          greeting.size() - off);
-      if (w < 0 && errno == EINTR) continue;
-      if (w <= 0) break;
-      off += static_cast<size_t>(w);
+    if (!greeting.empty()) {
+      (void)ces::platform::writeAllStdoutRaw(greeting.data(), greeting.size());
     }
     return dialer.runDataPump();
   }
@@ -836,8 +1055,7 @@ int runDial(const DialArgs& args) {
   // The greeting rode the accept: emit it as the first bytes of the stream,
   // exactly as if the program had sent it on open.
   if (!greeting.empty()) {
-    std::cout.write(greeting.data(), static_cast<std::streamsize>(greeting.size()));
-    std::cout.flush();
+    (void)ces::platform::writeAllStdoutRaw(greeting.data(), greeting.size());
   }
 
   std::optional<RawTerminal> raw;

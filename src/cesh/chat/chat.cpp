@@ -1,4 +1,5 @@
 #include "chat/chat.h"
+#include "platform.h"
 
 #include <ces/util/fileperm.h>
 
@@ -8,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cctype>
+#include <cwctype>
 #include <filesystem>
 #include <fstream>
 #include <regex>
@@ -132,10 +134,33 @@ std::string creditsOf(const std::string& raw) {
 std::string outsideScratch(const std::vector<std::string>& args, const std::string& scratch) {
   if (scratch.empty()) return "";
   std::error_code ec;
-  const std::string root = std::filesystem::weakly_canonical(scratch, ec).string();
+  const std::filesystem::path rootPath = std::filesystem::weakly_canonical(scratch, ec);
+  if (ec || rootPath.empty()) return args.empty() ? scratch : args[0];
+  auto isWithinRoot = [&](const std::filesystem::path& cand) -> bool {
+    auto ri = rootPath.begin(), re = rootPath.end();
+    auto ci = cand.begin(), ce = cand.end();
+    while (ri != re) {
+      if (ri->empty()) { ++ri; continue; }
+      while (ci != ce && ci->empty()) ++ci;
+      if (ci == ce) return false;
+#ifdef _WIN32
+      const auto rs = ri->wstring();
+      const auto cs = ci->wstring();
+      if (rs.size() != cs.size()) return false;
+      for (size_t k = 0; k < rs.size(); ++k) {
+        if (std::towlower(rs[k]) != std::towlower(cs[k])) return false;
+      }
+#else
+      if (*ci != *ri) return false;
+#endif
+      ++ri;
+      ++ci;
+    }
+    return true;
+  };
   auto words = commandWords(args);
   const bool keysSave = words.size() >= 2 && words[0] == "keys" && (words[1] == "gen" || words[1] == "add");
-  const char* home = std::getenv("HOME");
+  const std::string home = ces::platform::homeDir();
   // Free text is not a path: the words of a `think` prompt, and the line of
   // `dial --line`. (`think --in file:...` still names a file, and is checked.)
   const bool thinkWords = !words.empty() && words[0] == "think";
@@ -167,12 +192,19 @@ std::string outsideScratch(const std::vector<std::string>& args, const std::stri
     for (const char* z : {"/h/", "/f/", "/p/", "/s/", "/m/"})
       if (p.rfind(z, 0) == 0) server = true;
     if (server) continue;
-    if (p[0] == '~' && home && (p.size() == 1 || p[1] == '/')) p = std::string(home) + p.substr(1);
-    std::filesystem::path full = std::filesystem::path(p).is_absolute()
-                                     ? std::filesystem::path(p)
-                                     : std::filesystem::path(root) / p;
-    std::string c = std::filesystem::weakly_canonical(full, ec).string();
-    if (ec || !(c == root || c.rfind(root + "/", 0) == 0)) return args[i];
+    if (p[0] == '~' && !home.empty() && (p.size() == 1 || p[1] == '/' || p[1] == '\\')) {
+      p = p.size() == 1 ? home : (std::filesystem::path(home) / p.substr(2)).string();
+    }
+    const std::filesystem::path pp(p);
+    // Treat absolute, drive-prefixed (C:foo), and root-directory (/foo or \foo)
+    // paths as rooted rather than relative to scratch so Windows cannot resolve
+    // "/etc/passwd" or "C:secret" unexpectedly.
+    const std::filesystem::path full =
+      (pp.is_absolute() || pp.has_root_name() || pp.has_root_directory())
+        ? pp
+        : rootPath / pp;
+    const std::filesystem::path canon = std::filesystem::weakly_canonical(full, ec);
+    if (ec || !isWithinRoot(canon)) return args[i];
   }
   return "";
 }
@@ -784,9 +816,9 @@ std::string Chat::runFile(const std::string& verb, const std::string& name, cons
     f << body;
     if (!f) return head + "the file could not be written\n\n";
   }
-  ces::setSecurePermission(tmp.string());
-  fs::rename(tmp, file, ec);
-  if (ec) return head + "the file could not be written: " + ec.message() + "\n\n";
+  ces::setSecurePermission(tmp);
+  if (!ces::platform::replaceFileAtomic(tmp, file, ec))
+    return head + "the file could not be written: " + ec.message() + "\n\n";
   emit("result", "0");
   ok_ = true;
   return head + "written, " + std::to_string(count(body)) + " lines\n\n";

@@ -4,10 +4,12 @@
 // `CeshChatE2ETests` runs the real `cesh chat` binary against a server whose
 // think backend is a script, so the model's commands run through cesh.
 
-#define BOOST_TEST_DYN_LINK
+#ifndef CES_CLIENT_ONLY
 #include "test_common.h"
 #include "test_compute_wait.h"
 #include "test_e2e_common.h"
+#endif
+#include "test_portable_tmp.h"
 
 #include "chat/chat.h"
 #include "chat/socket.h"
@@ -15,18 +17,31 @@
 #include <ces/client.h>
 #include <ces/keys.h>
 #include <ces/l2/think_backend.h>
+#ifndef CES_CLIENT_ONLY
 #include <ces/l2/think_handler.h>
 #include <ces/server.h>
+#endif
 
 #include <boost/json.hpp>
 #include <boost/test/unit_test.hpp>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <filesystem>
 #include <fstream>
 #include <mutex>
 #include <thread>
 
 using namespace ces::chat;
+
+#ifdef CES_CLIENT_ONLY
+namespace {
+std::filesystem::path makeUniqueTempDir(const std::string& prefix) {
+  return ces::test_util::makeShortTempDir(prefix);
+}
+}  // namespace
+#endif
 
 namespace {
 
@@ -340,7 +355,10 @@ BOOST_AUTO_TEST_CASE(Memory_SaveLoadSetErase) {
     BOOST_CHECK(m.save());
   }
   // The note file is owner-only, as the wallet.
-  BOOST_CHECK(fs::status(path).permissions() == (fs::perms::owner_read | fs::perms::owner_write));
+#ifndef _WIN32
+  BOOST_CHECK(std::filesystem::status(path).permissions() ==
+              (std::filesystem::perms::owner_read | std::filesystem::perms::owner_write));
+#endif
   Memory m(path);
   BOOST_REQUIRE(m.load());
   BOOST_CHECK_EQUAL(m.notes().at("box"), "ces.pubcom.org:53830");
@@ -452,10 +470,12 @@ BOOST_AUTO_TEST_CASE(Turn_StopEndsAtOnce) {
 // (/h/ /f/ /p/ /s/ /m/) are not local and pass.
 BOOST_AUTO_TEST_CASE(Scratch_IsTheOnlyLocalPlace) {
   auto home = makeUniqueTempDir("chathome");
-  const std::string cesh = (home / ".cesh").string();
-  const std::string scratch = cesh + "/scratch";
-  fs::create_directories(scratch);
-  std::ofstream(cesh + "/CESH_WALLET") << "00ab\n";
+  const std::filesystem::path ceshPath = std::filesystem::path(home.string()) / ".cesh";
+  const std::filesystem::path scratchPath = ceshPath / "scratch";
+  const std::string cesh = ceshPath.generic_string();
+  const std::string scratch = scratchPath.generic_string();
+  std::filesystem::create_directories(scratchPath);
+  std::ofstream(ceshPath / "CESH_WALLET") << "00ab\n";
   auto out = [&](const std::string& line) {
     std::vector<std::string> a;
     BOOST_REQUIRE(splitLine(line, a));
@@ -477,9 +497,12 @@ BOOST_AUTO_TEST_CASE(Scratch_IsTheOnlyLocalPlace) {
   BOOST_CHECK(out("think what is in /etc/hosts").empty());
   BOOST_CHECK(out("dial 3 --line /status").empty());
   BOOST_CHECK(!out("think --in file:/etc/hosts").empty());                      // a file is a file
-  // A symlink in scratch that points out is outside.
-  fs::create_symlink(cesh + "/CESH_WALLET", scratch + "/w");
-  BOOST_CHECK(!out("file put w backup").empty());
+  // A symlink in scratch that points out is outside (skip if OS disallows unprivileged symlinks).
+  {
+    std::error_code sec;
+    std::filesystem::create_symlink(ceshPath / "CESH_WALLET", scratchPath / "w", sec);
+    if (!sec) BOOST_CHECK(!out("file put w backup").empty());
+  }
 
   Script s;
   s.replies = {Say("", {"file put " + cesh + "/CESH_WALLET backup.txt"}), "ok"};
@@ -506,11 +529,13 @@ BOOST_AUTO_TEST_CASE(Files_WriteReadLs) {
   Chat chat(o, s.hooks(), Memory());
   chat.turn("write a lua program");
   BOOST_CHECK_EQUAL(s.asks, 1u);
-  std::ifstream f(scratch + "/hello.lua");
+  std::ifstream f(std::filesystem::path(scratch) / "hello.lua", std::ios::binary);
   std::string content((std::istreambuf_iterator<char>(f)), {});
   BOOST_CHECK_EQUAL(content, "local a = 1\nces.run()\n");
-  BOOST_CHECK(fs::status(scratch + "/hello.lua").permissions() ==
-              (fs::perms::owner_read | fs::perms::owner_write));
+#ifndef _WIN32
+  BOOST_CHECK(std::filesystem::status(std::filesystem::path(scratch) / "hello.lua").permissions() ==
+              (std::filesystem::perms::owner_read | std::filesystem::perms::owner_write));
+#endif
   chat.turn("show it");
   const std::string t = chat.transcript();
   BOOST_CHECK(has(t, "RESULT of `read hello.lua`: 2 lines\nlocal a = 1\nces.run()"));
@@ -1090,21 +1115,30 @@ BOOST_AUTO_TEST_CASE(Context_Text) {
 // A chat that closes the connection before the end of the turn is an error
 // for the client: a program that drives the chat must not take it as done.
 BOOST_AUTO_TEST_CASE(Socket_ClientFailsWhenTheChatLeaves) {
-  auto dir = makeUniqueTempDir("chatsock");
-  const std::string path = (dir / "c.sock").string();
+  ces::test_util::TempDirGuard dir("cs");
+  const std::string path = (dir.path / "c.sock").string();
+  std::atomic<bool> ready{false};
+  std::atomic<bool> ok{false};
+  std::atomic<bool> gotNext{false};
+  std::string gotMsg;
+  std::string listenErr;
   std::thread server([&] {
     ChatSocket sock;
-    std::string err;
-    BOOST_REQUIRE(sock.listen(path, err));
-    std::string m;
-    BOOST_CHECK(sock.next(m));
-    BOOST_CHECK_EQUAL(m, "say hi");
+    ok = sock.listen(path, listenErr);
+    ready = true;
+    if (!ok) return;
+    gotNext = sock.next(gotMsg);
     sock.send("show", "half a turn");
     // The socket goes away here, with no done.
   });
-  BOOST_REQUIRE(ces::waitUntil([&] { return fs::exists(path); }));
+  while (!ready.load()) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  BOOST_REQUIRE_MESSAGE(ok.load(), "ChatSocket::listen failed: " << listenErr);
   BOOST_CHECK_EQUAL(chatClient(path, "say hi"), 1);
   server.join();
+  BOOST_CHECK(gotNext.load());
+  BOOST_CHECK_EQUAL(gotMsg, "say hi");
 }
 
 BOOST_AUTO_TEST_CASE(Socket_EventEscaping) {
@@ -1116,6 +1150,7 @@ BOOST_AUTO_TEST_CASE(Socket_EventEscaping) {
 
 BOOST_AUTO_TEST_SUITE_END()
 
+#ifndef CES_CLIENT_ONLY
 // ---------------------------------------------------------------------------
 // End to end: the cesh binary, a real server, a scripted model.
 // ---------------------------------------------------------------------------
@@ -1401,3 +1436,4 @@ BOOST_AUTO_TEST_CASE(Think_ChatRefusesABadRequest) {
 }
 
 BOOST_AUTO_TEST_SUITE_END()
+#endif  // CES_CLIENT_ONLY

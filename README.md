@@ -51,13 +51,32 @@ Each account entry consumes 64 bytes of RAM. Each asset entry consumes 256 bytes
 
 ## Building
 
-Requires: C++20 compiler, CMake 3.28+, Boost 1.83+ (log, log_setup, stacktrace_addr2line), and ICU. The static Boost.Log libraries link to ICU. On Ubuntu, install `libboost-all-dev` and `libicu-dev`. Qt6 is optional (for `cesqt`). All other dependencies are pulled in by CMake.
+Requires: C++20 compiler, CMake 3.28+, and Boost 1.83+ (`log`, `log_setup`, plus `stacktrace_addr2line` on full Linux builds). All other C++ dependencies are pulled in by CMake.
+
+### Full stack (Linux)
+
+On Ubuntu, install `pkg-config libboost-all-dev libicu-dev libluajit-5.1-dev` (plus `libssl-dev` for `--mail`/`--think`/`--agent`). Qt6 is optional (for `cesqt`).
 
 ```bash
 ./build.sh debug            # Debug build
 ./build.sh release          # Optimized build
 ./build.sh debug --test     # Build and run tests
 ```
+
+### Portable `cesh` CLI & client library (Linux, macOS, FreeBSD/Unix, Windows)
+
+`CES_CLIENT_ONLY=ON` (the default on non-Linux hosts) builds `ceslib`, `cesh`, and the portable `ceshtests` unit suite without LuaJIT, Qt, or server dependencies:
+
+```bash
+cmake -S . -B build/client -G Ninja -DCMAKE_BUILD_TYPE=Release -DCES_CLIENT_ONLY=ON
+cmake --build build/client --parallel
+ctest --test-dir build/client --output-on-failure
+```
+
+Useful portable CMake knobs:
+- `-DBoost_USE_STATIC_LIBS=OFF` to link against shared Boost libraries (e.g. Alpine, FreeBSD, Fedora).
+- `-DCES_MARCH=""` to build generic baseline x86-64 binaries without `-march=x86-64-v3`.
+- `-DCES_BUILD_CESH=OFF` if a downstream consumer only wants `ceslib`.
 
 ## Running a server
 
@@ -95,7 +114,9 @@ Run `./cesnet` or `./cesnetbot` with no arguments for full usage.
 
 ## Portability
 
-The `ces` stack is written primarily on and tested on Linux.
+The `ces` server is written primarily for and tested on Linux.
+
+The `cesh` command-line client and the client subset of `ceslib` (`-DCES_CLIENT_ONLY=ON`) are portable across Linux (GCC/Clang, glibc/musl), macOS (Apple Silicon / Intel), FreeBSD/Unix, and Windows (MSVC and MSYS2/UCRT64), and are continuously built and tested on all of them in CI.
 
 The graphical client (`cesqt`) is written using Qt and should work on Windows, Mac and Linux.
 

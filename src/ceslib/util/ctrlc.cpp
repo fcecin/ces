@@ -14,7 +14,9 @@ namespace internal {
 volatile std::sig_atomic_t g_interrupted = 0;
 }
 
-extern "C" void interrupt_handler(int) { internal::g_interrupted += 1; }
+extern "C" void interrupt_handler(int) {
+  internal::g_interrupted = internal::g_interrupted + 1;
+}
 
 // The stack trace rides libbacktrace (Linux only); elsewhere the handler
 // still reports and exits, without a trace.

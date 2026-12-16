@@ -3,9 +3,10 @@
 // command. `ManualBuiltinTests` checks that every page that ships in cesh is
 // sound: each has a title and a summary, and each internal link reaches a page.
 
-#define BOOST_TEST_DYN_LINK
+#ifndef CES_CLIENT_ONLY
 #include "test_common.h"
 #include "test_e2e_common.h"
+#endif
 
 #include "man/http.h"
 #include "man/manual.h"
@@ -300,6 +301,7 @@ BOOST_AUTO_TEST_CASE(EveryShippedPageIsSound) {
   }
 }
 
+#ifndef CES_CLIENT_ONLY
 BOOST_AUTO_TEST_CASE(Cesh_ManCommand) {
   const std::string cesh = ces::e2e::findCeshBinary();
   auto r = ces::e2e::runShell(cesh + " man", 30);
@@ -328,5 +330,6 @@ BOOST_AUTO_TEST_CASE(Cesh_ManCommand) {
   BOOST_CHECK_EQUAL(r.exitCode, 1);
   BOOST_CHECK(contains(r.out, "No page or command"));
 }
+#endif
 
 BOOST_AUTO_TEST_SUITE_END()

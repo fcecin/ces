@@ -1,7 +1,10 @@
-#include "test_common.h"
-
 #include <ces/buffer.h>
+#include <ces/keys.h>
 
+#include <boost/test/unit_test.hpp>
+
+#include <array>
+#include <span>
 #include <stdexcept>
 
 BOOST_AUTO_TEST_SUITE(BufferTests)

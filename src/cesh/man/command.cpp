@@ -2,11 +2,10 @@
 
 #include "man/http.h"
 #include "man/manual.h"
+#include "platform.h"
 
 #include <boost/asio/ip/address.hpp>
 #include <boost/asio/signal_set.hpp>
-
-#include <unistd.h>
 
 #include <iostream>
 
@@ -57,7 +56,7 @@ CLI::App* addManCommand(CLI::App& app, ManArgs& args) {
 
 int runMan(CLI::App& app, const ManArgs& args) {
   const Manual& m = Manual::builtin();
-  const bool styled = ::isatty(STDOUT_FILENO) != 0;
+  const bool styled = ces::platform::stdoutSupportsAnsi();
 
   if (args.serve) {
     boost::system::error_code ec;

@@ -1,11 +1,15 @@
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <thread>
 #include <fstream>
 #include <filesystem>
 #include <iostream>
 #include <iomanip>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -15,6 +19,7 @@
 #include "dial.h"
 #include "cesh_run.h"
 #include "bootstrap_command.h"
+#include "platform.h"
 #include "chat/command.h"
 #include "man/command.h"
 
@@ -25,7 +30,6 @@
 #include <ces/l2/file_client.h>
 #include <ces/l2/mail_client.h>
 #include <ces/l2/think_client.h>
-#include <unistd.h>
 #include <ces/ramfilestore.h>
 #include <ces/util/ctrlc.h>
 #include <ces/util/log.h>
@@ -1065,9 +1069,8 @@ int ceshRun(int argc, char* argv[]) {
 
   Wallet wallet;
   auto cesh_home = []() -> std::filesystem::path {
-    const char* h = std::getenv("HOME");
-    if (!h) h = std::getenv("USERPROFILE");
-    return h ? std::filesystem::path(h) : std::filesystem::current_path();
+    const std::string h = ces::platform::homeDir();
+    return !h.empty() ? std::filesystem::path(h) : std::filesystem::current_path();
   };
 
   auto cesh_resolve_path = [&](const std::string& arg) -> std::filesystem::path {
@@ -1423,6 +1426,7 @@ int ceshRun(int argc, char* argv[]) {
       }
       if (g_quiet) {
         // Pipe mode: data only, raw bytes.
+        ces::platform::setStdoutBinary();
         std::cout.write(reinterpret_cast<const char*>(bytes.data()),
                         static_cast<std::streamsize>(bytes.size()));
       } else {
@@ -2164,6 +2168,7 @@ int ceshRun(int argc, char* argv[]) {
       } else if (file_hex_output) {
         std::cout << ces::bytesToHex(got) << "\n";
       } else {
+        ces::platform::setStdoutBinary();
         std::cout.write(reinterpret_cast<const char*>(got.data()), got.size());
       }
 
@@ -2393,11 +2398,12 @@ int ceshRun(int argc, char* argv[]) {
       ces::Bytes putBytes;
       if (cmd_dfp->parsed()) {
         if (df_local_arg == "-") {
-          if (::isatty(STDIN_FILENO)) {
+          if (ces::platform::isStdinTty()) {
             std::cerr << "Error: stdin is a terminal. Pipe the content in,"
                          " or give a local file.\n";
             return 1;
           }
+          ces::platform::setStdinBinary();
           putBytes.assign(std::istreambuf_iterator<char>(std::cin),
                           std::istreambuf_iterator<char>());
         } else {
@@ -2447,15 +2453,21 @@ int ceshRun(int argc, char* argv[]) {
       // `size` bytes at the server's current feeFileRent.
       auto upfrontFor = [&](uint64_t size) -> uint64_t {
         if (feeFileRent == 0 || size == 0) return 0;
-        // 15 min = 900 seconds = 9e8 us. A day = 8.64e10 us.
-        // owed = size * rate * 9e8 / 8.64e10 (floor). Use __uint128_t.
-        __uint128_t owed = static_cast<__uint128_t>(size) *
-                           static_cast<__uint128_t>(feeFileRent) *
-                           static_cast<__uint128_t>(900'000'000ull);
-        owed /= static_cast<__uint128_t>(86'400'000'000ull);
-        if (owed > std::numeric_limits<uint64_t>::max())
-          return std::numeric_limits<uint64_t>::max();
-        return static_cast<uint64_t>(owed);
+        // 15 min = 900 seconds = 9e8 us; 1 day = 8.64e10 us; 9e8 / 8.64e10 == 1 / 96.
+        // Compute floor((size * feeFileRent) / 96) with saturating 64-bit math
+        // (no __uint128_t, so MSVC and 32-bit targets compile cleanly).
+        constexpr uint64_t kDiv = 96;
+        constexpr uint64_t kMax = std::numeric_limits<uint64_t>::max();
+        const uint64_t q = size / kDiv;
+        const uint64_t r = size % kDiv;
+        if (q > 0 && feeFileRent > kMax / q) return kMax;
+        const uint64_t term1 = q * feeFileRent;
+        const uint64_t p = feeFileRent / kDiv;
+        const uint64_t s = feeFileRent % kDiv;
+        // r < 96, so r*p < kMax and r*s < 9216; neither can overflow.
+        const uint64_t term2 = r * p + (r * s) / kDiv;
+        if (term1 > kMax - term2) return kMax;
+        return term1 + term2;
       };
 
       uint8_t rc = cfc.connect(host, rpcPort_arg, actorKey);
@@ -2634,6 +2646,8 @@ int ceshRun(int argc, char* argv[]) {
                       << df_local_arg << "\n";
             return 1;
           }
+        } else {
+          ces::platform::setStdoutBinary();
         }
         std::ostream& sink = toStdout ? std::cout : fout;
 
@@ -2672,8 +2686,7 @@ int ceshRun(int argc, char* argv[]) {
           return 1;
         }
         std::error_code ec;
-        std::filesystem::rename(partPath, df_local_arg, ec);
-        if (ec) {
+        if (!ces::platform::replaceFileAtomic(partPath, df_local_arg, ec)) {
           std::cerr << "Error: rename to " << df_local_arg << " failed: "
                     << ec.message() << "\n";
           std::filesystem::remove(partPath, ec);
@@ -2957,6 +2970,7 @@ int ceshRun(int argc, char* argv[]) {
         } else if (compute_hex_output) {
           std::cout << ces::bytesToHex(reply) << "\n";
         } else {
+          ces::platform::setStdoutBinary();
           std::cout.write(reinterpret_cast<const char*>(reply.data()),
                           static_cast<std::streamsize>(reply.size()));
         }
@@ -3022,11 +3036,12 @@ int ceshRun(int argc, char* argv[]) {
       if (prompt.empty()) {
         // No words and no --in: the prompt comes from stdin. A terminal
         // would wait silently for Ctrl-D, so say how to give a prompt.
-        if (::isatty(STDIN_FILENO)) {
+        if (ces::platform::isStdinTty()) {
           std::cerr << "Error: no prompt. Give it as words (cesh think hello"
                        " there), with --in, or pipe it on stdin.\n";
           return 1;
         }
+        ces::platform::setStdinBinary();
         prompt.assign(std::istreambuf_iterator<char>(std::cin),
                       std::istreambuf_iterator<char>());
       }

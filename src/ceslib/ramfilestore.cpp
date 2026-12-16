@@ -376,6 +376,7 @@ std::vector<minx::Hash> readRamfileScan(const std::string& path) {
   if (!ifs) return keys;
   std::string line;
   while (std::getline(ifs, line)) {
+    if (!line.empty() && line.back() == '\r') line.pop_back();
     if (line.empty()) continue;
     minx::Hash h;
     try {

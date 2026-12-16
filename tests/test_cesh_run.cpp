@@ -2,9 +2,6 @@
 // its stdout and stderr captured and the standard streams put back after it.
 // cesh chat runs each command this way.
 
-#define BOOST_TEST_DYN_LINK
-#include "test_common.h"
-
 #include "cesh_run.h"
 
 #include <boost/test/unit_test.hpp>

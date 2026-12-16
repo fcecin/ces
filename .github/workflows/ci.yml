@@ -6,8 +6,8 @@ on:
   pull_request:
 
 jobs:
-  # The full truth: server + client, every optional feature on. Linux is the
-  # server's home platform. Runs the unit + L2 integration suites; the E2E
+  # The full truth: server + client + cesh, every optional feature on. Linux is
+  # the server's home platform. Runs the unit + L2 integration suites; the E2E
   # suites are excluded (they shell out to the Qt cesqt binary, which is not
   # built here, or spawn processes under tight timeouts that are flaky on a
   # shared runner). E2E is a local pre-release gate; run ./build.sh debug
@@ -27,11 +27,54 @@ jobs:
           ./build.sh debug --hyle --mail --think --agent --test
           '!*E2E*:!CesqtApi:!SigtermPersistence'
 
-  # The portable contract: CES_CLIENT_ONLY builds ceslib alone (keys/protocol/
-  # client, CesPlexClient, L2 file+compute clients, utils) with no LuaJIT, Qt,
-  # tools, or tests. This is the subset a pure client links.
-  macos-client:
-    name: macos client engine
+  # The portable contract: CES_CLIENT_ONLY builds ceslib, ceshcore, the cesh
+  # CLI executable, and the portable ceshtests unit suite with no LuaJIT, Qt,
+  # server code, or Linux-only deps. Checked across Linux (Clang + musl),
+  # macOS (arm64 AppleClang), FreeBSD (Clang), and Windows (UCRT64 GCC + MSVC).
+  linux-clang-cesh:
+    name: linux (clang) cesh + tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: System deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang ninja-build libboost-log-dev
+      - name: Configure
+        run: >
+          cmake -S . -B build/client -G Ninja -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+          -DCES_CLIENT_ONLY=ON
+      - name: Build
+        run: cmake --build build/client --parallel
+      - name: Unit tests
+        run: ctest --test-dir build/client --output-on-failure
+      - name: CLI smoke
+        run: |
+          ./build/client/cesh --version
+          ./build/client/cesh --help >/dev/null
+          ./build/client/cesh man rent >/dev/null
+
+  linux-alpine-musl-cesh:
+    name: linux (alpine musl) cesh + tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build + test in Alpine Linux (musl, shared Boost, baseline arch)
+        run: |
+          docker run --rm -v "$GITHUB_WORKSPACE:/src:ro" alpine:latest sh -ec '
+            apk add --no-cache build-base cmake ninja git boost-dev linux-headers
+            cmake -S /src -B /tmp/build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+              -DCES_CLIENT_ONLY=ON -DCES_MARCH=""
+            cmake --build /tmp/build --parallel
+            ctest --test-dir /tmp/build --output-on-failure
+            /tmp/build/cesh --version
+            /tmp/build/cesh --help >/dev/null
+            /tmp/build/cesh man rent >/dev/null
+          '
+
+  macos-cesh:
+    name: macos (arm64) cesh + tests
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -42,31 +85,113 @@ jobs:
           cmake -S . -B build/client -G Ninja -DCMAKE_BUILD_TYPE=Release
           -DCES_CLIENT_ONLY=ON
       - name: Build
-        run: cmake --build build/client
+        run: cmake --build build/client --parallel
+      - name: Unit tests
+        run: ctest --test-dir build/client --output-on-failure
+      - name: CLI smoke
+        run: |
+          ./build/client/cesh --version
+          ./build/client/cesh --help >/dev/null
+          ./build/client/cesh man rent >/dev/null
 
-  windows-client:
-    name: windows client engine
+  windows-ucrt64-cesh:
+    name: windows (ucrt64 gcc) cesh + tests
     runs-on: windows-latest
     defaults:
       run:
         shell: msys2 {0}
     steps:
       - uses: actions/checkout@v4
-      - name: MSYS2 / MinGW64 toolchain + deps
+      - name: MSYS2 / UCRT64 toolchain + deps
         uses: msys2/setup-msys2@v2
         with:
-          msystem: MINGW64
+          msystem: UCRT64
           update: true
           install: >-
             git
-            make
-            mingw-w64-x86_64-gcc
-            mingw-w64-x86_64-cmake
-            mingw-w64-x86_64-ninja
-            mingw-w64-x86_64-boost
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-boost
       - name: Configure
         run: >
           cmake -S . -B build/client -G Ninja -DCMAKE_BUILD_TYPE=Release
           -DCES_CLIENT_ONLY=ON
       - name: Build
-        run: cmake --build build/client
+        run: cmake --build build/client --parallel
+      - name: Unit tests
+        run: ctest --test-dir build/client --output-on-failure
+      - name: CLI smoke
+        run: |
+          ./build/client/cesh.exe --version
+          ./build/client/cesh.exe --help >/dev/null
+          ./build/client/cesh.exe man rent >/dev/null
+
+  windows-msvc-cesh:
+    name: windows (msvc) cesh + tests
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install prebuilt Boost (MSVC x64 static)
+        id: install-boost
+        uses: MarkusJx/install-boost@v2
+        with:
+          boost_version: "1.87.0"
+          toolset: msvc
+          platform_version: "2022"
+          arch: x86
+          link: static
+      - name: Setup MSVC developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Configure
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cmake -S . -B build/client -G Ninja -DCMAKE_BUILD_TYPE=Release `
+            -DCES_CLIENT_ONLY=ON -DBoost_USE_STATIC_LIBS=ON `
+            -DBoost_ROOT="${{ steps.install-boost.outputs.BOOST_ROOT }}"
+      - name: Build
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cmake --build build/client --parallel
+      - name: Unit tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          ctest --test-dir build/client --output-on-failure
+      - name: CLI smoke
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          .\build\client\cesh.exe --version
+          .\build\client\cesh.exe --help | Out-Null
+          .\build\client\cesh.exe man rent | Out-Null
+
+  freebsd-cesh:
+    name: freebsd (clang) cesh + tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build + test in FreeBSD VM
+        uses: vmactions/freebsd-vm@v1
+        with:
+          release: "14"
+          copyback: false
+          prepare: |
+            pkg update
+            pkg install -y git cmake ninja boost-libs
+          run: |
+            cmake -S . -B build/client -G Ninja -DCMAKE_BUILD_TYPE=Release \
+              -DCES_CLIENT_ONLY=ON -DCES_MARCH=""
+            cmake --build build/client --parallel
+            ctest --test-dir build/client --output-on-failure
+            ./build/client/cesh --version
+            ./build/client/cesh --help >/dev/null
+            ./build/client/cesh man rent >/dev/null

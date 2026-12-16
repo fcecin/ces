@@ -14,9 +14,9 @@
 #include <ces/keys.h>
 #include <ces/buffer.h>
 #include <ces/protocol.h>
-#include <ces/server.h>
 #include <ces/types.h>
 
+#include <cstring>
 #include <optional>
 #include <random>
 
@@ -26,7 +26,7 @@ namespace ces {
 inline minx::Hash buildAutoexecKey(const HashPrefix& accountPrefix) {
   minx::Hash key{};
   // bytes 0-7: zeros (already)
-  ces::Buffer::poke<uint64_t>(&key[8], CesConfig::AUTOEXEC_KEY_MAGIC);
+  ces::Buffer::poke<uint64_t>(&key[8], ces::AUTOEXEC_KEY_MAGIC);
   std::memcpy(&key[16], accountPrefix.data(), 8);
   // bytes 24-31: random (LE — read from key purely as opaque bytes)
   std::mt19937_64 rng(std::random_device{}());

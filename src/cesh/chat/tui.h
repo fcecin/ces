@@ -156,6 +156,9 @@ private:
   std::vector<size_t> drawnWidths_;   // the width of each footer line as drawn
   LineEditor editor_;
   std::string pushback_;   // bytes read ahead by readKey, read first next time
+#ifdef _WIN32
+  std::uint16_t highSurrogate_ = 0;   // split UTF-16 surrogate pair across console reads
+#endif
   std::chrono::steady_clock::time_point lastByte_{};   // when readKey got its last byte
   std::thread spinner_;
   std::atomic<bool> spinning_{false};

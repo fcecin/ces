@@ -1,6 +1,6 @@
-#include "test_common.h"
-
 #include <ces/util/hex.h>
+
+#include <boost/test/unit_test.hpp>
 
 #include <stdexcept>
 

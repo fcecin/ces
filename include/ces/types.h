@@ -440,6 +440,10 @@ constexpr uint64_t PRICE_MAX = static_cast<uint64_t>(UINT32_MAX) * PRICE_UNIT;
 // Default CES server UDP port.
 constexpr uint16_t DEFAULT_PORT = 53830;
 
+// Autoexec key pattern: assets whose key matches this magic in bytes 8..15
+// hold signed CesRunAsset packets executed on server boot.
+constexpr uint64_t AUTOEXEC_KEY_MAGIC = 0xCE5C40E70000ULL;
+
 // The conventional CesPlex rpc_port: the main port + 1. Not a compiled-in
 // default (rpc_port = 0 stays the master off-switch); this is the number
 // clients assume when an address names no port (cwb's file:// compute://

@@ -1,4 +1,5 @@
 #include "cesh_run.h"
+#include "platform.h"
 
 #include <exception>
 #include <iostream>
@@ -37,6 +38,7 @@ CeshResult ceshCapture(const std::vector<std::string>& args, const std::string& 
   std::ostringstream out, err;
   CeshResult r;
   {
+    ces::platform::ScopedStdioCapture cap;
     StreamSwap si(std::cin, in.rdbuf());
     StreamSwap so(std::cout, out.rdbuf());
     StreamSwap se(std::cerr, err.rdbuf());

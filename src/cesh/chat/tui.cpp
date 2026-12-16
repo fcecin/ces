@@ -1,13 +1,25 @@
 #include "chat/tui.h"
+#include "platform.h"
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <poll.h>
 #include <sys/ioctl.h>
 #include <termios.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <cerrno>
 #include <csignal>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -25,7 +37,58 @@ const char* kBold = "\x1b[1m";
 const char* kAccent = "\x1b[38;5;45m";   // the box and the prompt
 const char* kQuestion = "\x1b[38;5;214m";
 
-// The terminal state before raw mode, for the signal handlers.
+// The terminal state before raw mode, for the signal/atexit handlers.
+#ifdef _WIN32
+HANDLE g_hIn = INVALID_HANDLE_VALUE;
+HANDLE g_hOut = INVALID_HANDLE_VALUE;
+DWORD g_savedInMode = 0;
+DWORD g_savedOutMode = 0;
+UINT g_savedInCp = 0;
+UINT g_savedOutCp = 0;
+bool g_raw = false;
+volatile std::sig_atomic_t g_resized = 0;
+
+void restoreTerminal() {
+  if (!g_raw) return;
+  static const char seq[] = "\x1b[?2004l\x1b[?25h";   // paste mode off, cursor on
+  DWORD written = 0;
+  if (g_hOut != INVALID_HANDLE_VALUE) {
+    ::WriteFile(g_hOut, seq, static_cast<DWORD>(sizeof seq - 1), &written, nullptr);
+    ::SetConsoleMode(g_hOut, g_savedOutMode);
+  }
+  if (g_hIn != INVALID_HANDLE_VALUE) {
+    ::SetConsoleMode(g_hIn, g_savedInMode);
+  }
+  if (g_savedInCp != 0) ::SetConsoleCP(g_savedInCp);
+  if (g_savedOutCp != 0) ::SetConsoleOutputCP(g_savedOutCp);
+  g_raw = false;
+}
+
+extern "C" void onFatal(int sig) {
+  restoreTerminal();
+  std::signal(sig, SIG_DFL);
+  std::raise(sig);
+}
+
+// Write to the terminal directly: ceshCapture swaps std::cout while a cesh
+// command runs, and the spinner draws during commands.
+void out(const std::string& s) {
+  if (s.empty()) return;
+  if (g_hOut != INVALID_HANDLE_VALUE) {
+    size_t off = 0;
+    while (off < s.size()) {
+      DWORD chunk = static_cast<DWORD>(std::min<size_t>(s.size() - off, 1u << 20));
+      DWORD written = 0;
+      if (!::WriteFile(g_hOut, s.data() + off, chunk, &written, nullptr) || written == 0) return;
+      off += written;
+    }
+    return;
+  }
+  ces::platform::writeAllStdoutRaw(s.data(), s.size());
+}
+
+#else
+
 termios g_saved{};
 bool g_raw = false;
 volatile std::sig_atomic_t g_resized = 0;
@@ -60,6 +123,8 @@ void out(const std::string& s) {
   }
 }
 
+#endif
+
 // Split `s` into rows of at most `w` code points.
 std::vector<std::string> wrap(const std::string& s, size_t w) {
   std::vector<std::string> rows(1);
@@ -73,11 +138,6 @@ std::vector<std::string> wrap(const std::string& s, size_t w) {
     if (!isCont(s[i])) ++n;
   }
   return rows;
-}
-
-std::string padTo(const std::string& s, size_t w) {
-  size_t d = displayWidth(s);
-  return d >= w ? s : s + std::string(w - d, ' ');
 }
 
 // Cut `s` to `w` columns (ANSI codes kept, an ellipsis at the end).
@@ -303,13 +363,59 @@ Tui::Tui() = default;
 Tui::~Tui() { stop(); }
 
 size_t Tui::columns() const {
+#ifdef _WIN32
+  HANDLE hOut = g_hOut != INVALID_HANDLE_VALUE ? g_hOut : ::GetStdHandle(STD_OUTPUT_HANDLE);
+  CONSOLE_SCREEN_BUFFER_INFO csbi{};
+  if (hOut != INVALID_HANDLE_VALUE && ::GetConsoleScreenBufferInfo(hOut, &csbi)) {
+    int cols = csbi.srWindow.Right - csbi.srWindow.Left + 1;
+    if (cols > 0) return static_cast<size_t>(cols);
+  }
+  return 80;
+#else
   winsize ws{};
   if (::ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0) return ws.ws_col;
   return 80;
+#endif
 }
 
 bool Tui::start() {
-  if (!::isatty(STDIN_FILENO) || !::isatty(STDOUT_FILENO)) return false;
+#ifdef _WIN32
+  if (!ces::platform::isStdinTty() || !ces::platform::isStdoutTty()) return false;
+  HANDLE hIn = ::GetStdHandle(STD_INPUT_HANDLE);
+  HANDLE hOut = ::GetStdHandle(STD_OUTPUT_HANDLE);
+  if (hIn == INVALID_HANDLE_VALUE || hOut == INVALID_HANDLE_VALUE) return false;
+  DWORD inMode = 0, outMode = 0;
+  if (!::GetConsoleMode(hIn, &inMode) || !::GetConsoleMode(hOut, &outMode)) return false;
+  DWORD wantOut = outMode | ENABLE_VIRTUAL_TERMINAL_PROCESSING | DISABLE_NEWLINE_AUTO_RETURN;
+  if (!::SetConsoleMode(hOut, wantOut)) {
+    wantOut = outMode | ENABLE_VIRTUAL_TERMINAL_PROCESSING;
+    if (!::SetConsoleMode(hOut, wantOut)) return false;
+  }
+  DWORD wantIn = (inMode & ~static_cast<DWORD>(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT |
+                                               ENABLE_PROCESSED_INPUT)) |
+                 ENABLE_VIRTUAL_TERMINAL_INPUT | ENABLE_WINDOW_INPUT;
+  if (!::SetConsoleMode(hIn, wantIn)) {
+    ::SetConsoleMode(hOut, outMode);
+    return false;
+  }
+  g_hIn = hIn;
+  g_hOut = hOut;
+  g_savedInMode = inMode;
+  g_savedOutMode = outMode;
+  g_savedInCp = ::GetConsoleCP();
+  g_savedOutCp = ::GetConsoleOutputCP();
+  ::SetConsoleCP(CP_UTF8);
+  ::SetConsoleOutputCP(CP_UTF8);
+  g_raw = true;
+  std::atexit(restoreTerminal);
+  std::signal(SIGTERM, onFatal);
+  out("\x1b[?2004h");   // bracketed paste on
+  started_ = true;
+  std::lock_guard<std::mutex> lk(mu_);
+  draw();
+  return true;
+#else
+  if (!ces::platform::isStdinTty() || !ces::platform::isStdoutTty()) return false;
   if (::tcgetattr(STDIN_FILENO, &g_saved) != 0) return false;
   termios raw = g_saved;
   raw.c_lflag &= ~static_cast<tcflag_t>(ICANON | ECHO | ISIG | IEXTEN);
@@ -329,6 +435,7 @@ bool Tui::start() {
   std::lock_guard<std::mutex> lk(mu_);
   draw();
   return true;
+#endif
 }
 
 void Tui::stop() {
@@ -436,12 +543,25 @@ void Tui::spin() {
   while (spinning_) {
     // Nothing reads keys while the chat works, so watch for Ctrl+C here: it
     // ends cesh chat at once, as at the prompt.
+#ifdef _WIN32
+    if (g_hIn != INVALID_HANDLE_VALUE) {
+      std::string pending;
+      std::uint16_t surr = 0;
+      bool resized = false;
+      while (ces::platform::readConsoleUtf8(g_hIn, pending, surr, 0, &resized) == 1) {
+        if (pending.find('\x03') != std::string::npos) quitNow();
+        pending.clear();
+      }
+      if (resized) g_resized = 1;
+    }
+#else
     pollfd p{STDIN_FILENO, POLLIN, 0};
     while (::poll(&p, 1, 0) > 0) {
       unsigned char c = 0;
       if (::read(STDIN_FILENO, &c, 1) != 1) break;
       if (c == 3) quitNow();
     }
+#endif
     {
       std::lock_guard<std::mutex> lk(mu_);
       auto secs = std::chrono::duration_cast<std::chrono::seconds>(
@@ -615,6 +735,19 @@ LineEditor::Key Tui::readKey(std::string& text) {
       pushback_.erase(0, 1);
       return 1;
     }
+#ifdef _WIN32
+    if (g_resized && waitMs < 0) {
+      g_resized = 0;
+      return -2;
+    }
+    bool resized = false;
+    int r = ces::platform::readConsoleUtf8(g_hIn, pushback_, highSurrogate_, waitMs, &resized);
+    if (resized) g_resized = 1;
+    if (r != 1) return r;
+    c = static_cast<unsigned char>(pushback_.front());
+    pushback_.erase(0, 1);
+    return 1;
+#else
     if (waitMs >= 0) {
       pollfd p{STDIN_FILENO, POLLIN, 0};
       int r = ::poll(&p, 1, waitMs);
@@ -622,6 +755,7 @@ LineEditor::Key Tui::readKey(std::string& text) {
     }
     ssize_t n = ::read(STDIN_FILENO, &c, 1);
     return n == 1 ? 1 : (n < 0 && errno == EINTR ? -2 : 0);
+#endif
   };
   unsigned char c = 0;
   int r = readByte(c, -1);
@@ -654,12 +788,14 @@ LineEditor::Key Tui::readKey(std::string& text) {
         text = " ";
         return K::Paste;
       }
-      pollfd p{STDIN_FILENO, POLLIN, 0};
-      if (::poll(&p, 1, 0) > 0) {
-        unsigned char nx = 0;
-        if (c == '\r' && ::read(STDIN_FILENO, &nx, 1) == 1) {
-          if (nx == '\n' && ::poll(&p, 1, 0) <= 0) return K::Enter;
-          pushback_ += static_cast<char>(nx);   // the paste goes on
+      unsigned char nx = 0;
+      if (readByte(nx, 0) == 1) {
+        if (c == '\r' && nx == '\n') {
+          unsigned char after = 0;
+          if (readByte(after, 0) != 1) return K::Enter;
+          pushback_.insert(pushback_.begin(), static_cast<char>(after));
+        } else {
+          pushback_.insert(pushback_.begin(), static_cast<char>(nx));
         }
         text = " ";
         return K::Paste;

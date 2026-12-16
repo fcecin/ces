@@ -282,7 +282,7 @@ struct CesConfig {
   // Autoexec key pattern: assets whose key matches this pattern
   // are parsed as signed CesRunAsset packets and executed on server boot.
   // Key layout: [8 zero bytes][8 AUTOEXEC_MAGIC bytes][8 account prefix][8 random]
-  static constexpr uint64_t AUTOEXEC_KEY_MAGIC = 0xCE5C40E70000ULL;
+  static constexpr uint64_t AUTOEXEC_KEY_MAGIC = ces::AUTOEXEC_KEY_MAGIC;
 
   // Scheduled runAsset (cron) settings
   size_t maxScheduledEntries = 1000000;

@@ -4,7 +4,10 @@
 #include <ces/util/resolver.h>
 #include <ces/util/fileperm.h>
 
+#include <algorithm>
+#include <cctype>
 #include <chrono>
+#include <cstdlib>
 #include <fstream>
 #include <functional>
 #include <iomanip>
@@ -60,6 +63,7 @@ void Wallet::loadFromFile(const fs::path& path) {
     throw std::runtime_error("Cannot open wallet file: " + path.string());
   std::string line;
   while (std::getline(f, line)) {
+    if (!line.empty() && line.back() == '\r') line.pop_back();
     if (line.empty()) continue;
     // Format: KEY [LABEL]  — label is everything after the first space
     auto sp = line.find(' ');

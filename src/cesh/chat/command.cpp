@@ -8,11 +8,9 @@
 #include <ces/util/fileperm.h>
 #include "man/manual.h"
 #include "man/markdown.h"
+#include "platform.h"
 
 #include <boost/json.hpp>
-
-#include <termios.h>
-#include <unistd.h>
 
 #include <csignal>
 #include <cstdio>
@@ -29,8 +27,9 @@ using namespace ces::chat;
 namespace {
 
 std::string defaultMemoryPath() {
-  const char* home = std::getenv("HOME");
-  return home ? std::string(home) + "/.cesh/memory.md" : std::string(".cesh-memory.md");
+  const std::string home = ces::platform::homeDir();
+  return !home.empty() ? (fs::path(home) / ".cesh" / "memory.md").string()
+                       : std::string(".cesh-memory.md");
 }
 
 // The rpc port from `cesh -q ping`, or 0.
@@ -94,8 +93,8 @@ int runChat(const ChatArgs& args, ChatGlobals g) {
   const bool socketMode = !args.listen.empty();
   // `styled`: stdout is a terminal, so colors and live lines are fine.
   // `tty`: stdin is a terminal too, so a prompt line makes sense.
-  const bool styled = !socketMode && ::isatty(STDOUT_FILENO);
-  const bool tty = styled && ::isatty(STDIN_FILENO);
+  const bool styled = !socketMode && ces::platform::stdoutSupportsAnsi();
+  const bool tty = styled && ces::platform::isStdinTty();
 
   // The chat works from its scratch directory (~/.cesh/scratch), the only
   // local place it sees. Paths the user gave are made absolute first.
@@ -106,13 +105,16 @@ int runChat(const ChatArgs& args, ChatGlobals g) {
   const std::string listenPath =
     args.listen.empty() ? std::string() : fs::absolute(args.listen, aec).string();
   std::string scratch;
-  if (const char* home = std::getenv("HOME")) {
+  if (const std::string home = ces::platform::homeDir(); !home.empty()) {
     fs::path sp = fs::path(home) / ".cesh" / "scratch";
     std::error_code sec;
     fs::create_directories(sp, sec);
-    ces::setSecurePermission(sp.parent_path().string());
-    ces::setSecurePermission(sp.string());
-    if (!sec && ::chdir(sp.c_str()) == 0) scratch = fs::weakly_canonical(sp, sec).string();
+    ces::setSecurePermission(sp.parent_path());
+    ces::setSecurePermission(sp);
+    if (!sec) {
+      fs::current_path(sp, sec);
+      if (!sec) scratch = fs::weakly_canonical(sp, sec).string();
+    }
   }
   if (scratch.empty()) {
     std::cerr << "Error: cannot use the scratch directory ~/.cesh/scratch\n";
@@ -176,8 +178,8 @@ int runChat(const ChatArgs& args, ChatGlobals g) {
     if (fs::is_directory(wp)) wp /= "CESH_WALLET";
     opt.walletPath = wp.string();
   } else if (!std::getenv("CESH_WALLET")) {
-    const char* home = std::getenv("HOME");
-    if (home) opt.walletPath = (fs::path(home) / ".cesh" / "CESH_WALLET").string();
+    const std::string home = ces::platform::homeDir();
+    if (!home.empty()) opt.walletPath = (fs::path(home) / ".cesh" / "CESH_WALLET").string();
   }
 
   std::string memPath = memoryArg.empty() ? defaultMemoryPath() : memoryArg;
@@ -267,21 +269,7 @@ int runChat(const ChatArgs& args, ChatGlobals g) {
     std::cout << (styled ? outputBlock(text, true) : text) << "\n" << std::flush;
   };
   hooks.secret = [&](const std::string& prompt) {
-    std::cout << prompt << std::flush;
-    termios old{};
-    const bool hide = ::isatty(STDIN_FILENO) && ::tcgetattr(STDIN_FILENO, &old) == 0;
-    if (hide) {
-      termios quiet = old;
-      quiet.c_lflag &= ~static_cast<tcflag_t>(ECHO);
-      ::tcsetattr(STDIN_FILENO, TCSANOW, &quiet);
-    }
-    std::string v;
-    std::getline(std::cin, v);
-    if (hide) {
-      ::tcsetattr(STDIN_FILENO, TCSANOW, &old);
-      std::cout << "\n";
-    }
-    return v;
+    return ces::platform::readSecretLine(prompt);
   };
   hooks.confirm = [&](const std::string& question) {
     std::cout << question << " [y/N] " << std::flush;

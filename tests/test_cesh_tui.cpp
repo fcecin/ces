@@ -1,9 +1,6 @@
 // The terminal UI of cesh chat (src/cesh/chat/tui.h): the line editor and the
 // footer layout. Neither needs a terminal.
 
-#define BOOST_TEST_DYN_LINK
-#include "test_common.h"
-
 #include "chat/tui.h"
 
 #include <boost/test/unit_test.hpp>

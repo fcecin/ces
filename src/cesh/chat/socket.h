@@ -33,6 +33,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <string>
 
 namespace ces::chat {
@@ -59,8 +60,8 @@ public:
   void send(const std::string& type, const std::string& payload = "");
 
 private:
-  int listenFd_ = -1;
-  int conn_ = -1;
+  std::intptr_t listenFd_ = -1;
+  std::intptr_t conn_ = -1;
   std::string path_;
   std::string in_;
 };

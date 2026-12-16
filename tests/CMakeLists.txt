@@ -1,7 +1,34 @@
+if(CES_CLIENT_ONLY)
+  if(TARGET ceshcore)
+    # Portable client + cesh unit tests. Uses header-only Boost.Test
+    # (test_cesh_client_main.cpp) so no Boost.UnitTestFramework or
+    # Boost.Filesystem binary library is needed on Windows, macOS, BSD, or
+    # minimal Linux hosts.
+    add_executable(ceshtests
+      test_cesh_client_main.cpp
+      test_cesh_portable.cpp
+      test_cesh_run.cpp
+      test_cesh_tui.cpp
+      test_cesh_man.cpp
+      test_cesh_chat.cpp
+      test_fileperm.cpp
+      test_hex.cpp
+      test_buffer.cpp
+    )
+    target_link_libraries(ceshtests PRIVATE ceslib ceshcore)
+    if(CES_NOEXECSTACK_FLAGS)
+      target_link_options(ceshtests PRIVATE ${CES_NOEXECSTACK_FLAGS})
+    endif()
+    add_test(NAME CeshTests COMMAND ceshtests)
+  endif()
+  return()
+endif()
+
 find_package(Boost 1.83.0 REQUIRED COMPONENTS unit_test_framework filesystem)
 
 # All tests in one binary
 file(GLOB TEST_SOURCES CONFIGURE_DEPENDS "*.cpp")
+list(FILTER TEST_SOURCES EXCLUDE REGEX "test_cesh_client_main\\.cpp$")
 
 add_executable(cestests ${TEST_SOURCES})
 

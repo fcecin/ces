@@ -1,4 +1,5 @@
 #include "bootstrap_command.h"
+#include "platform.h"
 
 #include <ces/account.h>
 #include <ces/client.h>
@@ -6,8 +7,6 @@
 #include <ces/util/resolver.h>
 
 #include <minx/minx.h>
-
-#include <unistd.h>
 
 #include <atomic>
 #include <chrono>
@@ -100,8 +99,8 @@ int runBootstrap(const BootstrapArgs& args, BootstrapEnv env) {
   // ceslib's interrupt flag (util/ctrlc) and then prints its summary.
   std::signal(SIGINT, SIG_DFL);
   std::signal(SIGTERM, SIG_DFL);
-  const Style s{::isatty(STDOUT_FILENO) != 0};
-  const bool interactive = ::isatty(STDIN_FILENO) && ::isatty(STDOUT_FILENO);
+  const Style s{ces::platform::stdoutSupportsAnsi()};
+  const bool interactive = ces::platform::isStdinTty() && ces::platform::isStdoutTty();
   std::cout << s.b("cesh bootstrap") << "\n\n";
 
   // ---- 1. Wallet ----
@@ -307,17 +306,16 @@ int runBootstrap(const BootstrapArgs& args, BootstrapEnv env) {
     return 0;
   }
   if (!interactive) {
-    std::cout << "export CESH_SERVER=" << server << "\n";
+    std::cout << ces::platform::envExportHint("CESH_SERVER", server) << "\n";
     return 0;
   }
-  const char* shellEnv = std::getenv("SHELL");
-  std::string shell = (shellEnv && *shellEnv) ? shellEnv : "/bin/sh";
+  const std::string shell = ces::platform::defaultShell();
   s.row("shell", "a new " + shell + " with CESH_SERVER=" + server + s.d(" · exit to leave it"));
   std::cout << std::flush;
   std::cerr << std::flush;
-  ::setenv("CESH_SERVER", server.c_str(), 1);
-  ::execl(shell.c_str(), shell.c_str(), static_cast<char*>(nullptr));
+  int shellRc = ces::platform::runInteractiveShellWithEnv(shell, "CESH_SERVER", server);
+  if (shellRc >= 0) return shellRc;
   std::cerr << "Error: cannot start " << shell << ". In this terminal, run:\n"
-            << "  export CESH_SERVER=" << server << "\n";
+            << "  " << ces::platform::envExportHint("CESH_SERVER", server) << "\n";
   return 1;
 }
