@@ -16,6 +16,7 @@ set(CES_MARCH "x86-64-v3" CACHE STRING "Target -march; empty = compiler default;
 if(MSVC)
   add_compile_options(
     $<$<COMPILE_LANGUAGE:C,CXX>:/utf-8>
+    $<$<COMPILE_LANGUAGE:C,CXX>:/Zc:preprocessor>
     $<$<COMPILE_LANGUAGE:CXX>:/bigobj>
   )
 elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
@@ -100,7 +101,9 @@ set(CES_BOOST_COMPONENTS log log_setup)
 if(CES_STACKTRACE)
   list(APPEND CES_BOOST_COMPONENTS stacktrace_addr2line)
 endif()
-find_package(Boost 1.83.0 REQUIRED COMPONENTS ${CES_BOOST_COMPONENTS})
+find_package(Boost 1.83.0 REQUIRED
+             COMPONENTS ${CES_BOOST_COMPONENTS}
+             OPTIONAL_COMPONENTS charconv)
 
 # -----------------------------------------------------------------------------
 # 3. FETCH CONTENT DEPENDENCIES
@@ -155,7 +158,7 @@ if(WIN32)
     $<$<BOOL:${MSVC}>:BOOST_ALL_NO_LIB>
   )
   if(MSVC)
-    set_target_properties(minxlib PROPERTIES COMPILE_OPTIONS "/W3")
+    set_target_properties(minxlib PROPERTIES COMPILE_OPTIONS "/W3;/utf-8;/Zc:preprocessor;/bigobj")
   endif()
 endif()
 
@@ -291,6 +294,7 @@ PUBLIC
 target_link_libraries(ceslib
 PUBLIC
   ${Boost_LIBRARIES}
+  $<$<TARGET_EXISTS:Boost::charconv>:Boost::charconv>
   ${CES_STACKTRACE_LIBS}
   cryptopp::cryptopp
   secp256k1
