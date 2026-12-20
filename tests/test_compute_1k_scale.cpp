@@ -610,13 +610,15 @@ function on_l2call(memo)
     local mt = getmetatable(ch)
     return "MT=" .. tostring(mt)
   elseif memo == "f5" then
-    -- Both classic ReDoS and 6-quantifier 300B backtracking must be rejected,
-    -- while real ISO timestamps and >256KiB plain finds succeed!
+    -- Classic ReDoS, 6-q 300B backtracking, unanchored %bxy, and .-%bxy must
+    -- all be rejected immediately, while ISO timestamps & plain finds succeed!
     local ok1 = pcall(string.find, string.rep("a", 40), string.rep("a*", 40) .. "b")
     local ok2 = pcall(string.find, string.rep("a", 300), "a*a*a*a*a*a*b")
+    local ok3 = pcall(string.find, string.rep("x", 262144), "%bxy")
+    local ok4 = pcall(string.find, string.rep("x", 65536), ".-%bxy")
     local y, mo, d = string.match("2026-12-20 18:00:00", "(%d+)-(%d+)-(%d+) (%d+):(%d+):(%d+)")
     local pf = string.find(string.rep("x", 300000) .. "NEEDLE", "NEEDLE", 1, true)
-    if ok1 or ok2 then return "UNEXPECTED_OK" end
+    if ok1 or ok2 or ok3 or ok4 then return "UNEXPECTED_OK" end
     return "BLOCKED:" .. tostring(y) .. "-" .. tostring(mo) .. "-" .. tostring(d) .. ":" .. tostring(pf)
   elseif memo == "h3" then
     -- 150 concurrent ready coroutines must complete without false runaway kill!

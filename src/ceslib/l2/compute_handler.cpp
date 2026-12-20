@@ -3647,9 +3647,9 @@ void handleWorkerFrame(std::shared_ptr<WorkerProc> w) {
         killByPid(H, pid);
       }
       ps->slot.reset();
-      // Only refund upfront on host-side worker capacity rejection (not tenant
-      // script syntax/runtime error, ces.exit(), or tenant OOM during init).
-      bool hostCapFail = (st == 3 && err.find("worker memory budget") != std::string::npos);
+      // Only refund upfront on host-side worker capacity rejection
+      // (SPAWN_STATUS_CAPACITY == 5, never emitted by tenant errors/OOM).
+      bool hostCapFail = (st == 5);
       if (ps->done) ps->done(0, hostCapFail);
     }
     return;

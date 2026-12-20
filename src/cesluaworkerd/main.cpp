@@ -116,11 +116,12 @@ constexpr uint8_t TAG_ISOLATE_SPAWN_ACK = 0xF3; // W->H: [u64 id][u8 status][err
 constexpr uint8_t TAG_ISOLATE_EXITED   = 0xF4;  // W->H: [u64 id][u8 reason][diag...]
 constexpr uint8_t TAG_WORKER_STATS     = 0xF5;  // W->H: [u64 workerRss][u32 n][u64 id, u64 mem, u64 cpuNs]*
 
-constexpr uint8_t SPAWN_STATUS_OK      = 0;
-constexpr uint8_t SPAWN_STATUS_LOAD    = 1;
-constexpr uint8_t SPAWN_STATUS_OOM     = 2;
-constexpr uint8_t SPAWN_STATUS_RUNTIME = 3;
-constexpr uint8_t SPAWN_STATUS_BAD     = 4;
+constexpr uint8_t SPAWN_STATUS_OK       = 0;
+constexpr uint8_t SPAWN_STATUS_LOAD     = 1;
+constexpr uint8_t SPAWN_STATUS_OOM      = 2;
+constexpr uint8_t SPAWN_STATUS_RUNTIME  = 3;
+constexpr uint8_t SPAWN_STATUS_BAD      = 4;
+constexpr uint8_t SPAWN_STATUS_CAPACITY = 5;  // host-side worker admission cap (unforgeable by Lua)
 
 constexpr uint8_t EXIT_REASON_NORMAL   = 0;
 constexpr uint8_t EXIT_REASON_ERROR    = 1;
@@ -483,14 +484,19 @@ struct Worker {
     uint32_t len = static_cast<uint32_t>(kWorkerFrameHdrLen + body_len);
     size_t wireLen = 4 + size_t(len);
     Isolate* iso = nullptr;
-    const bool isDataFrame = (tag == TAG_CONN_DATA_OUT || tag == TAG_GOSSIP_OUT);
+    // Only host-triggered mandatory replies (1:1 bounded by inbound host frames)
+    // bypass the per-isolate TX cap. All script-initiated frames (conn:write,
+    // gossip, mail, set_listener, api_call, manifest) are strictly capped so
+    // an isolate cannot grow tx_q unboundedly outside its AllocBudget.
+    const bool isMandatoryReply =
+        (tag == TAG_L2_CALL_REPLY || tag == TAG_L2_CALL_RESULT ||
+         tag == TAG_CONN_CLOSE);
     if (inst_id > 0) {
       auto it = isolates.find(inst_id);
       if (it != isolates.end()) {
         iso = it->second.get();
-        // Throttle noisy data/gossip floods without ever dropping control or
-        // paid-call reply frames (TAG_L2_CALL_REPLY, TAG_API_CALL, TAG_CONN_CLOSE).
-        if (isDataFrame && iso->tx_queued_bytes + wireLen > kMaxTxBytesPerIsolate) {
+        if (!isMandatoryReply &&
+            iso->tx_queued_bytes + wireLen > kMaxTxBytesPerIsolate) {
           return false;
         }
       }
@@ -694,6 +700,7 @@ int lua_check_pattern_args(lua_State* L) {
   luaL_checklstring(L, 1, &slen);
   const char* pat = luaL_checklstring(L, 2, &plen);
   bool plain = lua_toboolean(L, 3) != 0;
+  bool forceUnanchored = lua_toboolean(L, 4) != 0;  // true for gmatch/gsub
   if (plain) return 0;  // plain substring search is O(N), no backtracking
   if (slen > kMaxPatternSubject) {
     return luaL_error(L, "string pattern subject exceeds 256 KiB limit");
@@ -710,6 +717,9 @@ int lua_check_pattern_args(lua_State* L) {
       if (i + 1 >= plen) break;
       char nc = pat[i + 1];
       if (nc == 'b') {
+        // %bxy performs a linear scan to end-of-subject on mismatch, adding
+        // one polynomial degree just like a backtracking quantifier.
+        ++quantifiers;
         i += (i + 3 < plen) ? 4 : plen - i;
         itemQuantifiable = false;
       } else if (nc == 'f' && i + 2 < plen && pat[i + 2] == '[') {
@@ -770,17 +780,22 @@ int lua_check_pattern_args(lua_State* L) {
   if (quantifiers > kMaxPatternQuantifiers || optionals > kMaxPatternOptionals) {
     return luaL_error(L, "string pattern has too many repetition quantifiers");
   }
-  // Exact worst-case backtracking ceiling: C(slen + q, q) <= ~2e6 (< 5 ms in C).
-  static constexpr size_t kMaxSubjectByQ[] = {
-      262144u,  // q == 0: 256 KiB
-       65536u,  // q == 1: 64 KiB
-        2000u,  // q == 2: ~2M steps
-         200u,  // q == 3: ~1.3M steps
-          64u,  // q == 4: ~810K steps
-          36u,  // q == 5: ~750K steps
-          24u,  // q == 6: ~590K steps (fits ISO timestamps)
+  // Account for unanchored start-position restart (+1 polynomial degree):
+  // total steps <= C(slen + effQ, effQ) <= ~2e6 (< 5 ms in C).
+  const bool anchored = !forceUnanchored && plen > 0 && pat[0] == '^';
+  const size_t effQ = quantifiers + (anchored ? 0u : 1u);
+  static constexpr size_t kMaxSubjectByEffQ[] = {
+      262144u,  // effQ == 0 (anchored, 0 quantifiers): 256 KiB
+       65536u,  // effQ == 1 (unanchored literal or anchored 1-q): 64 KiB
+        2000u,  // effQ == 2 (e.g. unanchored %bxy or 1-q): ~2M steps
+         200u,  // effQ == 3 (e.g. unanchored .-%bxy or 2-q): ~1.3M steps
+          64u,  // effQ == 4: ~810K steps
+          36u,  // effQ == 5: ~750K steps
+          24u,  // effQ == 6: ~590K steps
+          20u,  // effQ == 7 (unanchored 6-q, fits 19B ISO timestamps): < 5 ms
   };
-  if (slen > kMaxSubjectByQ[quantifiers]) {
+  if (effQ >= (sizeof(kMaxSubjectByEffQ) / sizeof(kMaxSubjectByEffQ[0])) ||
+      slen > kMaxSubjectByEffQ[effQ]) {
     return luaL_error(L, "string pattern subject too large for quantifier count");
   }
   return 0;
@@ -821,24 +836,31 @@ static const char kWrapSandboxLua[] =
     "local s = string\n"
     "local o_find, o_match, o_gmatch, o_gsub, o_rep = s.find, s.match, s.gmatch, s.gsub, s.rep\n"
     "s.find = function(str, pat, init, plain)\n"
-    "  check_pat(str, pat, plain)\n"
+    "  check_pat(str, pat, plain, false)\n"
     "  return o_find(str, pat, init, plain)\n"
     "end\n"
     "s.match = function(str, pat, init)\n"
-    "  check_pat(str, pat, false)\n"
+    "  check_pat(str, pat, false, false)\n"
     "  return o_match(str, pat, init)\n"
     "end\n"
     "s.gmatch = function(str, pat)\n"
-    "  check_pat(str, pat, false)\n"
+    "  check_pat(str, pat, false, true)\n"
     "  return o_gmatch(str, pat)\n"
     "end\n"
     "s.gsub = function(str, pat, repl, n)\n"
-    "  check_pat(str, pat, false)\n"
+    "  check_pat(str, pat, false, true)\n"
     "  return o_gsub(str, pat, repl, n)\n"
     "end\n"
     "s.rep = function(str, n, sep)\n"
     "  check_rep(str, n)\n"
     "  return o_rep(str, n, sep)\n"
+    "end\n"
+    "local o_sort = table.sort\n"
+    "table.sort = function(t, comp)\n"
+    "  if type(t) == 'table' and #t > 4096 then\n"
+    "    error('table.sort exceeds 4096 element limit in shared worker')\n"
+    "  end\n"
+    "  return o_sort(t, comp)\n"
     "end\n";
 
 void load_safe_libs(lua_State* L) {
@@ -3287,7 +3309,7 @@ void handle_spawn(Worker& w, const uint8_t* body, size_t len) {
       if (existing && !existing->dead) liveBytes += existing->budget.used;
     }
     if (liveBytes + 256u * 1024u > w.worker_alloc_max) {
-      send_fail(SPAWN_STATUS_OOM, "worker memory budget reached");
+      send_fail(SPAWN_STATUS_CAPACITY, "worker memory budget reached");
       return;
     }
   }
