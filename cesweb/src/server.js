@@ -503,14 +503,22 @@ at it like a shell &mdash; e.g. the <code>/s/dice</code> game.</p>
 // program, so any method is forwarded verbatim and a request body (POST/PUT/...)
 // is re-framed with its Content-Type and a trusted Content-Length. Connection:
 // close makes the Lua program answer once and close, giving cesh a clean EOF.
+function sanitizeHeaderVal(v) {
+  return String(v || '').replace(/[\r\n\x00-\x1f\x7f]/g, '');
+}
+
 function buildProgRequest(req, requestTarget, hostHeader, body) {
+  const safeTarget = (requestTarget || '/').replace(/[\s\r\n\x00-\x1f\x7f]/g, '');
+  const safeHost = sanitizeHeaderVal(hostHeader);
+  const safeMethod = /^[A-Z]+$/.test(req.method || '') ? req.method : 'GET';
   const lines = [
-    `${req.method || 'GET'} ${requestTarget || '/'} HTTP/1.1`,
-    `Host: ${hostHeader}`,
+    `${safeMethod} ${safeTarget || '/'} HTTP/1.1`,
+    `Host: ${safeHost}`,
     'Accept: */*',
   ];
   if (body && body.length) {
-    lines.push(`Content-Type: ${req.headers['content-type'] || 'application/octet-stream'}`);
+    const ct = sanitizeHeaderVal(req.headers['content-type']) || 'application/octet-stream';
+    lines.push(`Content-Type: ${ct}`);
     lines.push(`Content-Length: ${body.length}`);
   }
   lines.push('Connection: close');
@@ -710,23 +718,30 @@ httpd.on('upgrade', (req, socket, head) => {
     if (!p) return socket.destroy();
     if (ALLOW.length && !ALLOW.includes(p.host)) return socket.destroy();
     const reqTarget = p.subPath + (u.search || '');
+    if (/[\s\r\n\x00-\x1f\x7f]/.test(reqTarget)) return socket.destroy();
     const hs = [`GET ${reqTarget} HTTP/1.1`, `Host: ${p.host}`];
-    if (req.headers['cookie']) hs.push(`Cookie: ${req.headers['cookie']}`);
-    if (req.headers['sec-websocket-protocol']) hs.push(`Sec-WebSocket-Protocol: ${req.headers['sec-websocket-protocol']}`);
+    if (req.headers['sec-websocket-protocol']) {
+      const proto = sanitizeHeaderVal(req.headers['sec-websocket-protocol']);
+      if (proto) hs.push(`Sec-WebSocket-Protocol: ${proto}`);
+    }
     const handshake = hs.join('\r\n') + '\r\n\r\n';
     return wss.handleUpgrade(req, socket, head, (ws) =>
       progWs.handle(ws, { host: p.host, cesPort: p.cesPort, pid: p.pid, handshake }, { ip: clientIp(req) }));
   }
 
   // /service/[<host>[-port]/]<name>[/sub]: gateway-key WebSocket into a named Compute Service.
+  // Never forward gateway cookies or Authorization headers to untrusted services.
   if (PROG_ENABLED && (u.pathname === '/service' || u.pathname.startsWith('/service/'))) {
     const p = parseServicePath(u.pathname, DEFAULT_CES_PORT, DEFAULT_HOST);
     if (!p || p.redirect) return socket.destroy();
     if (ALLOW.length && !ALLOW.includes(p.host)) return socket.destroy();
     const reqTarget = p.subPath + (u.search || '');
+    if (/[\s\r\n\x00-\x1f\x7f]/.test(reqTarget)) return socket.destroy();
     const hs = [`GET ${reqTarget} HTTP/1.1`, `Host: ${p.host}`];
-    if (req.headers['cookie']) hs.push(`Cookie: ${req.headers['cookie']}`);
-    if (req.headers['sec-websocket-protocol']) hs.push(`Sec-WebSocket-Protocol: ${req.headers['sec-websocket-protocol']}`);
+    if (req.headers['sec-websocket-protocol']) {
+      const proto = sanitizeHeaderVal(req.headers['sec-websocket-protocol']);
+      if (proto) hs.push(`Sec-WebSocket-Protocol: ${proto}`);
+    }
     const handshake = hs.join('\r\n') + '\r\n\r\n';
     return wss.handleUpgrade(req, socket, head, (ws) =>
       progWs.handle(ws, { host: p.host, cesPort: p.cesPort, pid: p.target, handshake }, { ip: clientIp(req) }));

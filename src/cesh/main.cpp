@@ -108,6 +108,17 @@ void printConnectFailed(const std::string& service, uint8_t rc) {
     std::cerr << "no server answered at that address\n";
 }
 
+// Strip ASCII control characters (including ESC, CR, LF, NUL, DEL) before
+// printing remote-controlled strings to a terminal (prevents ANSI spoofing).
+std::string termSafe(const std::string& s) {
+  std::string out;
+  out.reserve(s.size());
+  for (unsigned char c : s) {
+    out.push_back((c < 0x20 || c == 0x7f) ? '?' : static_cast<char>(c));
+  }
+  return out;
+}
+
 void print_field(const std::string& key, const std::string& val) {
   if (g_quiet) return;
   std::cout << std::left << std::setw(16) << (key + ":") << val << "\n";
@@ -3297,14 +3308,14 @@ int ceshRun(int argc, char* argv[]) {
           }
           print_header("Compute Service Resolve");
           if (!info.redirect.empty()) {
-            print_field("Redirect", info.redirect);
+            print_field("Redirect", termSafe(info.redirect));
             std::cout << std::endl;
             return 0;
           }
-          print_field("Path",       info.path);
+          print_field("Path",       termSafe(info.path));
           print_field("State",      serviceStateName(info.state));
           print_field("Kind",       info.isService ? "service" : "flat");
-          print_field("Code",       info.codePath);
+          print_field("Code",       termSafe(info.codePath));
           if (isNonZeroSha(info.codeSha256))
             print_field("CodeSha256", ces::bytesToHex(info.codeSha256));
           print_field("ProgramKey", ces::bytesToHex(info.programPubkey));
@@ -3315,7 +3326,10 @@ int ceshRun(int argc, char* argv[]) {
           print_field("WakePolicy", wakePolicyName(info.wakePolicy));
           print_field("Tier",       serviceTierName(info.tier));
           if (!info.manifestName.empty())
-            print_field("Manifest", info.manifestName + " " + info.manifestVersion);
+            print_field("Manifest", termSafe(info.manifestName) + " " +
+                                    termSafe(info.manifestVersion));
+          if (!info.manifestDesc.empty())
+            print_field("Description", termSafe(info.manifestDesc));
           std::cout << std::endl;
           return 0;
         }
@@ -3468,8 +3482,8 @@ int ceshRun(int argc, char* argv[]) {
             std::cout << "  (none)\n";
           } else {
             for (const auto& s : svcs) {
-              print_field("Path",       s.path);
-              print_field("Code",       s.codePath);
+              print_field("Path",       termSafe(s.path));
+              print_field("Code",       termSafe(s.codePath));
               print_field("State",      serviceStateName(s.state));
               print_field("Pid",        s.pid);
               print_field("Balance",    s.balance);

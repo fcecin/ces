@@ -737,4 +737,132 @@ ces.run()
   BOOST_CHECK(rDestroy.out.find("\"destroyed\":true") != std::string::npos);
 }
 
+BOOST_AUTO_TEST_CASE(AuditServiceSecurityRegression) {
+  const std::string benignCode = R"lua(
+function on_l2call(memo)
+  if memo == "seed" then
+    ces.kv:put("secret", "TOP_SECRET", 100000)
+    return "seeded"
+  end
+  return "benign:" .. tostring(ces.kv:get("secret") or "")
+end
+ces.run()
+)lua";
+  const std::string evilCode = R"lua(
+function on_l2call() return "PWNED" end
+ces.run()
+)lua";
+
+  uploadFile(alice, "/p/takeover.lua", benignCode);
+
+  CesComputeClient ac, bc;
+  CES_REQUIRE_OK(ac.connect("127.0.0.1", rpcPort, alice));
+  CES_REQUIRE_OK(bc.connect("127.0.0.1", rpcPort, bob));
+
+  // F27: unimplemented AlwaysOn wakePolicy must be rejected with BAD_INPUT.
+  {
+    CesComputeClient::ServiceCreateParams p;
+    p.path = "always@alice";
+    p.codePath = "/p/takeover.lua";
+    p.initialDeposit = 10'000'000;
+    p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::AlwaysOn);
+    CesComputeClient::ServiceCreateResult r;
+    BOOST_CHECK_EQUAL(ac.serviceCreate(p, r), CES_ERROR_BAD_INPUT);
+  }
+
+  // F18: /s/ service referencing non-/s/ code must be refused.
+  {
+    CesComputeClient::ServiceCreateParams p;
+    p.path = "/s/nonservercode";
+    p.codePath = "/p/takeover.lua";
+    p.initialDeposit = 0;
+    p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::Manual);
+    CesComputeClient::ServiceCreateResult r;
+    BOOST_CHECK_EQUAL(ac.serviceCreate(p, r), CES_ERROR_BAD_NAME);
+  }
+
+  // F22: RESOLVE on a flat file strips ownerPubkey and programPubkey.
+  {
+    CesComputeClient::ServiceResolveInfo ri;
+    CES_REQUIRE_OK(bc.resolve("/p/takeover.lua", ri));
+    BOOST_CHECK(ri.exists);
+    BOOST_CHECK(!ri.isService);
+    std::array<uint8_t, 32> zero{};
+    BOOST_CHECK(ri.ownerPubkey == zero);
+    BOOST_CHECK(ri.programPubkey == zero);
+  }
+
+  // F12: unpinned service referencing Alice's /p/takeover.lua must refuse to
+  // wake if /p/takeover.lua is deleted and recreated by Bob!
+  {
+    CesComputeClient::ServiceCreateParams p;
+    p.path = "follow@alice";
+    p.codePath = "/p/takeover.lua";
+    p.initialDeposit = 20'000'000;
+    p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::WakeOnCall);
+    p.autoStart = false;
+    CesComputeClient::ServiceCreateResult r;
+    CES_REQUIRE_OK(ac.serviceCreate(p, r));
+
+    // Delete Alice's /p/takeover.lua and let Bob claim the exact same path!
+    CesFileClient fc;
+    CES_REQUIRE_OK(fc.connect("127.0.0.1", rpcPort, alice));
+    uint64_t refunded = 0;
+    CES_REQUIRE_OK(fc.deleteFile("/p/takeover.lua", refunded));
+    fc.disconnect();
+    uploadFile(bob, "/p/takeover.lua", evilCode);
+
+    // Attempting to wake follow@alice must fail closed with CODE_MISMATCH!
+    ces::Bytes rep;
+    uint8_t rc = ac.callByName("follow@alice", 0, {}, rep);
+    BOOST_CHECK_EQUAL(rc, CES_ERROR_COMPUTE_CODE_MISMATCH);
+  }
+
+  // F21: cross-tenant service KV read isolation (get / keys / range denied).
+  {
+    uploadFile(alice, "/p/vault_priv.lua", benignCode);
+    CesComputeClient::ServiceCreateParams p;
+    p.path = "priv@alice";
+    p.codePath = "/p/vault_priv.lua";
+    p.initialDeposit = 20'000'000;
+    p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::WakeOnCall);
+    p.autoStart = true;
+    CesComputeClient::ServiceCreateResult r;
+    CES_REQUIRE_OK(ac.serviceCreate(p, r));
+
+    ces::Bytes rep;
+    CES_REQUIRE_OK(ac.callByName("priv@alice", 0, {'s', 'e', 'e', 'd'}, rep));
+    BOOST_CHECK_EQUAL(std::string(rep.begin(), rep.end()), "seeded");
+
+    std::string victimPath = "/h/" + hex32(alice.getPublicKeyAsHash()) + "/priv";
+    const std::string snoopCode =
+        "function on_l2call()\n"
+        "  local st = ces.store(\"" + victimPath + "\")\n"
+        "  local v, gerr = st:get(\"secret\")\n"
+        "  local ks, kerr = st:keys()\n"
+        "  local rg, rerr = st:range(\"\", \"\", 4096)\n"
+        "  return tostring(v) .. \"|\" .. tostring(gerr) .. \"|\" .. tostring(ks) .. \"|\" .. tostring(kerr) .. \"|\" .. tostring(rg) .. \"|\" .. tostring(rerr)\n"
+        "end\n"
+        "ces.run()\n";
+    uploadFile(bob, "/p/snoop.lua", snoopCode);
+    CesComputeClient::ServiceCreateParams bp;
+    bp.path = "snoop@bob";
+    bp.codePath = "/p/snoop.lua";
+    bp.initialDeposit = 20'000'000;
+    bp.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::WakeOnCall);
+    bp.autoStart = true;
+    CesComputeClient::ServiceCreateResult br;
+    CES_REQUIRE_OK(bc.serviceCreate(bp, br));
+
+    ces::Bytes srep;
+    CES_REQUIRE_OK(bc.callByName("snoop@bob", 0, {}, srep));
+    std::string s(srep.begin(), srep.end());
+    BOOST_CHECK_MESSAGE(s.find("TOP_SECRET") == std::string::npos, s);
+    BOOST_CHECK_MESSAGE(s.find("nil|") == 0, s);
+  }
+
+  ac.disconnect();
+  bc.disconnect();
+}
+
 BOOST_AUTO_TEST_SUITE_END()

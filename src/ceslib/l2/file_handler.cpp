@@ -662,6 +662,7 @@ struct Sidecar {
   // Compute service metadata (written only when type == kFileTypeService).
   std::string service_code_path;
   std::array<uint8_t, 32> service_code_sha256{}; // all-zero = unpinned
+  bool service_allow_foreign_unpinned = false;
   uint8_t service_wake_policy =
       static_cast<uint8_t>(ServiceWakePolicy::Manual);
   uint32_t service_idle_sleep_s = kDefaultServiceIdleSleepS;
@@ -696,6 +697,7 @@ ServiceMeta sidecarToServiceMeta(const Sidecar& s) {
   m.memMax = s.service_mem_max;
   m.isService = (s.type == kFileTypeService);
   m.hasCodePin = isNonZero32(s.service_code_sha256);
+  m.allowForeignUnpinned = s.service_allow_foreign_unpinned;
   return m;
 }
 
@@ -769,6 +771,9 @@ bool writeSidecar(const std::filesystem::path& path, const Sidecar& s) {
       tbl.insert_or_assign("service_code_sha256",
                            hexOf(s.service_code_sha256.data(),
                                  s.service_code_sha256.size()));
+    }
+    if (s.service_allow_foreign_unpinned) {
+      tbl.insert_or_assign("service_allow_foreign_unpinned", true);
     }
     tbl.insert_or_assign("service_wake_policy",
                          static_cast<int64_t>(s.service_wake_policy));
@@ -866,14 +871,17 @@ bool readSidecar(const std::filesystem::path& path, Sidecar& s) {
   if (s.type == kFileTypeService) {
     getStr("service_code_path", s.service_code_path);
     std::string codeShaHex;
-    if (getStr("service_code_sha256", codeShaHex)) {
+    if (getStr("service_code_sha256", codeShaHex) && !codeShaHex.empty()) {
       if (!hexTo(codeShaHex, s.service_code_sha256.data(),
                  s.service_code_sha256.size())) {
-        s.service_code_sha256.fill(0);
+        // Refuse to silently drop a malformed code pin (security fail-closed).
+        return false;
       }
     } else {
       s.service_code_sha256.fill(0);
     }
+    s.service_allow_foreign_unpinned =
+        tbl["service_allow_foreign_unpinned"].value_or<bool>(false);
     uint64_t wp = 0, idleS = kDefaultServiceIdleSleepS, tier = 0, memMax = 0;
     if (getU64("service_wake_policy", wp))
       s.service_wake_policy = static_cast<uint8_t>(wp);
@@ -1600,11 +1608,16 @@ struct CreateOutcome { uint8_t status; uint64_t fileBalance; uint64_t costDebite
 struct ServiceSidecarInit {
   std::string codePath;
   std::array<uint8_t, 32> codeSha256{};
+  bool allowForeignUnpinned = false;
   uint8_t wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::Manual);
   uint32_t idleSleepS = kDefaultServiceIdleSleepS;
   uint8_t tier = static_cast<uint8_t>(ServiceTier::Micro);
   uint64_t memMax = 0;
 };
+
+// Per-owner cap on permanent Compute Services to prevent unbounded store-cap
+// exhaustion via cheap 64 KiB reservations.
+constexpr size_t kMaxServicesPerOwner = 2048;
 
 // CREATE core, shared by both adapters and createService; runs after the async
 // zone gate. Off-strand: path/cap/GC/upfront checks, keypair gen, file + sidecar
@@ -1619,6 +1632,15 @@ CreateOutcome createCore(CesServer* server, const std::string& name,
   if (rc != CES_OK) return { rc, 0, 0 };
   const bool serverZone = isServerZone(name);
   const bool kvBacked = isKvBacked(type);
+  if (type == kFileTypeService && !serverZone) {
+    std::string ownerHex = hexOf(caller.data(), 32);
+    std::lock_guard<std::mutex> slk(server->fileHandler()->serviceIndexMutex_);
+    auto it = server->fileHandler()->servicesByOwner_.find(ownerHex);
+    if (it != server->fileHandler()->servicesByOwner_.end() &&
+        it->second.size() >= kMaxServicesPerOwner) {
+      return { CES_ERROR_STORE_FULL, 0, 0 };
+    }
+  }
   const uint64_t capCheckSize =
       (type == kFileTypeService) ? kKvCompactFloorBytes : size;
   if (!serverZone) {
@@ -1699,6 +1721,7 @@ CreateOutcome createCore(CesServer* server, const std::string& name,
   if (type == kFileTypeService && svcInit) {
     s.service_code_path = svcInit->codePath;
     s.service_code_sha256 = svcInit->codeSha256;
+    s.service_allow_foreign_unpinned = svcInit->allowForeignUnpinned;
     s.service_wake_policy = svcInit->wakePolicy;
     s.service_idle_sleep_s = svcInit->idleSleepS;
     s.service_tier = svcInit->tier;
@@ -2899,7 +2922,8 @@ KvDepositOutcome kvDepositCore(CesServer* server, const std::string& name,
 }
 
 KvGetOutcome kvGetCore(CesServer* server, const std::string& name,
-                       const ces::Bytes& key, const L2Billing& bill) {
+                       const ces::Bytes& key, const minx::Hash& caller,
+                       const L2Billing& bill) {
   (void)bill;  // reads are free at the kv layer (bandwidth is billed at the channel)
   if (key.empty() || key.size() > kMaxKvKeyLen) return { CES_ERROR_BAD_INPUT, {}, false };
   uint8_t rc = validateCesFileName(name);
@@ -2910,6 +2934,11 @@ KvGetOutcome kvGetCore(CesServer* server, const std::string& name,
   if (!readSidecar(sPath, sc)) return { CES_ERROR_FILE_NOT_FOUND, {}, false };
   if (sc.quarantined) return { CES_ERROR_FILE_NOT_FOUND, {}, false };
   if (!isKvBacked(sc.type)) return { CES_ERROR_BAD_INPUT, {}, false };
+  // Service KV state is private to the service owner (unlike plain public kFileTypeKv).
+  if (sc.type == kFileTypeService &&
+      std::memcmp(sc.owner_pubkey.data(), caller.data(), 32) != 0) {
+    return { CES_ERROR_NOT_OWNER, {}, false };
+  }
 
   std::lock_guard<std::mutex> kvLk(server->fileHandler()->kv_->mutex);
   KvStore* st = kvStoreOpenLocked(server, cfg.cesFileStoreDir, name);
@@ -2961,7 +2990,7 @@ KvEraseOutcome kvEraseCore(CesServer* server, const std::string& name,
 }
 
 KvIterOutcome kvIterCore(CesServer* server, const std::string& name,
-                         const L2Billing& bill) {
+                         const minx::Hash& caller, const L2Billing& bill) {
   (void)bill;  // iteration is free at the kv layer
   uint8_t rc = validateCesFileName(name);
   if (rc != CES_OK) return { rc, {} };
@@ -2971,6 +3000,10 @@ KvIterOutcome kvIterCore(CesServer* server, const std::string& name,
   if (!readSidecar(sPath, sc)) return { CES_ERROR_FILE_NOT_FOUND, {} };
   if (sc.quarantined) return { CES_ERROR_FILE_NOT_FOUND, {} };
   if (!isKvBacked(sc.type)) return { CES_ERROR_BAD_INPUT, {} };
+  if (sc.type == kFileTypeService &&
+      std::memcmp(sc.owner_pubkey.data(), caller.data(), 32) != 0) {
+    return { CES_ERROR_NOT_OWNER, {} };
+  }
 
   std::lock_guard<std::mutex> kvLk(server->fileHandler()->kv_->mutex);
   KvStore* st = kvStoreOpenLocked(server, cfg.cesFileStoreDir, name);
@@ -2989,7 +3022,7 @@ KvIterOutcome kvIterCore(CesServer* server, const std::string& name,
 // unbilled at the kv layer (the channel meters the bytes).
 KvRangeOutcome kvRangeCore(CesServer* server, const std::string& name,
                            const ces::Bytes& lo, const ces::Bytes& hi,
-                           uint64_t maxBytes) {
+                           uint64_t maxBytes, const minx::Hash& caller) {
   uint8_t rc = validateCesFileName(name);
   if (rc != CES_OK) return { rc, {}, {}, {} };
   const auto& cfg = server->_config();
@@ -2998,6 +3031,10 @@ KvRangeOutcome kvRangeCore(CesServer* server, const std::string& name,
   if (!readSidecar(sPath, sc)) return { CES_ERROR_FILE_NOT_FOUND, {}, {}, {} };
   if (sc.quarantined) return { CES_ERROR_FILE_NOT_FOUND, {}, {}, {} };
   if (!isKvBacked(sc.type)) return { CES_ERROR_BAD_INPUT, {}, {}, {} };
+  if (sc.type == kFileTypeService &&
+      std::memcmp(sc.owner_pubkey.data(), caller.data(), 32) != 0) {
+    return { CES_ERROR_NOT_OWNER, {}, {}, {} };
+  }
 
   if (maxBytes == 0 || maxBytes > kKvRangeMaxBytes) maxBytes = kKvRangeMaxBytes;
   const bool hasHi = !hi.empty();
@@ -3499,7 +3536,8 @@ void execKvGet(CesServer* server, FileExecReq req,
                boost::asio::any_io_executor cbEx) {
   execWithSource(server, req, cb, cbEx,
     [&](L2Billing bill, minx::Hash, bool) -> FileExecResp {
-      KvGetOutcome out = kvGetCore(server, req.name, req.key, bill);
+      KvGetOutcome out = kvGetCore(server, req.name, req.key,
+                                   hashOf(req.ownerPubkey), bill);
       FileExecResp r; r.status = out.status; r.value = std::move(out.value);
       r.found = out.found; return r;
     });
@@ -3521,7 +3559,8 @@ void execKvIter(CesServer* server, FileExecReq req,
                 boost::asio::any_io_executor cbEx) {
   execWithSource(server, req, cb, cbEx,
     [&](L2Billing bill, minx::Hash, bool) -> FileExecResp {
-      KvIterOutcome out = kvIterCore(server, req.name, bill);
+      KvIterOutcome out = kvIterCore(server, req.name,
+                                     hashOf(req.ownerPubkey), bill);
       FileExecResp r; r.status = out.status; r.keys = std::move(out.keys); return r;
     });
 }
@@ -3532,7 +3571,8 @@ void execKvRange(CesServer* server, FileExecReq req,
   execWithSource(server, req, cb, cbEx,
     [&](L2Billing, minx::Hash, bool) -> FileExecResp {
       KvRangeOutcome out = kvRangeCore(server, req.name, req.rangeLo,
-                                       req.rangeHi, req.amount);
+                                       req.rangeHi, req.amount,
+                                       hashOf(req.ownerPubkey));
       FileExecResp r; r.status = out.status;
       r.keys = std::move(out.keys); r.values = std::move(out.values);
       r.rangeEnd = std::move(out.effectiveHi); return r;
@@ -5263,7 +5303,8 @@ uint8_t FileHandler::readCodeBytesAndSha256(
 
   const bool isOwner = (sc.owner_pubkey == callerPubkey);
   if (sc.price_per_kb > 0 && !isOwner) return CES_ERROR_NOT_OWNER;
-  constexpr uint64_t kMaxCodeBytes = 4ull * 1024 * 1024;
+  // Keep code bytes comfortably below the 2 MiB host<->worker IPC frame cap.
+  constexpr uint64_t kMaxCodeBytes = 2ull * 1024 * 1024 - 4096;
   if (sc.size == 0 || sc.size > kMaxCodeBytes) return CES_ERROR_BAD_INPUT;
 
   std::ifstream f(cPath, std::ios::binary);
@@ -5323,7 +5364,24 @@ void FileHandler::createService(ServiceCreateReq req,
     reply(std::move(r));
     return;
   }
-  if (req.wakePolicy > static_cast<uint8_t>(ServiceWakePolicy::AlwaysOn) ||
+  uint8_t codeNameRc = validateCesFileName(req.codePath);
+  if (codeNameRc != CES_OK) {
+    ServiceCreateResp r; r.status = codeNameRc;
+    reply(std::move(r));
+    return;
+  }
+  if (isMailZone(req.codePath)) {
+    ServiceCreateResp r; r.status = CES_ERROR_NOT_OWNER;
+    reply(std::move(r));
+    return;
+  }
+  // A /s/ service carries the server key and unmetered status; refuse code outside /s/.
+  if (isServerZone(req.path) && !isServerZone(req.codePath)) {
+    ServiceCreateResp r; r.status = CES_ERROR_BAD_NAME;
+    reply(std::move(r));
+    return;
+  }
+  if (req.wakePolicy > static_cast<uint8_t>(ServiceWakePolicy::WakeOnCall) ||
       req.tier > static_cast<uint8_t>(ServiceTier::Dedicated)) {
     ServiceCreateResp r; r.status = CES_ERROR_BAD_INPUT;
     reply(std::move(r));
@@ -5334,45 +5392,47 @@ void FileHandler::createService(ServiceCreateReq req,
   std::array<uint8_t, 32> callerArr{};
   std::memcpy(callerArr.data(), callerHash.data(), 32);
 
-  // Validate codePath readability + compute/verify SHA-256 pin before zone check.
-  std::string codeBytes;
-  std::array<uint8_t, 32> actualSha{};
-  std::array<uint8_t, 32> codeOwner{};
-  uint8_t codeRc = readCodeBytesAndSha256(req.codePath, callerArr, codeBytes,
-                                          actualSha, &codeOwner);
-  if (codeRc != CES_OK) {
-    ServiceCreateResp r; r.status = codeRc;
-    reply(std::move(r));
-    return;
-  }
-  std::array<uint8_t, 32> effectivePin{};
-  if (isNonZero32(req.codeSha256)) {
-    if (req.codeSha256 != actualSha) {
-      ServiceCreateResp r; r.status = CES_ERROR_COMPUTE_CODE_MISMATCH;
-      reply(std::move(r));
-      return;
-    }
-    effectivePin = req.codeSha256;
-  } else if (req.pinCode || (codeOwner != callerArr && !req.unpinCode)) {
-    // Safe default: pin foreign code SHA-256 so third-party authors cannot
-    // silently backdoor an existing installation.
-    effectivePin = actualSha;
-  }
-
+  // Check zone ownership BEFORE reading/hashing up to 2 MiB of codePath on disk.
   std::string pathCopy = req.path;
   checkZoneOwnership(
       server_, pathCopy, callerArr, cbExecutor,
-      [this, req = std::move(req), callerHash, effectivePin,
+      [this, req = std::move(req), callerHash, callerArr,
        reply = std::move(reply)](uint8_t zoneRc) mutable {
         if (zoneRc != CES_OK) {
           ServiceCreateResp r; r.status = zoneRc;
           reply(std::move(r));
           return;
         }
+        std::string codeBytes;
+        std::array<uint8_t, 32> actualSha{};
+        std::array<uint8_t, 32> codeOwner{};
+        uint8_t codeRc = readCodeBytesAndSha256(req.codePath, callerArr, codeBytes,
+                                                actualSha, &codeOwner);
+        if (codeRc != CES_OK) {
+          ServiceCreateResp r; r.status = codeRc;
+          reply(std::move(r));
+          return;
+        }
+        std::array<uint8_t, 32> effectivePin{};
+        if (isNonZero32(req.codeSha256)) {
+          if (req.codeSha256 != actualSha) {
+            ServiceCreateResp r; r.status = CES_ERROR_COMPUTE_CODE_MISMATCH;
+            reply(std::move(r));
+            return;
+          }
+          effectivePin = req.codeSha256;
+        } else if (req.pinCode || (codeOwner != callerArr && !req.unpinCode)) {
+          // Safe default: pin foreign code SHA-256 so third-party authors cannot
+          // silently backdoor an existing installation.
+          effectivePin = actualSha;
+        }
+
         const auto& cfg = server_->_config();
         ServiceSidecarInit init;
         init.codePath = req.codePath;
         init.codeSha256 = effectivePin;
+        init.allowForeignUnpinned =
+            (!isNonZero32(effectivePin) && codeOwner != callerArr && req.unpinCode);
         init.wakePolicy = req.wakePolicy;
         init.idleSleepS = req.idleSleepS;
         init.tier = req.tier;
@@ -5411,7 +5471,7 @@ FileHandler::ServiceUpdateResp FileHandler::updateService(
   if (rc != CES_OK) { resp.status = rc; return resp; }
   if (isMailZone(req.path)) { resp.status = CES_ERROR_BAD_NAME; return resp; }
   if ((req.updateWakePolicy &&
-       req.wakePolicy > static_cast<uint8_t>(ServiceWakePolicy::AlwaysOn)) ||
+       req.wakePolicy > static_cast<uint8_t>(ServiceWakePolicy::WakeOnCall)) ||
       (req.updateTier &&
        req.tier > static_cast<uint8_t>(ServiceTier::Dedicated))) {
     resp.status = CES_ERROR_BAD_INPUT;
@@ -5437,7 +5497,12 @@ FileHandler::ServiceUpdateResp FileHandler::updateService(
   }
 
   std::string newCodePath = req.updateCode ? req.codePath : sc.service_code_path;
+  if (isServerZone(req.path) && !isServerZone(newCodePath)) {
+    resp.status = CES_ERROR_BAD_NAME;
+    return resp;
+  }
   std::array<uint8_t, 32> newCodeSha = sc.service_code_sha256;
+  bool newAllowForeignUnpinned = sc.service_allow_foreign_unpinned;
   if (req.updateCode || req.updateCodeSha256 || req.pinCode || req.unpinCode) {
     std::string codeBytes;
     std::array<uint8_t, 32> actualSha{};
@@ -5451,13 +5516,21 @@ FileHandler::ServiceUpdateResp FileHandler::updateService(
         return resp;
       }
       newCodeSha = req.codeSha256;
+      newAllowForeignUnpinned = false;
     } else if (req.pinCode) {
       newCodeSha = actualSha;
+      newAllowForeignUnpinned = false;
     } else if (req.unpinCode || req.updateCodeSha256) {
       newCodeSha.fill(0);
+      newAllowForeignUnpinned = (codeOwner != sc.owner_pubkey && req.unpinCode);
     } else if (req.updateCode) {
-      if (codeOwner != sc.owner_pubkey) newCodeSha = actualSha;
-      else                              newCodeSha.fill(0);
+      if (codeOwner != sc.owner_pubkey) {
+        newCodeSha = actualSha;
+        newAllowForeignUnpinned = false;
+      } else {
+        newCodeSha.fill(0);
+        newAllowForeignUnpinned = false;
+      }
     }
   }
 
@@ -5476,6 +5549,7 @@ FileHandler::ServiceUpdateResp FileHandler::updateService(
   if (mutated) {
     sc.service_code_path = newCodePath;
     sc.service_code_sha256 = newCodeSha;
+    sc.service_allow_foreign_unpinned = newAllowForeignUnpinned;
     if (req.updateWakePolicy) sc.service_wake_policy = req.wakePolicy;
     if (req.updateIdleSleepS) sc.service_idle_sleep_s = req.idleSleepS;
     if (req.updateTier)       sc.service_tier = req.tier;
@@ -5550,13 +5624,16 @@ std::vector<ServiceMeta> FileHandler::listServicesByOwner(
       for (const auto& [path, meta] : it->second) out.push_back(meta);
     }
   }
-  if (includeBalance && server_) {
-    for (auto& m : out) {
-      minx::Hash pk{};
-      std::memcpy(pk.data(), m.programPubkey.data(), 32);
-      int64_t bal = server_->_l2ProgramAccountBalanceSync(pk);
-      m.balance = bal < 0 ? 0 : static_cast<uint64_t>(bal);
-    }
+  if (includeBalance && server_ && !out.empty()) {
+    // Batch all program-account balance lookups in a single logicStrand hop.
+    server_->_l2Transact([&](ces::LedgerTxn& t) {
+      for (auto& m : out) {
+        minx::Hash pk{};
+        std::memcpy(pk.data(), m.programPubkey.data(), 32);
+        int64_t bal = t.balance(pk);
+        m.balance = bal < 0 ? 0 : static_cast<uint64_t>(bal);
+      }
+    });
   }
   return out;
 }

@@ -93,9 +93,10 @@ export class ProgWsManager {
     if (this.walletOpts.walletInline) env.CESH_WALLET = this.walletOpts.walletInline;
     const args = [];
     if (this.walletOpts.walletFile) args.push('--wallet', this.walletOpts.walletFile);
-    args.push('dial', String(s.target.pid), '--server', `${s.target.host}:${s.target.cesPort}`,
+    args.push('dial', '--server', `${s.target.host}:${s.target.cesPort}`,
               '--rpc-port', String(info.rpcPort));
     if (info.serverKey) args.push('--server-key', info.serverKey);
+    args.push('--', String(s.target.pid));
 
     let child;
     try { child = spawn(this.cesh, args, { env }); }

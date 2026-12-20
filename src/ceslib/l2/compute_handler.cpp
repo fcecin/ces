@@ -492,6 +492,7 @@ struct Instance : std::enable_shared_from_this<Instance> {
   std::shared_ptr<WorkerProc> worker;
   bool workerAlreadyExited = false;
   bool hibernating = false;
+  bool hibernateAllowRewake = false;
   std::shared_ptr<boost::asio::steady_timer> hibernateTimer;
   uint32_t activeConnCount = 0;  // mirrored by activeConns.size()
   std::set<uint64_t> activeConns;
@@ -1044,6 +1045,31 @@ void killByPid(ComputeHandler& H, uint64_t pid) {
   // (shutdown deadlock). A dying server serves no catalog; boot rebuilds it.
   if (!H.stopped_.load() && inst->sourceName.rfind("/s/", 0) == 0)
     regenerateInstanceCatalog(H);
+
+  // Unified deferred wake drainage for hibernating services (F17):
+  // whenever the last Activation for a hibernating service exits — whether
+  // naturally (on_sleep / timer) or via SERVICE_STOP / update / worker death —
+  // never leave pendingWakes_[srcPath] stranded.
+  if (inst->hibernating && !H.stopped_.load() && !H.byName_.count(inst->sourceName)) {
+    auto wit = H.pendingWakes_.find(inst->sourceName);
+    if (wit != H.pendingWakes_.end()) {
+      auto cbs = std::move(wit->second);
+      H.pendingWakes_.erase(wit);
+      if (inst->hibernateAllowRewake) {
+        H.ensureServiceRunning(
+            inst->sourceName, /*autoWake=*/false,
+            [cbs = std::move(cbs)](uint8_t rc, uint64_t newPid) {
+              for (const auto& cb : cbs) {
+                if (cb) cb(rc, newPid);
+              }
+            });
+      } else {
+        for (const auto& cb : cbs) {
+          if (cb) cb(CES_ERROR_COMPUTE_SERVICE_OFFLINE, 0);
+        }
+      }
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1090,9 +1116,22 @@ void kickOutboundIfIdle(std::shared_ptr<Instance> inst);
 // multiplex their inner frame onto the shard's Unix socket.
 void enqueueOutbound(std::shared_ptr<Instance> inst,
                      std::shared_ptr<ces::Bytes> frame) {
+  if (!frame || frame->size() < 7) return;
+  uint32_t innerLen = static_cast<uint32_t>(frame->size() - 4);
+  if (innerLen > kIpcMaxFrameLen) {
+    LOGWARNING << "outbound ipc frame exceeds limit; dropping"
+               << VAR(inst->pid) << VAR(innerLen);
+    if ((*frame)[4] == kIpcTagApiReply) {
+      uint16_t corrId = ces::Buffer::peek<uint16_t>(frame->data() + 5);
+      uint8_t errStatus = kApiStatusTooBig;
+      frame = makeFrame(kIpcTagApiReply, corrId, &errStatus, 1);
+      innerLen = static_cast<uint32_t>(frame->size() - 4);
+    } else {
+      return;
+    }
+  }
   if (inst->worker) {
-    if (inst->worker->dead || !inst->worker->connected || frame->size() < 7) return;
-    uint32_t innerLen = static_cast<uint32_t>(frame->size() - 4);
+    if (inst->worker->dead || !inst->worker->connected) return;
     uint32_t outerLen = innerLen + 8;
     auto wf = std::make_shared<ces::Bytes>();
     wf->reserve(4 + outerLen);
@@ -1562,7 +1601,7 @@ void handleChildFrame(std::shared_ptr<Instance> inst) {
   if (tag == kIpcTagPeerListen) {
     // Payload: [u16 service_len][service]. Register this instance as the
     // handler for inbound /ces/peer/1 messages tagged `service`.
-    if (!inst->privileged) return;
+    if (inst->worker || !inst->privileged) return;
     constexpr size_t kSlenOff = kIpcHdr;
     constexpr size_t kSvcOff  = kSlenOff + sizeof(uint16_t);
     if (body.size() < kSvcOff) return;
@@ -1578,7 +1617,7 @@ void handleChildFrame(std::shared_ptr<Instance> inst) {
   if (tag == kIpcTagPeerMsgOut) {
     // Payload: [32 dest_pubkey][u16 service_len][service][payload].
     // ces.peer.send: relay over /ces/peer/1 to the dest peer's same service.
-    if (!inst->privileged) return;
+    if (inst->worker || !inst->privileged) return;
     constexpr size_t kDestOff = kIpcHdr;
     constexpr size_t kSlenOff = kDestOff + sizeof(minx::Hash);
     constexpr size_t kSvcOff  = kSlenOff + sizeof(uint16_t);
@@ -1629,6 +1668,9 @@ void handleChildFrame(std::shared_ptr<Instance> inst) {
     return;
   }
   if (tag == kIpcTagNetUsage) {
+    // Worker-hosted micro isolates have no dedicated UDP endpoints and cannot
+    // submit network billing claims (prevents spoofed payee billing).
+    if (inst->worker) return;
     // Payload: [8B payerPfx][u64 bytesSent][u64 bytesReceived][u64 memByteSec]
     //          [u64 ageSeconds]. The child's endpoint meter reporting one
     // channel tick. The payer is this instance's own program prefix for an
@@ -1684,7 +1726,7 @@ void handleChildFrame(std::shared_ptr<Instance> inst) {
   }
   if (tag == kIpcTagExtRegister) {
     // ces.extension_admin{} -> store caps + commands + defaults. Privileged /s/ only.
-    if (!inst->privileged) return;
+    if (inst->worker || !inst->privileged) return;
     size_t o = kIpcHdr;
     if (body.size() < o + 1) return;
     inst->extCaps = body[o]; o += 1;
@@ -1719,6 +1761,7 @@ void handleChildFrame(std::shared_ptr<Instance> inst) {
   }
   if (tag == kIpcTagExtRep) {
     // Reply to a host EXT_REQ: [u8 status][payload]. Match corr -> pending.
+    if (inst->worker || !inst->privileged) return;
     auto pit = inst->owner->extPending_.find(corr);
     if (pit == inst->owner->extPending_.end()) return;
     auto pend = pit->second;
@@ -1735,11 +1778,12 @@ void handleChildFrame(std::shared_ptr<Instance> inst) {
     return;
   }
   if (tag == kIpcTagExtDisableSelf) {
+    if (inst->worker) return;
     killByPid(*inst->owner, inst->pid);
     return;
   }
   if (tag == kIpcTagExtUiPush) {
-    if (!inst->privileged || !inst->isExtension) return;
+    if (inst->worker || !inst->privileged || !inst->isExtension) return;
     const std::string& src = inst->sourceName;   // "/s/<name>.lua"
     auto dot = src.rfind(".lua");
     if (dot == std::string::npos || dot <= 3) return;
@@ -1753,7 +1797,7 @@ void handleChildFrame(std::shared_ptr<Instance> inst) {
     return;
   }
   if (tag == kIpcTagExtSaveConfig) {
-    if (!inst->privileged || !inst->isExtension) return;
+    if (inst->worker || !inst->privileged || !inst->isExtension) return;
     const std::string& src = inst->sourceName;
     auto dot = src.rfind(".lua");
     if (dot == std::string::npos) return;
@@ -2721,6 +2765,11 @@ void handleChildApiCall(std::shared_ptr<Instance> inst,
         sendApiReply(inst, corr_id, kApiStatusInternal); return;
       }
       req.amount = ces::Buffer::peek<uint64_t>(mbody + off); off += 8;
+      // Cap IPC range payload to 1 MiB so the serialized reply always fits
+      // inside kIpcMaxFrameLen (2 MiB) without triggering frame drop/teardown.
+      constexpr uint64_t kIpcKvRangeMaxBytes = 1024ULL * 1024;
+      if (req.amount == 0 || req.amount > kIpcKvRangeMaxBytes)
+        req.amount = kIpcKvRangeMaxBytes;
       if (!parseName(mbody, mlen, off, req.name)) {
         sendApiReply(inst, corr_id, kApiStatusInternal); return;
       }
@@ -2802,12 +2851,22 @@ void handleChildApiCall(std::shared_ptr<Instance> inst,
           break;
         }
         case kApiMethodKvRange: {
+          constexpr size_t kMaxReplyTail = kIpcMaxFrameLen - 64;
+          if (2 + resp.rangeEnd.size() + 4 > kMaxReplyTail) {
+            sendApiReply(inst_cap, corr_id, kApiStatusTooBig);
+            return;
+          }
           ces::Buffer::put<uint16_t>(tail,
             static_cast<uint16_t>(resp.rangeEnd.size()));
           tail.insert(tail.end(), resp.rangeEnd.begin(), resp.rangeEnd.end());
           ces::Buffer::put<uint32_t>(tail,
             static_cast<uint32_t>(resp.keys.size()));
           for (size_t i = 0; i < resp.keys.size(); ++i) {
+            size_t add = 2 + resp.keys[i].size() + 4 + resp.values[i].size();
+            if (tail.size() + add > kMaxReplyTail) {
+              sendApiReply(inst_cap, corr_id, kApiStatusTooBig);
+              return;
+            }
             ces::Buffer::put<uint16_t>(tail,
               static_cast<uint16_t>(resp.keys[i].size()));
             tail.insert(tail.end(), resp.keys[i].begin(), resp.keys[i].end());
@@ -2818,9 +2877,14 @@ void handleChildApiCall(std::shared_ptr<Instance> inst,
           break;
         }
         case kApiMethodKvIter: {
+          constexpr size_t kMaxReplyTail = kIpcMaxFrameLen - 64;
           ces::Buffer::put<uint32_t>(tail,
             static_cast<uint32_t>(resp.keys.size()));
           for (const auto& k : resp.keys) {
+            if (tail.size() + 2 + k.size() > kMaxReplyTail) {
+              sendApiReply(inst_cap, corr_id, kApiStatusTooBig);
+              return;
+            }
             ces::Buffer::put<uint16_t>(tail,
               static_cast<uint16_t>(k.size()));
             tail.insert(tail.end(), k.begin(), k.end());
@@ -3205,45 +3269,83 @@ void initComputeCgroup(ComputeHandler& H) {
       }
     }
   }
-  if (selfCg.empty()) return;
-  std::filesystem::path base("/sys/fs/cgroup");
+  if (selfCg.empty()) {
+    LOGWARNING << "compute cgroup v2 containment inactive (cgroup v2 not detected); "
+                  "relying on per-isolate allocator limits + oom_score_adj";
+    return;
+  }
+  std::filesystem::path cgRoot("/sys/fs/cgroup");
+  std::filesystem::path base = cgRoot;
   if (selfCg != "/") {
     std::string rel = (selfCg[0] == '/') ? selfCg.substr(1) : selfCg;
     base /= rel;
   }
-  // Best-effort enable memory + cpu controllers on parent subtree.
-  (void)writeTextFile((base / "cgroup.subtree_control").string(), "+memory +cpu\n");
+
+  auto pruneStaleCgroups = [](const std::filesystem::path& parent) {
+    std::error_code ec;
+    for (auto it = std::filesystem::directory_iterator(parent, ec);
+         !ec && it != std::filesystem::directory_iterator(); it.increment(ec)) {
+      if (!it->is_directory(ec)) continue;
+      std::string fn = it->path().filename().string();
+      if (fn.rfind("ces.compute.", 0) != 0) continue;
+      size_t dot = fn.find('.', 12);
+      if (dot == std::string::npos || dot <= 12) continue;
+      long deadPid = std::strtol(fn.substr(12, dot - 12).c_str(), nullptr, 10);
+      if (deadPid > 0 && ::kill(static_cast<pid_t>(deadPid), 0) < 0 && errno == ESRCH) {
+        std::filesystem::remove(it->path(), ec);
+      }
+    }
+  };
 
   std::ostringstream tag;
   tag << "ces.compute." << ::getpid() << "." << std::hex
       << reinterpret_cast<uintptr_t>(&H);
-  auto cgDir = base / tag.str();
-  std::error_code ec;
-  if (!std::filesystem::create_directory(cgDir, ec) &&
-      !std::filesystem::is_directory(cgDir, ec)) {
-    return;
-  }
-  // Verify we can actually control memory.max in this cgroup; if not (e.g.
-  // non-delegated user session), remove the empty dir and run cleanly without.
+  const std::string dirName = tag.str();
   uint64_t highBytes = (budget * 85ULL) / 100ULL;
-  if (!writeTextFile((cgDir / "memory.max").string(),
-                     std::to_string(budget) + "\n")) {
-    std::filesystem::remove(cgDir, ec);
+
+  // Try creating the child cgroup under our own cgroup first; if Linux's
+  // "no internal processes" rule blocks subtree_control on a non-root leaf
+  // holding our PID, also try creating a sibling under base.parent_path().
+  std::vector<std::filesystem::path> candidates = { base };
+  auto parent = base.parent_path();
+  if (!parent.empty() && parent != base &&
+      parent.string().rfind(cgRoot.string(), 0) == 0) {
+    candidates.push_back(parent);
+  }
+
+  for (const auto& candBase : candidates) {
+    pruneStaleCgroups(candBase);
+    (void)writeTextFile((candBase / "cgroup.subtree_control").string(), "+memory +cpu\n");
+    auto cgDir = candBase / dirName;
+    std::error_code ec;
+    if (!std::filesystem::create_directory(cgDir, ec) &&
+        !std::filesystem::is_directory(cgDir, ec)) {
+      continue;
+    }
+    if (!writeTextFile((cgDir / "memory.max").string(),
+                       std::to_string(budget) + "\n")) {
+      std::filesystem::remove(cgDir, ec);
+      continue;
+    }
+    (void)writeTextFile((cgDir / "memory.high").string(),
+                        std::to_string(highBytes) + "\n");
+    if (cfg.computeCpuBudgetPct > 0) {
+      uint64_t ncpus = std::max<uint64_t>(1, std::thread::hardware_concurrency());
+      uint64_t quotaUs = (uint64_t(cfg.computeCpuBudgetPct) * ncpus * 100000ULL) / 100ULL;
+      if (quotaUs < 1000) quotaUs = 1000;
+      (void)writeTextFile((cgDir / "cpu.max").string(),
+                          std::to_string(quotaUs) + " 100000\n");
+    }
+    H.cgroupPath_ = cgDir.string();
+    LOGINFO << "compute cgroup v2 active"
+            << SVAR(H.cgroupPath_) << VAR(budget) << VAR(highBytes)
+            << VAR(cfg.computeCpuBudgetPct);
     return;
   }
-  (void)writeTextFile((cgDir / "memory.high").string(),
-                      std::to_string(highBytes) + "\n");
-  if (cfg.computeCpuBudgetPct > 0) {
-    uint64_t ncpus = std::max<uint64_t>(1, std::thread::hardware_concurrency());
-    uint64_t quotaUs = (uint64_t(cfg.computeCpuBudgetPct) * ncpus * 100000ULL) / 100ULL;
-    if (quotaUs < 1000) quotaUs = 1000;
-    (void)writeTextFile((cgDir / "cpu.max").string(),
-                        std::to_string(quotaUs) + " 100000\n");
-  }
-  H.cgroupPath_ = cgDir.string();
-  LOGINFO << "compute cgroup v2 active"
-          << SVAR(H.cgroupPath_) << VAR(budget) << VAR(highBytes)
-          << VAR(cfg.computeCpuBudgetPct);
+
+  LOGWARNING << "compute cgroup v2 containment inactive (non-delegated cgroup or "
+                "missing permissions); relying on per-isolate allocator limits + oom_score_adj"
+             << SVAR(base.string());
 }
 
 void applyChildProcessContainment(const ComputeHandler& H, pid_t ospid) {
@@ -3475,6 +3577,14 @@ void handleWorkerFrame(std::shared_ptr<WorkerProc> w) {
     auto it = H.instances_.find(instId);
     if (it == H.instances_.end()) return;
     auto inst = it->second;
+    // Never let a worker shard spoof an instance hosted by another worker or
+    // a dedicated/privileged process.
+    if (inst->worker != w) {
+      LOGERROR << "worker spoofed foreign instance id; killing shard"
+               << VAR(w->workerId) << VAR(instId);
+      handleWorkerDeath(w);
+      return;
+    }
     // Strip the 8-byte inst_id prefix and reuse handleChildFrame verbatim!
     inst->rxBodyBuf.assign(body.begin() + 8, body.end());
     handleChildFrame(inst);
@@ -3523,39 +3633,18 @@ void handleWorkerFrame(std::shared_ptr<WorkerProc> w) {
     uint64_t pid = ces::Buffer::peek<uint64_t>(payload);
     uint8_t reason = payload[8];
     std::string diag(reinterpret_cast<const char*>(payload + 9), payloadLen - 9);
-    std::string deferredWakePath;
     if (auto iit = H.instances_.find(pid); iit != H.instances_.end()) {
       auto inst = iit->second;
+      if (inst->worker != w) return;
       if (!diag.empty()) inst->lastLog = diag;
       inst->workerAlreadyExited = true;
-      bool wasHibernating = inst->hibernating;
-      std::string srcPath = inst->sourceName;
+      if (inst->hibernating) inst->hibernateAllowRewake = true;
       if (reason == 2 || reason == 3) {
         LOGWARNING << "worker isolate terminated"
                    << VAR(w->workerId) << VAR(pid) << VAR(int(reason))
-                   << SVAR(srcPath) << SVAR(diag);
+                   << SVAR(inst->sourceName) << SVAR(diag);
       }
       killByPid(H, pid);
-      // If a concurrent wake arrived while this isolate was finishing on_sleep(),
-      // trigger the queued wake immediately now that the old Activation is gone.
-      if (wasHibernating && !H.stopped_.load() &&
-          H.pendingWakes_.count(srcPath) && !H.byName_.count(srcPath)) {
-        deferredWakePath = std::move(srcPath);
-      }
-    }
-    if (!deferredWakePath.empty()) {
-      auto wit = H.pendingWakes_.find(deferredWakePath);
-      if (wit != H.pendingWakes_.end()) {
-        auto cbs = std::move(wit->second);
-        H.pendingWakes_.erase(wit);
-        H.ensureServiceRunning(
-            deferredWakePath, /*autoWake=*/false,
-            [cbs = std::move(cbs)](uint8_t rc, uint64_t newPid) {
-              for (const auto& cb : cbs) {
-                if (cb) cb(rc, newPid);
-              }
-            });
-      }
     }
     return;
   }
@@ -3620,6 +3709,12 @@ void startWorkerReader(std::shared_ptr<WorkerProc> w) {
       });
 }
 
+uint32_t computeTargetWorkers(const CesConfig& cfg) {
+  if (cfg.computeWorkerCount > 0) return cfg.computeWorkerCount;
+  uint32_t hw = std::thread::hardware_concurrency();
+  return std::clamp<uint32_t>(hw / 2, 2u, 8u);
+}
+
 std::shared_ptr<WorkerProc> spawnWorkerProc(ComputeHandler& H) {
   CesServer* server = H.server_;
   if (!server || H.resolvedWorkerBinary_.empty() || H.stopped_.load())
@@ -3641,7 +3736,7 @@ std::shared_ptr<WorkerProc> spawnWorkerProc(ComputeHandler& H) {
 
   uint64_t workerAllocMax = 0;
   if (H.effectiveMemBudgetBytes_ > 0) {
-    uint32_t targetW = cfg.computeWorkerCount > 0 ? cfg.computeWorkerCount : 4u;
+    uint32_t targetW = computeTargetWorkers(cfg);
     workerAllocMax = std::max<uint64_t>(
         64ULL * 1024 * 1024, H.effectiveMemBudgetBytes_ / std::max<uint32_t>(1u, targetW));
   }
@@ -3679,8 +3774,9 @@ std::shared_ptr<WorkerProc> spawnWorkerProc(ComputeHandler& H) {
     handleWorkerDeath(w);
   });
 
+  auto acceptSock = w->sock;
   w->acceptor->async_accept(
-      *w->sock, [w](const boost::system::error_code& cec) {
+      *acceptSock, [w, acceptSock](const boost::system::error_code& cec) {
         if (w->dead) return;
         boost::system::error_code ig;
         if (w->acceptTimer) { w->acceptTimer->cancel(ig); w->acceptTimer.reset(); }
@@ -3710,9 +3806,7 @@ void pickOrSpawnWorker(ComputeHandler& H,
     return;
   }
   const auto& cfg = H.server_->_config();
-  uint32_t hw = std::thread::hardware_concurrency();
-  uint32_t autoTarget = std::clamp<uint32_t>(hw / 2, 2u, 8u);
-  uint32_t targetWorkers = cfg.computeWorkerCount > 0 ? cfg.computeWorkerCount : autoTarget;
+  uint32_t targetWorkers = computeTargetWorkers(cfg);
 
   std::shared_ptr<WorkerProc> best;
   size_t bestLoad = std::numeric_limits<size_t>::max();
@@ -3850,13 +3944,14 @@ void allocateAndSpawnOnWorker(
         });
 
         // Compute per-isolate hard byte ceiling for isolate_alloc.
-        uint64_t isoMemMax = cfg2.computeMicroMemMax > 0
-                                 ? cfg2.computeMicroMemMax
-                                 : DEFAULT_COMPUTE_MICRO_MEM_MAX;
+        // Never allow micro tier mem_max to exceed computeMicroMemMax.
+        uint64_t microCap = cfg2.computeMicroMemMax > 0
+                                ? cfg2.computeMicroMemMax
+                                : DEFAULT_COMPUTE_MICRO_MEM_MAX;
+        uint64_t isoMemMax = microCap;
         if (inst->memMax > 0) {
           constexpr uint64_t kMinIsolateMem = 256ULL * 1024;
-          uint64_t hardCap = std::max(isoMemMax, cfg2.computeProcessMemMax);
-          isoMemMax = std::clamp<uint64_t>(inst->memMax, kMinIsolateMem, hardCap);
+          isoMemMax = std::clamp<uint64_t>(inst->memMax, kMinIsolateMem, microCap);
         }
         uint32_t quantumMs = cfg2.computeMicroQuantumMs > 0
                                  ? cfg2.computeMicroQuantumMs
@@ -3869,7 +3964,7 @@ void allocateAndSpawnOnWorker(
         ces::Buffer::put<uint64_t>(spawnBody, inst->pid);
         ces::Buffer::put<uint64_t>(spawnBody, isoMemMax);
         ces::Buffer::put<uint32_t>(spawnBody, quantumMs);
-        spawnBody.push_back(cfg2.computeMicroJit ? 1 : 0);
+        spawnBody.push_back(0);  // JIT stays disabled in shared multi-tenant shards
         spawnBody.push_back(0);
         spawnBody.insert(spawnBody.end(), bsBody.begin(), bsBody.end());
         enqueueWorkerFrame(
@@ -4274,9 +4369,10 @@ bool flushInstanceDebit(ComputeHandler& H, Instance& inst, uint64_t now,
     return true;
   }
   bool deferred = false;
-  if (fhDebitBalance(H.server_, inst.sourceName, inst.pendingDebit, &deferred)) {
-    if (inst.lastKnownBalance > inst.pendingDebit)
-      inst.lastKnownBalance -= inst.pendingDebit;
+  const uint64_t owed = inst.pendingDebit;
+  if (fhDebitBalance(H.server_, inst.sourceName, owed, &deferred)) {
+    if (inst.lastKnownBalance > owed)
+      inst.lastKnownBalance -= owed;
     else
       inst.lastKnownBalance = 0;
     inst.pendingDebit = 0;
@@ -4287,8 +4383,33 @@ bool flushInstanceDebit(ComputeHandler& H, Instance& inst, uint64_t now,
     if (deferredOut) *deferredOut = true;
     return true;
   }
+  // Never forgive partial accrued debt on exhaustion: collect whatever remains
+  // in the service wallet (up to owed) before terminating the Activation.
+  std::array<uint8_t, 32> tmpOwner{};
+  uint64_t remBal = 0;
+  if (fhReadOwnerAndBalance(H.server_, inst.sourceName, tmpOwner, remBal) && remBal > 0) {
+    fhDebitBalance(H.server_, inst.sourceName, std::min(remBal, owed));
+  }
+  inst.lastKnownBalance = 0;
   inst.pendingDebit = 0;
   return false;
+}
+
+void checkWorkerWatchdog(ComputeHandler& H, uint64_t now) {
+  constexpr uint64_t kWorkerStatsTimeoutUs = 10'000'000ULL;  // 10s (stats arrive every 500ms)
+  std::vector<std::shared_ptr<WorkerProc>> stalled;
+  for (const auto& w : H.workers_) {
+    if (!w || w->dead || !w->connected) continue;
+    if (w->lastStatsUs > 0 && now > w->lastStatsUs + kWorkerStatsTimeoutUs) {
+      stalled.push_back(w);
+    }
+  }
+  for (auto& w : stalled) {
+    LOGERROR << "worker shard unresponsive (watchdog); killing shard"
+             << VAR(w->workerId) << VAR(w->ospid)
+             << " stale_ms=" << ((now - w->lastStatsUs) / 1000ULL);
+    handleWorkerDeath(w);
+  }
 }
 
 void hibernateInstance(ComputeHandler& H, std::shared_ptr<Instance> inst) {
@@ -4314,25 +4435,13 @@ void hibernateInstance(ComputeHandler& H, std::shared_ptr<Instance> inst) {
       inst->hibernateTimer = std::make_shared<boost::asio::steady_timer>(io);
       inst->hibernateTimer->expires_after(std::chrono::milliseconds(250));
       ComputeHandler* Hp = &H;
-      std::string srcPath = inst->sourceName;
       inst->hibernateTimer->async_wait(
-          [Hp, pid, srcPath](const boost::system::error_code& ec) {
+          [Hp, pid](const boost::system::error_code& ec) {
             if (ec || Hp->stopped_.load()) return;
-            if (!Hp->instances_.count(pid)) return;
+            auto it = Hp->instances_.find(pid);
+            if (it == Hp->instances_.end()) return;
+            it->second->hibernateAllowRewake = true;
             killByPid(*Hp, pid);
-            // If a concurrent wake arrived while waiting for on_sleep(), fire it now.
-            auto wit = Hp->pendingWakes_.find(srcPath);
-            if (wit != Hp->pendingWakes_.end() && !Hp->byName_.count(srcPath)) {
-              auto cbs = std::move(wit->second);
-              Hp->pendingWakes_.erase(wit);
-              Hp->ensureServiceRunning(
-                  srcPath, /*autoWake=*/false,
-                  [cbs = std::move(cbs)](uint8_t rc, uint64_t newPid) {
-                    for (const auto& cb : cbs) {
-                      if (cb) cb(rc, newPid);
-                    }
-                  });
-            }
           });
     }
     LOGDEBUG << "hibernating micro service" << VAR(pid) << SVAR(inst->sourceName);
@@ -4343,8 +4452,10 @@ void hibernateInstance(ComputeHandler& H, std::shared_ptr<Instance> inst) {
 }
 
 void idleCheckTick(ComputeHandler& H) {
-  if (!H.server_ || H.stopped_.load() || H.instances_.empty()) return;
+  if (!H.server_ || H.stopped_.load()) return;
   uint64_t now = getMicrosSinceEpoch();
+  checkWorkerWatchdog(H, now);
+  if (H.instances_.empty()) return;
 
   // Never hibernate an Activation with an in-flight paid L2 call.
   std::set<uint64_t> busyPids;
@@ -4410,6 +4521,7 @@ void supervisorTick(ComputeHandler& H, bool forceFlush = false) {
   if (!server) return;
   const auto& cfg = server->_config();
   uint64_t now = getMicrosSinceEpoch();
+  checkWorkerWatchdog(H, now);
 
   // Discounted rates for this tick. The metrics pulse refreshes the
   // FeeKind multipliers from l2cpu (slot/cpu) and l2mem (rss/bucket),
@@ -4477,12 +4589,17 @@ void supervisorTick(ComputeHandler& H, bool forceFlush = false) {
                                  : (inst->pendingDebit + debit);
         inst->lastTickUs = now;
         // Coalesce small ticks into periodic sidecar writes to avoid 1K/min
-        // disk IOPS, while flushing immediately when balance is low, threshold
-        // is reached, tick interval is fast (tests), or forceFlush is requested.
+        // disk IOPS, while bounding unflushed debt by the upfront commitment
+        // and flushing immediately when balance is low, threshold is reached,
+        // tick interval is fast (tests), or forceFlush is requested.
+        const uint64_t instThreshold =
+            (inst->upfrontDeposit > 0)
+                ? std::min(flushThreshold, inst->upfrontDeposit)
+                : flushThreshold;
         const bool shouldFlush =
             forceFlush ||
             cfg.computeTickIntervalMs < 10000 ||
-            inst->pendingDebit >= flushThreshold ||
+            inst->pendingDebit >= instThreshold ||
             (inst->lastDebitFlushUs == 0) ||
             (now >= inst->lastDebitFlushUs + kDebitCoalesceMaxUs) ||
             (inst->lastKnownBalance == 0) ||
@@ -5454,6 +5571,21 @@ uint8_t ComputeHandler::start() {
   return CES_OK;
 }
 
+void ComputeHandler::flushPendingDebits() {
+  if (!server_ || stopped_.load()) return;
+  auto ex = server_->_rpcTaskIOExecutor();
+  if (!ex) return;
+  runSync(ex, [&]() {
+    if (stopped_.load()) return;
+    uint64_t now = getMicrosSinceEpoch();
+    for (auto& [pid, inst] : instances_) {
+      if (inst && inst->pendingDebit > 0) {
+        flushInstanceDebit(*this, *inst, now);
+      }
+    }
+  });
+}
+
 void ComputeHandler::stop() {
   // SIGKILL every instance and cancel the tick.
   stopped_.store(true);
@@ -5822,6 +5954,7 @@ bool ComputeHandler::resolveTarget(const std::string& rawTarget,
         if (server_->_l2QueryAccountAliasStringSync(pk, aliasStr) &&
             aliasStr.rfind("service:", 0) == 0) {
           std::string dest = aliasStr.substr(8);
+          if (!validTargetChars(dest)) return false;
           if (dest.find("://") != std::string::npos) {
             out.exists = true;
             out.redirect = dest;
@@ -5845,8 +5978,12 @@ bool ComputeHandler::resolveTarget(const std::string& rawTarget,
     out.path = meta.path;
     out.codePath = meta.codePath;
     out.codeSha256 = meta.codeSha256;
-    out.ownerPubkey = meta.ownerPubkey;
-    out.programPubkey = meta.programPubkey;
+    // Strip owner and program keys for non-service flat files so unauthenticated
+    // RESOLVE cannot be used as a free metadata oracle on arbitrary files.
+    if (meta.isService) {
+      out.ownerPubkey = meta.ownerPubkey;
+      out.programPubkey = meta.programPubkey;
+    }
     out.wakePolicy = meta.wakePolicy;
     out.idleSleepS = meta.idleSleepS;
     out.tier = meta.tier;
@@ -5924,16 +6061,23 @@ void ComputeHandler::ensureServiceRunning(
     return;
   }
 
-  // Verify code image readability & SHA-256 pin before charging or spawning.
+  // Verify code image readability, SHA-256 pin, and ownership continuity
+  // before charging or spawning.
   std::string codeStr;
   std::array<uint8_t, 32> actualSha{};
+  std::array<uint8_t, 32> codeOwner{};
   uint8_t crc = fh->readCodeBytesAndSha256(meta.codePath, meta.ownerPubkey,
-                                           codeStr, actualSha);
+                                           codeStr, actualSha, &codeOwner);
   if (crc != CES_OK) {
     if (done) done(crc, 0);
     return;
   }
   if (meta.hasCodePin && actualSha != meta.codeSha256) {
+    if (done) done(CES_ERROR_COMPUTE_CODE_MISMATCH, 0);
+    return;
+  }
+  if (!meta.hasCodePin && codeOwner != meta.ownerPubkey &&
+      !meta.allowForeignUnpinned) {
     if (done) done(CES_ERROR_COMPUTE_CODE_MISMATCH, 0);
     return;
   }
@@ -5980,7 +6124,11 @@ void ComputeHandler::ensureServiceRunning(
   opts.tier = meta.tier;
   opts.memMax = meta.memMax;
 
-  auto finishWake = [this, servicePath](uint64_t pid) {
+  auto finishWake = [this, servicePath, upfront, serverZone](uint64_t pid) {
+    if (pid == 0 && upfront > 0 && !serverZone && server_) {
+      // Refund upfront commitment on host-side spawn failure/timeout.
+      fhCreditBalance(server_, servicePath, upfront);
+    }
     auto it = pendingWakes_.find(servicePath);
     if (it == pendingWakes_.end()) return;
     auto cbs = std::move(it->second);

@@ -152,6 +152,10 @@ public:
   // accepting verbs. Call on shutdown before CesPlex / rpcRudp_ go away.
   void stop();
 
+  // Synchronously flush all coalesced lazy sidecar debits while taskIO_ /
+  // logicStrand_ and rpcTaskIO_ are still running (called during shutdown).
+  void flushPendingDebits();
+
   // Bounded wait for in-flight ces.request_funds remote transfers to finish,
   // so the CesServer isn't destroyed under them. Call before stop().
   void fundingDrain();

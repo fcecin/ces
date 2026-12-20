@@ -52,7 +52,8 @@ if (argv.includes('keys')) {                 // `keys list -p` -> <priv> (<pub>)
   // handshake (HELLO, then BIND and ATTACH → READY) — sigs are not verified
   // here; this is a stand-in. The fixture's `dial` block can tweak the greeting
   // or force a fail.
-  const pid = argv[argv.indexOf('dial') + 1] || '?';
+  const dd = argv.indexOf('--');
+  const pid = (dd >= 0 && argv[dd + 1]) ? argv[dd + 1] : (argv[argv.indexOf('dial') + 1] || '?');
   const d = fx.dial || {};
   if (d.fail) fail(d.fail === true ? 'COMPUTE_INSTANCE_NOT_FOUND' : d.fail);
   if (d.http != null) {

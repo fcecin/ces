@@ -573,4 +573,147 @@ ces.run()
   cc.disconnect();
 }
 
+BOOST_AUTO_TEST_CASE(AuditSandboxHardeningRegression) {
+  ScaleServer env([](CesConfig& cfg) {
+    cfg.computeMaxInstances = 16;
+    cfg.computeWorkerCount = 1;       // single shared shard to catch any crash/hang
+    cfg.computeMicroQuantumMs = 40;
+  });
+
+  const std::string canaryCode = R"lua(
+local n = 0
+function on_l2call()
+  n = n + 1
+  return "ok:" .. tostring(n)
+end
+ces.run()
+)lua";
+
+  // Tests F1 (foreign coroutine cannot park/UAF), F2 (channel metatable locked),
+  // F4 (rawget ignores _G __index trap), F5 (ReDoS rejected immediately).
+  const std::string probeCode = R"lua(
+local trap_hit = false
+setmetatable(_G, {
+  __index = function(_, k)
+    if k == "on_gossip" or k == "on_sleep" then
+      trap_hit = true
+      while true do end
+    end
+    return nil
+  end
+})
+function on_l2call(memo)
+  if memo == "f1" then
+    local ok, err = pcall(function()
+      local co = coroutine.create(function() ces.sleep(20) end)
+      local cok, cerr = coroutine.resume(co)
+      if not cok then error(cerr) end
+    end)
+    -- Churn garbage to force GC of the unreferenced user coroutine (no UAF).
+    for i = 1, 250 do local _ = string.rep("g", 1024) end
+    return ok and "UNEXPECTED_OK" or ("BLOCKED:" .. tostring(err))
+  elseif memo == "f2" then
+    local ch = ces.chan()
+    local mt = getmetatable(ch)
+    return "MT=" .. tostring(mt)
+  elseif memo == "f5" then
+    local ok, err = pcall(string.find, string.rep("a", 40), string.rep("a*", 40) .. "b")
+    return ok and "UNEXPECTED_OK" or ("BLOCKED:" .. tostring(err))
+  elseif memo == "f8" then
+    ces.kv:put("k1", string.rep("Z", 16384), 100000)
+    local rows = ces.kv:range("", "", 50000000)
+    return "ROWS=" .. tostring(#rows)
+  end
+  return trap_hit and "TRAP_HIT" or "CLEAN"
+end
+ces.run()
+)lua";
+
+  // Tests F3 (infinite ces.spawn loop across resumes cannot hang shard).
+  const std::string spawnBombCode = R"lua(
+function on_l2call()
+  local function f()
+    ces.spawn(f)
+  end
+  ces.spawn(f)
+  return "started"
+end
+ces.run()
+)lua";
+
+  env.uploadFile(env.alice, "/p/audit_canary.lua", canaryCode);
+  env.uploadFile(env.alice, "/p/audit_probe.lua", probeCode);
+  env.uploadFile(env.alice, "/p/audit_spawnbomb.lua", spawnBombCode);
+
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", env.rpcPort, env.alice));
+
+  auto startSvc = [&](const std::string& name, const std::string& codePath) {
+    CesComputeClient::ServiceCreateParams p;
+    p.path = name;
+    p.codePath = codePath;
+    p.initialDeposit = 20'000'000;
+    p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::Manual);
+    p.autoStart = true;
+    CesComputeClient::ServiceCreateResult r;
+    CES_REQUIRE_OK(cc.serviceCreate(p, r));
+    BOOST_REQUIRE_GT(r.pid, 0u);
+    return r.pid;
+  };
+
+  uint64_t canaryPid = startSvc("acanary@alice", "/p/audit_canary.lua");
+  startSvc("aprobe@alice", "/p/audit_probe.lua");
+  startSvc("abomb@alice", "/p/audit_spawnbomb.lua");
+  BOOST_REQUIRE_EQUAL(env.server->computeHandler()->workerProcessCount(), 1u);
+
+  auto callStr = [&](const std::string& target, const std::string& memo) {
+    ces::Bytes rep;
+    ces::Bytes m(memo.begin(), memo.end());
+    CES_REQUIRE_OK(cc.callByName(target, 0, m, rep));
+    return std::string(rep.begin(), rep.end());
+  };
+
+  // F1: coroutine.create cannot park on ces.sleep (no UAF).
+  std::string rF1 = callStr("aprobe@alice", "f1");
+  BOOST_CHECK_MESSAGE(rF1.find("BLOCKED:") == 0, rF1);
+
+  // F2: ces.chan() metatable is hidden (false).
+  BOOST_CHECK_EQUAL(callStr("aprobe@alice", "f2"), "MT=false");
+
+  // F5: catastrophic backtracking ReDoS rejected immediately.
+  auto tRe0 = std::chrono::steady_clock::now();
+  std::string rF5 = callStr("aprobe@alice", "f5");
+  auto reMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                  std::chrono::steady_clock::now() - tRe0)
+                  .count();
+  BOOST_CHECK_MESSAGE(rF5.find("BLOCKED:") == 0, rF5);
+  BOOST_CHECK_LT(reMs, 200);
+
+  // F8: oversized kv:range limit clamped safely to IPC frame ceiling.
+  BOOST_CHECK_EQUAL(callStr("aprobe@alice", "f8"), "ROWS=1");
+
+  // F4: _G __index trap never fired during host callbacks.
+  BOOST_CHECK_EQUAL(callStr("aprobe@alice", "check"), "CLEAN");
+
+  // F3: spawn-bomb isolate is preempted & killed without hanging the shard!
+  ces::Bytes bombRep;
+  (void)cc.callByName("abomb@alice", 0, {}, bombRep);
+  bool bombDead = false;
+  for (int i = 0; i < 40; ++i) {
+    CesComputeClient::ServiceResolveInfo ri;
+    CES_REQUIRE_OK(cc.resolve("abomb@alice", ri));
+    if (ri.state == static_cast<uint8_t>(ServiceRunState::Offline)) {
+      bombDead = true;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+  BOOST_CHECK_MESSAGE(bombDead, "spawn-bomb isolate must be killed by per-step CPU/spin guard");
+  BOOST_CHECK_EQUAL(env.server->computeHandler()->workerProcessCount(), 1u);
+  BOOST_CHECK(env.server->computeHandler()->instanceExists(canaryPid));
+  BOOST_CHECK_EQUAL(callStr("acanary@alice", ""), "ok:1");
+
+  cc.disconnect();
+}
+
 BOOST_AUTO_TEST_SUITE_END()

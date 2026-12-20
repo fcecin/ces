@@ -98,5 +98,14 @@ test('service websocket bridges /service/<name>/<subpath> framed messages both w
     ws.send('hi-service');
     assert.ok(await until(() => got.includes('echo:hi-service')), 'no service echo: ' + JSON.stringify(got));
     ws.close();
+
+    // CRLF injection in /service WS subpath is refused pre-upgrade.
+    const wsBad = new WebSocket(`ws://127.0.0.1:${port}/service/lobby@alice/x%0d%0aEvil:1`);
+    const badOutcome = await new Promise((res) => {
+      wsBad.on('open', () => res('open'));
+      wsBad.on('error', () => res('error'));
+      wsBad.on('close', () => res('close'));
+    });
+    assert.notEqual(badOutcome, 'open');
   } finally { child.kill('SIGKILL'); }
 });

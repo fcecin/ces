@@ -14,6 +14,19 @@
 //          cesPath="/p/site/index.html"
 
 const HOST_LIKE = /^(localhost|[^@]+\.[^@]+|[^@]+-\d{1,5})$/i;
+const SAFE_HOST = /^[a-z0-9.-]+$/i;
+const CTL_OR_WS = /[\s\x00-\x1f\x7f]/;
+const CTL_ONLY = /[\x00-\x1f\x7f]/;
+
+function isValidHostPort(host, port) {
+  return typeof host === 'string' && host.length > 0 && host.length <= 253 &&
+    SAFE_HOST.test(host) && Number.isInteger(port) && port >= 1 && port <= 65535;
+}
+
+function isSafeServiceTarget(t) {
+  return typeof t === 'string' && t.length > 0 && t.length <= 512 &&
+    !t.startsWith('-') && !CTL_OR_WS.test(t);
+}
 
 function splitHostPort(selector, defaultCesPort) {
   let host = selector, cesPort = defaultCesPort;
@@ -39,18 +52,23 @@ export function parseDialPath(pathname, defaultCesPort, defaultHost) {
     if (!defaultHost) return null;
     let tok = parts[0];
     try { tok = decodeURIComponent(tok); } catch { /* keep raw */ }
+    if (!isSafeServiceTarget(tok)) return null;
     return { host: defaultHost, cesPort: defaultCesPort, pid: tok };
   }
   // /dev/dial/@<user>/<rel> against the default host.
   if (parts.length === 2 && parts[0].startsWith('@') && defaultHost) {
     let u = parts[0], r = parts[1];
     try { u = decodeURIComponent(u); r = decodeURIComponent(r); } catch { /* keep raw */ }
-    return { host: defaultHost, cesPort: defaultCesPort, pid: `${u}/${r}` };
+    const target = `${u}/${r}`;
+    if (!isSafeServiceTarget(target)) return null;
+    return { host: defaultHost, cesPort: defaultCesPort, pid: target };
   }
   // /dev/dial/<selector>/<pid-or-target...>
   const { host, cesPort } = splitHostPort(parts[0], defaultCesPort);
+  if (!isValidHostPort(host, cesPort)) return null;
   let target = parts.slice(1).join('/');
   try { target = decodeURIComponent(target); } catch { /* keep raw */ }
+  if (!isSafeServiceTarget(target)) return null;
   return { host, cesPort, pid: target };
 }
 
@@ -119,9 +137,13 @@ export function parseProgPath(pathname, defaultCesPort, defaultHost) {
     return null;
   }
 
-  let subPath = '/' + subParts.join('/');
-  try { subPath = decodeURIComponent(subPath); } catch { /* keep raw */ }
-  return { host, cesPort, pid, subPath };
+  if (!isValidHostPort(host, cesPort)) return null;
+  const rawSub = '/' + subParts.join('/');
+  if (CTL_OR_WS.test(rawSub)) return null;
+  let decSub = rawSub;
+  try { decSub = decodeURIComponent(rawSub); } catch { return null; }
+  if (CTL_ONLY.test(decSub)) return null;
+  return { host, cesPort, pid, subPath: rawSub };
 }
 
 // Parse a whole-word Compute Service browse path (HTTP + WebSocket):
@@ -172,20 +194,24 @@ export function parseServicePath(pathname, defaultCesPort, defaultHost) {
     hostPrefix = '/' + parts[0];
     idx = 1;
   }
-  if (!host || idx >= parts.length || parts[idx] === '') return null;
+  if (!isValidHostPort(host, cesPort) || idx >= parts.length || parts[idx] === '') return null;
 
   const tokRaw = dec(parts[idx]);
-  if (!tokRaw) return null;
+  if (!isSafeServiceTarget(tokRaw)) return null;
 
   // Canonicalize @user/rel -> rel@user, and @name -> name via 301 redirect so
   // relative links inside the proxied app always anchor at /service/<token>/.
   if (tokRaw.startsWith('@')) {
     const user = tokRaw.slice(1);
-    if (!user) return null;
+    if (!isSafeServiceTarget(user)) return null;
     // /service/@user/rel[/sub...] -> /service/rel@user/[sub...]
     const nextSeg = (idx + 1 < parts.length) ? dec(parts[idx + 1]) : '';
     if (nextSeg !== '') {
-      const restTail = parts.slice(idx + 2).join('/');
+      if (!isSafeServiceTarget(nextSeg)) return null;
+      const tailParts = parts.slice(idx + 2);
+      const restTail = tailParts.join('/');
+      if (CTL_OR_WS.test(restTail)) return null;
+      try { if (CTL_ONLY.test(decodeURIComponent(restTail))) return null; } catch { return null; }
       const canonical = `/service${hostPrefix}/${encodeURIComponent(nextSeg)}@${encodeURIComponent(user)}/${restTail}`;
       return { redirect: canonical };
     }
@@ -196,12 +222,18 @@ export function parseServicePath(pathname, defaultCesPort, defaultHost) {
 
   // Bare /service/<token> (without trailing slash) -> 301 /service/<token>/
   if (idx === parts.length - 1 && !trailingSlash) {
-    return { redirect: `/service${hostPrefix}/${parts[idx]}/` };
+    const safeTok = encodeURIComponent(tokRaw).replace(/%40/g, '@');
+    return { redirect: `/service${hostPrefix}/${safeTok}/` };
   }
 
   const target = tokRaw;
   const subParts = parts.slice(idx + 1);
-  // Drop a lone trailing '' from "/service/foo/" -> subPath = "/".
-  const subPath = '/' + subParts.map(dec).join('/');
+  // Keep subPath percent-encoded for HTTP/1.1 request-target safety, and
+  // reject any control chars (raw or percent-encoded, e.g. %0d%0a) or spaces.
+  const subPath = '/' + subParts.join('/');
+  if (CTL_OR_WS.test(subPath)) return null;
+  let decSub = subPath;
+  try { decSub = decodeURIComponent(subPath); } catch { return null; }
+  if (CTL_ONLY.test(decSub)) return null;
   return { host, cesPort, target, subPath };
 }

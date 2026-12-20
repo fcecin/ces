@@ -167,8 +167,9 @@ export function dialHttp(ceshBin, server, rpcPort, serverKey, pid, requestBytes,
     if (walletInline) env.CESH_WALLET = walletInline;
     const args = [];
     if (walletFile) args.push('--wallet', walletFile);
-    args.push('dial', String(pid), '--server', server, '--rpc-port', String(rpcPort));
+    args.push('dial', '--server', server, '--rpc-port', String(rpcPort));
     if (serverKey) args.push('--server-key', serverKey);
+    args.push('--', String(pid));
 
     let child;
     try { child = spawn(ceshBin, args, { env }); }

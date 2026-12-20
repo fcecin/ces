@@ -98,6 +98,7 @@ struct ServiceMeta {
   uint64_t memMax = 0;                   // 0 = server default for tier
   bool isService = false;                // true iff sidecar type == kFileTypeService
   bool hasCodePin = false;               // true iff codeSha256 is non-zero
+  bool allowForeignUnpinned = false;     // true iff owner explicitly unpinned foreign codePath
 };
 
 // ---------------------------------------------------------------------------

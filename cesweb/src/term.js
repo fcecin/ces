@@ -106,7 +106,7 @@ export class TerminalManager {
       if (!Number.isInteger(cesPort) || cesPort < 1 || cesPort > 65535)
         return this._teardown(s, 'bad server port');
       const pid = String(msg.pid || '').trim();
-      if (!pid || pid.length > 512 || /[\s\x00-\x1f\x7f]/.test(pid))
+      if (!pid || pid.length > 512 || pid.startsWith('-') || /[\s\x00-\x1f\x7f]/.test(pid))
         return this._teardown(s, 'bad instance id (pid) or service target');
       s.pubkey = msg.pubkey.toLowerCase();
       s.host = host;
@@ -150,9 +150,10 @@ export class TerminalManager {
     if (s.down) return;
     if (!info || !info.rpcPort) return this._teardown(s, 'server has no compute service');
 
-    const args = ['dial', s.pid, '--extsign', '--pubkey', s.pubkey,
+    const args = ['dial', '--extsign', '--pubkey', s.pubkey,
                   '--server', `${s.host}:${s.cesPort}`, '--rpc-port', String(info.rpcPort)];
     if (info.serverKey) args.push('--server-key', info.serverKey);
+    args.push('--', s.pid);
     this.log(`term ${s.host}:${s.cesPort}/${s.pid} dialing`);
 
     let child;

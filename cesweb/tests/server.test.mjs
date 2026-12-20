@@ -282,4 +282,12 @@ test('whole-word /service/... routes redirect canonically and proxy HTTP into na
   // Disallowed host -> 403
   const bad = await fetch(base + '/service/evil.com/lobby@alice/');
   assert.equal(bad.status, 403);
+
+  // CRLF / header injection in subpath -> 404 (never forwarded into upstream HTTP)
+  const crlf = await fetch(base + '/service/lobby@alice/x%0d%0aX-Evil:1');
+  assert.equal(crlf.status, 404);
+
+  // Leading-dash service target (option injection into cesh) -> 404
+  const dash = await fetch(base + '/service/--wallet/');
+  assert.equal(dash.status, 404);
 });

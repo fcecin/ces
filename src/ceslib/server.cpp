@@ -1663,6 +1663,9 @@ void CesServer::stop(bool flushEvents) {
   // takes their refunds and the rpc port still carries their last replies.
   if (thinkHandler_) thinkHandler_->stop();
   if (auditHandler_) auditHandler_->stop();
+  // Flush coalesced compute debits while both rpcTaskIO_ and logicStrand_ are
+  // still alive so clean shutdown never forgives accrued compute fees.
+  if (computeHandler_) computeHandler_->flushPendingDebits();
   // Drain rpcTaskIO_ once while taskIO_ is still live so any pre-stopped_
   // CesPlex callback (e.g. builtin:audit/think charge/refund/balance) completes
   // its logicSync calls before taskIO_.stop().

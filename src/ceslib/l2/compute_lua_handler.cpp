@@ -14,6 +14,7 @@
 
 #include <ces/cesplex/mux.h>
 #include <ces/l2/compute_handler.h>
+#include <ces/l2/ledger_txn.h>
 #include <ces/ramfilestore.h>          // ces::sha256
 #include <ces/keys.h>
 #include <ces/cesplex/wire.h>
@@ -340,6 +341,25 @@ void LuaHandler::readAttachVerb(std::shared_ptr<LuaConnCtx> ctx) {
                   if (info.state ==
                           static_cast<uint8_t>(ServiceRunState::Hibernated) &&
                       info.isService) {
+                    // Charge the caller feeQuery before waking a hibernated
+                    // service so a dust account cannot loop bind/attach/close
+                    // to drain the service wallet's wake upfront for free.
+                    const auto& cfg = server_->_config();
+                    uint64_t wakeFee = server_->discountFee(FeeKind::Query, cfg.feeQuery);
+                    uint8_t feeRc = CES_OK;
+                    if (wakeFee > 0) {
+                      minx::Hash signerHash = ctx->bound.boundPubkey.getHash();
+                      int64_t errFee = static_cast<int64_t>(cfg.getFeeError());
+                      server_->_l2Transact([&](ces::LedgerTxn& t) {
+                        if (t.isReplay(sigHash)) { feeRc = CES_OK; return; }
+                        feeRc = t.signerSpend(signerHash, wakeFee, CES_NONCELESS, errFee);
+                        if (feeRc == CES_OK) t.recordDedup(sigHash);
+                      });
+                    }
+                    if (feeRc != CES_OK) {
+                      sendAttachReply(ctx, verb, feeRc, sigHash);
+                      return;
+                    }
                     ch->ensureServiceRunning(
                       info.path, /*autoWake=*/true,
                       [this, ctx, verb, sigHash](uint8_t wrc, uint64_t pid) {
