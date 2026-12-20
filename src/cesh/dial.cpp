@@ -75,7 +75,8 @@ namespace ces {
 namespace {
 
 constexpr const char* kLuaProto = "/ces/lua/1";
-constexpr uint8_t kVerbAttach = 0x01;
+constexpr uint8_t kVerbAttach       = 0x01;
+constexpr uint8_t kVerbAttachByName = 0x02;
 
 // Per-call timeouts. Long enough to absorb LAN+WAN jitter, short
 // enough that a hung server gives the user back the prompt.
@@ -308,34 +309,45 @@ public:
       buildBindRequestSigned(kLuaProto, timeUs, pubkey, hello, sig), hello);
   }
 
-  // ATTACH verb, signed here over the digest of the last bind that
-  // succeeded (bindDigest_). See attachSigned.
+  // ATTACH (0x01, numeric pid) or ATTACH_BY_NAME (0x02, service target),
+  // signed here over the digest of the last bind that succeeded (bindDigest_).
   std::string attach(const KeyPair& signer,
                      uint64_t pid,
+                     const std::string& target,
                      uint8_t& outStatus,
                      uint64_t& outConnId,
                      std::string& outGreeting) {
+    uint8_t verb = target.empty() ? kVerbAttach : kVerbAttachByName;
     ces::Bytes preamble;
-    ces::Buffer::put<uint64_t>(preamble, pid);
+    if (target.empty()) {
+      ces::Buffer::put<uint64_t>(preamble, pid);
+    } else {
+      ces::Buffer::put<uint16_t>(preamble, static_cast<uint16_t>(target.size()));
+      preamble.insert(preamble.end(), target.begin(), target.end());
+    }
     Signature sig = ces::signPerOp(
-      signer, kVerbAttach,
+      signer, verb,
       std::span<const uint8_t>(preamble.data(), preamble.size()),
       bindDigest_);
-    return attachSigned(sig, pid, outStatus, outConnId, outGreeting);
+    return attachSigned(sig, pid, target, outStatus, outConnId, outGreeting);
   }
 
-  // The ATTACH verb with a signature over computePerOpDigest(kVerbAttach,
-  // preamble = u64 pid, bind digest), made here or elsewhere (--extsign). Fills
-  // outStatus, outConnId and the greeting of the program. Returns empty
-  // string on wire success (status itself may be a CES_ERROR_*); error
-  // message on transport failure (write/read errored, no reply, etc.).
+  // The ATTACH / ATTACH_BY_NAME verb with a signature made here or elsewhere
+  // (--extsign). Fills outStatus, outConnId and the greeting of the program.
   std::string attachSigned(const Signature& sig,
                            uint64_t pid,
+                           const std::string& target,
                            uint8_t& outStatus,
                            uint64_t& outConnId,
                            std::string& outGreeting) {
+    uint8_t verb = target.empty() ? kVerbAttach : kVerbAttachByName;
     ces::Bytes preamble;
-    ces::Buffer::put<uint64_t>(preamble, pid);
+    if (target.empty()) {
+      ces::Buffer::put<uint64_t>(preamble, pid);
+    } else {
+      ces::Buffer::put<uint16_t>(preamble, static_cast<uint16_t>(target.size()));
+      preamble.insert(preamble.end(), target.begin(), target.end());
+    }
 
     // Wire shape: [u8 verb][u32 BE preamble_len][preamble][65 sig].
     const size_t totalSize = ces::CES_PLEX_VERB_SIZE
@@ -343,7 +355,7 @@ public:
                              + preamble.size() + sig.size();
     minx::Bytes wire(totalSize);
     minx::Buffer buf(wire);
-    buf.put<uint8_t>(kVerbAttach);
+    buf.put<uint8_t>(verb);
     buf.put<uint32_t>(static_cast<uint32_t>(preamble.size()));
     buf.put(std::span<const uint8_t>(preamble.data(), preamble.size()));
     buf.put(sig);
@@ -855,6 +867,7 @@ int exitCodeForAttachStatus(uint8_t s) {
   switch (s) {
     case CES_OK:                                 return 0;
     case CES_ERROR_COMPUTE_INSTANCE_NOT_FOUND:   return 2;
+    case CES_ERROR_COMPUTE_SERVICE_OFFLINE:      return 2;
     case CES_ERROR_NOT_LISTENING:                return 3;
     case CES_ERROR_PROTO_REJECTED:               return 5;
     default:                                     return 1;
@@ -864,6 +877,8 @@ int exitCodeForAttachStatus(uint8_t s) {
 const char* attachErrorName(uint8_t s) {
   switch (s) {
     case CES_ERROR_COMPUTE_INSTANCE_NOT_FOUND: return "instance not found";
+    case CES_ERROR_COMPUTE_SERVICE_OFFLINE:    return "service is offline";
+    case CES_ERROR_COMPUTE_CODE_MISMATCH:      return "service code hash mismatch";
     case CES_ERROR_NOT_LISTENING:              return "instance not listening";
     case CES_ERROR_PROTO_REJECTED:             return "protocol rejected";
     case CES_ERROR_BAD_NAME:                   return "bad name";
@@ -1004,7 +1019,7 @@ int runDial(const DialArgs& args) {
       writeControlLine("ERR bad attach sig"); return 1;
     }
     uint8_t st = 0xFF; uint64_t cid = 0; std::string greeting;
-    if (auto e = dialer.attachSigned(attSig, args.pid, st, cid, greeting);
+    if (auto e = dialer.attachSigned(attSig, args.pid, args.target, st, cid, greeting);
         !e.empty()) {
       writeControlLine("ERR attach: " + e); return 5;
     }
@@ -1039,7 +1054,7 @@ int runDial(const DialArgs& args) {
   uint64_t connId = 0;
   std::string greeting;
   if (auto e = dialer.attach(args.signerKey,
-                             args.pid, attachStatus, connId, greeting);
+                             args.pid, args.target, attachStatus, connId, greeting);
       !e.empty()) {
     std::cerr << "Error: attach: " << e << "\n";
     return 5;
@@ -1095,7 +1110,7 @@ std::string DialLineSession::open(const DialArgs& args) {
   uint8_t status = 0;
   uint64_t connId = 0;
   std::string greeting;  // consumed from the accept; the line protocol ignores it
-  e = impl_->dialer.attach(args.signerKey, args.pid, status, connId, greeting);
+  e = impl_->dialer.attach(args.signerKey, args.pid, args.target, status, connId, greeting);
   if (!e.empty()) return "attach: " + e;
   if (status != CES_OK) return std::string("attach: ") + attachErrorName(status);
 

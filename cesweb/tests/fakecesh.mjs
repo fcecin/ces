@@ -124,9 +124,17 @@ if (argv.includes('keys')) {                 // `keys list -p` -> <priv> (<pub>)
           state = 'attach';
         } else if (state === 'attach') {
           if (!line.startsWith('ATTACH ')) { process.stdout.write('ERR expected ATTACH\n'); process.exit(1); }
+          const be16 = (n) => { const b = Buffer.alloc(2); b.writeUInt16BE(n); return b; };
           const be64 = (n) => { const b = Buffer.alloc(8); b.writeBigUInt64BE(BigInt(n)); return b; };
-          const attachDigest = crypto.createHash('sha256')
-            .update(Buffer.concat([Buffer.from([0x01]), be64(pid), boundDigest])).digest();
+          let attachDigest;
+          if (/^\d+$/.test(pid)) {
+            attachDigest = crypto.createHash('sha256')
+              .update(Buffer.concat([Buffer.from([0x01]), be64(pid), boundDigest])).digest();
+          } else {
+            const tb = Buffer.from(pid, 'utf8');
+            attachDigest = crypto.createHash('sha256')
+              .update(Buffer.concat([Buffer.from([0x02]), be16(tb.length), tb, boundDigest])).digest();
+          }
           if (!sigOk(line.split(' ')[1], attachDigest)) {
             process.stdout.write('ERR attach: bad signature\n'); process.exit(1);
           }

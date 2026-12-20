@@ -177,6 +177,122 @@ std::string instanceJson(const ces::CesComputeClient::InstanceInfo& e) {
   return o;
 }
 
+bool parseNumericPid(const std::string& s, uint64_t& outPid) {
+  if (s.empty()) return false;
+  for (unsigned char c : s) {
+    if (c < '0' || c > '9') return false;
+  }
+  try {
+    size_t pos = 0;
+    unsigned long long v = std::stoull(s, &pos, 10);
+    if (pos != s.size()) return false;
+    outPid = static_cast<uint64_t>(v);
+    return true;
+  } catch (...) {
+    return false;
+  }
+}
+
+const char* serviceStateName(uint8_t st) {
+  switch (st) {
+    case 0: return "offline";
+    case 1: return "hibernated";
+    case 2: return "online";
+    default: return "unknown";
+  }
+}
+
+const char* wakePolicyName(uint8_t wp) {
+  switch (wp) {
+    case 0: return "manual";
+    case 1: return "wake_on_call";
+    case 2: return "always_on";
+    default: return "unknown";
+  }
+}
+
+bool parseWakePolicy(const std::string& s, uint8_t& out) {
+  if (s == "manual") { out = 0; return true; }
+  if (s == "wake_on_call" || s == "wake-on-call" || s == "ondemand") { out = 1; return true; }
+  if (s == "always_on" || s == "always-on") { out = 2; return true; }
+  return false;
+}
+
+const char* serviceTierName(uint8_t tier) {
+  switch (tier) {
+    case 0: return "micro";
+    case 1: return "dedicated";
+    default: return "unknown";
+  }
+}
+
+bool parseServiceTier(const std::string& s, uint8_t& out) {
+  if (s == "micro") { out = 0; return true; }
+  if (s == "dedicated") { out = 1; return true; }
+  return false;
+}
+
+bool parseHex32(const std::string& hex, std::array<uint8_t, 32>& out) {
+  if (hex.size() != 64) return false;
+  auto b = ces::parseHex(hex);
+  if (b.size() != 32) return false;
+  std::memcpy(out.data(), b.data(), 32);
+  return true;
+}
+
+bool isNonZeroSha(const std::array<uint8_t, 32>& a) {
+  for (auto b : a) if (b != 0) return true;
+  return false;
+}
+
+std::string serviceResolveJson(const ces::CesComputeClient::ServiceResolveInfo& r) {
+  std::string o = "{";
+  o += "\"exists\":" + std::string(r.exists ? "true" : "false");
+  o += ",\"state\":\"" + std::string(serviceStateName(r.state)) + "\"";
+  o += ",\"isService\":" + std::string(r.isService ? "true" : "false");
+  o += ",\"path\":\"" + jesc(r.path) + "\"";
+  o += ",\"codePath\":\"" + jesc(r.codePath) + "\"";
+  o += ",\"codeSha256\":\"" + (isNonZeroSha(r.codeSha256) ? ces::bytesToHex(r.codeSha256) : "") + "\"";
+  o += ",\"ownerPubkey\":\"" + ces::bytesToHex(r.ownerPubkey) + "\"";
+  o += ",\"programPubkey\":\"" + ces::bytesToHex(r.programPubkey) + "\"";
+  o += ",\"pid\":" + std::to_string(r.pid);
+  o += ",\"rpcPort\":" + std::to_string(r.rpcPort);
+  o += ",\"plexPort\":" + std::to_string(r.plexPort);
+  o += ",\"acceptsConn\":" + std::string(r.acceptsConn ? "true" : "false");
+  o += ",\"startedAtUs\":" + std::to_string(r.startedAtUs);
+  o += ",\"wakePolicy\":\"" + std::string(wakePolicyName(r.wakePolicy)) + "\"";
+  o += ",\"idleSleepS\":" + std::to_string(r.idleSleepS);
+  o += ",\"tier\":\"" + std::string(serviceTierName(r.tier)) + "\"";
+  o += ",\"memMax\":" + std::to_string(r.memMax);
+  o += ",\"manifest\":{\"name\":\"" + jesc(r.manifestName) +
+       "\",\"version\":\"" + jesc(r.manifestVersion) +
+       "\",\"description\":\"" + jesc(r.manifestDesc) + "\"}";
+  o += ",\"redirect\":\"" + jesc(r.redirect) + "\"";
+  o += "}";
+  return o;
+}
+
+std::string serviceInfoJson(const ces::CesComputeClient::ServiceInfo& s) {
+  std::string o = "{";
+  o += "\"path\":\"" + jesc(s.path) + "\"";
+  o += ",\"codePath\":\"" + jesc(s.codePath) + "\"";
+  o += ",\"codeSha256\":\"" + (isNonZeroSha(s.codeSha256) ? ces::bytesToHex(s.codeSha256) : "") + "\"";
+  o += ",\"programPubkey\":\"" + ces::bytesToHex(s.programPubkey) + "\"";
+  o += ",\"state\":\"" + std::string(serviceStateName(s.state)) + "\"";
+  o += ",\"pid\":" + std::to_string(s.pid);
+  o += ",\"balance\":" + std::to_string(s.balance);
+  o += ",\"startedAtUs\":" + std::to_string(s.startedAtUs);
+  o += ",\"cpuBasisPoints\":" + std::to_string(s.cpuBasisPoints);
+  o += ",\"rssBytes\":" + std::to_string(s.rssBytes);
+  o += ",\"rpcPort\":" + std::to_string(s.rpcPort);
+  o += ",\"wakePolicy\":\"" + std::string(wakePolicyName(s.wakePolicy)) + "\"";
+  o += ",\"idleSleepS\":" + std::to_string(s.idleSleepS);
+  o += ",\"tier\":\"" + std::string(serviceTierName(s.tier)) + "\"";
+  o += ",\"memMax\":" + std::to_string(s.memMax);
+  o += "}";
+  return o;
+}
+
 // Log level parsing lives in ces/logutil.h (setupLogger).
 // Local wrapper ignores unknown levels (cesh's old behavior) by swallowing
 // the exception — we don't want cesh to exit on a typo in --log.
@@ -778,13 +894,12 @@ int ceshRun(int argc, char* argv[]) {
 
   auto* cmd_ccall = cmd_compute->add_subcommand(
     "call",
-    "Paid call into a running instance's on_l2call. Escrows `value` credits "
-    "from the signer (settled to the instance that starts the call, refunded "
-    "if it does not), delivers the --in memo, and prints the program's reply "
-    "bytes (raw on stdout in -q mode). It waits with no limit, and Ctrl+C "
-    "hangs up.");
-  cmd_ccall->add_option("pid", compute_pid_arg,
-                        "pid returned from launch")->required();
+    "Paid call into a running instance or named Compute Service's on_l2call. "
+    "Accepts either a numeric pid or a service target (e.g. lobby@alice, "
+    "@alice/lobby, coolchat, /h/.../lobby). Auto-wakes wake_on_call services.");
+  std::string compute_call_target_arg;
+  cmd_ccall->add_option("target", compute_call_target_arg,
+                        "Numeric pid or service target (e.g. lobby@alice)")->required();
   cmd_ccall->add_option("value", compute_value_arg,
                         "Credits to pay (may be 0)")->required();
   cmd_ccall->add_option("--in", compute_in_arg,
@@ -793,6 +908,95 @@ int ceshRun(int argc, char* argv[]) {
   cmd_ccall->add_option("--out", compute_out_arg,
                         "Write reply bytes to file (default: stdout)");
   cmd_ccall->add_flag("--hex", compute_hex_output, "Print reply as hex string");
+
+  // ---- compute service subcommands (permanent durable services) ----
+  auto* cmd_csvc = cmd_compute->add_subcommand(
+    "service", "Permanent Compute Services (durable KV + wallet + stable name)");
+  cmd_csvc->require_subcommand(1);
+
+  std::string svc_target_arg;
+  std::string svc_code_arg;
+  std::string svc_sha256_arg;
+  std::string svc_wake_arg;
+  std::string svc_tier_arg;
+  uint64_t svc_deposit_arg = 0;
+  uint32_t svc_idle_sleep_arg = 600;
+  uint64_t svc_mem_max_arg = 0;
+  bool svc_pin_flag = false;
+  bool svc_unpin_flag = false;
+  bool svc_start_flag = false;
+  bool svc_restart_flag = false;
+  bool svc_no_restart_flag = false;
+
+  auto* cmd_csvc_create = cmd_csvc->add_subcommand(
+    "create", "Create a permanent Compute Service bound to a Lua code file");
+  cmd_csvc_create->add_option("service", svc_target_arg,
+      "Service path or shorthand (e.g. lobby@alice, @alice/lobby, /h/<hex>/lobby)")
+    ->required();
+  cmd_csvc_create->add_option("--code", svc_code_arg,
+      "Code image path (e.g. /p/chat.lua or @alice/chat.lua)")->required();
+  cmd_csvc_create->add_option("--deposit", svc_deposit_arg,
+      "Initial credits deposited into the service wallet (raw units)");
+  cmd_csvc_create->add_option("--wake", svc_wake_arg,
+      "Wake policy: manual, wake_on_call, always_on (default: manual)");
+  cmd_csvc_create->add_option("--idle-sleep", svc_idle_sleep_arg,
+      "Idle seconds before wake_on_call auto-hibernates (default: 600)");
+  cmd_csvc_create->add_option("--tier", svc_tier_arg,
+      "Execution tier: micro, dedicated (default: micro)");
+  cmd_csvc_create->add_option("--mem-max", svc_mem_max_arg,
+      "Max RAM ceiling in bytes (0 = server default)");
+  cmd_csvc_create->add_option("--sha256", svc_sha256_arg,
+      "Explicit 64-hex SHA-256 pin for the code image");
+  cmd_csvc_create->add_flag("--pin", svc_pin_flag,
+      "Pin to the code image's current SHA-256");
+  cmd_csvc_create->add_flag("--unpin", svc_unpin_flag,
+      "Opt out of automatic SHA-256 pinning for foreign code");
+  cmd_csvc_create->add_flag("--start", svc_start_flag,
+      "Start the service immediately after creation");
+
+  auto* cmd_csvc_resolve = cmd_csvc->add_subcommand(
+    "resolve", "Resolve a service target to live path, state, pid, and ports (public)");
+  cmd_csvc_resolve->add_option("target", svc_target_arg,
+      "Service target (lobby@alice, @alice/lobby, coolchat, /h/..., /s/...)")->required();
+
+  auto* cmd_csvc_upgrade = cmd_csvc->add_subcommand(
+    "upgrade", "Upgrade a service's code binding or SHA-256 pin (preserves KV & wallet)");
+  cmd_csvc_upgrade->add_option("target", svc_target_arg, "Service target")->required();
+  cmd_csvc_upgrade->add_option("--code", svc_code_arg, "New code image path");
+  cmd_csvc_upgrade->add_option("--sha256", svc_sha256_arg, "Explicit 64-hex SHA-256 pin");
+  cmd_csvc_upgrade->add_flag("--pin", svc_pin_flag, "Pin to current code SHA-256");
+  cmd_csvc_upgrade->add_flag("--unpin", svc_unpin_flag, "Clear code SHA-256 pin");
+  cmd_csvc_upgrade->add_flag("--no-restart", svc_no_restart_flag,
+      "Do not restart a live activation after upgrading");
+
+  auto* cmd_csvc_policy = cmd_csvc->add_subcommand(
+    "policy", "Update a service's wake policy, idle sleep, tier, or memory cap");
+  cmd_csvc_policy->add_option("target", svc_target_arg, "Service target")->required();
+  cmd_csvc_policy->add_option("--wake", svc_wake_arg,
+      "Wake policy: manual, wake_on_call, always_on");
+  cmd_csvc_policy->add_option("--idle-sleep", svc_idle_sleep_arg,
+      "Idle seconds before wake_on_call auto-hibernates");
+  cmd_csvc_policy->add_option("--tier", svc_tier_arg,
+      "Execution tier: micro, dedicated");
+  cmd_csvc_policy->add_option("--mem-max", svc_mem_max_arg,
+      "Max RAM ceiling in bytes (0 = server default)");
+  cmd_csvc_policy->add_flag("--restart", svc_restart_flag,
+      "Restart a running activation to apply tier/mem changes immediately");
+
+  auto* cmd_csvc_start = cmd_csvc->add_subcommand(
+    "start", "Idempotently start a service's singleton activation");
+  cmd_csvc_start->add_option("target", svc_target_arg, "Service target")->required();
+
+  auto* cmd_csvc_stop = cmd_csvc->add_subcommand(
+    "stop", "Stop a service's running activation (preserves KV state and wallet)");
+  cmd_csvc_stop->add_option("target", svc_target_arg, "Service target")->required();
+
+  auto* cmd_csvc_list = cmd_csvc->add_subcommand(
+    "list", "List all permanent Compute Services owned by the signer");
+
+  auto* cmd_csvc_destroy = cmd_csvc->add_subcommand(
+    "destroy", "Stop and permanently delete a service, refunding remaining balance");
+  cmd_csvc_destroy->add_option("target", svc_target_arg, "Service target")->required();
 
   // ---- mail subcommands (L2 outbound email, via --rpc-port) ----
   auto* cmd_mail = app.add_subcommand(
@@ -880,11 +1084,12 @@ int ceshRun(int argc, char* argv[]) {
                    "channel. SIGINT and SIGTERM end it with exit 130 and 143. With --line, one "
                    "line goes out and one reply line comes back. On a terminal, a line goes out "
                    "at Enter, and with --raw each key goes out at once.");
-  uint64_t dial_instance_arg = 0;
+  std::string dial_target_arg;
   bool dial_verbose_arg = false;
-  cmd_dial->add_option("pid", dial_instance_arg,
-                       "Numeric uint64 returned by `cesh compute launch` "
-                       "or shown in `cesh compute ps`.")->required();
+  cmd_dial->add_option("target", dial_target_arg,
+                       "Numeric pid (from `cesh compute ps`) OR permanent "
+                       "service target (e.g. lobby@alice, @alice/lobby, "
+                       "coolchat, /s/dice.lua).")->required();
   cmd_dial->add_flag("-v,--verbose", dial_verbose_arg,
                      "Print one ATTACH-ok line to stderr on success.");
   bool dial_raw_arg = false;
@@ -1547,7 +1752,11 @@ int ceshRun(int argc, char* argv[]) {
       da.serverHost = da.serverHost.substr(0, colon);
     if (da.serverHost.empty()) da.serverHost = "localhost";
     da.rpcPort     = rpcPort_arg;
-    da.pid  = dial_instance_arg;
+    {
+      uint64_t numPid = 0;
+      if (parseNumericPid(dial_target_arg, numPid)) da.pid = numPid;
+      else                                          da.target = dial_target_arg;
+    }
     da.verbose     = dial_verbose_arg;
     da.extSign     = true;
     da.clientPubkeyHex = dial_pubkey_arg;
@@ -1613,7 +1822,11 @@ int ceshRun(int argc, char* argv[]) {
         return 1;
       }
     }
-    da.pid  = dial_instance_arg;
+    {
+      uint64_t numPid = 0;
+      if (parseNumericPid(dial_target_arg, numPid)) da.pid = numPid;
+      else                                          da.target = dial_target_arg;
+    }
     da.signerKey   = actorKey;
     da.verbose     = dial_verbose_arg;
     da.raw         = dial_raw_arg;
@@ -2970,8 +3183,14 @@ int ceshRun(int argc, char* argv[]) {
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
           }
         });
-        uint8_t crc = cc2.call(compute_pid_arg, compute_value_arg,
+        uint64_t numPid = 0;
+        uint8_t crc = CES_ERROR_INTERNAL;
+        if (parseNumericPid(compute_call_target_arg, numPid)) {
+          crc = cc2.call(numPid, compute_value_arg, compute_memo_data, reply);
+        } else {
+          crc = cc2.callByName(compute_call_target_arg, compute_value_arg,
                                compute_memo_data, reply);
+        }
         ended = true;
         hangUp.join();
         if (crc != CES_OK) {
@@ -2985,7 +3204,7 @@ int ceshRun(int argc, char* argv[]) {
           ofs.write(reinterpret_cast<const char*>(reply.data()), reply.size());
           if (!g_quiet) {
             print_header("Compute Call");
-            print_field("Instance", compute_pid_arg);
+            print_field("Target",   compute_call_target_arg);
             print_field("Paid",     compute_value_arg);
             print_field("Bytes",    reply.size());
             print_field("Output",   compute_out_arg);
@@ -2998,6 +3217,289 @@ int ceshRun(int argc, char* argv[]) {
                           static_cast<std::streamsize>(reply.size()));
         }
         return 0;
+      }
+
+      if (cmd_csvc->parsed()) {
+        if (cmd_csvc_create->parsed()) {
+          CesComputeClient::ServiceCreateParams p;
+          p.path = (svc_target_arg.rfind("/", 0) == 0)
+                     ? normalizePath(svc_target_arg) : svc_target_arg;
+          p.codePath = (svc_code_arg.rfind("/", 0) == 0)
+                         ? normalizePath(svc_code_arg) : svc_code_arg;
+          p.initialDeposit = svc_deposit_arg;
+          p.idleSleepS = svc_idle_sleep_arg;
+          p.memMax = svc_mem_max_arg;
+          p.pinCode = svc_pin_flag;
+          p.unpinCode = svc_unpin_flag;
+          p.autoStart = svc_start_flag;
+          if (!svc_wake_arg.empty()) {
+            if (!parseWakePolicy(svc_wake_arg, p.wakePolicy)) {
+              std::cerr << "Error: invalid --wake policy '" << svc_wake_arg
+                        << "' (expected manual, wake_on_call, always_on).\n";
+              return 1;
+            }
+          }
+          if (!svc_tier_arg.empty()) {
+            if (!parseServiceTier(svc_tier_arg, p.tier)) {
+              std::cerr << "Error: invalid --tier '" << svc_tier_arg
+                        << "' (expected micro, dedicated).\n";
+              return 1;
+            }
+          }
+          if (!svc_sha256_arg.empty()) {
+            if (!parseHex32(svc_sha256_arg, p.codeSha256)) {
+              std::cerr << "Error: --sha256 must be 64 hex characters.\n";
+              return 1;
+            }
+          }
+          CesComputeClient::ServiceCreateResult res;
+          uint8_t src = cc2.serviceCreate(p, res);
+          if (src != CES_OK) {
+            std::cerr << "SERVICE_CREATE Failed: " << errorString(src) << "\n";
+            return 1;
+          }
+          if (g_quiet) {
+            std::cout << "{\"programPubkey\":\"" << ces::bytesToHex(res.programPubkey)
+                      << "\",\"codeSha256\":\""
+                      << (isNonZeroSha(res.codeSha256) ? ces::bytesToHex(res.codeSha256) : "")
+                      << "\",\"balance\":" << res.balance
+                      << ",\"costDebited\":" << res.costDebited
+                      << ",\"pid\":" << res.pid
+                      << ",\"startedAtUs\":" << res.startedAtUs << "}\n";
+            return 0;
+          }
+          print_header("Compute Service Created");
+          print_field("Service",    p.path);
+          print_field("Code",       p.codePath);
+          print_field("ProgramKey", ces::bytesToHex(res.programPubkey));
+          if (isNonZeroSha(res.codeSha256))
+            print_field("CodeSha256", ces::bytesToHex(res.codeSha256));
+          print_field("Balance",    res.balance);
+          if (res.pid > 0) print_field("Pid", res.pid);
+          std::cout << std::endl;
+          return 0;
+        }
+
+        if (cmd_csvc_resolve->parsed()) {
+          CesComputeClient::ServiceResolveInfo info;
+          uint8_t src = cc2.resolve(svc_target_arg, info);
+          if (src != CES_OK) {
+            std::cerr << "RESOLVE Failed: " << errorString(src) << "\n";
+            return 1;
+          }
+          if (g_quiet) {
+            std::cout << serviceResolveJson(info) << "\n";
+            return info.exists ? 0 : 1;
+          }
+          if (!info.exists) {
+            std::cerr << "Not found: " << svc_target_arg << "\n";
+            return 1;
+          }
+          print_header("Compute Service Resolve");
+          if (!info.redirect.empty()) {
+            print_field("Redirect", info.redirect);
+            std::cout << std::endl;
+            return 0;
+          }
+          print_field("Path",       info.path);
+          print_field("State",      serviceStateName(info.state));
+          print_field("Kind",       info.isService ? "service" : "flat");
+          print_field("Code",       info.codePath);
+          if (isNonZeroSha(info.codeSha256))
+            print_field("CodeSha256", ces::bytesToHex(info.codeSha256));
+          print_field("ProgramKey", ces::bytesToHex(info.programPubkey));
+          print_field("Pid",        info.pid);
+          print_field("PlexPort",   info.plexPort);
+          print_field("RpcPort",    info.rpcPort);
+          print_field("Listening",  info.acceptsConn ? "yes" : "no");
+          print_field("WakePolicy", wakePolicyName(info.wakePolicy));
+          print_field("Tier",       serviceTierName(info.tier));
+          if (!info.manifestName.empty())
+            print_field("Manifest", info.manifestName + " " + info.manifestVersion);
+          std::cout << std::endl;
+          return 0;
+        }
+
+        if (cmd_csvc_upgrade->parsed()) {
+          CesComputeClient::ServiceUpdateParams p;
+          p.target = svc_target_arg;
+          if (!svc_code_arg.empty()) {
+            p.updateCode = true;
+            p.codePath = (svc_code_arg.rfind("/", 0) == 0)
+                           ? normalizePath(svc_code_arg) : svc_code_arg;
+          }
+          if (!svc_sha256_arg.empty()) {
+            if (!parseHex32(svc_sha256_arg, p.codeSha256)) {
+              std::cerr << "Error: --sha256 must be 64 hex characters.\n";
+              return 1;
+            }
+            p.updateCodeSha256 = true;
+          }
+          p.pinCode = svc_pin_flag;
+          p.unpinCode = svc_unpin_flag;
+          p.restart = !svc_no_restart_flag;
+          CesComputeClient::ServiceUpdateResult res;
+          uint8_t src = cc2.serviceUpdate(p, res);
+          if (src != CES_OK) {
+            std::cerr << "SERVICE_UPDATE Failed: " << errorString(src) << "\n";
+            return 1;
+          }
+          if (g_quiet) {
+            std::cout << "{\"codeSha256\":\""
+                      << (isNonZeroSha(res.codeSha256) ? ces::bytesToHex(res.codeSha256) : "")
+                      << "\",\"pid\":" << res.pid
+                      << ",\"startedAtUs\":" << res.startedAtUs << "}\n";
+            return 0;
+          }
+          print_header("Compute Service Upgraded");
+          print_field("Target", svc_target_arg);
+          if (isNonZeroSha(res.codeSha256))
+            print_field("CodeSha256", ces::bytesToHex(res.codeSha256));
+          print_field("Pid", res.pid);
+          std::cout << std::endl;
+          return 0;
+        }
+
+        if (cmd_csvc_policy->parsed()) {
+          CesComputeClient::ServiceUpdateParams p;
+          p.target = svc_target_arg;
+          if (!svc_wake_arg.empty()) {
+            if (!parseWakePolicy(svc_wake_arg, p.wakePolicy)) {
+              std::cerr << "Error: invalid --wake policy '" << svc_wake_arg << "'.\n";
+              return 1;
+            }
+            p.updateWakePolicy = true;
+          }
+          if (cmd_csvc_policy->count("--idle-sleep") > 0) {
+            p.updateIdleSleepS = true;
+            p.idleSleepS = svc_idle_sleep_arg;
+          }
+          if (!svc_tier_arg.empty()) {
+            if (!parseServiceTier(svc_tier_arg, p.tier)) {
+              std::cerr << "Error: invalid --tier '" << svc_tier_arg << "'.\n";
+              return 1;
+            }
+            p.updateTier = true;
+          }
+          if (cmd_csvc_policy->count("--mem-max") > 0) {
+            p.updateMemMax = true;
+            p.memMax = svc_mem_max_arg;
+          }
+          p.restart = svc_restart_flag;
+          CesComputeClient::ServiceUpdateResult res;
+          uint8_t src = cc2.serviceUpdate(p, res);
+          if (src != CES_OK) {
+            std::cerr << "SERVICE_UPDATE Failed: " << errorString(src) << "\n";
+            return 1;
+          }
+          if (g_quiet) {
+            std::cout << "{\"pid\":" << res.pid
+                      << ",\"wakePolicy\":\"" << wakePolicyName(res.wakePolicy)
+                      << "\",\"idleSleepS\":" << res.idleSleepS
+                      << ",\"tier\":\"" << serviceTierName(res.tier)
+                      << "\",\"memMax\":" << res.memMax << "}\n";
+            return 0;
+          }
+          print_header("Compute Service Policy Updated");
+          print_field("Target",     svc_target_arg);
+          print_field("WakePolicy", wakePolicyName(res.wakePolicy));
+          print_field("IdleSleepS", res.idleSleepS);
+          print_field("Tier",       serviceTierName(res.tier));
+          print_field("MemMax",     res.memMax);
+          print_field("Pid",        res.pid);
+          std::cout << std::endl;
+          return 0;
+        }
+
+        if (cmd_csvc_start->parsed()) {
+          uint64_t pid = 0, started = 0;
+          uint8_t src = cc2.serviceStart(svc_target_arg, pid, started);
+          if (src != CES_OK) {
+            std::cerr << "SERVICE_START Failed: " << errorString(src) << "\n";
+            return 1;
+          }
+          if (g_quiet) {
+            std::cout << "{\"pid\":" << pid << ",\"startedAtUs\":" << started << "}\n";
+            return 0;
+          }
+          print_header("Compute Service Started");
+          print_field("Target",    svc_target_arg);
+          print_field("Pid",       pid);
+          print_field("StartedAt", started);
+          std::cout << std::endl;
+          return 0;
+        }
+
+        if (cmd_csvc_stop->parsed()) {
+          bool wasRunning = false;
+          uint8_t src = cc2.serviceStop(svc_target_arg, wasRunning);
+          if (src != CES_OK) {
+            std::cerr << "SERVICE_STOP Failed: " << errorString(src) << "\n";
+            return 1;
+          }
+          if (g_quiet) {
+            std::cout << "{\"stopped\":true,\"wasRunning\":"
+                      << (wasRunning ? "true" : "false") << "}\n";
+            return 0;
+          }
+          print_header("Compute Service Stopped");
+          print_field("Target",     svc_target_arg);
+          print_field("WasRunning", wasRunning ? "yes" : "no");
+          std::cout << std::endl;
+          return 0;
+        }
+
+        if (cmd_csvc_list->parsed()) {
+          std::vector<CesComputeClient::ServiceInfo> svcs;
+          uint8_t src = cc2.serviceList(svcs);
+          if (src != CES_OK) {
+            std::cerr << "SERVICE_LIST Failed: " << errorString(src) << "\n";
+            return 1;
+          }
+          if (g_quiet) {
+            std::cout << "[";
+            for (size_t i = 0; i < svcs.size(); ++i)
+              std::cout << (i ? "," : "") << serviceInfoJson(svcs[i]);
+            std::cout << "]\n";
+            return 0;
+          }
+          print_header("Compute Services");
+          if (svcs.empty()) {
+            std::cout << "  (none)\n";
+          } else {
+            for (const auto& s : svcs) {
+              print_field("Path",       s.path);
+              print_field("Code",       s.codePath);
+              print_field("State",      serviceStateName(s.state));
+              print_field("Pid",        s.pid);
+              print_field("Balance",    s.balance);
+              print_field("WakePolicy", wakePolicyName(s.wakePolicy));
+              print_field("Tier",       serviceTierName(s.tier));
+              print_field("ProgramKey", ces::bytesToHex(s.programPubkey));
+              std::cout << "  --\n";
+            }
+          }
+          std::cout << std::endl;
+          return 0;
+        }
+
+        if (cmd_csvc_destroy->parsed()) {
+          uint64_t refunded = 0;
+          uint8_t src = cc2.serviceDestroy(svc_target_arg, refunded);
+          if (src != CES_OK) {
+            std::cerr << "SERVICE_DESTROY Failed: " << errorString(src) << "\n";
+            return 1;
+          }
+          if (g_quiet) {
+            std::cout << "{\"destroyed\":true,\"refunded\":" << refunded << "}\n";
+            return 0;
+          }
+          print_header("Compute Service Destroyed");
+          print_field("Target",   svc_target_arg);
+          print_field("Refunded", refunded);
+          std::cout << std::endl;
+          return 0;
+        }
       }
 
       std::cerr << "Unknown compute subcommand.\n";

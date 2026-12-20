@@ -17,7 +17,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import { WebSocketServer } from 'ws';
-import { parseRequestPath, parseDialPath, parseProgPath } from './url.js';
+import { parseRequestPath, parseDialPath, parseProgPath, parseServicePath } from './url.js';
 import { contentTypeFor } from './mime.js';
 import { gatewayPubkey, queryBalance, dialHttp } from './cesh.js';
 import { Engine, State, fmtBytes } from './engine.js';
@@ -389,7 +389,7 @@ button:disabled{opacity:.5;cursor:default}
 <form id=connform>
 <input id=srv autocomplete=off placeholder="server host" value="${host}">
 <input id=port type=number autocomplete=off placeholder="port" value="${port}">
-<input id=pid type=number autocomplete=off placeholder="instance id (pid)" value="${pid}">
+<input id=pid type=text autocomplete=off spellcheck=false placeholder="instance id (pid) or service (e.g. lobby@alice)" value="${pid}">
 <input id=connkey type=text autocomplete=off spellcheck=false placeholder="paste your ed25519 private key (00 + 64 hex) — signs locally, never sent">
 <button type=submit>Attach</button>
 </form>
@@ -413,7 +413,8 @@ async function importKey(dec66){const k=await importEd25519(dec66);signKey=k.sig
 // string). The ATTACH signs the digest of that bind.
 async function signBindAttach(timeUs,serverKey,challenge){
   const d=await bindDigest('/ces/lua/1',timeUs,pubBytes,serverKey,challenge);
-  return {bindSig:await signDigest(signKey,d),attachSig:await signDigest(signKey,await attachDigest(target.pid,d))};
+  const ad=/^\\d+$/.test(target.pid)?await attachDigest(target.pid,d):await attachByNameDigest(target.pid,d);
+  return {bindSig:await signDigest(signKey,d),attachSig:await signDigest(signKey,ad)};
 }
 
 let ws, live=false, lineBuf='';
@@ -456,7 +457,7 @@ connform.addEventListener('submit',async (e)=>{
   const host=srv.value.trim(), port=parseInt(portin.value,10), pid=pidin.value.trim(), k=keyin.value.trim();
   if(!host){status('✗ enter a server host');return;}
   if(!Number.isInteger(port)||port<1||port>65535){status('✗ enter a valid port');return;}
-  if(!/^\\d+$/.test(pid)){status('✗ enter a numeric instance id (pid) — find it with: cesh compute ps');return;}
+  if(!pid||/[\\s\\x00-\\x1f\\x7f]/.test(pid)){status('✗ enter an instance id (pid) or service name (e.g. lobby@alice)');return;}
   if(!k){status('✗ paste your ed25519 private key');return;}
   try{await importKey(k);}catch(err){status('✗ '+err.message);return;}
   target={host,port,pid};
@@ -562,7 +563,7 @@ function emitProgResponse(req, res, buf) {
   res.end(body);
 }
 
-async function proxyProgram(req, res, u) {
+async function proxyProgramTarget(req, res, u, { host, cesPort, dialTarget, subPath }) {
   const ip = clientIp(req);
   if (progInflight >= PROG_MAX_INFLIGHT)
     return sendHtml(res, 503, page('503', '<h1>503</h1><p>gateway busy, try again shortly.</p>'), { 'retry-after': '2' });
@@ -571,10 +572,6 @@ async function proxyProgram(req, res, u) {
   progInflight++;
   progPerIp.set(ip, (progPerIp.get(ip) || 0) + 1);
   try {
-    const parsed = parseProgPath(u.pathname, DEFAULT_CES_PORT, DEFAULT_HOST);
-    if (!parsed) return sendHtml(res, 404, page('404',
-      '<h1>404</h1><p>Usage: <code>/i/&lt;host&gt;[-port]/&lt;pid&gt;[/path]</code></p>'));
-    const { host, cesPort, pid, subPath } = parsed;
     if (ALLOW.length && !ALLOW.includes(host)) return sendHtml(res, 403, page('403',
       `<h1>403</h1><p><code>${esc(host)}</code> is not allowed by this gateway.</p>`));
 
@@ -588,7 +585,7 @@ async function proxyProgram(req, res, u) {
 
     const body = await readBody(req, PROG_MAX_BYTES);
     const reqBytes = buildProgRequest(req, subPath + (u.search || ''), host, body);
-    const r = await dialHttp(CESH, target, info.rpcPort, info.serverKey, pid, reqBytes,
+    const r = await dialHttp(CESH, target, info.rpcPort, info.serverKey, dialTarget, reqBytes,
       { ...walletOpts, timeoutMs: PROG_TIMEOUT_MS, maxBytes: PROG_MAX_BYTES });
     if (!r.ok) return sendHtml(res, 502, page('502',
       `<h1>502</h1><p>the program did not answer${r.truncated ? ' (response too large)' : ''}.</p>`));
@@ -603,6 +600,28 @@ async function proxyProgram(req, res, u) {
   }
 }
 
+async function proxyProgram(req, res, u) {
+  const parsed = parseProgPath(u.pathname, DEFAULT_CES_PORT, DEFAULT_HOST);
+  if (!parsed) return sendHtml(res, 404, page('404',
+    '<h1>404</h1><p>Usage: <code>/i/&lt;host&gt;[-port]/&lt;pid&gt;[/path]</code></p>'));
+  return proxyProgramTarget(req, res, u, {
+    host: parsed.host, cesPort: parsed.cesPort, dialTarget: parsed.pid, subPath: parsed.subPath,
+  });
+}
+
+async function proxyService(req, res, u) {
+  const parsed = parseServicePath(u.pathname, DEFAULT_CES_PORT, DEFAULT_HOST);
+  if (!parsed) return sendHtml(res, 404, page('404',
+    '<h1>404</h1><p>Usage: <code>/service/&lt;name&gt;[/path]</code> or <code>/service/&lt;host&gt;[-port]/&lt;name&gt;[/path]</code></p>'));
+  if (parsed.redirect) {
+    res.writeHead(301, { location: parsed.redirect + (u.search || ''), 'content-length': 0 });
+    return res.end();
+  }
+  return proxyProgramTarget(req, res, u, {
+    host: parsed.host, cesPort: parsed.cesPort, dialTarget: parsed.target, subPath: parsed.subPath,
+  });
+}
+
 const httpd = http.createServer((req, res) => {
   try {
     const u = new URL(req.url, 'http://gateway');
@@ -612,6 +631,12 @@ const httpd = http.createServer((req, res) => {
     // limited to GET/HEAD like the read-only file/dev scopes below.
     if (PROG_ENABLED && (u.pathname === '/i' || u.pathname.startsWith('/i/'))) {
       proxyProgram(req, res, u);
+      return;
+    }
+    // Whole-word Compute Service browse scope (/service/...): resolves and dials
+    // by permanent service name (with canonical trailing-slash / @user redirects).
+    if (PROG_ENABLED && (u.pathname === '/service' || u.pathname.startsWith('/service/'))) {
+      proxyService(req, res, u);
       return;
     }
 
@@ -691,6 +716,20 @@ httpd.on('upgrade', (req, socket, head) => {
     const handshake = hs.join('\r\n') + '\r\n\r\n';
     return wss.handleUpgrade(req, socket, head, (ws) =>
       progWs.handle(ws, { host: p.host, cesPort: p.cesPort, pid: p.pid, handshake }, { ip: clientIp(req) }));
+  }
+
+  // /service/[<host>[-port]/]<name>[/sub]: gateway-key WebSocket into a named Compute Service.
+  if (PROG_ENABLED && (u.pathname === '/service' || u.pathname.startsWith('/service/'))) {
+    const p = parseServicePath(u.pathname, DEFAULT_CES_PORT, DEFAULT_HOST);
+    if (!p || p.redirect) return socket.destroy();
+    if (ALLOW.length && !ALLOW.includes(p.host)) return socket.destroy();
+    const reqTarget = p.subPath + (u.search || '');
+    const hs = [`GET ${reqTarget} HTTP/1.1`, `Host: ${p.host}`];
+    if (req.headers['cookie']) hs.push(`Cookie: ${req.headers['cookie']}`);
+    if (req.headers['sec-websocket-protocol']) hs.push(`Sec-WebSocket-Protocol: ${req.headers['sec-websocket-protocol']}`);
+    const handshake = hs.join('\r\n') + '\r\n\r\n';
+    return wss.handleUpgrade(req, socket, head, (ws) =>
+      progWs.handle(ws, { host: p.host, cesPort: p.cesPort, pid: p.target, handshake }, { ip: clientIp(req) }));
   }
 
   socket.destroy();

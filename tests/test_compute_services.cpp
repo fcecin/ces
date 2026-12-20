@@ -675,4 +675,66 @@ ces.run()
   cc.disconnect();
 }
 
+BOOST_AUTO_TEST_CASE(CeshCliServiceLifecycleAndDialByName) {
+  const std::string code = R"lua(
+ces.conn.set_listener({
+  on_data = function(conn, data)
+    local line = data:gsub("[\r\n]+$", "")
+    conn:write("DIAL:" .. line .. "\n")
+  end
+})
+function on_l2call(memo)
+  local n = tonumber(ces.kv:get("hits") or "0") + 1
+  ces.kv:put("hits", tostring(n), 100000)
+  return "CALL:" .. memo .. ":" .. tostring(n)
+end
+ces.run()
+)lua";
+  uploadFile(alice, "/p/cli_svc.lua", code);
+
+  const std::string ceshBin = ces::e2e::findBinary("cesh");
+  // Decorated ED25519 private key (0x00 + 64 hex) via CESH_WALLET env.
+  const std::string walletHex = "00" + hex32(alice.getPrivateKey());
+
+  auto runCesh = [&](const std::string& subCmd) {
+    std::string cmd = "CESH_WALLET=" + walletHex + " " + ceshBin +
+                      " -q --server 127.0.0.1:" + std::to_string(serverPort) +
+                      " --rpc-port " + std::to_string(rpcPort) + " " + subCmd;
+    return ces::e2e::runShell(cmd, 30);
+  };
+
+  // 1. Create wake_on_call service via `cesh compute service create`
+  auto rCreate = runCesh("compute service create chat@alice --code /p/cli_svc.lua --deposit 20000000 --wake wake_on_call");
+  BOOST_REQUIRE_MESSAGE(rCreate.exitCode == 0, rCreate.out);
+  BOOST_CHECK(rCreate.out.find("\"programPubkey\":\"") != std::string::npos);
+
+  // 2. Resolve shows hibernated
+  auto rRes1 = runCesh("compute service resolve chat@alice");
+  BOOST_REQUIRE_MESSAGE(rRes1.exitCode == 0, rRes1.out);
+  BOOST_CHECK(rRes1.out.find("\"state\":\"hibernated\"") != std::string::npos);
+
+  // 3. `cesh compute call chat@alice 0 --in ping` auto-wakes and persists KV!
+  auto rCall = runCesh("compute call chat@alice 0 --in ping");
+  BOOST_REQUIRE_MESSAGE(rCall.exitCode == 0, rCall.out);
+  BOOST_CHECK_EQUAL(rCall.out, "CALL:ping:1");
+
+  // 4. `cesh dial chat@alice --line hello` connects by name without PID!
+  auto rDial = runCesh("dial chat@alice --line hello");
+  BOOST_REQUIRE_MESSAGE(rDial.exitCode == 0, rDial.out);
+  BOOST_CHECK_EQUAL(rDial.out, "DIAL:hello\n");
+
+  // 5. `cesh compute service list`, `stop`, `destroy`
+  auto rList = runCesh("compute service list");
+  BOOST_REQUIRE_MESSAGE(rList.exitCode == 0, rList.out);
+  BOOST_CHECK(rList.out.find("/chat\"") != std::string::npos);
+
+  auto rStop = runCesh("compute service stop chat@alice");
+  BOOST_REQUIRE_MESSAGE(rStop.exitCode == 0, rStop.out);
+  BOOST_CHECK(rStop.out.find("\"wasRunning\":true") != std::string::npos);
+
+  auto rDestroy = runCesh("compute service destroy chat@alice");
+  BOOST_REQUIRE_MESSAGE(rDestroy.exitCode == 0, rDestroy.out);
+  BOOST_CHECK(rDestroy.out.find("\"destroyed\":true") != std::string::npos);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

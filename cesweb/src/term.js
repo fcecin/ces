@@ -105,8 +105,9 @@ export class TerminalManager {
       const cesPort = Number(msg.cesPort);
       if (!Number.isInteger(cesPort) || cesPort < 1 || cesPort > 65535)
         return this._teardown(s, 'bad server port');
-      const pid = String(msg.pid || '');
-      if (!/^\d+$/.test(pid)) return this._teardown(s, 'bad instance id (pid)');
+      const pid = String(msg.pid || '').trim();
+      if (!pid || pid.length > 512 || /[\s\x00-\x1f\x7f]/.test(pid))
+        return this._teardown(s, 'bad instance id (pid) or service target');
       s.pubkey = msg.pubkey.toLowerCase();
       s.host = host;
       s.cesPort = cesPort;

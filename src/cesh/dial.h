@@ -36,6 +36,10 @@ struct DialArgs {
   std::string serverHost;          // hostname or IP (no port)
   uint16_t    rpcPort = 0;         // CesPlex RUDP port (--rpc-port)
   uint64_t    pid = 0;
+  // Optional service target (e.g. "lobby@alice", "@alice/lobby", "coolchat",
+  // "/s/dice.lua"). When non-empty, dials via /ces/lua/1 verb 0x02
+  // ATTACH_BY_NAME instead of numeric verb 0x01 ATTACH.
+  std::string target;
   KeyPair     signerKey;
   // If provided, the server hello must have this key, and the dial signs
   // nothing for another key. If absent, the dial takes the key in the hello

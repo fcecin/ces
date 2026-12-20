@@ -80,3 +80,23 @@ test('program websocket on a disallowed host is refused (no upgrade)', async () 
     assert.notEqual(outcome, 'open');   // allow-list destroys the socket pre-upgrade
   } finally { child.kill('SIGKILL'); }
 });
+
+test('service websocket bridges /service/<name>/<subpath> framed messages both ways', async () => {
+  const { child, port } = await startServer({
+    ping: { rpcPort: 40000, serverKey: 'ab'.repeat(32) },
+    dial: { wsEcho: true },
+  });
+  try {
+    const got = [];
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/service/lobby@alice/ws?room=1`);
+    await new Promise((res, rej) => { ws.on('open', res); ws.on('error', rej); });
+    ws.on('message', (d) => got.push(d.toString()));
+
+    assert.ok(await until(() => got.some((m) => m.startsWith('hs:'))), 'no handshake echo: ' + JSON.stringify(got));
+    assert.ok(got.includes('hs:GET /ws?room=1 HTTP/1.1'), 'service saw subpath+query: ' + JSON.stringify(got));
+
+    ws.send('hi-service');
+    assert.ok(await until(() => got.includes('echo:hi-service')), 'no service echo: ' + JSON.stringify(got));
+    ws.close();
+  } finally { child.kill('SIGKILL'); }
+});

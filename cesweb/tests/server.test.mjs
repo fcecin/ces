@@ -252,3 +252,34 @@ test('open form: a DNS-named CES host is served; an IP host is refused (400)', a
     assert.equal(ip.status, 400);
   } finally { child2.kill('SIGKILL'); }
 });
+
+test('whole-word /service/... routes redirect canonically and proxy HTTP into named services', async () => {
+  // Bare /service/<name> -> 301 trailing slash
+  const r1 = await get('/service/lobby@alice', undefined, { redirect: 'manual' });
+  assert.equal(r1.status, 301);
+  assert.equal(r1.loc, '/service/lobby@alice/');
+
+  // /service/@alice/lobby -> 301 /service/lobby@alice/
+  const r2 = await get('/service/@alice/lobby?k=1', undefined, { redirect: 'manual' });
+  assert.equal(r2.status, 301);
+  assert.equal(r2.loc, '/service/lobby@alice/?k=1');
+
+  // /service/@coolchat -> 301 /service/coolchat/
+  const r3 = await get('/service/@coolchat', undefined, { redirect: 'manual' });
+  assert.equal(r3.status, 301);
+  assert.equal(r3.loc, '/service/coolchat/');
+
+  // Canonical /service/lobby@alice/ proxies HTTP directly into the service
+  const ok1 = await fetch(base + '/service/lobby@alice/');
+  assert.equal(ok1.status, 200);
+  assert.equal(await ok1.text(), '<h1>hello from lua</h1>');
+
+  // Explicit host + port form /service/localhost-53830/lobby@alice/sub
+  const ok2 = await fetch(base + '/service/localhost-53830/lobby@alice/sub');
+  assert.equal(ok2.status, 200);
+  assert.equal(await ok2.text(), '<h1>hello from lua</h1>');
+
+  // Disallowed host -> 403
+  const bad = await fetch(base + '/service/evil.com/lobby@alice/');
+  assert.equal(bad.status, 403);
+});

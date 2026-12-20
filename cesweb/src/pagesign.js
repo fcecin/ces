@@ -29,6 +29,7 @@ async function bindDigest(name,timeUs,pubBytes,serverKeyHex,challenge){
   return sha256(cat(be16(n.length),n,be64(timeUs),pubBytes,h2b(serverKeyHex),be64(challenge)));
 }
 async function attachDigest(pid,bindDig){if(!(bindDig instanceof Uint8Array)||bindDig.length!==32)throw new Error('the bind digest must be 32 bytes');return sha256(cat(Uint8Array.of(0x01),be64(pid),bindDig));}
+async function attachByNameDigest(target,bindDig){if(!(bindDig instanceof Uint8Array)||bindDig.length!==32)throw new Error('the bind digest must be 32 bytes');const t=new TextEncoder().encode(target);return sha256(cat(Uint8Array.of(0x02),be16(t.length),t,bindDig));}
 async function importEd25519(dec66){
   if(!/^00[0-9a-fA-F]{64}$/.test(dec66)) throw new Error('the web wallet needs an ed25519 key (00 + 64 hex)');
   const seed=h2b(dec66.slice(2)), pk8=cat(PFX,seed);

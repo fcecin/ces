@@ -13,33 +13,45 @@
 //          selector="ces.example.org-53830" -> host=ces.example.org port=53830
 //          cesPath="/p/site/index.html"
 
+const HOST_LIKE = /^(localhost|[^@]+\.[^@]+|[^@]+-\d{1,5})$/i;
+
+function splitHostPort(selector, defaultCesPort) {
+  let host = selector, cesPort = defaultCesPort;
+  const m = selector.match(/^(.+)-(\d{1,5})$/);
+  if (m) { host = m[1]; cesPort = parseInt(m[2], 10); }
+  try { host = decodeURIComponent(host); } catch { /* keep raw */ }
+  return { host, cesPort };
+}
+
 // Parse the OPTIONAL prefill in a dev-terminal path:
-//   /dev/dial/<host>[-<ces-port>]/<pid>   or   /dev/dial/<pid>  (default host).
-// The terminal's real inputs (server + pid) are entered in the page — the
-// session runs on the user's own key, so it isn't namespaced to a server in the
-// URL (that form is for the file scope). This just pre-fills the page's boxes.
-// Returns { host, cesPort, pid } or null if there's nothing to prefill.
-// `pid` is returned as a string of digits (the instance id).
+//   /dev/dial/<host>[-<ces-port>]/<pid-or-target>
+//   or /dev/dial/<pid-or-target>  (default host).
+// Accepts either a numeric pid or a service target (e.g. lobby@alice, coolchat,
+// @alice/lobby). Preserves all legacy numeric /dev/dial/<pid> paths.
 export function parseDialPath(pathname, defaultCesPort, defaultHost) {
   if (!pathname.startsWith('/dev/dial/')) return null;
   const rest = pathname.slice('/dev/dial/'.length).replace(/\/+$/, '');
   const parts = rest.split('/').filter(Boolean);
   if (parts.length === 0) return null;
 
-  // /dev/dial/<pid> against the default host.
+  // /dev/dial/<pid-or-target> against the default host.
   if (parts.length === 1) {
-    if (!defaultHost || !/^\d+$/.test(parts[0])) return null;
-    return { host: defaultHost, cesPort: defaultCesPort, pid: parts[0] };
+    if (!defaultHost) return null;
+    let tok = parts[0];
+    try { tok = decodeURIComponent(tok); } catch { /* keep raw */ }
+    return { host: defaultHost, cesPort: defaultCesPort, pid: tok };
   }
-  // /dev/dial/<selector>/<pid>  (pid is the last segment, must be digits).
-  const pid = parts[parts.length - 1];
-  if (!/^\d+$/.test(pid)) return null;
-  let selector = parts.slice(0, -1).join('/');
-  let host = selector, cesPort = defaultCesPort;
-  const m = selector.match(/^(.+)-(\d{1,5})$/);
-  if (m) { host = m[1]; cesPort = parseInt(m[2], 10); }
-  try { host = decodeURIComponent(host); } catch { /* keep raw */ }
-  return { host, cesPort, pid };
+  // /dev/dial/@<user>/<rel> against the default host.
+  if (parts.length === 2 && parts[0].startsWith('@') && defaultHost) {
+    let u = parts[0], r = parts[1];
+    try { u = decodeURIComponent(u); r = decodeURIComponent(r); } catch { /* keep raw */ }
+    return { host: defaultHost, cesPort: defaultCesPort, pid: `${u}/${r}` };
+  }
+  // /dev/dial/<selector>/<pid-or-target...>
+  const { host, cesPort } = splitHostPort(parts[0], defaultCesPort);
+  let target = parts.slice(1).join('/');
+  try { target = decodeURIComponent(target); } catch { /* keep raw */ }
+  return { host, cesPort, pid: target };
 }
 
 export function parseRequestPath(pathname, defaultCesPort, defaultHost) {
@@ -110,4 +122,86 @@ export function parseProgPath(pathname, defaultCesPort, defaultHost) {
   let subPath = '/' + subParts.join('/');
   try { subPath = decodeURIComponent(subPath); } catch { /* keep raw */ }
   return { host, cesPort, pid, subPath };
+}
+
+// Parse a whole-word Compute Service browse path (HTTP + WebSocket):
+//   /service/<target-token>/[<subpath...>]                     (default host)
+//   /service/<host>[-<ces-port>]/<target-token>/[<subpath...>] (explicit host)
+//
+// Principle of least astonishment redirects:
+//   /service/lobby@alice              -> 301 /service/lobby@alice/
+//   /service/@alice/lobby             -> 301 /service/lobby@alice/
+//   /service/@alice/lobby/sub         -> 301 /service/lobby@alice/sub
+//   /service/@coolchat                -> 301 /service/coolchat/
+//   /service/coolchat                 -> 301 /service/coolchat/
+//   /service/<host>[-port]/@alice/app -> 301 /service/<host>[-port]/app@alice/
+//   /service/<host>[-port]/app@alice  -> 301 /service/<host>[-port]/app@alice/
+//
+// Returns:
+//   - { redirect: '/service/...' } when canonicalization / trailing slash is needed
+//   - { host, cesPort, target, subPath } when ready to proxy
+//   - null when malformed (404 usage)
+export function parseServicePath(pathname, defaultCesPort, defaultHost) {
+  if (pathname !== '/service' && !pathname.startsWith('/service/')) return null;
+  if (pathname === '/service' || pathname === '/service/') return null;
+
+  const rawRest = pathname.slice('/service/'.length);
+  const trailingSlash = rawRest.endsWith('/');
+  const segs = rawRest.split('/');
+  // Keep empty trailing element only to distinguish "/service/foo" vs "/service/foo/".
+  const parts = segs.filter((s, idx) => s !== '' || idx === segs.length - 1);
+  if (parts.length === 0 || parts[0] === '') return null;
+
+  const dec = (s) => { try { return decodeURIComponent(s); } catch { return s; } };
+
+  let host = defaultHost;
+  let cesPort = defaultCesPort;
+  let hostPrefix = '';
+  let idx = 0;
+
+  // Detect explicit <host>[-<port>] selector: hostnames never contain '@', and
+  // either contain '.', equal 'localhost', or carry '-<port>' (or no defaultHost).
+  const firstDec = dec(parts[0]);
+  const isHostSeg = !firstDec.includes('@') && (
+    HOST_LIKE.test(firstDec) || !defaultHost
+  );
+  if (isHostSeg) {
+    const hp = splitHostPort(parts[0], defaultCesPort);
+    host = hp.host;
+    cesPort = hp.cesPort;
+    hostPrefix = '/' + parts[0];
+    idx = 1;
+  }
+  if (!host || idx >= parts.length || parts[idx] === '') return null;
+
+  const tokRaw = dec(parts[idx]);
+  if (!tokRaw) return null;
+
+  // Canonicalize @user/rel -> rel@user, and @name -> name via 301 redirect so
+  // relative links inside the proxied app always anchor at /service/<token>/.
+  if (tokRaw.startsWith('@')) {
+    const user = tokRaw.slice(1);
+    if (!user) return null;
+    // /service/@user/rel[/sub...] -> /service/rel@user/[sub...]
+    const nextSeg = (idx + 1 < parts.length) ? dec(parts[idx + 1]) : '';
+    if (nextSeg !== '') {
+      const restTail = parts.slice(idx + 2).join('/');
+      const canonical = `/service${hostPrefix}/${encodeURIComponent(nextSeg)}@${encodeURIComponent(user)}/${restTail}`;
+      return { redirect: canonical };
+    }
+    // /service/@name[/] -> /service/name/
+    const canonical = `/service${hostPrefix}/${encodeURIComponent(user)}/`;
+    return { redirect: canonical };
+  }
+
+  // Bare /service/<token> (without trailing slash) -> 301 /service/<token>/
+  if (idx === parts.length - 1 && !trailingSlash) {
+    return { redirect: `/service${hostPrefix}/${parts[idx]}/` };
+  }
+
+  const target = tokRaw;
+  const subParts = parts.slice(idx + 1);
+  // Drop a lone trailing '' from "/service/foo/" -> subPath = "/".
+  const subPath = '/' + subParts.map(dec).join('/');
+  return { host, cesPort, target, subPath };
 }
