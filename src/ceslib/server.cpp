@@ -6,6 +6,7 @@
 #include <ces/l2/file_handler.h>
 #include <ces/l2/mail_handler.h>
 #include <ces/l2/think_handler.h>
+#include <ces/l2/audit_handler.h>
 #include <ces/l2/compute_lua_handler.h>
 #include <ces/l2/peer_handler.h>
 #include <ces/cesvm.h>
@@ -1520,6 +1521,11 @@ uint16_t CesServer::start(uint16_t serverPort) {
             thinkHandler_ = std::make_unique<ThinkHandler>(this);
           return thinkHandler_.get();
         }
+        if (target == "builtin:audit") {
+          if (!auditHandler_)
+            auditHandler_ = std::make_unique<AuditHandler>(this);
+          return auditHandler_.get();
+        }
         return nullptr;  // unknown builtin -> skipped below
       };
 
@@ -1589,12 +1595,14 @@ uint16_t CesServer::start(uint16_t serverPort) {
       // references into rpcRudp_ and must go first; channelMeter_
       // also references rpcRudp_.
       if (thinkHandler_) thinkHandler_->stop();
+      if (auditHandler_) auditHandler_->stop();
       if (peerHandler_) peerHandler_->stop();
       if (luaHandler_) luaHandler_->stop();
       if (computeHandler_) computeHandler_->stop();
       if (fileHandler_) fileHandler_->stop();   // after compute (depends on file)
       cesplex_.reset();
       thinkHandler_.reset();
+      auditHandler_.reset();
       peerHandler_.reset();
       luaHandler_.reset();
       computeHandler_.reset();
@@ -1654,6 +1662,13 @@ void CesServer::stop(bool flushEvents) {
   // End the builtin:think calls in flight first, while the logic strand
   // takes their refunds and the rpc port still carries their last replies.
   if (thinkHandler_) thinkHandler_->stop();
+  if (auditHandler_) auditHandler_->stop();
+  // Drain rpcTaskIO_ once while taskIO_ is still live so any pre-stopped_
+  // CesPlex callback (e.g. builtin:audit/think charge/refund/balance) completes
+  // its logicSync calls before taskIO_.stop().
+  if (rpcTaskIOThread_.joinable()) {
+    runSync(rpcTaskIO_.get_executor(), [] {});
+  }
   endL2Calls();   // the paid calls too, for the same reason
   const int maxCtrlCCount = 5;
   // Without a usable PoW engine verifyPoWs() bails before popping work, so
@@ -1789,6 +1804,7 @@ void CesServer::stop(bool flushEvents) {
     // must run BEFORE its rpcTaskIO_ executor goes away — it cancels
     // the supervisor timer and SIGKILLs live instances.
     if (thinkHandler_) thinkHandler_->stop();   // no-op: stopped above
+    if (auditHandler_) auditHandler_->stop();   // no-op: stopped above
     if (peerHandler_) peerHandler_->stop();
     if (luaHandler_) luaHandler_->stop();
     if (computeHandler_) {
@@ -1798,6 +1814,7 @@ void CesServer::stop(bool flushEvents) {
     if (fileHandler_) fileHandler_->stop();   // after compute (depends on file)
     cesplex_.reset();
     thinkHandler_.reset();
+    auditHandler_.reset();
     peerHandler_.reset();
     luaHandler_.reset();
     computeHandler_.reset();
@@ -6087,6 +6104,39 @@ bool CesServer::mailChargeSync(const minx::Hash& payer, uint64_t price) {
 }
 #endif  // CES_MAIL
 
+bool CesServer::auditChargeSync(const minx::Hash& payer, uint64_t price) {
+  if (price == 0) return true;
+  if (price > static_cast<uint64_t>(INT64_MAX)) return false;
+  const int64_t iPrice = static_cast<int64_t>(price);
+  return logicSync([this, payer, iPrice]() {
+    HashPrefix id = Account::getMapKey(payer);
+    ActiveAccount acc = accounts_.get(id);
+    if (!acc.exists() || acc.balance() < iPrice) return false;
+    _burnInner(payer, iPrice);
+    return true;
+  });
+}
+
+void CesServer::auditRefundSync(const minx::Hash& payer, uint64_t amount) {
+  if (amount == 0 || amount > static_cast<uint64_t>(INT64_MAX)) return;
+  const int64_t iAmt = static_cast<int64_t>(amount);
+  logicSync([this, payer, iAmt]() {
+    // Do not bail on !acc.exists(): auditChargeSync may have depleted an
+    // exact-balance account (causing debitBill to erase it), and _brrInner
+    // recreates absent accounts cleanly.
+    _brrInner(payer, iAmt);
+  });
+}
+
+int64_t CesServer::auditBalanceSync(const minx::Hash& payer) {
+  return logicSync([this, payer]() -> int64_t {
+    HashPrefix id = Account::getMapKey(payer);
+    ActiveAccount acc = accounts_.get(id);
+    if (!acc.exists() || acc.balance() < 0) return 0;
+    return acc.balance();
+  });
+}
+
 void CesServer::_l2Transfer(
     const minx::Hash& originKey,
     const minx::Hash& destKey,
@@ -7674,6 +7724,41 @@ std::string CesServer::_exportConfig(std::string* errReason) {
       o << "]\n\n";
     }
 #endif
+
+    o << "[audit]\n";
+    o << "flat_fee = " << cfg_.audit.flatFee << "\n";
+    o << "byte_fee = " << cfg_.audit.byteFee << "\n";
+    o << "llm_surcharge = " << cfg_.audit.llmSurcharge << "\n";
+    o << "max_script_bytes = " << cfg_.audit.maxScriptBytes << "\n";
+    o << "max_ops = " << cfg_.audit.maxOps << "\n";
+    o << "max_slices = " << cfg_.audit.maxSlices << "\n";
+    o << "max_handles = " << cfg_.audit.maxHandles << "\n";
+    o << "max_submits = " << cfg_.audit.maxSubmits << "\n";
+    o << "max_param_bytes = " << cfg_.audit.maxParamBytes << "\n";
+    o << "max_handle_bytes = " << cfg_.audit.maxHandleBytes << "\n";
+    o << "max_total_bytes = " << cfg_.audit.maxTotalBytes << "\n";
+    o << "max_lua_instructions = " << cfg_.audit.maxLuaInstructions << "\n";
+    o << "timeout_ms = " << cfg_.audit.timeoutMs << "\n";
+    o << "max_concurrent = " << cfg_.audit.maxConcurrent << "\n";
+    o << "review_cache_max = " << cfg_.audit.reviewCacheMax << "\n";
+    o << "score_threshold = " << cfg_.audit.scoreThreshold << "\n";
+    o << "action = " << q(cfg_.audit.action) << "\n";
+    o << "zones = [";
+    for (size_t i = 0; i < cfg_.audit.zones.size(); ++i) {
+      if (i) o << ", ";
+      o << q(cfg_.audit.zones[i]);
+    }
+    o << "]\n";
+    o << "enable_llm = " << (cfg_.audit.enableLlm ? "true" : "false") << "\n";
+    o << "enable_think_fallback = "
+      << (cfg_.audit.enableThinkFallback ? "true" : "false") << "\n";
+    o << "vision_enabled = "
+      << (cfg_.audit.visionEnabled ? "true" : "false") << "\n";
+    o << "block_sha256_on_flag = "
+      << (cfg_.audit.addSha256BlockOnFlag ? "true" : "false") << "\n";
+    if (!cfg_.audit.policyText.empty())
+      o << "policy = " << q(cfg_.audit.policyText) << "\n";
+    o << "\n";
 
     o << "# The [extension] enabled set + [[peers]] are dynamic (dashboard /\n";
     o << "# peerdata.toml) and not captured here; peers reload from\n";

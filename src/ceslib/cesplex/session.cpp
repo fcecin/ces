@@ -927,6 +927,8 @@ uint8_t CesPlexChannel::driveVerb(
 
 void CesPlexChannel::cancel() { impl_->cancel(); }
 
+void CesPlexChannel::markDirty() { impl_->markDirty(); }
+
 void CesPlexChannel::_testSetNopEvery(std::chrono::milliseconds every) {
   impl_->setNopEvery(every);
 }

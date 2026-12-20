@@ -14,6 +14,7 @@
 #include <ces/extension_manager.h>
 #include <ces/feemult.h>
 #include <ces/keys.h>
+#include <ces/l2/audit_handler.h>
 #include <ces/l2/compute_handler.h>
 #include <ces/l2/file_handler.h>
 #include <ces/l2/peer_handler.h>
@@ -1453,11 +1454,15 @@ void WebAdminSession::route(const std::string& method, const std::string& path,
         bool ok = false;
         if (action == "release") {
           ok = fh->unquarantineFile(name);
-#ifdef CES_AGENT
           if (ok) {
+#ifdef CES_AGENT
+            // Run ContentMonitor first so image pHash cleanup, rules.json
+            // persistence, and activity log execute before AuditHandler clears
+            // any remaining cross-zone / local audit_flag_* rules.
             if (auto* cm = server.contentMonitor()) cm->onOperatorRelease(name);
-          }
 #endif
+            if (auto* ah = server.auditHandler()) ah->onOperatorRelease(name);
+          }
         } else {
           ok = fh->adminDeleteFile(name);
         }

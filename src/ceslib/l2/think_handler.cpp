@@ -401,6 +401,11 @@ void ThinkHandler::_testSetBackend(std::shared_ptr<ThinkBackend> backend) {
   backend_ = std::move(backend);
 }
 
+std::shared_ptr<ThinkBackend> ThinkHandler::backend() const {
+  std::lock_guard<std::mutex> lk(mu_);
+  return backend_;
+}
+
 void ThinkHandler::reapLocked() {
   for (auto it = jobs_.begin(); it != jobs_.end();) {
     if ((*it)->done.load()) {

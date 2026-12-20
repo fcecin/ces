@@ -31,6 +31,7 @@ namespace ces::agent {
 
 struct ThinkCallResult {
   bool ok = false;
+  bool workDone = false;
   std::string error;
   std::string content;
   boost::json::array toolCalls;
@@ -48,6 +49,12 @@ class AgentBackend {
   virtual ~AgentBackend() = default;
 
   virtual ThinkCallResult think(const std::string& chatJson, uint32_t maxOut) = 0;
+  virtual ThinkCallResult thinkUnbudgeted(
+      const std::string& chatJson, uint32_t maxOut,
+      std::shared_ptr<std::atomic<bool>> /*cancelFlag*/ = nullptr) {
+    return think(chatJson, maxOut);
+  }
+  virtual void notifyStop() {}
   virtual bool hasBackend() const = 0;
   virtual std::string serverName() const = 0;
   virtual std::string modelName() const = 0;
@@ -144,6 +151,11 @@ class ContentMonitor {
   // Called when an operator releases a quarantined file so it isn't
   // immediately re-quarantined on future scans.
   void onOperatorRelease(const std::string& path);
+  // Persist an operator Release SHA-256 allowlist directly (used by
+  // builtin:audit when releasing a file outside [agent] zones so rules.json
+  // persistence, activity logging, and dashboard push stay consistent).
+  void allowOperatorReleasedSha256(const std::string& sha256Hex,
+                                   const std::string& pathLabel);
 
   // Control Plane: operator chat & commands (never ingest untrusted bytes).
   boost::json::object handleChat(const std::string& userMessage);
@@ -157,6 +169,15 @@ class ContentMonitor {
   Stage0Filter& stage0() { return stage0_; }
   AgentBudgetTracker& budget() { return *budget_; }
   const ToolCapabilities& tools() const { return tools_; }
+  bool hasLlmBackend() const { return backend_ && backend_->hasBackend(); }
+  // Run a single raw OpenAI-format chat classification through this monitor's
+  // backend (used by builtin:audit when CES_AGENT is active). Paid external
+  // audit calls default to chargeOperatorBudget=false so they do not exhaust
+  // the operator's background dailyTokenBudget.
+  ThinkCallResult classifyRawChat(
+      const std::string& chatJson, uint32_t maxOut,
+      bool chargeOperatorBudget = false,
+      std::shared_ptr<std::atomic<bool>> cancelFlag = nullptr);
   void _testSetTools(ToolCapabilities t) { tools_ = std::move(t); }
   void _testSetThinkBackend(std::shared_ptr<ThinkBackend> backend);
   // Test helper: pop one ready path uniformly at random from the pending bag.

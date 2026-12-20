@@ -112,6 +112,10 @@ class Stage0Filter {
   std::string addRule(Stage0Rule rule);
   bool removeRule(const std::string& id);
   std::vector<Stage0Rule> rules() const;
+  bool isSha256Allowed(const std::string& sha256Hex) const;
+  // Atomically check sha256_allow + sha256_block dedup, evict oldest
+  // audit_flag_* rules beyond maxAutoRules, and append `rule` under mu_.
+  bool addAutoBlockRuleIfUnallowed(Stage0Rule rule, size_t maxAutoRules);
   void setFlagPublicExecutables(bool on);
   bool flagPublicExecutables() const;
   std::optional<uint32_t> persistedThreshold() const;

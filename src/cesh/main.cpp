@@ -28,6 +28,7 @@
 #include <ces/cesvm.h>
 #include <ces/l2/compute_client.h>
 #include <ces/l2/file_client.h>
+#include <ces/l2/audit_client.h>
 #include <ces/l2/mail_client.h>
 #include <ces/l2/think_client.h>
 #include <ces/ramfilestore.h>
@@ -851,6 +852,26 @@ int ceshRun(int argc, char* argv[]) {
                       "limits. Without it, only the reply is printed, and "
                       "stderr has only problems");
 
+  // ---- audit (L2 opaque-handle Lua decryption audit, via --rpc-port) ----
+  auto* cmd_audit = app.add_subcommand(
+    "audit", "Paid opaque-handle decryption audit (L2, via --rpc-port)");
+  cmd_audit->footer("builtin:audit queries capabilities/rates or runs a "
+                    "hermetic Lua DSL unpacker script.");
+  cmd_audit->require_subcommand(1);
+  auto* cmd_acaps = cmd_audit->add_subcommand(
+    "caps", "Query server audit capabilities, rates, limits, and balance.");
+  auto* cmd_arun = cmd_audit->add_subcommand(
+    "run", "Submit a Lua audit DSL script (file path, --in, or stdin).");
+  std::string audit_script_file;
+  ces::Bytes audit_script_in;
+  std::string audit_in_arg;
+  cmd_arun->add_option("file", audit_script_file,
+                       "Path to a Lua audit DSL script file.");
+  cmd_arun->add_option("--in", audit_in_arg,
+                       "Script input (repeatable): text, text:T, hex:XX, file:path")
+    ->each([&](const std::string& s) { appendInToken(audit_script_in, s); })
+    ->take_all();
+
   // ---- dial (open a byte stream to a running compute instance) ----
   auto* cmd_dial = app.add_subcommand(
     "dial", "Byte stream to a program (L2, via --rpc-port)");
@@ -1544,7 +1565,8 @@ int ceshRun(int argc, char* argv[]) {
      cmd_mine->parsed() ||
      cmd_asset->parsed() || cmd_file->parsed() || cmd_autoexec->parsed() ||
      cmd_dfile->parsed() || cmd_compute->parsed() || cmd_dial->parsed() ||
-     cmd_mail->parsed() || cmd_think->parsed() || cmd_gossip->parsed() ||
+     cmd_mail->parsed() || cmd_think->parsed() || cmd_audit->parsed() ||
+     cmd_gossip->parsed() ||
      cmd_alias_write->parsed() ||
      cmd_alias_rm->parsed() || cmd_alias_run->parsed() ||
      cmd_keyname->parsed());
@@ -2385,6 +2407,7 @@ int ceshRun(int argc, char* argv[]) {
     CesComputeClient cc2;
     CesMailClient mc;
     CesThinkClient tc;
+    CesAuditClient ac;
     auto ended = [](int code, auto& client) {
       client.disconnect();
       return code;
@@ -2981,7 +3004,84 @@ int ceshRun(int argc, char* argv[]) {
       return 1;
     };
 
-    // ---- handleMail handler ----
+    // ---- handleAudit handler ----
+    auto handleAudit = [&]() -> int {
+      L2Target tgt;
+      if (!resolveL2Target("audit", tgt)) return 1;
+      auto& [host, serverPk, hasServerPk] = tgt;
+
+      if (hasServerPk) ac.setServerPubkey(serverPk);
+      uint8_t rc = ac.connect(host, rpcPort_arg, actorKey);
+      if (rc != CES_OK) {
+        printConnectFailed("audit", rc);
+        return 1;
+      }
+
+      if (cmd_acaps->parsed()) {
+        std::string capsJson;
+        uint8_t crc = ac.caps(capsJson);
+        if (crc != CES_OK) {
+          std::cerr << "CAPS Failed: " << errorString(crc) << "\n";
+          return 1;
+        }
+        std::cout << capsJson << "\n";
+        return 0;
+      }
+
+      if (cmd_arun->parsed()) {
+        std::string script;
+        if (!audit_script_in.empty()) {
+          script.assign(audit_script_in.begin(), audit_script_in.end());
+        } else if (!audit_script_file.empty()) {
+          std::ifstream f(audit_script_file, std::ios::binary);
+          if (!f) {
+            std::cerr << "Error: cannot read " << audit_script_file << "\n";
+            return 1;
+          }
+          std::ostringstream ss;
+          ss << f.rdbuf();
+          script = ss.str();
+        } else {
+          if (ces::platform::isStdinTty()) {
+            std::cerr << "Error: no audit script. Give a file path, --in, "
+                         "or pipe it on stdin.\n";
+            return 1;
+          }
+          ces::platform::setStdinBinary();
+          script.assign(std::istreambuf_iterator<char>(std::cin),
+                        std::istreambuf_iterator<char>());
+        }
+        AuditRunReply reply;
+        uint8_t rrc = ac.run(script, reply);
+        if (rrc != CES_OK) {
+          std::cerr << "RUN Failed: " << errorString(rrc) << "\n";
+          return 1;
+        }
+        if (g_quiet) {
+          std::cout << reply.rawJson << "\n";
+          return reply.ok ? 0 : 1;
+        }
+        print_header("Audit Run");
+        print_field("Ok",          reply.ok ? "true" : "false");
+        if (!reply.error.empty()) print_field("Error", reply.error);
+        print_field("Submitted",   reply.submitted ? "true" : "false");
+        if (reply.submitted) {
+          print_field("Verdict",     reply.verdict);
+          print_field("Action",      reply.action);
+          print_field("Stage",       reply.stage);
+          print_field("Cached",      reply.cached ? "true" : "false");
+          print_field("Charged",     reply.charged);
+          print_field("Files Acted", reply.filesActed);
+          if (!reply.detail.empty()) print_field("Detail", reply.detail);
+        }
+        std::cout << std::endl;
+        return reply.ok ? 0 : 1;
+      }
+
+      std::cerr << "Unknown audit subcommand.\n";
+      return 1;
+    };
+
     auto handleMail = [&]() -> int {
       L2Target tgt;
       if (!resolveL2Target("mail", tgt)) return 1;
@@ -3409,6 +3509,10 @@ int ceshRun(int argc, char* argv[]) {
     // ---- think (L2 text in, text out) ----
 
     else if (cmd_think->parsed()) return ended(handleThink(), tc);
+
+    // ---- audit (L2 opaque-handle Lua decryption audit) ----
+
+    else if (cmd_audit->parsed()) return ended(handleAudit(), ac);
 
     // ---- autoexec ----
 

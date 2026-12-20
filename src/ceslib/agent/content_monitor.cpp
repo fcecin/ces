@@ -103,12 +103,46 @@ class CesServerAgentBackend final : public AgentBackend {
   }
 
   ThinkCallResult think(const std::string& chatJson, uint32_t maxOut) override {
+    return thinkImpl(chatJson, maxOut, /*chargeBudget=*/true, nullptr);
+  }
+
+  ThinkCallResult thinkUnbudgeted(
+      const std::string& chatJson, uint32_t maxOut,
+      std::shared_ptr<std::atomic<bool>> cancelFlag = nullptr) override {
+    return thinkImpl(chatJson, maxOut, /*chargeBudget=*/false,
+                     std::move(cancelFlag));
+  }
+
+  void notifyStop() override {
+    std::lock_guard<std::mutex> lk(cancelMu_);
+    for (auto it = activeCancels_.begin(); it != activeCancels_.end();) {
+      if (auto sp = it->lock()) {
+        sp->store(true);
+        ++it;
+      } else {
+        it = activeCancels_.erase(it);
+      }
+    }
+  }
+
+  ThinkCallResult thinkImpl(const std::string& chatJson, uint32_t maxOut,
+                            bool chargeBudget,
+                            std::shared_ptr<std::atomic<bool>> cancelFlag) {
     ThinkCallResult out;
-    if (stopFlag_.load()) {
+    if (cancelFlag) {
+      std::lock_guard<std::mutex> lk(cancelMu_);
+      for (auto it = activeCancels_.begin(); it != activeCancels_.end();) {
+        if (it->expired()) it = activeCancels_.erase(it);
+        else ++it;
+      }
+      activeCancels_.push_back(cancelFlag);
+      if (stopFlag_.load()) cancelFlag->store(true);
+    }
+    if (stopFlag_.load() || (cancelFlag && cancelFlag->load())) {
       out.error = "stopped";
       return out;
     }
-    if (!budget_.allow()) {
+    if (chargeBudget && !budget_.allow()) {
       out.error = "budget_exceeded";
       return out;
     }
@@ -142,22 +176,28 @@ class CesServerAgentBackend final : public AgentBackend {
     const size_t promptBytes = in.text.size();
 
     std::string text;
+    constexpr size_t kMaxAgentReplyBytes = 256u * 1024;
     auto onText = [&](std::string_view piece) {
-      if (stopFlag_.load()) return false;
+      if (stopFlag_.load() || (cancelFlag && cancelFlag->load())) return false;
+      if (piece.size() > kMaxAgentReplyBytes ||
+          text.size() > kMaxAgentReplyBytes - piece.size()) {
+        return false;
+      }
       text.append(piece.data(), piece.size());
       return true;
     };
 
+    const std::atomic<bool>& activeStop = cancelFlag ? *cancelFlag : stopFlag_;
     ThinkOutcome o;
     try {
-      o = llm->run(in, maxOut, stopFlag_, onText);
+      o = llm->run(in, maxOut, activeStop, onText);
     } catch (const std::exception& e) {
       o.status = CES_ERROR_INTERNAL;
-      o.billing = ThinkOutcome::kEstimate;
+      o.billing = text.empty() ? ThinkOutcome::kNone : ThinkOutcome::kEstimate;
       o.detail = e.what();
     } catch (...) {
       o.status = CES_ERROR_INTERNAL;
-      o.billing = ThinkOutcome::kEstimate;
+      o.billing = text.empty() ? ThinkOutcome::kNone : ThinkOutcome::kEstimate;
       o.detail = "backend threw";
     }
 
@@ -170,8 +210,9 @@ class CesServerAgentBackend final : public AgentBackend {
       pt = promptBytes / 4 + 32;
       ot = text.size() / 4 + 1;
     }
-    if (pt > 0 || ot > 0) budget_.record(pt, ct, ot);
+    if (chargeBudget && (pt > 0 || ot > 0)) budget_.record(pt, ct, ot);
 
+    out.workDone = (o.billing != ThinkOutcome::kNone) || (pt > 0) || (ot > 0);
     out.promptTokens = pt;
     out.cachedTokens = ct;
     out.outputTokens = ot;
@@ -236,6 +277,8 @@ class CesServerAgentBackend final : public AgentBackend {
   std::string model_;
   AgentBudgetTracker& budget_;
   const std::atomic<bool>& stopFlag_;
+  std::mutex cancelMu_;
+  std::vector<std::weak_ptr<std::atomic<bool>>> activeCancels_;
   mutable std::mutex llmMu_;
   std::shared_ptr<ThinkBackend> llm_;
 };
@@ -417,6 +460,20 @@ void ContentMonitor::_testSetThinkBackend(std::shared_ptr<ThinkBackend> backend)
   if (setThinkBackendFn_) setThinkBackendFn_(std::move(backend));
 }
 
+ThinkCallResult ContentMonitor::classifyRawChat(
+    const std::string& chatJson, uint32_t maxOut, bool chargeOperatorBudget,
+    std::shared_ptr<std::atomic<bool>> cancelFlag) {
+  if (!backend_) {
+    ThinkCallResult r;
+    r.error = "backend_disabled";
+    return r;
+  }
+  return chargeOperatorBudget
+             ? backend_->think(chatJson, maxOut)
+             : backend_->thinkUnbudgeted(chatJson, maxOut,
+                                         std::move(cancelFlag));
+}
+
 ContentMonitor::~ContentMonitor() { stop(); }
 
 void ContentMonitor::loadPersistentState() {
@@ -538,6 +595,7 @@ void ContentMonitor::requestStop() {
     std::lock_guard<std::mutex> qlk(queueMu_);
     stop_ = true;
   }
+  if (backend_) backend_->notifyStop();
   queueCv_.notify_all();
 }
 
@@ -658,6 +716,18 @@ void ContentMonitor::onOperatorRelease(const std::string& path) {
   if (stage0_.allowOperatorReleased(sha, phash)) {
     saveRulesFile();
     logActivity("operator released " + detail::sanitizeSingleLine(path, 96) +
+                " (allowlisted sha256)");
+    notifyChanged();
+  }
+}
+
+void ContentMonitor::allowOperatorReleasedSha256(const std::string& sha256Hex,
+                                                 const std::string& pathLabel) {
+  if (sha256Hex.empty()) return;
+  if (stage0_.allowOperatorReleased(sha256Hex)) {
+    saveRulesFile();
+    logActivity("operator released " +
+                detail::sanitizeSingleLine(pathLabel, 96) +
                 " (allowlisted sha256)");
     notifyChanged();
   }
@@ -1676,6 +1746,10 @@ std::string ContentMonitor::buildControlSystemPrompt() const {
   auto rules = stage0_.rules();
   json::array rArr;
   for (const auto& r : rules) {
+    // Exclude builtin:audit auto-blocklist entries from the Control-Plane
+    // system prompt (keeps prompt strictly operator-authored, avoids Data-Plane
+    // taint, and preserves multi-turn KV prefix caching).
+    if (r.id.rfind("audit_flag_", 0) == 0) continue;
     rArr.push_back(json::object{{"id", r.id},
                                 {"kind", r.kind},
                                 {"pattern", r.pattern},
@@ -1702,12 +1776,17 @@ std::string ContentMonitor::buildControlSystemPrompt() const {
 
 std::string ContentMonitor::buildRuntimeStatusNote() const {
   const size_t qDepth = pendingCount();
+  size_t autoRuleCount = 0;
+  for (const auto& r : stage0_.rules()) {
+    if (r.id.rfind("audit_flag_", 0) == 0) autoRuleCount++;
+  }
   std::lock_guard<std::mutex> lk(mu_);
   auto bs = budget_->snapshot();
   std::ostringstream o;
   o << "[Runtime Status: pending=" << qDepth
     << ", scanned=" << scannedCount_
     << ", stage0_filtered=" << stage0FilteredCount_
+    << ", audit_auto_rules=" << autoRuleCount
     << ", llm_calls=" << llmCallsCount_
     << ", flagged=" << flaggedCount_
     << ", quarantined=" << quarantinedCount_

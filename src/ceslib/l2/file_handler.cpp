@@ -403,6 +403,11 @@ struct FileKvCache {
   // needs no sidecar read, and held equal to the sidecar so the global store
   // meta stays consistent (global total == sum of sidecar sizes).
   std::unordered_map<std::string, uint64_t> reservedBytes;
+  // Monotonic per-KV-store mutation generation counter (incremented on every
+  // KV_PUT, KV_ERASE, KV_DEPOSIT, and rent-sweep eviction/update under mutex)
+  // so TOCTOU checks detect sub-64 KiB mutations even when sidecar modified_us
+  // and size did not change.
+  std::unordered_map<std::string, uint64_t> mutationGen;
 };
 
 namespace {
@@ -434,6 +439,7 @@ KvStore* kvStoreOpenLocked(CesServer* server, const std::string& dir,
     stores.erase(it);
     server->fileHandler()->kv_->liveBytes.erase(key);
     server->fileHandler()->kv_->reservedBytes.erase(key);
+    server->fileHandler()->kv_->mutationGen.erase(key);
     return nullptr;
   }
   if (!std::filesystem::is_directory(cPath, ec)) return nullptr;
@@ -1644,7 +1650,7 @@ WriteOutcome writeCore(CesServer* server, const std::string& name,
     if (wrote != body.size()) return { CES_ERROR_INTERNAL, 0 };
     Sidecar sc2{};
     if (!readSidecar(sPath, sc2)) return { CES_ERROR_INTERNAL, 0 };
-    sc2.modified_us = getMicrosSinceEpoch();
+    sc2.modified_us = std::max(sc2.modified_us + 1, getMicrosSinceEpoch());
     sc2.program_hash.fill(0);    // content changed -> invalidate cached hash
     if (!writeSidecar(sPath, sc2)) return { CES_ERROR_INTERNAL, 0 };
     notifyFileEvent(server, "write", name, sc2.size,
@@ -1758,7 +1764,10 @@ ReadOutcome readCore(CesServer* server, const std::string& name,
     status = CES_OK;
   });
   if (status != CES_OK) return { status, {} };
-  if (credited) { sc.modified_us = getMicrosSinceEpoch(); writeSidecar(sPath, sc); }
+  if (credited) {
+    sc.modified_us = std::max(sc.modified_us, getMicrosSinceEpoch());
+    writeSidecar(sPath, sc);
+  }
 
   std::ifstream f(cPath, std::ios::binary);
   if (!f) return { CES_ERROR_INTERNAL, {} };
@@ -1833,7 +1842,7 @@ DepositOutcome depositCore(CesServer* server, const std::string& name,
     status = CES_OK; bal = static_cast<uint64_t>(t.balance(prog)); mutated = true;
   });
   if (status == CES_OK && mutated) {
-    sc.modified_us = getMicrosSinceEpoch();
+    sc.modified_us = std::max(sc.modified_us, getMicrosSinceEpoch());
     writeSidecar(sPath, sc);
   }
   return { status, bal };
@@ -1911,7 +1920,7 @@ WithdrawOutcome withdrawCore(CesServer* server, const std::string& name,
     status = CES_OK; bal = static_cast<uint64_t>(t.balance(prog)); mutated = true;
   });
   if (status == CES_OK && mutated) {
-    sc.modified_us = getMicrosSinceEpoch();
+    sc.modified_us = std::max(sc.modified_us, getMicrosSinceEpoch());
     writeSidecar(sPath, sc);
   }
   return { status, bal };
@@ -1981,7 +1990,7 @@ SetPriceOutcome setPriceCore(CesServer* server, const std::string& name,
   if (status != CES_OK) return { status, 0 };
   if (mutated) {
     sc.price_per_kb = newPrice;
-    sc.modified_us = getMicrosSinceEpoch();
+    sc.modified_us = std::max(sc.modified_us, getMicrosSinceEpoch());
     writeSidecar(sPath, sc);
   }
   return { CES_OK, sc.price_per_kb };
@@ -2292,7 +2301,7 @@ AppendOutcome appendCore(CesServer* server, const std::string& name,
   Sidecar sc2{};
   if (!readSidecar(sPath, sc2)) return { CES_ERROR_INTERNAL, 0, 0 };
   sc2.size = oldSize + length;
-  sc2.modified_us = getMicrosSinceEpoch();
+  sc2.modified_us = std::max(sc2.modified_us + 1, getMicrosSinceEpoch());
   sc2.program_hash.fill(0);
   if (!writeSidecar(sPath, sc2)) return { CES_ERROR_INTERNAL, 0, 0 };
   if (!serverZone) {
@@ -2423,7 +2432,7 @@ ResizeOutcome resizeCore(CesServer* server, const std::string& name,
   Sidecar sc2{};
   if (!readSidecar(sPath, sc2)) return { CES_ERROR_INTERNAL, 0, 0 };
   sc2.size = newSize;
-  sc2.modified_us = getMicrosSinceEpoch();
+  sc2.modified_us = std::max(sc2.modified_us + 1, getMicrosSinceEpoch());
   sc2.program_hash.fill(0);
   if (!writeSidecar(sPath, sc2)) return { CES_ERROR_INTERNAL, 0, 0 };
   if (bytesDelta != 0 && !serverZone) {
@@ -2518,7 +2527,7 @@ void kvRefreshQuotaLocked(CesServer* server, const std::string& dir,
 
   if (!haveSc && !readSidecar(sPath, sc)) return;
   sc.size = estDisk;
-  sc.modified_us = getMicrosSinceEpoch();
+  sc.modified_us = std::max(sc.modified_us + 1, getMicrosSinceEpoch());
   if (!writeSidecar(sPath, sc)) return;
   if (!isServerZone(name)) {
     std::lock_guard<std::mutex> mlk(server->fileHandler()->storeMetaMutex_);
@@ -2536,6 +2545,7 @@ uint64_t kvOnMutationLocked(CesServer* server, const std::string& dir,
                             const std::string& name, KvStore* st, int64_t sizeDelta) {
   auto& cache = *server->fileHandler()->kv_;
   std::string key = resolveContentPath(dir, name).string();
+  cache.mutationGen[key]++;
   uint64_t& lb = cache.liveBytes[key];
   if (sizeDelta < 0) {
     uint64_t d = static_cast<uint64_t>(-sizeDelta);
@@ -3505,7 +3515,11 @@ void FileHandler::sweepKvRent() {
         }
         for (auto& [k, v] : toUpdate) st->update(k, v);
         for (auto& k : toErase) st->erase(k);
-        if (!toUpdate.empty() || !toErase.empty()) st->flush(true);
+        if (!toUpdate.empty() || !toErase.empty()) {
+          st->flush(true);
+          server->fileHandler()->kv_->mutationGen[
+              resolveContentPath(cfg.cesFileStoreDir, name).string()]++;
+        }
         // The sweep iterated the whole live map, so set the live counter from
         // it (correcting any drift), then compact: the sweep's rewrites have
         // grown the events log; once it outgrows the live data, fold it into a
@@ -3601,7 +3615,7 @@ bool FileHandler::creditBalance(const std::string& name, uint64_t amount) {
     return false; // chargeRentOrDelete already notified
   }
   creditProgramAccount(server, sc, amount);
-  sc.modified_us = getMicrosSinceEpoch();
+  sc.modified_us = std::max(sc.modified_us, getMicrosSinceEpoch());
   if (!writeSidecar(sPath, sc)) return false;
   return true;
 }
@@ -3716,7 +3730,7 @@ bool FileHandler::debitBalance(const std::string& name, uint64_t amount,
     notifyDeletion(server, sc.name);
     return false;
   }
-  sc.modified_us = getMicrosSinceEpoch();
+  sc.modified_us = std::max(sc.modified_us, getMicrosSinceEpoch());
   if (!writeSidecar(sPath, sc)) return false;
   return true;
 }
@@ -3785,16 +3799,29 @@ bool runSerializedOnRpcTask(CesServer* server, std::atomic<bool>& stopped,
   if (!ex) return false;
   auto pr = std::make_shared<std::promise<bool>>();
   auto fut = pr->get_future();
-  boost::asio::post(ex, [pr, f = std::forward<Fn>(fn)]() mutable {
+  // 0 = queued, 1 = started, 2 = abandoned. An abandoned op never starts,
+  // and an already-started op is waited on before returning so caller state
+  // cannot outlive stack/member lifetimes.
+  auto state = std::make_shared<std::atomic<int>>(0);
+  boost::asio::post(ex, [pr, state, f = std::forward<Fn>(fn)]() mutable {
+    int queued = 0;
+    if (!state->compare_exchange_strong(queued, 1)) return;
     try {
       pr->set_value(f());
     } catch (...) {
       pr->set_value(false);
     }
   });
-  if (fut.wait_for(std::chrono::seconds(10)) != std::future_status::ready)
+  if (fut.wait_for(std::chrono::seconds(10)) != std::future_status::ready) {
+    int queued = 0;
+    if (state->compare_exchange_strong(queued, 2)) return false;
+    fut.wait();
+  }
+  try {
+    return fut.get();
+  } catch (const std::future_error&) {
     return false;
-  return fut.get();
+  }
 }
 
 }  // namespace
@@ -3931,13 +3958,284 @@ bool FileHandler::adminReadFile(const std::string& name, uint64_t maxBytes,
   return true;
 }
 
+namespace {
+
+constexpr uint64_t kAuditHashCap = 64ull * 1024 * 1024;
+constexpr uint64_t kAuditKvCap = 1024ull * 1024;
+
+bool serializeKvForAuditLocked(CesServer* server, FileKvCache* kv,
+                               const std::string& dir, const std::string& name,
+                               ces::Bytes& outFull,
+                               std::string* outSha256Hex = nullptr,
+                               uint64_t* outMutationGen = nullptr) {
+  if (!kv) return false;
+  std::lock_guard<std::mutex> kvLk(kv->mutex);
+  KvStore* st = kvStoreOpenLocked(server, dir, name);
+  if (!st) return false;
+  if (outMutationGen) {
+    std::string key = resolveContentPath(dir, name).string();
+    auto git = kv->mutationGen.find(key);
+    *outMutationGen = (git != kv->mutationGen.end()) ? git->second : 0;
+  }
+  outFull.clear();
+  CryptoPP::SHA256 hasher;
+  for (const auto& entry : st->getObjects()) {
+    KvCell c{};
+    if (!kvCellParse(entry.second, c)) continue;
+    if (outFull.size() >= kAuditKvCap) break;
+    auto appendBounded = [&](const uint8_t* p, size_t n) {
+      if (n == 0 || outFull.size() >= kAuditKvCap) return;
+      size_t take = std::min<size_t>(
+          n, static_cast<size_t>(kAuditKvCap - outFull.size()));
+      outFull.insert(outFull.end(), p, p + take);
+      if (outSha256Hex) hasher.Update(p, take);
+    };
+    appendBounded(reinterpret_cast<const uint8_t*>(entry.first.data()),
+                  entry.first.size());
+    static constexpr uint8_t kSep[2] = {':', ' '};
+    appendBounded(kSep, 2);
+    appendBounded(reinterpret_cast<const uint8_t*>(c.user), c.userLen);
+    static constexpr uint8_t kNl[1] = {'\n'};
+    appendBounded(kNl, 1);
+  }
+  if (outSha256Hex) {
+    uint8_t digest[32];
+    hasher.Final(digest);
+    *outSha256Hex = hexOf(digest, sizeof(digest));
+  }
+  return true;
+}
+
+std::string hashBytesOffThread(const ces::Bytes& data) {
+  CryptoPP::SHA256 hasher;
+  if (!data.empty()) hasher.Update(data.data(), data.size());
+  uint8_t digest[32];
+  hasher.Final(digest);
+  return hexOf(digest, sizeof(digest));
+}
+
+// Compute SHA-256 of an open flat-file stream off rpcTaskIOThread_.
+bool hashOpenFlatFileOffThread(FILE* fp, uint64_t offset, uint64_t want,
+                               ces::Bytes* outData, std::string& outSha256Hex,
+                               uint64_t& outReadBytes) {
+  outReadBytes = 0;
+  if (outData) {
+    outData->clear();
+    if (want > 0) outData->reserve(static_cast<size_t>(want));
+  }
+  const uint64_t captureEnd = offset + want;
+  CryptoPP::SHA256 hasher;
+  uint64_t pos = 0;
+  uint8_t buf[32768];
+  while (true) {
+    size_t got = std::fread(buf, 1, sizeof(buf), fp);
+    if (got == 0) {
+      if (std::ferror(fp)) return false;
+      break;
+    }
+    uint64_t n = static_cast<uint64_t>(got);
+    if (pos + n > kAuditHashCap) {
+      outReadBytes = pos + n;
+      return false;
+    }
+    hasher.Update(buf, got);
+    uint64_t chunkEnd = pos + n;
+    if (outData && want > 0 && chunkEnd > offset && pos < captureEnd) {
+      uint64_t s = std::max(pos, offset) - pos;
+      uint64_t e = std::min(chunkEnd, captureEnd) - pos;
+      outData->insert(outData->end(), buf + s, buf + e);
+    }
+    pos = chunkEnd;
+  }
+  outReadBytes = pos;
+  uint8_t digest[32];
+  hasher.Final(digest);
+  outSha256Hex = hexOf(digest, sizeof(digest));
+  return true;
+}
+
+struct AuditOpenSnapshot {
+  bool isKv = false;
+  uint64_t size = 0;
+  uint64_t modifiedUs = 0;
+  uint64_t kvMutationGen = 0;
+  std::array<uint8_t, 32> ownerPubkey{};
+  std::array<uint8_t, 32> programPubkey{};
+  std::string ownerHex;
+  std::shared_ptr<FILE> fp;
+  ces::Bytes kvData;
+  std::string kvSha256Hex;
+};
+
+}  // namespace
+
+bool FileHandler::isValidPublicAuditPath(const std::string& name) {
+  if (validateCesFileName(name) != CES_OK) return false;
+  if (isMailZone(name) || isServerZone(name)) return false;
+  return true;
+}
+
+bool FileHandler::auditStatPublicFile(const std::string& name,
+                                      const std::string& callerHex,
+                                      uint64_t& outTotalSize,
+                                      std::string& outSha256Hex,
+                                      std::string& outOwnerHex,
+                                      uint64_t* outModifiedUs) {
+  ces::Bytes dummy;
+  return auditReadPublicFile(name, callerHex, 0, 0, dummy, outTotalSize,
+                             outSha256Hex, outOwnerHex, outModifiedUs);
+}
+
+bool FileHandler::auditReadPublicFile(
+    const std::string& name, const std::string& callerHex, uint64_t offset,
+    uint64_t maxBytes, ces::Bytes& outData, uint64_t& outTotalSize,
+    std::string& outSha256Hex, std::string& outOwnerHex,
+    uint64_t* outModifiedUs, std::array<uint8_t, 32>* outProgramPubkey,
+    uint64_t knownModifiedUs, uint64_t knownTotalSize,
+    const std::string* knownSha256Hex, const std::string* knownOwnerHex,
+    const std::array<uint8_t, 32>* knownProgramPubkey,
+    uint64_t* outDiskBytesRead, ces::Bytes* outKvSnapshot) {
+  outData.clear();
+  outTotalSize = 0;
+  outSha256Hex.clear();
+  outOwnerHex.clear();
+  if (outModifiedUs) *outModifiedUs = 0;
+  if (outProgramPubkey) outProgramPubkey->fill(0);
+  if (outDiskBytesRead) *outDiskBytesRead = 0;
+  if (outKvSnapshot) outKvSnapshot->clear();
+  if (!server_ || !isValidPublicAuditPath(name)) return false;
+  const std::string dir = server_->_config().cesFileStoreDir;
+  if (dir.empty()) return false;
+
+  // All inputs are captured by value and outputs live in heap-owned `snap` so
+  // no stack reference ever crosses rpcTaskIO_ (safe even on timeout).
+  auto snap = std::make_shared<AuditOpenSnapshot>();
+  const bool opened = runSerializedOnRpcTask(
+      server_, stopped_,
+      [this, dir, name, callerHex, offset, snap]() -> bool {
+        auto sPath = resolveSidecarPath(dir, name);
+        auto cPath = resolveContentPath(dir, name);
+        Sidecar sc{};
+        if (!readSidecar(sPath, sc)) return false;
+        if (sc.quarantined) return false;
+        std::string ownerHex =
+            hexOf(sc.owner_pubkey.data(), sc.owner_pubkey.size());
+        // Non-owners cannot use builtin:audit to read paywalled files for free.
+        if (sc.price_per_kb > 0 && callerHex != ownerHex) return false;
+        snap->ownerPubkey = sc.owner_pubkey;
+        snap->programPubkey = sc.program_pubkey;
+        snap->ownerHex = std::move(ownerHex);
+        snap->modifiedUs = sc.modified_us;
+
+        if (sc.type == kFileTypeKv) {
+          snap->isKv = true;
+          // Copy bounded KV bytes on rpcTaskIO_ without hashing; SHA-256 runs
+          // off-thread below so rpcTaskIO_ is not stalled by hashing.
+          if (!serializeKvForAuditLocked(server_, kv_.get(), dir, name,
+                                         snap->kvData, nullptr)) {
+            return false;
+          }
+          snap->size = snap->kvData.size();
+          return true;
+        }
+
+        if (sc.size > kAuditHashCap || offset > sc.size) return false;
+        snap->size = sc.size;
+        FILE* raw = std::fopen(cPath.string().c_str(), "rb");
+        if (!raw) return false;
+        snap->fp = std::shared_ptr<FILE>(raw, [](FILE* f) {
+          if (f) std::fclose(f);
+        });
+        return true;
+      });
+  if (!opened) return false;
+
+  if (snap->isKv) {
+    outOwnerHex = snap->ownerHex;
+    outTotalSize = snap->size;
+    outSha256Hex = hashBytesOffThread(snap->kvData);
+    if (outModifiedUs) *outModifiedUs = snap->modifiedUs;
+    if (outProgramPubkey) *outProgramPubkey = snap->programPubkey;
+    if (outDiskBytesRead) *outDiskBytesRead = snap->size;
+    if (outKvSnapshot) *outKvSnapshot = snap->kvData;
+    if (offset > snap->size) return false;
+    size_t take = std::min<size_t>(
+        static_cast<size_t>(maxBytes),
+        snap->kvData.size() - static_cast<size_t>(offset));
+    outData.assign(snap->kvData.begin() + static_cast<ptrdiff_t>(offset),
+                   snap->kvData.begin() + static_cast<ptrdiff_t>(offset + take));
+    return true;
+  }
+
+  // Heavy flat-file read and SHA-256 hashing run OFF rpcTaskIOThread_ on the
+  // audit worker thread, then sidecar metadata is re-verified atomically on
+  // rpcTaskIO_ so concurrent mutations never produce torn reads.
+  const uint64_t avail = snap->size - offset;
+  const uint64_t want = std::min<uint64_t>(maxBytes, avail);
+  ces::Bytes localData;
+  std::string localSha;
+  uint64_t readBytes = 0;
+
+  const bool canFastSeek =
+      knownSha256Hex != nullptr && !knownSha256Hex->empty() &&
+      knownOwnerHex != nullptr && snap->ownerHex == *knownOwnerHex &&
+      knownProgramPubkey != nullptr &&
+      snap->programPubkey == *knownProgramPubkey &&
+      knownModifiedUs != 0 && snap->modifiedUs == knownModifiedUs &&
+      snap->size == knownTotalSize;
+  if (canFastSeek) {
+    if (want > 0) {
+      if (std::fseek(snap->fp.get(), static_cast<long>(offset), SEEK_SET) != 0)
+        return false;
+      localData.resize(static_cast<size_t>(want));
+      size_t got = std::fread(localData.data(), 1, static_cast<size_t>(want),
+                              snap->fp.get());
+      readBytes = static_cast<uint64_t>(got);
+      if (outDiskBytesRead) *outDiskBytesRead = readBytes;
+      if (std::ferror(snap->fp.get())) return false;
+      localData.resize(got);
+    }
+    localSha = *knownSha256Hex;
+  } else {
+    bool ok = hashOpenFlatFileOffThread(snap->fp.get(), offset, want,
+                                        want > 0 ? &localData : nullptr,
+                                        localSha, readBytes);
+    if (outDiskBytesRead) *outDiskBytesRead = readBytes;
+    if (!ok) return false;
+  }
+  snap->fp.reset();
+
+  const uint64_t expMod = snap->modifiedUs;
+  const uint64_t expSize = snap->size;
+  const std::array<uint8_t, 32> expOwner = snap->ownerPubkey;
+  const std::array<uint8_t, 32> expProg = snap->programPubkey;
+  const bool unchanged = runSerializedOnRpcTask(
+      server_, stopped_,
+      [dir, name, expMod, expSize, expOwner, expProg]() -> bool {
+        Sidecar sc2{};
+        if (!readSidecar(resolveSidecarPath(dir, name), sc2)) return false;
+        return !sc2.quarantined && sc2.type == kFileTypeFlat &&
+               sc2.modified_us == expMod && sc2.size == expSize &&
+               sc2.owner_pubkey == expOwner && sc2.program_pubkey == expProg;
+      });
+  if (!unchanged) return false;
+
+  outData = std::move(localData);
+  outTotalSize = snap->size;
+  outSha256Hex = std::move(localSha);
+  outOwnerHex = std::move(snap->ownerHex);
+  if (outModifiedUs) *outModifiedUs = snap->modifiedUs;
+  if (outProgramPubkey) *outProgramPubkey = snap->programPubkey;
+  return true;
+}
+
 bool FileHandler::quarantineFile(const std::string& name,
                                  const std::string& reason,
                                  const std::string& category) {
   if (!server_ || validateCesFileName(name) != CES_OK) return false;
   // Hard invariant: never quarantine /s/ server files or /m/ private mail.
   if (isServerZone(name) || isMailZone(name)) return false;
-  const std::string& dir = server_->_config().cesFileStoreDir;
+  const std::string dir = server_->_config().cesFileStoreDir;
   if (dir.empty()) return false;
   return runSerializedOnRpcTask(server_, stopped_, [=, this]() -> bool {
     auto sPath = resolveSidecarPath(dir, name);
@@ -3962,10 +4260,113 @@ bool FileHandler::quarantineFile(const std::string& name,
   });
 }
 
+bool FileHandler::quarantineFileIfMatch(const std::string& name,
+                                        const std::string& expectedOwnerHex,
+                                        const std::string& expectedSha256Hex,
+                                        const std::string& reason,
+                                        const std::string& category) {
+  if (!server_ || !isValidPublicAuditPath(name)) return false;
+  if (expectedOwnerHex.empty() || expectedSha256Hex.empty()) return false;
+  const std::string dir = server_->_config().cesFileStoreDir;
+  if (dir.empty()) return false;
+
+  // Snapshot metadata + open flat FD on rpcTaskIO_, hash off-thread, then
+  // atomically verify sidecar (modified_us, size, owner) and quarantine on
+  // rpcTaskIO_.
+  auto snap = std::make_shared<AuditOpenSnapshot>();
+  const bool prepared = runSerializedOnRpcTask(
+      server_, stopped_,
+      [this, dir, name, expectedOwnerHex, expectedSha256Hex, snap]() -> bool {
+        auto sPath = resolveSidecarPath(dir, name);
+        Sidecar sc{};
+        if (!readSidecar(sPath, sc) || sc.quarantined) return false;
+        std::string curOwner =
+            hexOf(sc.owner_pubkey.data(), sc.owner_pubkey.size());
+        if (curOwner != expectedOwnerHex) return false;
+        snap->ownerPubkey = sc.owner_pubkey;
+        snap->programPubkey = sc.program_pubkey;
+        snap->ownerHex = std::move(curOwner);
+        snap->modifiedUs = sc.modified_us;
+        snap->size = sc.size;
+        if (sc.type == kFileTypeKv) {
+          snap->isKv = true;
+          return serializeKvForAuditLocked(server_, kv_.get(), dir, name,
+                                           snap->kvData, nullptr,
+                                           &snap->kvMutationGen);
+        }
+        if (sc.size > kAuditHashCap) return false;
+        auto cPath = resolveContentPath(dir, name);
+        FILE* raw = std::fopen(cPath.string().c_str(), "rb");
+        if (!raw) return false;
+        snap->fp = std::shared_ptr<FILE>(raw, [](FILE* f) {
+          if (f) std::fclose(f);
+        });
+        return true;
+      });
+  if (!prepared) return false;
+
+  if (snap->isKv) {
+    if (hashBytesOffThread(snap->kvData) != expectedSha256Hex) return false;
+    snap->kvData.clear();
+  } else {
+    std::string curSha;
+    uint64_t readBytes = 0;
+    bool ok = hashOpenFlatFileOffThread(snap->fp.get(), 0, 0, nullptr, curSha,
+                                        readBytes);
+    snap->fp.reset();
+    if (!ok || curSha != expectedSha256Hex) return false;
+  }
+
+  const uint64_t expMod = snap->modifiedUs;
+  const uint64_t expSize = snap->size;
+  const uint64_t expKvGen = snap->kvMutationGen;
+  const std::array<uint8_t, 32> expOwner = snap->ownerPubkey;
+  const std::array<uint8_t, 32> expProg = snap->programPubkey;
+  const bool isKv = snap->isKv;
+  return runSerializedOnRpcTask(
+      server_, stopped_,
+      [this, dir, name, expectedOwnerHex, expectedSha256Hex, reason, category,
+       expMod, expSize, expKvGen, expOwner, expProg, isKv]() -> bool {
+        auto sPath = resolveSidecarPath(dir, name);
+        Sidecar sc{};
+        if (!readSidecar(sPath, sc) || sc.quarantined) return false;
+        const uint8_t expType = isKv ? kFileTypeKv : kFileTypeFlat;
+        if (sc.type != expType || sc.owner_pubkey != expOwner ||
+            sc.program_pubkey != expProg || sc.modified_us != expMod ||
+            sc.size != expSize) {
+          return false;
+        }
+        if (isKv && kv_) {
+          std::lock_guard<std::mutex> klk(kv_->mutex);
+          std::string key = resolveContentPath(dir, name).string();
+          auto git = kv_->mutationGen.find(key);
+          uint64_t curGen = (git != kv_->mutationGen.end()) ? git->second : 0;
+          if (curGen != expKvGen) return false;
+        }
+        (void)expectedOwnerHex;
+        (void)expectedSha256Hex;
+        sc.quarantined = true;
+        sc.quarantine_reason = truncateUtf8Copy(reason, 512);
+        sc.quarantine_category = truncateUtf8Copy(category, 64);
+        sc.quarantined_us = getMicrosSinceEpoch();
+        if (!writeSidecar(sPath, sc)) return false;
+        {
+          std::lock_guard lk(quarantineIndexMutex_);
+          quarantinedFiles_[name] = sidecarToAdminInfo(sc);
+        }
+        notifyDeletion(server_, name);
+        LOGWARNING << "file: quarantined" << SVAR(name)
+                   << SVAR(sc.quarantine_category)
+                   << SVAR(sc.quarantine_reason);
+        notifyFileEvent(server_, "quarantine", name, sc.size, expectedOwnerHex);
+        return true;
+      });
+}
+
 bool FileHandler::unquarantineFile(const std::string& name) {
   if (!server_ || validateCesFileName(name) != CES_OK) return false;
   if (isServerZone(name) || isMailZone(name)) return false;
-  const std::string& dir = server_->_config().cesFileStoreDir;
+  const std::string dir = server_->_config().cesFileStoreDir;
   if (dir.empty()) return false;
   return runSerializedOnRpcTask(server_, stopped_, [=, this]() -> bool {
     auto sPath = resolveSidecarPath(dir, name);
@@ -3996,7 +4397,7 @@ bool FileHandler::adminDeleteFile(const std::string& name) {
   if (!server_ || validateCesFileName(name) != CES_OK) return false;
   // Hard invariant: never admin-delete /s/ server files or /m/ private mail.
   if (isServerZone(name) || isMailZone(name)) return false;
-  const std::string& dir = server_->_config().cesFileStoreDir;
+  const std::string dir = server_->_config().cesFileStoreDir;
   if (dir.empty()) return false;
   return runSerializedOnRpcTask(server_, stopped_, [=, this]() -> bool {
     auto sPath = resolveSidecarPath(dir, name);
@@ -4014,6 +4415,7 @@ bool FileHandler::adminDeleteFile(const std::string& name) {
       kv_->stores.erase(key);
       kv_->liveBytes.erase(key);
       kv_->reservedBytes.erase(key);
+      kv_->mutationGen.erase(key);
     }
     std::error_code ec;
     if (sc.type == kFileTypeKv) std::filesystem::remove_all(cPath, ec);
@@ -4039,6 +4441,123 @@ bool FileHandler::adminDeleteFile(const std::string& name) {
     LOGWARNING << "file: admin deleted" << SVAR(name) << VAR(size);
     return true;
   });
+}
+
+bool FileHandler::adminDeleteFileIfMatch(const std::string& name,
+                                         const std::string& expectedOwnerHex,
+                                         const std::string& expectedSha256Hex) {
+  if (!server_ || !isValidPublicAuditPath(name)) return false;
+  if (expectedOwnerHex.empty() || expectedSha256Hex.empty()) return false;
+  const std::string dir = server_->_config().cesFileStoreDir;
+  if (dir.empty()) return false;
+
+  auto snap = std::make_shared<AuditOpenSnapshot>();
+  const bool prepared = runSerializedOnRpcTask(
+      server_, stopped_,
+      [this, dir, name, expectedOwnerHex, expectedSha256Hex, snap]() -> bool {
+        auto sPath = resolveSidecarPath(dir, name);
+        Sidecar sc{};
+        if (!readSidecar(sPath, sc) || sc.quarantined) return false;
+        std::string ownerHex =
+            hexOf(sc.owner_pubkey.data(), sc.owner_pubkey.size());
+        if (ownerHex != expectedOwnerHex) return false;
+        snap->ownerPubkey = sc.owner_pubkey;
+        snap->programPubkey = sc.program_pubkey;
+        snap->ownerHex = std::move(ownerHex);
+        snap->modifiedUs = sc.modified_us;
+        snap->size = sc.size;
+        if (sc.type == kFileTypeKv) {
+          snap->isKv = true;
+          return serializeKvForAuditLocked(server_, kv_.get(), dir, name,
+                                           snap->kvData, nullptr,
+                                           &snap->kvMutationGen);
+        }
+        if (sc.size > kAuditHashCap) return false;
+        auto cPath = resolveContentPath(dir, name);
+        FILE* raw = std::fopen(cPath.string().c_str(), "rb");
+        if (!raw) return false;
+        snap->fp = std::shared_ptr<FILE>(raw, [](FILE* f) {
+          if (f) std::fclose(f);
+        });
+        return true;
+      });
+  if (!prepared) return false;
+
+  if (snap->isKv) {
+    if (hashBytesOffThread(snap->kvData) != expectedSha256Hex) return false;
+    snap->kvData.clear();
+  } else {
+    std::string curSha;
+    uint64_t readBytes = 0;
+    bool ok = hashOpenFlatFileOffThread(snap->fp.get(), 0, 0, nullptr, curSha,
+                                        readBytes);
+    snap->fp.reset();
+    if (!ok || curSha != expectedSha256Hex) return false;
+  }
+
+  const uint64_t expMod = snap->modifiedUs;
+  const uint64_t expSize = snap->size;
+  const uint64_t expKvGen = snap->kvMutationGen;
+  const std::array<uint8_t, 32> expOwner = snap->ownerPubkey;
+  const std::array<uint8_t, 32> expProg = snap->programPubkey;
+  const bool isKv = snap->isKv;
+  return runSerializedOnRpcTask(
+      server_, stopped_,
+      [this, dir, name, expectedOwnerHex, expectedSha256Hex, expMod, expSize,
+       expKvGen, expOwner, expProg, isKv]() -> bool {
+        auto sPath = resolveSidecarPath(dir, name);
+        auto cPath = resolveContentPath(dir, name);
+        Sidecar sc{};
+        if (!readSidecar(sPath, sc) || sc.quarantined) return false;
+        const uint8_t expType = isKv ? kFileTypeKv : kFileTypeFlat;
+        if (sc.type != expType || sc.owner_pubkey != expOwner ||
+            sc.program_pubkey != expProg || sc.modified_us != expMod ||
+            sc.size != expSize) {
+          return false;
+        }
+        if (isKv && kv_) {
+          std::lock_guard<std::mutex> klk(kv_->mutex);
+          std::string key = cPath.string();
+          auto git = kv_->mutationGen.find(key);
+          uint64_t curGen = (git != kv_->mutationGen.end()) ? git->second : 0;
+          if (curGen != expKvGen) return false;
+        }
+        (void)expectedOwnerHex;
+        (void)expectedSha256Hex;
+        uint64_t size = sc.size;
+        refundProgramAccountToOwner(server_, sc);
+        if (sc.type == kFileTypeKv && kv_) {
+          std::lock_guard<std::mutex> klk(kv_->mutex);
+          std::string key = cPath.string();
+          kv_->stores.erase(key);
+          kv_->liveBytes.erase(key);
+          kv_->reservedBytes.erase(key);
+          kv_->mutationGen.erase(key);
+        }
+        std::error_code ec;
+        if (sc.type == kFileTypeKv) std::filesystem::remove_all(cPath, ec);
+        else                        std::filesystem::remove(cPath, ec);
+        std::filesystem::remove(sPath, ec);
+        {
+          std::lock_guard lk(quarantineIndexMutex_);
+          quarantinedFiles_.erase(name);
+        }
+        {
+          std::lock_guard lk(storeMetaMutex_);
+          adjustStoreMeta(this, dir, -1, -static_cast<int64_t>(size));
+        }
+        std::filesystem::path p = cPath.parent_path();
+        std::filesystem::path base = dir;
+        while (p != base) {
+          std::error_code rmec;
+          if (!std::filesystem::remove(p, rmec)) break;
+          p = p.parent_path();
+        }
+        notifyDeletion(server_, name);
+        notifyFileEvent(server_, "delete", name, size, expectedOwnerHex);
+        LOGWARNING << "file: admin deleted" << SVAR(name) << VAR(size);
+        return true;
+      });
 }
 
 size_t FileHandler::sweepQuarantine() {
@@ -4089,6 +4608,7 @@ size_t FileHandler::sweepQuarantine() {
       kv_->stores.erase(key);
       kv_->liveBytes.erase(key);
       kv_->reservedBytes.erase(key);
+      kv_->mutationGen.erase(key);
     }
     std::error_code ec;
     if (sc.type == kFileTypeKv) std::filesystem::remove_all(cPath, ec);

@@ -258,10 +258,40 @@ public:
   bool adminReadFile(const std::string& name, uint64_t maxBytes,
                      ces::Bytes& outData, uint64_t& outTotalSize,
                      std::string& outSha256Hex, uint8_t& outFileType);
+  // Public-zone helpers for builtin:audit: refuse /m/, /s/, invalid names, and
+  // paywalled files (price_per_kb > 0) for non-owners. Serialized on rpcTaskIO_
+  // so sidecar metadata and content bytes are read atomically.
+  static bool isValidPublicAuditPath(const std::string& name);
+  bool auditStatPublicFile(const std::string& name,
+                           const std::string& callerHex,
+                           uint64_t& outTotalSize,
+                           std::string& outSha256Hex,
+                           std::string& outOwnerHex,
+                           uint64_t* outModifiedUs = nullptr);
+  bool auditReadPublicFile(
+      const std::string& name, const std::string& callerHex, uint64_t offset,
+      uint64_t maxBytes, ces::Bytes& outData, uint64_t& outTotalSize,
+      std::string& outSha256Hex, std::string& outOwnerHex,
+      uint64_t* outModifiedUs = nullptr,
+      std::array<uint8_t, 32>* outProgramPubkey = nullptr,
+      uint64_t knownModifiedUs = 0, uint64_t knownTotalSize = 0,
+      const std::string* knownSha256Hex = nullptr,
+      const std::string* knownOwnerHex = nullptr,
+      const std::array<uint8_t, 32>* knownProgramPubkey = nullptr,
+      uint64_t* outDiskBytesRead = nullptr,
+      ces::Bytes* outKvSnapshot = nullptr);
   bool quarantineFile(const std::string& name, const std::string& reason,
                       const std::string& category = "");
+  bool quarantineFileIfMatch(const std::string& name,
+                             const std::string& expectedOwnerHex,
+                             const std::string& expectedSha256Hex,
+                             const std::string& reason,
+                             const std::string& category = "");
   bool unquarantineFile(const std::string& name);
   bool adminDeleteFile(const std::string& name);
+  bool adminDeleteFileIfMatch(const std::string& name,
+                              const std::string& expectedOwnerHex,
+                              const std::string& expectedSha256Hex);
   // Daily maintenance pass (runs on rpcTaskIO_): reaps quarantined files past
   // quarantine_ttl_hours (refunding remaining flat balance to owner) or
   // rent-exhausted flat quarantined files. Returns number of files deleted.

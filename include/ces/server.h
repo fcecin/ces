@@ -645,6 +645,37 @@ struct CesConfig {
   };
   AgentConfig agent;
 
+  // --- Paid opaque-handle Lua decryption audit (builtin:audit, [audit]) ---
+  // Fat-struct config with all audit knobs. Works LLM-free (Stage-0 only);
+  // optional LLM capability activates when enabled and backed by CES_AGENT,
+  // mounted builtin:think (CES_THINK build), or a test hook.
+  struct AuditConfig {
+    uint64_t flatFee = 1'000'000;
+    uint64_t byteFee = 100;
+    uint64_t llmSurcharge = 5'000'000;
+    uint32_t maxScriptBytes = 16'384;
+    uint32_t maxOps = 128;
+    uint32_t maxSlices = 32;
+    uint32_t maxHandles = 64;
+    uint32_t maxSubmits = 1;
+    uint32_t maxParamBytes = 256;
+    uint32_t maxHandleBytes = 4u * 1024 * 1024;
+    uint32_t maxTotalBytes = 16u * 1024 * 1024;
+    uint32_t maxLuaInstructions = 200'000;
+    uint32_t timeoutMs = 2'000;
+    uint32_t maxConcurrent = 4;
+    uint32_t reviewCacheMax = 4'096;
+    uint32_t scoreThreshold = 700;
+    std::string action = "quarantine";  // report | quarantine | delete
+    std::vector<std::string> zones = {"/h/", "/f/", "/p/"};
+    bool enableLlm = true;
+    bool enableThinkFallback = true;
+    bool visionEnabled = true;
+    bool addSha256BlockOnFlag = true;
+    std::string policyText;
+  };
+  AuditConfig audit;
+
   // L2 compute program UDP port range: [computePortBase, computePortBase
   // + computePortCount - 1]. Each launched child gets two ports that the
   // server allocates statically from this range: one for its outbound CES
@@ -724,6 +755,7 @@ class ComputeHandler;
 class MailHandler;
 #endif
 class ThinkHandler;
+class AuditHandler;
 
 // Rudp::Listener for the rpc port. Owns the back-pointer to CesServer
 // for onSend (forward to rpcMinx_) and onAccept (delegate to CesPlex
@@ -1060,9 +1092,14 @@ public:
   MailHandler* mailHandler() { return mailHandler_.get(); }
 #endif
   ThinkHandler* thinkHandler() { return thinkHandler_.get(); }
+  AuditHandler* auditHandler() { return auditHandler_.get(); }
 #ifdef CES_AGENT
-  agent::ContentMonitor* contentMonitor() { return contentMonitor_; }
-  void setContentMonitor(agent::ContentMonitor* mon) { contentMonitor_ = mon; }
+  agent::ContentMonitor* contentMonitor() const {
+    return contentMonitor_.load(std::memory_order_acquire);
+  }
+  void setContentMonitor(agent::ContentMonitor* mon) {
+    contentMonitor_.store(mon, std::memory_order_release);
+  }
 #endif
   // Credits that calls in flight hold for accounts (util/account_holds.h).
   // The file store does not delete a file for exhaustion while a hold on its
@@ -1520,6 +1557,14 @@ public:
   // is destroyed (anti-spam), never credited.
   bool mailChargeSync(const minx::Hash& payer, uint64_t price);
 #endif  // CES_MAIL
+
+  // Charge (burn) `price` from `payer` for builtin:audit. Returns false if the
+  // account cannot cover it. Atomic on logicStrand_.
+  bool auditChargeSync(const minx::Hash& payer, uint64_t price);
+  // Refund `amount` back to `payer` on pre-work audit backend failure.
+  void auditRefundSync(const minx::Hash& payer, uint64_t amount);
+  // Read current balance for `payer` synchronously on logicStrand_ (0 if absent).
+  int64_t auditBalanceSync(const minx::Hash& payer);
 
   // The L2 verb primitive: run `fn` as one atomic logicStrand_ task with a
   // LedgerTxn over the account/asset stores (dedup + debit + credit + reads).
@@ -2035,8 +2080,9 @@ private:
   std::unique_ptr<MailHandler> mailHandler_;
 #endif
   std::unique_ptr<ThinkHandler> thinkHandler_;
+  std::unique_ptr<AuditHandler> auditHandler_;
 #ifdef CES_AGENT
-  agent::ContentMonitor* contentMonitor_ = nullptr;
+  std::atomic<agent::ContentMonitor*> contentMonitor_{nullptr};
 #endif
   AccountHolds accountHolds_;
 

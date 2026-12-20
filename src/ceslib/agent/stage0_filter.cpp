@@ -703,6 +703,54 @@ std::vector<Stage0Rule> Stage0Filter::rules() const {
   return rules_;
 }
 
+bool Stage0Filter::isSha256Allowed(const std::string& sha256Hex) const {
+  if (sha256Hex.empty()) return false;
+  const std::string shaLower = detail::lowerAscii(sha256Hex);
+  std::lock_guard<std::mutex> lk(mu_);
+  for (const auto& r : rules_) {
+    if (r.kind == "sha256_allow" &&
+        detail::lowerAscii(r.pattern) == shaLower) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool Stage0Filter::addAutoBlockRuleIfUnallowed(Stage0Rule rule,
+                                               size_t maxAutoRules) {
+  const std::string patLow = detail::lowerAscii(rule.pattern);
+  if (patLow.empty()) return false;
+  std::lock_guard<std::mutex> lk(mu_);
+  size_t autoCount = 0;
+  for (const auto& r : rules_) {
+    if (r.kind == "sha256_allow" && detail::lowerAscii(r.pattern) == patLow) {
+      return false;
+    }
+    if (r.kind == "sha256_block" && detail::lowerAscii(r.pattern) == patLow) {
+      return false;
+    }
+    if (r.id.rfind("audit_flag_", 0) == 0) autoCount++;
+  }
+  while (autoCount >= maxAutoRules) {
+    auto it = std::find_if(rules_.begin(), rules_.end(),
+                           [](const Stage0Rule& r) {
+                             return r.id.rfind("audit_flag_", 0) == 0;
+                           });
+    if (it == rules_.end()) break;
+    rules_.erase(it);
+    autoCount--;
+  }
+  rule.score = std::min<uint32_t>(rule.score, 1000u);
+  rules_.push_back(std::move(rule));
+  if (!cacheLru_.empty()) {
+    cacheDirty_ = true;
+    ++cacheWritesSinceSave_;
+  }
+  cacheLru_.clear();
+  cacheIdx_.clear();
+  return true;
+}
+
 void Stage0Filter::setFlagPublicExecutables(bool on) {
   std::lock_guard<std::mutex> lk(mu_);
   flagPublicExecutables_ = on;

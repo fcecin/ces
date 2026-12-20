@@ -28,6 +28,7 @@
 #include <ces/util/log.h>
 #include <ces/util/helpers.h>
 #include <ces/server.h>
+#include <ces/l2/audit_handler.h>
 
 #include <minx/blog.h>
 
@@ -396,6 +397,7 @@ fee_file_read  = -1   # when -1: fee_file_rent / 8       (read, per KB)
 # "/ces/lua/1"     = "builtin:lua"
 # "/ces/compute/1" = "builtin:compute"
 # "/ces/think/1"   = "builtin:think"
+# "/ces/audit/1"   = "builtin:audit"
 
 # Transport caps on the rpc_port's RUDP (a TOML sub-table). max_channels_per_peer
 # is the most channels that one peer (one IP and port) keeps open at one time.
@@ -453,6 +455,35 @@ channel_idle_secs = )" << DEFAULT_RPC_RUDP_CHANNEL_IDLE_SECS << R"(
 #endif
        << R"(
 # Peer servers
+#
+# Paid opaque-handle Lua decryption audit (mount "/ces/audit/1" = "builtin:audit").
+# Works LLM-free (Stage-0 only); optional LLM activates when enabled and backed
+# by CES_AGENT ContentMonitor or mounted builtin:think (CES_THINK build).
+# [audit]
+# flat_fee = 1000000
+# byte_fee = 100
+# llm_surcharge = 5000000
+# max_script_bytes = 16384
+# max_ops = 128
+# max_slices = 32
+# max_handles = 64
+# max_submits = 1
+# max_param_bytes = 256
+# max_handle_bytes = 4194304
+# max_total_bytes = 16777216
+# max_lua_instructions = 200000
+# timeout_ms = 2000
+# max_concurrent = 4
+# review_cache_max = 4096
+# score_threshold = 700
+# action = "quarantine"           # report | quarantine | delete
+# zones = ["/h/", "/f/", "/p/"]   # /m/ and /s/ are always excluded
+# enable_llm = true
+# enable_think_fallback = true
+# vision_enabled = true
+# block_sha256_on_flag = true
+# policy = ""                     # empty = default host self-preservation prompt
+#
 # [[peers]]
 # key = "public_key_hex_of_peer_server"
 # address = "host:port"
@@ -585,6 +616,8 @@ int main(int argc, char* argv[]) {
   uint16_t    optThinkSubsidyFloorBp = DEFAULT_THINK_SUBSIDY_FLOOR_BP;
   // operator content-moderation agent ([agent] table).
   CesConfig::AgentConfig optAgent;
+  // paid opaque-handle Lua decryption audit ([audit] table).
+  CesConfig::AuditConfig optAudit;
   // CesPlex mounts — `proto=target` pairs. Target is
   // "builtin:<name>" (statically linked handler).
   std::vector<std::string> optCesplexMounts;
@@ -1249,6 +1282,98 @@ int main(int argc, char* argv[]) {
         }
       }
 
+      // Paid opaque-handle Lua audit ([audit] table, fat-struct config).
+      readKeys.insert("audit");
+      if (auto auTbl = tbl["audit"].as_table()) {
+        if (auto n = (*auTbl)["flat_fee"].value<int64_t>())
+          if (*n >= 0) optAudit.flatFee = static_cast<uint64_t>(*n);
+        if (auto n = (*auTbl)["byte_fee"].value<int64_t>())
+          if (*n >= 0) optAudit.byteFee = static_cast<uint64_t>(*n);
+        if (auto n = (*auTbl)["llm_surcharge"].value<int64_t>())
+          if (*n >= 0) optAudit.llmSurcharge = static_cast<uint64_t>(*n);
+        if (auto n = (*auTbl)["max_script_bytes"].value<int64_t>())
+          optAudit.maxScriptBytes = static_cast<uint32_t>(
+              std::clamp<int64_t>(*n, 256, 262144));
+        if (auto n = (*auTbl)["max_ops"].value<int64_t>())
+          optAudit.maxOps = static_cast<uint32_t>(
+              std::clamp<int64_t>(*n, 1, 4096));
+        if (auto n = (*auTbl)["max_slices"].value<int64_t>())
+          optAudit.maxSlices = static_cast<uint32_t>(
+              std::clamp<int64_t>(*n, 1, 1024));
+        if (auto n = (*auTbl)["max_handles"].value<int64_t>())
+          optAudit.maxHandles = static_cast<uint32_t>(
+              std::clamp<int64_t>(*n, 1, 1024));
+        if (auto n = (*auTbl)["max_submits"].value<int64_t>())
+          optAudit.maxSubmits = static_cast<uint32_t>(
+              std::clamp<int64_t>(*n, 1, 16));
+        if (auto n = (*auTbl)["max_param_bytes"].value<int64_t>())
+          optAudit.maxParamBytes = static_cast<uint32_t>(
+              std::clamp<int64_t>(*n, 64, 65536));
+        if (auto n = (*auTbl)["max_handle_bytes"].value<int64_t>())
+          optAudit.maxHandleBytes = static_cast<uint32_t>(
+              std::clamp<int64_t>(*n, 1024, 64LL * 1024 * 1024));
+        if (auto n = (*auTbl)["max_total_bytes"].value<int64_t>())
+          optAudit.maxTotalBytes = static_cast<uint32_t>(
+              std::clamp<int64_t>(*n, 1024, 256LL * 1024 * 1024));
+        if (auto n = (*auTbl)["max_lua_instructions"].value<int64_t>())
+          optAudit.maxLuaInstructions = static_cast<uint32_t>(
+              std::clamp<int64_t>(*n, 1000, 10'000'000));
+        if (auto n = (*auTbl)["timeout_ms"].value<int64_t>())
+          optAudit.timeoutMs = static_cast<uint32_t>(
+              std::clamp<int64_t>(*n, 100, 60'000));
+        if (auto n = (*auTbl)["max_concurrent"].value<int64_t>())
+          optAudit.maxConcurrent = static_cast<uint32_t>(
+              std::clamp<int64_t>(*n, 1, 64));
+        if (auto n = (*auTbl)["review_cache_max"].value<int64_t>())
+          if (*n >= 0)
+            optAudit.reviewCacheMax = static_cast<uint32_t>(
+                std::clamp<int64_t>(*n, 0, 100'000));
+        if (auto n = (*auTbl)["score_threshold"].value<int64_t>())
+          if (*n >= 0 && *n <= 1000)
+            optAudit.scoreThreshold = static_cast<uint32_t>(*n);
+        if (auto s = (*auTbl)["action"].value<std::string>()) {
+          if (*s == "report" || *s == "quarantine" || *s == "delete") {
+            optAudit.action = *s;
+          } else {
+            std::cerr << "Warning: invalid [audit] action \"" << *s
+                      << "\"; using \"quarantine\".\n";
+          }
+        }
+        if (auto b = (*auTbl)["enable_llm"].value<bool>())
+          optAudit.enableLlm = *b;
+        if (auto b = (*auTbl)["enable_think_fallback"].value<bool>())
+          optAudit.enableThinkFallback = *b;
+        if (auto b = (*auTbl)["vision_enabled"].value<bool>())
+          optAudit.visionEnabled = *b;
+        if (auto b = (*auTbl)["block_sha256_on_flag"].value<bool>())
+          optAudit.addSha256BlockOnFlag = *b;
+        if (auto s = (*auTbl)["policy"].value<std::string>())
+          optAudit.policyText = *s;
+        if (auto arr = (*auTbl)["zones"].as_array()) {
+          optAudit.zones.clear();
+          for (auto& elem : *arr) {
+            if (auto z = elem.value<std::string>()) {
+              if (z->rfind("/m", 0) != 0 && z->rfind("/s", 0) != 0)
+                optAudit.zones.push_back(*z);
+            }
+          }
+        }
+        static const std::set<std::string> kAuditKeys = {
+            "flat_fee", "byte_fee", "llm_surcharge", "max_script_bytes",
+            "max_ops", "max_slices", "max_handles", "max_submits",
+            "max_param_bytes", "max_handle_bytes", "max_total_bytes",
+            "max_lua_instructions", "timeout_ms", "max_concurrent",
+            "review_cache_max", "score_threshold", "action", "zones",
+            "enable_llm", "enable_think_fallback", "vision_enabled",
+            "block_sha256_on_flag", "policy"};
+        for (const auto& [k, v] : *auTbl) {
+          if (!kAuditKeys.count(std::string(k.str()))) {
+            std::cerr << "Warning: the [audit] config key \"" << k.str()
+                      << "\" has no effect in this build of ces.\n";
+          }
+        }
+      }
+
       // CesPlex mounts from config (only if no --cesplexmount on CLI).
       // TOML shape:
       //   [cesplex_mounts]
@@ -1439,6 +1564,7 @@ int main(int argc, char* argv[]) {
   config.thinkSubsidyTauSecs = optThinkSubsidyTauSecs;
   config.thinkSubsidyFloorBp = optThinkSubsidyFloorBp;
   config.agent               = optAgent;
+  config.audit               = optAudit;
   config.extFundingPerDay     = optExtFundingPerDay;
   config.extLocalBudget       = optExtLocalBudget;
   if (optFeeFileRent  >= 0) config.feeFileRent  = optFeeFileRent;
@@ -1688,9 +1814,10 @@ int main(int argc, char* argv[]) {
 #ifdef CES_AGENT
   if (contentMonitor) {
     contentMonitor->setChangeCallback(nullptr);
-    // Cancel any in-flight agent LLM HTTP calls before webadmin->stop()
-    // joins chat workers and contentMonitor->stop() joins its scanner thread.
+    // Cancel any in-flight agent LLM HTTP calls before joining audit workers,
+    // webadmin chat workers, and contentMonitor's scanner thread.
     contentMonitor->requestStop();
+    if (auto* ah = server->auditHandler()) ah->stop();
   }
 #endif
   if (webadmin) {
@@ -1712,10 +1839,14 @@ int main(int argc, char* argv[]) {
   if (contentMonitor) {
     server->setContentMonitor(nullptr);
     contentMonitor->stop();
-    contentMonitor.reset();
   }
 #endif
   server->stop();
+#ifdef CES_AGENT
+  // Destroy contentMonitor only after server->stop() joins taskIO and rpcTaskIO
+  // so no in-flight builtin:info or audit CAPS handler can dereference it.
+  contentMonitor.reset();
+#endif
   LOGINFO << "ces destroying server";
   server.reset();
   LOGINFO << "ces exit";

@@ -1,0 +1,52 @@
+---
+title: Audit
+summary: cesh audit syntax, capability discovery, opaque-handle Lua decryption DSL, and credit billing
+order: 6
+---
+
+A server that mounts `builtin:audit` on `/ces/audit/1` lets callers submit
+hermetic Lua unpacking scripts to reconstruct encrypted or obfuscated public
+files and run them through the server's Stage-0 filter and optional Stage-2
+self-preservation review.
+
+```
+cesh audit caps
+cesh audit run <script.lua>
+cesh audit run --in 'text:...'
+```
+
+- `cesh audit caps` returns JSON describing enabled capabilities (`stage0`,
+  `llm`, `vision`, `transforms`), current rates (`flat_fee`, `byte_fee`,
+  `llm_surcharge`), resource limits, and your account balance.
+- `cesh audit run` submits a text-only Lua DSL script (file path, `--in`, or
+  stdin) and prints the verdict (`clean`, `flagged`, `rejected`, `error`),
+  action (`none`, `report`, `quarantine`, `delete`), stage, cache status,
+  credits charged, and files acted on.
+
+## Opaque-handle DSL
+
+Audit scripts run in a stripped LuaJIT sandbox with no `io`, `os`, `ffi`,
+`debug`, `package`, `coroutine`, `bit`, or write/network APIs. File bytes are
+never exposed to Lua RAM; `audit.read()` returns an opaque C++ handle that
+only passes through host transforms:
+
+- Introspection: `audit.caps()`, `audit.rates()`, `audit.balance()`,
+  `audit.stat(path)`, `audit.len(h)`
+- Ingestion (public monitored zones only; `/m/` and `/s/` are excluded):
+  `audit.read(path [, offset [, len]])`
+- Transforms: `slice`, `concat`, `reverse`, `deinterleave`, `rot`,
+  `xor_key`, `aes_ctr`, `aes_cbc`, `aes_gcm`, `chacha20`, `chacha20_poly1305`,
+  `base64_decode`, `hex_decode`, `gunzip`, `inflate`, `zip_entry`
+- Evaluation: `audit.submit(h [, {mode = "auto" | "stage0" | "llm"}])`
+
+Portable scripts query `audit.caps()` before requesting `mode = "llm"`. Calling
+`mode = "llm"` on a server built or configured without an LLM backend raises a
+runtime error (`llm capability not available on this box`).
+
+## Billing and caching
+
+- Each non-cached `audit.submit()` burns `flat_fee + byte_fee * artifact_bytes`
+  (plus `llm_surcharge` when Stage-2 LLM evaluation runs) from the signer's
+  account.
+- Identical submissions hit the server's review cache and incur zero audit fee
+  and zero repeat LLM invocation.

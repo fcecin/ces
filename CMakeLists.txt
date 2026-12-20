@@ -237,6 +237,7 @@ if(CES_CLIENT_ONLY)
     src/ceslib/cesplex/bind_client.cpp
     src/ceslib/cesplex/session.cpp
     src/ceslib/cesplex/wire.cpp
+    src/ceslib/l2/audit_client.cpp
     src/ceslib/l2/compute_client.cpp
     src/ceslib/l2/file_client.cpp
     src/ceslib/l2/mail_client.cpp
@@ -257,6 +258,9 @@ else()
   if(NOT CES_AGENT)
     list(FILTER CESLIB_SOURCES EXCLUDE REGEX "src/ceslib/agent/.*\\.cpp$")
   endif()
+  # LuaJIT is used by builtin:audit (in-process hermetic DSL) and cesluajitd.
+  find_package(PkgConfig REQUIRED)
+  pkg_check_modules(LUAJIT REQUIRED luajit)
 endif()
 add_library(ceslib STATIC ${CESLIB_SOURCES})
 
@@ -289,7 +293,12 @@ PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/include
   ${Boost_INCLUDE_DIRS}
   ${logkv_SOURCE_DIR}/include
+  $<$<NOT:$<BOOL:${CES_CLIENT_ONLY}>>:${LUAJIT_INCLUDE_DIRS}>
 )
+
+if(NOT CES_CLIENT_ONLY)
+  target_link_directories(ceslib PUBLIC ${LUAJIT_LIBRARY_DIRS})
+endif()
 
 target_link_libraries(ceslib
 PUBLIC
@@ -301,6 +310,7 @@ PUBLIC
   minxlib
   $<$<NOT:$<BOOL:${CES_CLIENT_ONLY}>>:mene::assets>
   $<$<NOT:$<BOOL:${CES_CLIENT_ONLY}>>:tomlplusplus::tomlplusplus>
+  $<$<NOT:$<BOOL:${CES_CLIENT_ONLY}>>:${LUAJIT_LIBRARIES}>
   Threads::Threads
   ${CMAKE_DL_LIBS}
 )
@@ -442,10 +452,7 @@ if(CES_NOEXECSTACK_FLAGS)
 endif()
 set_target_properties(cescompmockd PROPERTIES OUTPUT_NAME "cescompmockd")
 
-# The compute child; also the only LuaJIT consumer, so the pkg-config
-# requirement lives with it.
-find_package(PkgConfig REQUIRED)
-pkg_check_modules(LUAJIT REQUIRED luajit)
+# The compute child (reuses LUAJIT discovered above for ceslib).
 add_executable(cesluajitd
   src/cesluajitd/main.cpp
   src/cesluajitd/sha256.cpp

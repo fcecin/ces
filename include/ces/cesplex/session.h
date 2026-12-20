@@ -199,6 +199,10 @@ public:
   // Drop the bound stream (teardown).
   void reset();
 
+  // Mark the channel dirty so the next verb cleanly reselects a fresh channel
+  // (used when a server closed the stream after returning a non-OK status).
+  void markDirty();
+
   // End the channel: send HS_CLOSE to the server and free the channel's slot
   // in the Rudp, then reset(). The owner calls it when it is done with the
   // channel, and the destructor sends nothing. From a thread other than the

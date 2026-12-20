@@ -191,6 +191,8 @@ class ThinkHandler : public CesPlexHandler {
 
   // Test hook: replace the backend.
   void _testSetBackend(std::shared_ptr<ThinkBackend> backend);
+  // Accessor for in-process callers (e.g. builtin:audit fallback).
+  std::shared_ptr<ThinkBackend> backend() const;
 
   // The global price discount (think_subsidy_*). Never null; off when the
   // budget or tau is 0 or the floor is 10000.
