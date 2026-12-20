@@ -40,9 +40,12 @@ namespace ces {
 
 namespace {
 
-// ATTACH verb code. Single-verb protocol; once ATTACH succeeds the
-// channel is in DATA mode.
-constexpr uint8_t kVerbAttach = 0x01;
+// ATTACH verb codes. Single-verb protocol; once ATTACH / ATTACH_BY_NAME
+// succeeds the channel enters raw DATA mode.
+constexpr uint8_t kVerbAttach       = 0x01;
+constexpr uint8_t kVerbAttachByName = 0x02;
+constexpr uint32_t kMaxTargetLen    = 512;
+constexpr int kWakeListenTimeoutMs  = 2000;
 
 // CONN_CLOSED reason codes pushed to the child. Best-effort; the
 // program treats any nonzero value as "unexpected end."
@@ -123,10 +126,13 @@ void LuaHandler::kickConnWrite(std::shared_ptr<LuaConnCtx> ctx) {
     });
 }
 
-// Send the ATTACH reply (signed by server). On OK, hands off to DATA mode.
+// Send the ATTACH / ATTACH_BY_NAME reply (signed by server). On OK, hands off
+// to DATA mode.
 void LuaHandler::sendAttachReply(std::shared_ptr<LuaConnCtx> ctx,
+                                 uint8_t verb,
                                  uint8_t status, uint64_t reqSigHash,
                                  const std::vector<uint8_t>& hello) {
+  if (ctx->closed || !ctx->stream) return;
   minx::Bytes preamble;
   if (status == CES_OK) {
     ces::Buffer::put<uint64_t>(preamble, ctx->connId);
@@ -138,7 +144,7 @@ void LuaHandler::sendAttachReply(std::shared_ptr<LuaConnCtx> ctx,
   }
   auto env = std::make_shared<ces::Bytes>(
     buildPerOpResponse(
-      server_->_serverKeyPair(), kVerbAttach, status,
+      server_->_serverKeyPair(), verb, status,
       std::span<const uint8_t>(
         reinterpret_cast<const uint8_t*>(preamble.data()), preamble.size()),
       reqSigHash));
@@ -161,8 +167,42 @@ void LuaHandler::sendAttachReply(std::shared_ptr<LuaConnCtx> ctx,
     });
 }
 
-// Read the per-op envelope for the ATTACH verb:
-//   [u8 verb=0x01][u32 preamble_len][preamble][65 sig], preamble = [u64 pid].
+void LuaHandler::completeAttachToPid(std::shared_ptr<LuaConnCtx> ctx,
+                                     uint8_t verb, uint64_t pid,
+                                     uint64_t sigHash) {
+  if (ctx->closed || !ctx->stream) return;
+  ComputeHandler* ch = server_->computeHandler();
+  if (!ch || !ch->instanceExists(pid)) {
+    sendAttachReply(ctx, verb, CES_ERROR_COMPUTE_INSTANCE_NOT_FOUND, sigHash);
+    return;
+  }
+  if (!ch->instanceAcceptsConnections(pid)) {
+    sendAttachReply(ctx, verb, CES_ERROR_NOT_LISTENING, sigHash);
+    return;
+  }
+  std::array<uint8_t, 32> userPk{};
+  std::memcpy(userPk.data(), ctx->bound.boundPubkey.getHash().data(), 32);
+  uint64_t connId = ch->openConnection(pid, userPk);
+  if (connId == 0) {
+    sendAttachReply(ctx, verb, CES_ERROR_COMPUTE_INSTANCE_NOT_FOUND, sigHash);
+    return;
+  }
+  ctx->pid = pid;
+  ctx->connId = connId;
+  ctx->attached = true;
+  conns_.emplace(ConnKey{pid, connId}, ctx);
+  // The channel feeds the program from now on, so its reports pay the program
+  // its compute payout.
+  HashPrefix payee = ch->instancePayee(pid);
+  if (payee != HashPrefix{})
+    server_->_l2SetChannelPayee(ctx->bound.peer, ctx->bound.channelId, payee);
+  LOGDEBUG << "builtin:lua attached" << VAR(pid) << VAR(connId);
+  sendAttachReply(ctx, verb, CES_OK, sigHash, ch->instanceHello(pid));
+}
+
+// Read the per-op envelope for ATTACH (0x01) or ATTACH_BY_NAME (0x02):
+//   0x01: [u8 0x01][u32 preLen=8][u64 pid][65 sig]
+//   0x02: [u8 0x02][u32 preLen][u16 targetLen][target][65 sig]
 void LuaHandler::readAttachVerb(std::shared_ptr<LuaConnCtx> ctx) {
   auto stream = ctx->stream;
   auto verbBuf = std::make_shared<std::array<uint8_t, 1>>();
@@ -171,7 +211,7 @@ void LuaHandler::readAttachVerb(std::shared_ptr<LuaConnCtx> ctx) {
     [this, ctx, verbBuf](const boost::system::error_code& ec, std::size_t) {
       if (ec) { teardownConn(ctx, kCloseReasonInternal, false); return; }
       uint8_t verb = (*verbBuf)[0];
-      if (verb != kVerbAttach) {
+      if (verb != kVerbAttach && verb != kVerbAttachByName) {
         LOGDEBUG << "builtin:lua bad first verb" << VAR(int(verb));
         teardownConn(ctx, kCloseReasonInternal, false);
         return;
@@ -179,31 +219,37 @@ void LuaHandler::readAttachVerb(std::shared_ptr<LuaConnCtx> ctx) {
       auto lenBuf = std::make_shared<std::array<uint8_t, 4>>();
       boost::asio::async_read(
         *ctx->stream, boost::asio::buffer(*lenBuf),
-        [this, ctx, lenBuf](const boost::system::error_code& e2, std::size_t) {
+        [this, ctx, verb, lenBuf](const boost::system::error_code& e2,
+                                  std::size_t) {
           if (e2) { teardownConn(ctx, kCloseReasonInternal, false); return; }
           uint32_t preLen = ces::Buffer::peek<uint32_t>(
             std::span<const uint8_t>(*lenBuf), 0);
-          if (preLen != 8) {
+          if (verb == kVerbAttach && preLen != 8) {
+            teardownConn(ctx, kCloseReasonInternal, false);
+            return;
+          }
+          if (verb == kVerbAttachByName &&
+              (preLen < 3 || preLen > 2 + kMaxTargetLen)) {
             teardownConn(ctx, kCloseReasonInternal, false);
             return;
           }
           auto preBuf = std::make_shared<ces::Bytes>(preLen);
           boost::asio::async_read(
             *ctx->stream, boost::asio::buffer(*preBuf),
-            [this, ctx, preBuf](const boost::system::error_code& e3,
-                                std::size_t) {
+            [this, ctx, verb, preBuf](const boost::system::error_code& e3,
+                                      std::size_t) {
               if (e3) { teardownConn(ctx, kCloseReasonInternal, false); return; }
               auto sigBuf = std::make_shared<std::array<uint8_t, 65>>();
               boost::asio::async_read(
                 *ctx->stream, boost::asio::buffer(*sigBuf),
-                [this, ctx, preBuf, sigBuf]
+                [this, ctx, verb, preBuf, sigBuf]
                 (const boost::system::error_code& e4, std::size_t) {
                   if (e4) {
                     teardownConn(ctx, kCloseReasonInternal, false);
                     return;
                   }
                   if (!ces::verifyPerOp(
-                        ctx->bound, kVerbAttach,
+                        ctx->bound, verb,
                         std::span<const uint8_t>(
                           preBuf->data(), preBuf->size()),
                         *sigBuf)) {
@@ -211,50 +257,121 @@ void LuaHandler::readAttachVerb(std::shared_ptr<LuaConnCtx> ctx) {
                     teardownConn(ctx, kCloseReasonInternal, false);
                     return;
                   }
-                  uint64_t pid = ces::Buffer::peek<uint64_t>(
-                    std::span<const uint8_t>(*preBuf), 0);
                   uint64_t sigHash = ces::sigDedupHash(*sigBuf);
-
                   ComputeHandler* ch = server_->computeHandler();
-                  if (!ch || !ch->instanceExists(pid)) {
+                  if (!ch) {
                     sendAttachReply(
-                      ctx, CES_ERROR_COMPUTE_INSTANCE_NOT_FOUND, sigHash);
+                      ctx, verb, CES_ERROR_COMPUTE_INSTANCE_NOT_FOUND, sigHash);
                     return;
                   }
-                  if (!ch->instanceAcceptsConnections(pid)) {
-                    sendAttachReply(ctx, CES_ERROR_NOT_LISTENING, sigHash);
+
+                  if (verb == kVerbAttach) {
+                    uint64_t pid = ces::Buffer::peek<uint64_t>(
+                      std::span<const uint8_t>(*preBuf), 0);
+                    if (!ch->instanceExists(pid)) {
+                      sendAttachReply(
+                        ctx, verb, CES_ERROR_COMPUTE_INSTANCE_NOT_FOUND, sigHash);
+                      return;
+                    }
+                    if (!ch->instanceAcceptsConnections(pid)) {
+                      sendAttachReply(ctx, verb, CES_ERROR_NOT_LISTENING, sigHash);
+                      return;
+                    }
+                    if (server_->_l2ProgramAccountBalanceSync(
+                          ctx->bound.boundPubkey.getHash()) <= 0) {
+                      sendAttachReply(
+                        ctx, verb, CES_ERROR_INSUFFICIENT_BALANCE, sigHash);
+                      return;
+                    }
+                    completeAttachToPid(ctx, verb, pid, sigHash);
                     return;
                   }
-                  // The visitor pays for the channel. One with no credit on
-                  // this server could not pay a bill, so it cannot ATTACH.
+
+                  // kVerbAttachByName: [u16 targetLen][target]
+                  uint16_t tlen = ces::Buffer::peek<uint16_t>(
+                    std::span<const uint8_t>(*preBuf), 0);
+                  if (tlen == 0 || preBuf->size() != 2u + tlen) {
+                    sendAttachReply(ctx, verb, CES_ERROR_BAD_INPUT, sigHash);
+                    return;
+                  }
+                  std::string target(
+                    reinterpret_cast<const char*>(preBuf->data() + 2), tlen);
+
+                  // Charge/credit check BEFORE waking any hibernated service so
+                  // unfunded callers cannot trigger wakeups for free.
                   if (server_->_l2ProgramAccountBalanceSync(
                         ctx->bound.boundPubkey.getHash()) <= 0) {
-                    sendAttachReply(ctx, CES_ERROR_INSUFFICIENT_BALANCE, sigHash);
-                    return;
-                  }
-                  std::array<uint8_t, 32> userPk{};
-                  std::memcpy(userPk.data(),
-                              ctx->bound.boundPubkey.getHash().data(), 32);
-                  uint64_t connId = ch->openConnection(pid, userPk);
-                  if (connId == 0) {
                     sendAttachReply(
-                      ctx, CES_ERROR_COMPUTE_INSTANCE_NOT_FOUND, sigHash);
+                      ctx, verb, CES_ERROR_INSUFFICIENT_BALANCE, sigHash);
                     return;
                   }
-                  ctx->pid = pid;
-                  ctx->connId = connId;
-                  ctx->attached = true;
-                  conns_.emplace(ConnKey{pid, connId}, ctx);
-                  // The channel feeds the program from now on, so its
-                  // reports pay the program its compute payout.
-                  HashPrefix payee = ch->instancePayee(pid);
-                  if (payee != HashPrefix{})
-                    server_->_l2SetChannelPayee(
-                      ctx->bound.peer, ctx->bound.channelId, payee);
-                  LOGDEBUG << "builtin:lua attached"
-                           << VAR(pid) << VAR(connId);
-                  sendAttachReply(ctx, CES_OK, sigHash,
-                                  ch->instanceHello(pid));
+
+                  ComputeResolveResult info;
+                  if (!ch->resolveTarget(target, info) || !info.exists ||
+                      !info.redirect.empty()) {
+                    sendAttachReply(
+                      ctx, verb, CES_ERROR_COMPUTE_INSTANCE_NOT_FOUND, sigHash);
+                    return;
+                  }
+                  if (info.state == static_cast<uint8_t>(ServiceRunState::Online)) {
+                    if (ch->instanceAcceptsConnections(info.pid)) {
+                      completeAttachToPid(ctx, verb, info.pid, sigHash);
+                      return;
+                    }
+                    uint64_t now = getMicrosSinceEpoch();
+                    if (info.isService && info.startedAtUs > 0 &&
+                        now >= info.startedAtUs &&
+                        (now - info.startedAtUs) < 2'000'000ULL) {
+                      uint64_t pid = info.pid;
+                      ch->waitForListener(
+                        pid, kWakeListenTimeoutMs,
+                        [this, ctx, verb, pid, sigHash](uint8_t lrc) {
+                          if (lrc != CES_OK) {
+                            sendAttachReply(ctx, verb, lrc, sigHash);
+                            return;
+                          }
+                          completeAttachToPid(ctx, verb, pid, sigHash);
+                        });
+                      return;
+                    }
+                    sendAttachReply(ctx, verb, CES_ERROR_NOT_LISTENING, sigHash);
+                    return;
+                  }
+                  if (info.state ==
+                          static_cast<uint8_t>(ServiceRunState::Hibernated) &&
+                      info.isService) {
+                    ch->ensureServiceRunning(
+                      info.path, /*autoWake=*/true,
+                      [this, ctx, verb, sigHash](uint8_t wrc, uint64_t pid) {
+                        if (ctx->closed || !ctx->stream) return;
+                        if (wrc != CES_OK || pid == 0) {
+                          sendAttachReply(
+                              ctx, verb,
+                              wrc != CES_OK ? wrc : static_cast<uint8_t>(CES_ERROR_INTERNAL),
+                              sigHash);
+                          return;
+                        }
+                        ComputeHandler* ch2 = server_->computeHandler();
+                        if (!ch2) {
+                          sendAttachReply(ctx, verb,
+                                          CES_ERROR_COMPUTE_INSTANCE_NOT_FOUND,
+                                          sigHash);
+                          return;
+                        }
+                        ch2->waitForListener(
+                          pid, kWakeListenTimeoutMs,
+                          [this, ctx, verb, pid, sigHash](uint8_t lrc) {
+                            if (lrc != CES_OK) {
+                              sendAttachReply(ctx, verb, lrc, sigHash);
+                              return;
+                            }
+                            completeAttachToPid(ctx, verb, pid, sigHash);
+                          });
+                      });
+                    return;
+                  }
+                  sendAttachReply(
+                    ctx, verb, CES_ERROR_COMPUTE_SERVICE_OFFLINE, sigHash);
                 });
             });
         });

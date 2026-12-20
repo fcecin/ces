@@ -36,6 +36,12 @@ uint16_t g_rpc_port = 0;
 // it never re-derives privilege. Gates operator-only API such as ces.log.
 bool g_privileged = false;
 
+// Optional v2 service identity delivered in the bootstrap tail.
+std::string g_self_path;
+std::string g_code_path;
+uint8_t g_code_sha256[32] = {0};
+bool g_is_service = false;
+
 // The server's own ed25519 secret, delivered in the bootstrap ONLY to a /s/
 // (operator-write-only) instance on an ed25519 server; zero otherwise. Consumed
 // IN-PROCESS by the hyle net lifecycle (ces.hyle.net.start reads it directly to
@@ -711,6 +717,25 @@ int lua_ces_program_pubkey(lua_State* L) {
 // aimed at THIS instance, so it should not count as a bet.
 int lua_ces_start_time(lua_State* L) {
   lua_pushnumber(L, static_cast<lua_Number>(g_start_time_us));
+  return 1;
+}
+
+// ces.self() → { path, code_path, code_sha256, pubkey, owner, is_service }
+// Introspection table for both permanent Compute Services and flat programs.
+int lua_ces_self(lua_State* L) {
+  lua_newtable(L);
+  lua_pushlstring(L, g_self_path.data(), g_self_path.size());
+  lua_setfield(L, -2, "path");
+  lua_pushlstring(L, g_code_path.data(), g_code_path.size());
+  lua_setfield(L, -2, "code_path");
+  lua_pushlstring(L, reinterpret_cast<const char*>(g_code_sha256), 32);
+  lua_setfield(L, -2, "code_sha256");
+  lua_pushlstring(L, reinterpret_cast<const char*>(g_program_pubkey), 32);
+  lua_setfield(L, -2, "pubkey");
+  lua_pushlstring(L, reinterpret_cast<const char*>(g_owner_pubkey), 32);
+  lua_setfield(L, -2, "owner");
+  lua_pushboolean(L, g_is_service ? 1 : 0);
+  lua_setfield(L, -2, "is_service");
   return 1;
 }
 

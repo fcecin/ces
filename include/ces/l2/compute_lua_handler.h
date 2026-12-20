@@ -55,9 +55,11 @@ private:
   void teardownConn(std::shared_ptr<LuaConnCtx> ctx, uint8_t reason,
                     bool notifyChild);
   void kickConnWrite(std::shared_ptr<LuaConnCtx> ctx);
-  void sendAttachReply(std::shared_ptr<LuaConnCtx> ctx, uint8_t status,
-                       uint64_t reqSigHash,
+  void sendAttachReply(std::shared_ptr<LuaConnCtx> ctx, uint8_t verb,
+                       uint8_t status, uint64_t reqSigHash,
                        const std::vector<uint8_t>& hello = {});
+  void completeAttachToPid(std::shared_ptr<LuaConnCtx> ctx, uint8_t verb,
+                           uint64_t pid, uint64_t sigHash);
   void readAttachVerb(std::shared_ptr<LuaConnCtx> ctx);
   void dataReadLoop(std::shared_ptr<LuaConnCtx> ctx);
 

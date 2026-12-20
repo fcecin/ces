@@ -247,6 +247,30 @@ int main(int argc, char** argv) {
   const char* src =
     reinterpret_cast<const char*>(bs.body.data() + BS_HEADER);
 
+  // Optional v2 bootstrap tail:
+  //   [u16 self_path_len][self_path][u16 code_path_len][code_path]
+  //   [32B code_sha256][u8 is_service]
+  {
+    size_t off = BS_HEADER + src_len;
+    if (off + 2 <= bs.body.size()) {
+      uint16_t spLen = get_u16(bs.body.data() + off); off += 2;
+      if (off + spLen + 2 <= bs.body.size()) {
+        g_self_path.assign(
+            reinterpret_cast<const char*>(bs.body.data() + off), spLen);
+        off += spLen;
+        uint16_t cpLen = get_u16(bs.body.data() + off); off += 2;
+        if (off + cpLen + 33 <= bs.body.size()) {
+          g_code_path.assign(
+              reinterpret_cast<const char*>(bs.body.data() + off), cpLen);
+          off += cpLen;
+          std::memcpy(g_code_sha256, bs.body.data() + off, 32);
+          off += 32;
+          g_is_service = bs.body[off] != 0;
+        }
+      }
+    }
+  }
+
   // Programs are Lua TEXT only. LuaJIT's loader treats a leading ESC
   // (0x1B) as a precompiled-bytecode chunk, and LuaJIT bytecode is
   // UNVERIFIED — crafted bytecode is a sandbox-escape vector that bypasses

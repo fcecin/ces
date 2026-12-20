@@ -20,14 +20,71 @@ namespace ces {
 
 namespace {
 
-constexpr uint8_t kVerbLaunch    = 0x01;
-constexpr uint8_t kVerbKill      = 0x02;
-constexpr uint8_t kVerbList      = 0x03;
-constexpr uint8_t kVerbStat      = 0x04;
-constexpr uint8_t kVerbInstances = 0x05;
-constexpr uint8_t kVerbCall      = 0x06;
+constexpr uint8_t kVerbLaunch         = 0x01;
+constexpr uint8_t kVerbKill           = 0x02;
+constexpr uint8_t kVerbList           = 0x03;
+constexpr uint8_t kVerbStat           = 0x04;
+constexpr uint8_t kVerbInstances      = 0x05;
+constexpr uint8_t kVerbCall           = 0x06;
+constexpr uint8_t kVerbResolve        = 0x07;
+constexpr uint8_t kVerbServiceCreate  = 0x08;
+constexpr uint8_t kVerbServiceUpdate  = 0x09;
+constexpr uint8_t kVerbServiceStart   = 0x0a;
+constexpr uint8_t kVerbServiceStop    = 0x0b;
+constexpr uint8_t kVerbServiceList    = 0x0c;
+constexpr uint8_t kVerbServiceDestroy = 0x0d;
+constexpr uint8_t kVerbCallByName     = 0x0e;
+
+constexpr uint8_t kSvcCreateFlagPin       = 0x01;
+constexpr uint8_t kSvcCreateFlagUnpin     = 0x02;
+constexpr uint8_t kSvcCreateFlagAutoStart = 0x04;
+
+constexpr uint16_t kSvcUpdateMaskCode        = 0x0001;
+constexpr uint16_t kSvcUpdateMaskCodeSha256  = 0x0002;
+constexpr uint16_t kSvcUpdateMaskPin         = 0x0004;
+constexpr uint16_t kSvcUpdateMaskUnpin       = 0x0008;
+constexpr uint16_t kSvcUpdateMaskWakePolicy  = 0x0010;
+constexpr uint16_t kSvcUpdateMaskIdleSleepS  = 0x0020;
+constexpr uint16_t kSvcUpdateMaskTier        = 0x0040;
+constexpr uint16_t kSvcUpdateMaskMemMax      = 0x0080;
+constexpr uint16_t kSvcUpdateMaskRestart     = 0x0100;
+
+constexpr uint32_t kMaxVarRespBytes = 4 * 1024 * 1024;
 
 constexpr const char* kComputeProto = "/ces/compute/1";
+
+void putStr16(ces::Bytes& out, const std::string& s) {
+  ces::Buffer::put<uint16_t>(out, static_cast<uint16_t>(s.size()));
+  out.insert(out.end(),
+             reinterpret_cast<const uint8_t*>(s.data()),
+             reinterpret_cast<const uint8_t*>(s.data()) + s.size());
+}
+
+std::string getStr16(ces::Buffer& buf) {
+  uint16_t n = buf.get<uint16_t>();
+  return n > 0 ? buf.getBytes<std::string>(n) : std::string();
+}
+
+uint8_t driveVarVerb(CesPlexChannel& chan, uint8_t verb,
+                     const minx::Bytes& env, ces::Bytes& outBody) {
+  outBody.clear();
+  auto reader = [&chan](ces::Bytes& preamble) -> bool {
+    if (preamble.size() < 4) return false;
+    uint32_t len = ces::Buffer::peek<uint32_t>(preamble.data());
+    if (len > kMaxVarRespBytes) return false;
+    if (len == 0) return true;
+    ces::Bytes tail;
+    if (!chan.readExact(tail, len)) return false;
+    preamble.insert(preamble.end(), tail.begin(), tail.end());
+    return true;
+  };
+  ces::Bytes full;
+  uint8_t rc = chan.driveVerb(verb, env, /*fixedPre=*/4, reader, full);
+  if (rc != CES_OK) return rc;
+  if (full.size() < 4) return CES_ERROR_INTERNAL;
+  outBody.assign(full.begin() + 4, full.end());
+  return CES_OK;
+}
 
 // Parse a STAT response preamble: after the 72-byte fixed header
 // (id | started_at | file_balance | cpu_bp | rss_bytes | client_port |
@@ -276,6 +333,264 @@ uint8_t CesComputeClient::call(uint64_t pid, uint64_t value,
   if (rc != CES_OK) { reply.clear(); return rc; }
   // The response sig covers only the preamble; the digest in it is what
   // authenticates the reply bytes.
+  minx::Hash gotHash = ces::sha256(reply.data(), reply.size());
+  if (outPre.size() < kCallRespPre ||
+      std::memcmp(gotHash.data(), outPre.data() + sizeof(uint32_t), 32) != 0) {
+    reply.clear();
+    return CES_ERROR_INTERNAL;
+  }
+  return CES_OK;
+}
+
+uint8_t CesComputeClient::resolve(const std::string& target,
+                                  ServiceResolveInfo& out) {
+  out = ServiceResolveInfo{};
+  if (target.empty() || target.size() > 512) return CES_ERROR_BAD_NAME;
+  ces::Bytes pre;
+  ces::Buffer::put<uint32_t>(pre, CES_NONCELESS);
+  putStr16(pre, target);
+  auto env = impl_->chan->buildEnvelope(kVerbResolve, pre);
+
+  ces::Bytes body;
+  uint8_t rc = driveVarVerb(*impl_->chan, kVerbResolve, env, body);
+  if (rc != CES_OK) return rc;
+  try {
+    ces::Buffer buf(std::move(body));
+    out.exists          = buf.get<uint8_t>() != 0;
+    out.state           = buf.get<uint8_t>();
+    out.isService       = buf.get<uint8_t>() != 0;
+    out.path            = getStr16(buf);
+    out.codePath        = getStr16(buf);
+    out.codeSha256      = buf.get<std::array<uint8_t, 32>>();
+    out.ownerPubkey     = buf.get<std::array<uint8_t, 32>>();
+    out.programPubkey   = buf.get<std::array<uint8_t, 32>>();
+    out.pid             = buf.get<uint64_t>();
+    out.rpcPort         = buf.get<uint16_t>();
+    out.plexPort        = buf.get<uint16_t>();
+    out.acceptsConn     = buf.get<uint8_t>() != 0;
+    out.startedAtUs     = buf.get<uint64_t>();
+    out.wakePolicy      = buf.get<uint8_t>();
+    out.idleSleepS      = buf.get<uint32_t>();
+    out.tier            = buf.get<uint8_t>();
+    out.memMax          = buf.get<uint64_t>();
+    out.manifestName    = getStr16(buf);
+    out.manifestVersion = getStr16(buf);
+    out.manifestDesc    = getStr16(buf);
+    out.redirect        = getStr16(buf);
+  } catch (const std::out_of_range&) {
+    return CES_ERROR_INTERNAL;
+  }
+  return CES_OK;
+}
+
+uint8_t CesComputeClient::serviceCreate(const ServiceCreateParams& p,
+                                        ServiceCreateResult& out) {
+  out = ServiceCreateResult{};
+  if (p.path.empty() || p.path.size() > 512 ||
+      p.codePath.empty() || p.codePath.size() > 512) {
+    return CES_ERROR_BAD_NAME;
+  }
+  uint8_t flags = 0;
+  if (p.pinCode)   flags |= kSvcCreateFlagPin;
+  if (p.unpinCode) flags |= kSvcCreateFlagUnpin;
+  if (p.autoStart) flags |= kSvcCreateFlagAutoStart;
+
+  ces::Bytes pre;
+  ces::Buffer::put<uint32_t>(pre, CES_NONCELESS);
+  putStr16(pre, p.path);
+  putStr16(pre, p.codePath);
+  pre.insert(pre.end(), p.codeSha256.begin(), p.codeSha256.end());
+  pre.push_back(flags);
+  ces::Buffer::put<uint64_t>(pre, p.initialDeposit);
+  pre.push_back(p.wakePolicy);
+  ces::Buffer::put<uint32_t>(pre, p.idleSleepS);
+  pre.push_back(p.tier);
+  ces::Buffer::put<uint64_t>(pre, p.memMax);
+  auto env = impl_->chan->buildEnvelope(kVerbServiceCreate, pre);
+
+  ces::Bytes body;
+  uint8_t rc = driveVarVerb(*impl_->chan, kVerbServiceCreate, env, body);
+  if (rc != CES_OK) return rc;
+  try {
+    ces::Buffer buf(std::move(body));
+    out.programPubkey = buf.get<std::array<uint8_t, 32>>();
+    out.codeSha256    = buf.get<std::array<uint8_t, 32>>();
+    out.balance       = buf.get<uint64_t>();
+    out.costDebited   = buf.get<uint64_t>();
+    out.pid           = buf.get<uint64_t>();
+    out.startedAtUs   = buf.get<uint64_t>();
+  } catch (const std::out_of_range&) {
+    return CES_ERROR_INTERNAL;
+  }
+  return CES_OK;
+}
+
+uint8_t CesComputeClient::serviceUpdate(const ServiceUpdateParams& p,
+                                        ServiceUpdateResult& out) {
+  out = ServiceUpdateResult{};
+  if (p.target.empty() || p.target.size() > 512 || p.codePath.size() > 512)
+    return CES_ERROR_BAD_NAME;
+  uint16_t mask = 0;
+  if (p.updateCode)       mask |= kSvcUpdateMaskCode;
+  if (p.updateCodeSha256) mask |= kSvcUpdateMaskCodeSha256;
+  if (p.pinCode)          mask |= kSvcUpdateMaskPin;
+  if (p.unpinCode)        mask |= kSvcUpdateMaskUnpin;
+  if (p.updateWakePolicy) mask |= kSvcUpdateMaskWakePolicy;
+  if (p.updateIdleSleepS) mask |= kSvcUpdateMaskIdleSleepS;
+  if (p.updateTier)       mask |= kSvcUpdateMaskTier;
+  if (p.updateMemMax)     mask |= kSvcUpdateMaskMemMax;
+  if (p.restart)          mask |= kSvcUpdateMaskRestart;
+
+  ces::Bytes pre;
+  ces::Buffer::put<uint32_t>(pre, CES_NONCELESS);
+  putStr16(pre, p.target);
+  ces::Buffer::put<uint16_t>(pre, mask);
+  putStr16(pre, p.codePath);
+  pre.insert(pre.end(), p.codeSha256.begin(), p.codeSha256.end());
+  pre.push_back(p.wakePolicy);
+  ces::Buffer::put<uint32_t>(pre, p.idleSleepS);
+  pre.push_back(p.tier);
+  ces::Buffer::put<uint64_t>(pre, p.memMax);
+  auto env = impl_->chan->buildEnvelope(kVerbServiceUpdate, pre);
+
+  ces::Bytes body;
+  uint8_t rc = driveVarVerb(*impl_->chan, kVerbServiceUpdate, env, body);
+  if (rc != CES_OK) return rc;
+  try {
+    ces::Buffer buf(std::move(body));
+    out.codeSha256  = buf.get<std::array<uint8_t, 32>>();
+    out.pid         = buf.get<uint64_t>();
+    out.startedAtUs = buf.get<uint64_t>();
+    out.wakePolicy  = buf.get<uint8_t>();
+    out.idleSleepS  = buf.get<uint32_t>();
+    out.tier        = buf.get<uint8_t>();
+    out.memMax      = buf.get<uint64_t>();
+  } catch (const std::out_of_range&) {
+    return CES_ERROR_INTERNAL;
+  }
+  return CES_OK;
+}
+
+uint8_t CesComputeClient::serviceStart(const std::string& target,
+                                       uint64_t& outPid,
+                                       uint64_t& outStartedAtUs) {
+  outPid = 0; outStartedAtUs = 0;
+  if (target.empty() || target.size() > 512) return CES_ERROR_BAD_NAME;
+  ces::Bytes pre;
+  ces::Buffer::put<uint32_t>(pre, CES_NONCELESS);
+  putStr16(pre, target);
+  auto env = impl_->chan->buildEnvelope(kVerbServiceStart, pre);
+
+  ces::Bytes resp;
+  uint8_t rc = impl_->chan->driveVerb(kVerbServiceStart, env, /*fixedPre=*/16,
+                                      nullptr, resp);
+  if (rc != CES_OK) return rc;
+  outPid         = ces::Buffer::peek<uint64_t>(resp.data());
+  outStartedAtUs = ces::Buffer::peek<uint64_t>(resp.data() + 8);
+  return CES_OK;
+}
+
+uint8_t CesComputeClient::serviceStop(const std::string& target,
+                                      bool& outWasRunning) {
+  outWasRunning = false;
+  if (target.empty() || target.size() > 512) return CES_ERROR_BAD_NAME;
+  ces::Bytes pre;
+  ces::Buffer::put<uint32_t>(pre, CES_NONCELESS);
+  putStr16(pre, target);
+  auto env = impl_->chan->buildEnvelope(kVerbServiceStop, pre);
+
+  ces::Bytes resp;
+  uint8_t rc = impl_->chan->driveVerb(kVerbServiceStop, env, /*fixedPre=*/1,
+                                      nullptr, resp);
+  if (rc != CES_OK) return rc;
+  outWasRunning = !resp.empty() && resp[0] != 0;
+  return CES_OK;
+}
+
+uint8_t CesComputeClient::serviceList(std::vector<ServiceInfo>& out) {
+  out.clear();
+  ces::Bytes pre;
+  ces::Buffer::put<uint32_t>(pre, CES_NONCELESS);
+  auto env = impl_->chan->buildEnvelope(kVerbServiceList, pre);
+
+  ces::Bytes body;
+  uint8_t rc = driveVarVerb(*impl_->chan, kVerbServiceList, env, body);
+  if (rc != CES_OK) return rc;
+  try {
+    ces::Buffer buf(std::move(body));
+    uint32_t count = buf.get<uint32_t>();
+    out.reserve(count < 65536 ? count : 65536);
+    for (uint32_t i = 0; i < count; ++i) {
+      ServiceInfo info;
+      info.path           = getStr16(buf);
+      info.codePath       = getStr16(buf);
+      info.codeSha256     = buf.get<std::array<uint8_t, 32>>();
+      info.programPubkey  = buf.get<std::array<uint8_t, 32>>();
+      info.state          = buf.get<uint8_t>();
+      info.pid            = buf.get<uint64_t>();
+      info.balance        = buf.get<uint64_t>();
+      info.startedAtUs    = buf.get<uint64_t>();
+      info.cpuBasisPoints = buf.get<uint32_t>();
+      info.rssBytes       = buf.get<uint64_t>();
+      info.rpcPort        = buf.get<uint16_t>();
+      info.wakePolicy     = buf.get<uint8_t>();
+      info.idleSleepS     = buf.get<uint32_t>();
+      info.tier           = buf.get<uint8_t>();
+      info.memMax         = buf.get<uint64_t>();
+      out.push_back(std::move(info));
+    }
+  } catch (const std::out_of_range&) {
+    out.clear();
+    return CES_ERROR_INTERNAL;
+  }
+  return CES_OK;
+}
+
+uint8_t CesComputeClient::serviceDestroy(const std::string& target,
+                                         uint64_t& outRefunded) {
+  outRefunded = 0;
+  if (target.empty() || target.size() > 512) return CES_ERROR_BAD_NAME;
+  ces::Bytes pre;
+  ces::Buffer::put<uint32_t>(pre, CES_NONCELESS);
+  putStr16(pre, target);
+  auto env = impl_->chan->buildEnvelope(kVerbServiceDestroy, pre);
+
+  ces::Bytes resp;
+  uint8_t rc = impl_->chan->driveVerb(kVerbServiceDestroy, env, /*fixedPre=*/8,
+                                      nullptr, resp);
+  if (rc != CES_OK) return rc;
+  outRefunded = ces::Buffer::peek<uint64_t>(resp.data());
+  return CES_OK;
+}
+
+uint8_t CesComputeClient::callByName(const std::string& target, uint64_t value,
+                                     const ces::Bytes& memo,
+                                     ces::Bytes& reply) {
+  if (target.empty() || target.size() > 512) return CES_ERROR_BAD_NAME;
+  if (memo.size() > CES_L2_CALL_MAX_MEMO) return CES_ERROR_BAD_INPUT;
+  minx::Hash memoHash = ces::sha256(memo.data(), memo.size());
+  ces::Bytes pre;
+  ces::Buffer::put<uint32_t>(pre, CES_NONCELESS);
+  putStr16(pre, target);
+  ces::Buffer::put<uint64_t>(pre, value);
+  ces::Buffer::put<uint32_t>(pre, static_cast<uint32_t>(memo.size()));
+  pre.insert(pre.end(), memoHash.begin(), memoHash.end());
+  auto env = impl_->chan->buildEnvelope(kVerbCallByName, pre);
+
+  reply.clear();
+  constexpr size_t kCallRespPre = sizeof(uint32_t) + 32;
+  auto bodyLen = [](const ces::Bytes& preamble) -> uint64_t {
+    if (preamble.size() < kCallRespPre) return 0;
+    uint64_t declared = ces::Buffer::peek<uint32_t>(preamble.data());
+    return declared < CES_L2_CALL_MAX_REPLY ? declared : CES_L2_CALL_MAX_REPLY;
+  };
+  ces::Bytes outPre;
+  uint8_t rc = impl_->chan->driveVerb(kVerbCallByName, env,
+                                      /*fixedPre=*/kCallRespPre,
+                                      /*readVariablePreamble=*/nullptr, bodyLen,
+                                      /*extraBodyToSend=*/memo, outPre, reply,
+                                      /*untilClosed=*/true);
+  if (rc != CES_OK) { reply.clear(); return rc; }
   minx::Hash gotHash = ces::sha256(reply.data(), reply.size());
   if (outPre.size() < kCallRespPre ||
       std::memcmp(gotHash.data(), outPre.data() + sizeof(uint32_t), 32) != 0) {

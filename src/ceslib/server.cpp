@@ -6284,6 +6284,38 @@ void CesServer::_l2QueryKeyName(
   });
 }
 
+bool CesServer::_l2QueryKeyNameByNameSync(const std::string& name,
+                                          minx::Hash& outKey) {
+  if (name.empty() || name.size() > KeyNameData{}.size()) return false;
+  bool found = false;
+  logicSync([&]() {
+    ces::Bytes b(name.begin(), name.end());
+    found = queryKeyNameByName(b, outKey);
+  });
+  return found;
+}
+
+bool CesServer::_l2QueryAccountAliasStringSync(const minx::Hash& accountKey,
+                                               std::string& outString) {
+  outString.clear();
+  bool found = false;
+  logicSync([&]() {
+    auto acc = accounts_.get(Account::getMapKey(accountKey));
+    if (!acc.exists()) return;
+    uint32_t aliasId = acc.data().getAliasId();
+    if (aliasId == 0) return;
+    Alias al{};
+    if (!queryAlias(aliasId, al)) return;
+    if (al.getOp() != ALIAS_OP_STRING) return;
+    const auto& c = al.getContent();
+    size_t len = 0;
+    while (len < c.size() && c[len] != 0) ++len;
+    outString.assign(reinterpret_cast<const char*>(c.data()), len);
+    found = !outString.empty();
+  });
+  return found;
+}
+
 uint64_t CesServer::priceNetUsage(const CesPlexUsage& usage) const {
   // Price a channel's measured resource usage in credits at the live discounted
   // feeNet* rates. mem-byte-seconds → the per-byte-DAY rate (divide by

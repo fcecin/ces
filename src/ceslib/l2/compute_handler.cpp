@@ -112,12 +112,36 @@ namespace {
 // Constants
 // ---------------------------------------------------------------------------
 
-constexpr uint8_t kVerbLaunch    = 0x01;
-constexpr uint8_t kVerbKill      = 0x02;
-constexpr uint8_t kVerbList      = 0x03;
-constexpr uint8_t kVerbStat      = 0x04;
-constexpr uint8_t kVerbInstances = 0x05;
-constexpr uint8_t kVerbCall      = 0x06;   // paid call into a live instance's on_l2call
+constexpr uint8_t kVerbLaunch         = 0x01;
+constexpr uint8_t kVerbKill           = 0x02;
+constexpr uint8_t kVerbList           = 0x03;
+constexpr uint8_t kVerbStat           = 0x04;
+constexpr uint8_t kVerbInstances      = 0x05;
+constexpr uint8_t kVerbCall           = 0x06;   // paid call into a live instance's on_l2call
+constexpr uint8_t kVerbResolve        = 0x07;   // public live service/target resolution
+constexpr uint8_t kVerbServiceCreate  = 0x08;   // owner: create permanent kFileTypeService
+constexpr uint8_t kVerbServiceUpdate  = 0x09;   // owner: upgrade code/pin/policy
+constexpr uint8_t kVerbServiceStart   = 0x0a;   // owner: idempotent singleton start
+constexpr uint8_t kVerbServiceStop    = 0x0b;   // owner: stop Activation (preserve state/wallet)
+constexpr uint8_t kVerbServiceList    = 0x0c;   // owner: list permanent services + runtime state
+constexpr uint8_t kVerbServiceDestroy = 0x0d;   // owner: kill Activation + delete service + refund
+constexpr uint8_t kVerbCallByName     = 0x0e;   // paid call by target (auto-wakes WakeOnCall)
+
+constexpr uint8_t kSvcCreateFlagPin       = 0x01;
+constexpr uint8_t kSvcCreateFlagUnpin     = 0x02;
+constexpr uint8_t kSvcCreateFlagAutoStart = 0x04;
+
+constexpr uint16_t kSvcUpdateMaskCode        = 0x0001;
+constexpr uint16_t kSvcUpdateMaskCodeSha256  = 0x0002;
+constexpr uint16_t kSvcUpdateMaskPin         = 0x0004;
+constexpr uint16_t kSvcUpdateMaskUnpin       = 0x0008;
+constexpr uint16_t kSvcUpdateMaskWakePolicy  = 0x0010;
+constexpr uint16_t kSvcUpdateMaskIdleSleepS  = 0x0020;
+constexpr uint16_t kSvcUpdateMaskTier        = 0x0040;
+constexpr uint16_t kSvcUpdateMaskMemMax      = 0x0080;
+constexpr uint16_t kSvcUpdateMaskRestart     = 0x0100;
+
+constexpr uint64_t kServiceWakeUpfrontSeconds = 60;
 
 constexpr uint16_t kMaxNameLen = 512;   // matches file handler
 constexpr uint16_t kAppPayloadMax = 1024;
@@ -372,6 +396,15 @@ struct Instance : std::enable_shared_from_this<Instance> {
   // monotonic, never reused. This is what Lua, the protocol, and the UI speak.
   uint64_t pid = 0;
   std::string sourceName;
+  std::string codePath;                 // equals sourceName for flat files; service_code_path for services
+  std::array<uint8_t, 32> codeSha256{}; // SHA-256 of loaded code bytes
+  bool isService = false;               // true iff backed by kFileTypeService
+  bool privileged = false;              // true iff isServerZone(sourceName) && isServerZone(codePath)
+  uint8_t wakePolicy = 0;
+  uint32_t idleSleepS = 0;
+  uint8_t tier = 0;
+  uint64_t memMax = 0;
+  uint64_t lastActiveUs = 0;
   std::string lastLog;  // last ces.log / host line this instance emitted; its crash diagnostic
   std::array<uint8_t, 32> ownerPk{};
   // Program account pubkey from the source file's sidecar.
@@ -448,6 +481,13 @@ struct Instance : std::enable_shared_from_this<Instance> {
   // delivered atomically in each ATTACH reply. Empty = request-driven (HTTP-ish).
   std::vector<uint8_t> hello;
   uint64_t nextConnId = 1;
+  // Waiters awaiting TAG_LISTEN_ON after an ATTACH_BY_NAME auto-wake.
+  struct ListenWaiter {
+    std::shared_ptr<boost::asio::steady_timer> timer;
+    std::function<void(uint8_t)> done;
+    bool fired = false;
+  };
+  std::vector<std::shared_ptr<ListenWaiter>> listenWaiters;
 
   // Per-instance rotating bucket caches, surfaced to Lua as
   // ces.bucket_new(ttl_secs, max_entries, max_entry_bytes).
@@ -852,6 +892,17 @@ void killByPid(ComputeHandler& H, uint64_t pid) {
   // Record why this instance is going away (its last log line), so a failed enable
   // can tell the operator what the extension actually said before it died.
   H.lastExtDeath_[inst->sourceName] = { getMicrosSinceEpoch(), inst->lastLog };
+  // Fail any pending ATTACH_BY_NAME listener waiters before erasing.
+  if (!inst->listenWaiters.empty()) {
+    auto waiters = std::move(inst->listenWaiters);
+    inst->listenWaiters.clear();
+    for (auto& w : waiters) {
+      if (w->fired) continue;
+      w->fired = true;
+      if (w->timer) { boost::system::error_code ec; w->timer->cancel(ec); }
+      if (w->done) w->done(CES_ERROR_COMPUTE_INSTANCE_NOT_FOUND);
+    }
+  }
   // Tear down any /ces/lua/1 connections routed to this instance
   // before we drop the registry entry, so the lua handler can
   // still find it (and so the bytes-and-onClosed cascade fires
@@ -1096,7 +1147,10 @@ void sendBootstrapFrame(std::shared_ptr<Instance> inst,
   body.reserve(sizeof(inst->progPrefix) + sizeof(inst->ownerPk)
                + sizeof(inst->programPubkey) + sizeof(inst->programPrivkey)
                + sizeof(uint16_t) + sizeof(uint16_t) + 1 + 32 + sizeof(uint64_t)
-               + sizeof(uint32_t) + srcLen);
+               + sizeof(uint32_t) + srcLen
+               + sizeof(uint16_t) + inst->sourceName.size()
+               + sizeof(uint16_t) + inst->codePath.size()
+               + sizeof(inst->codeSha256) + 1);
   body.insert(body.end(),
               inst->progPrefix.begin(), inst->progPrefix.end());
   body.insert(body.end(),
@@ -1107,10 +1161,10 @@ void sendBootstrapFrame(std::shared_ptr<Instance> inst,
               inst->programPrivkey.begin(), inst->programPrivkey.end());
   ces::Buffer::put<uint16_t>(body, inst->clientPort);
   ces::Buffer::put<uint16_t>(body, inst->rpcPort);
-  body.push_back(isServerZone(inst->sourceName) ? 1 : 0);
+  body.push_back(inst->privileged ? 1 : 0);
   {
     std::array<uint8_t, 32> ssec{};
-    if (isServerZone(inst->sourceName) && inst->owner->server_ &&
+    if (inst->privileged && inst->owner->server_ &&
         inst->owner->server_->_serverKeyPair().getAlgorithm() == ces::KeyAlgo::ED25519) {
       const minx::Hash& sk = inst->owner->server_->_serverKeyPair().getPrivateKey();
       std::memcpy(ssec.data(), sk.data(), 32);
@@ -1121,6 +1175,18 @@ void sendBootstrapFrame(std::shared_ptr<Instance> inst,
   ces::Buffer::put<uint32_t>(body, static_cast<uint32_t>(srcLen));
   if (srcLen > 0)
     body.insert(body.end(), src, src + srcLen);
+  // Additive v2 tail (ignored by older children, parsed by cesluajitd &
+  // cesluaworkerd to populate ces.self() and pre-bound ces.kv):
+  //   [u16 self_path_len][self_path][u16 code_path_len][code_path]
+  //   [32B code_sha256][u8 is_service]
+  const std::string& effectiveCode =
+      inst->codePath.empty() ? inst->sourceName : inst->codePath;
+  ces::Buffer::put<uint16_t>(body, static_cast<uint16_t>(inst->sourceName.size()));
+  body.insert(body.end(), inst->sourceName.begin(), inst->sourceName.end());
+  ces::Buffer::put<uint16_t>(body, static_cast<uint16_t>(effectiveCode.size()));
+  body.insert(body.end(), effectiveCode.begin(), effectiveCode.end());
+  body.insert(body.end(), inst->codeSha256.begin(), inst->codeSha256.end());
+  body.push_back(inst->isService ? 1 : 0);
   enqueueOutbound(inst, makeFrame(kIpcTagBootstrap, 0,
                                   body.data(), body.size()));
 }
@@ -1239,6 +1305,16 @@ void handleChildFrame(std::shared_ptr<Instance> inst) {
       inst->hello.clear();
     LOGDEBUG << "listener gate"
              << VAR(inst->pid) << VAR(inst->acceptsConnections);
+    if (inst->acceptsConnections && !inst->listenWaiters.empty()) {
+      auto waiters = std::move(inst->listenWaiters);
+      inst->listenWaiters.clear();
+      for (auto& w : waiters) {
+        if (w->fired) continue;
+        w->fired = true;
+        if (w->timer) { boost::system::error_code ec; w->timer->cancel(ec); }
+        if (w->done) w->done(CES_OK);
+      }
+    }
     return;
   }
   // `body` still carries the [u8 tag][u16 corr_id] frame header; the
@@ -1359,7 +1435,7 @@ void handleChildFrame(std::shared_ptr<Instance> inst) {
   if (tag == kIpcTagPeerListen) {
     // Payload: [u16 service_len][service]. Register this instance as the
     // handler for inbound /ces/peer/1 messages tagged `service`.
-    if (!isServerZone(inst->sourceName)) return;
+    if (!inst->privileged) return;
     constexpr size_t kSlenOff = kIpcHdr;
     constexpr size_t kSvcOff  = kSlenOff + sizeof(uint16_t);
     if (body.size() < kSvcOff) return;
@@ -1375,7 +1451,7 @@ void handleChildFrame(std::shared_ptr<Instance> inst) {
   if (tag == kIpcTagPeerMsgOut) {
     // Payload: [32 dest_pubkey][u16 service_len][service][payload].
     // ces.peer.send: relay over /ces/peer/1 to the dest peer's same service.
-    if (!isServerZone(inst->sourceName)) return;
+    if (!inst->privileged) return;
     constexpr size_t kDestOff = kIpcHdr;
     constexpr size_t kSlenOff = kDestOff + sizeof(minx::Hash);
     constexpr size_t kSvcOff  = kSlenOff + sizeof(uint16_t);
@@ -1398,7 +1474,7 @@ void handleChildFrame(std::shared_ptr<Instance> inst) {
     // are stamped host-side (not trusted from the child). Emitted through blog
     // under the "lua" module. One-way. /s/-only -- a non-privileged (or
     // compromised) child can't inject attributed program log lines.
-    if (!isServerZone(inst->sourceName)) return;
+    if (!inst->privileged) return;
     if (body.size() < kIpcHdr + 1) return;
     uint8_t level = body[kIpcHdr];
     size_t mlen = body.size() - kIpcHdr - 1;
@@ -1415,7 +1491,7 @@ void handleChildFrame(std::shared_ptr<Instance> inst) {
     // host (not the program's ces.log) -- e.g. an unexpected exception in an
     // outbound ces.* call. Same gating + stamping as program logs; rendered
     // with a "[host]" marker so the runtime is distinguishable from the program.
-    if (!isServerZone(inst->sourceName)) return;
+    if (!inst->privileged) return;
     if (body.size() < kIpcHdr + 1) return;
     uint8_t level = body[kIpcHdr];
     size_t mlen = body.size() - kIpcHdr - 1;
@@ -1463,25 +1539,25 @@ void handleChildFrame(std::shared_ptr<Instance> inst) {
   }
   if (tag == kIpcTagExtManifest) {
     // ces.manifest{} -> store identity (name/version/description). Reported live;
-    // independent of the admin contract. /s/ only. Body: [lp name][lp ver][lp desc].
-    if (!isServerZone(inst->sourceName)) return;
+    // allowed for privileged /s/ extensions and Compute Services (bounded sizes).
+    if (!inst->privileged && !inst->isService) return;
     size_t o = kIpcHdr;
-    auto getLp = [&](std::string& dst) -> bool {
+    auto getLp = [&](std::string& dst, size_t cap) -> bool {
       if (body.size() < o + 2) return false;
       uint16_t n = ces::Buffer::peek<uint16_t>(body.data() + o); o += 2;
       if (body.size() < o + n) return false;
-      dst.assign(reinterpret_cast<const char*>(body.data() + o), n); o += n;
+      size_t take = std::min<size_t>(n, cap);
+      dst.assign(reinterpret_cast<const char*>(body.data() + o), take); o += n;
       return true;
     };
-    getLp(inst->extName); getLp(inst->extVersion); getLp(inst->extDescription);
+    getLp(inst->extName, 64);
+    getLp(inst->extVersion, 32);
+    getLp(inst->extDescription, 256);
     return;
   }
   if (tag == kIpcTagExtRegister) {
-    // ces.extension_admin{} -> store caps + commands + defaults. /s/ only. No
-    // metadata here: name/version/description arrive via ces.manifest (above).
-    // Body after header: [u8 caps][u16 cmdCount]([lp id][lp label])*
-    //   [lp config_defaults].  lp = u16 len + bytes.
-    if (!isServerZone(inst->sourceName)) return;
+    // ces.extension_admin{} -> store caps + commands + defaults. Privileged /s/ only.
+    if (!inst->privileged) return;
     size_t o = kIpcHdr;
     if (body.size() < o + 1) return;
     inst->extCaps = body[o]; o += 1;
@@ -1536,11 +1612,7 @@ void handleChildFrame(std::shared_ptr<Instance> inst) {
     return;
   }
   if (tag == kIpcTagExtUiPush) {
-    // Unsolicited panel render/toast frame (the mene push bridge or the
-    // child's change-detect tick). Relay to the host's registered sink
-    // (webadmin broadcasts it to watching WebSocket clients). Drop silently
-    // when no sink is registered.
-    if (!isServerZone(inst->sourceName) || !inst->isExtension) return;
+    if (!inst->privileged || !inst->isExtension) return;
     const std::string& src = inst->sourceName;   // "/s/<name>.lua"
     auto dot = src.rfind(".lua");
     if (dot == std::string::npos || dot <= 3) return;
@@ -1554,13 +1626,7 @@ void handleChildFrame(std::shared_ptr<Instance> inst) {
     return;
   }
   if (tag == kIpcTagExtSaveConfig) {
-    // ces.extension_admin.save_config(text): persist the instance's OWN
-    // /s/<name>.conf. /s/ extensions only; the path is derived from the
-    // instance's source, never from the frame, so an extension can only ever
-    // write its own conf. One-way, no on_config echo — the caller already
-    // applied the values it is saving. writeServerFile is direct file-handler
-    // I/O (no strand hop), safe on rpcTaskIO.
-    if (!isServerZone(inst->sourceName) || !inst->isExtension) return;
+    if (!inst->privileged || !inst->isExtension) return;
     const std::string& src = inst->sourceName;
     auto dot = src.rfind(".lua");
     if (dot == std::string::npos) return;
@@ -1796,7 +1862,7 @@ void handleChildApiCall(std::shared_ptr<Instance> inst,
   // amount (the reservation is refunded if the transfer fails). NOT settlement.
   // Args: [u64 amount][u8 srvLen][srv]. Reply: [u8 status][u64 BE granted].
   if (method == kApiMethodRequestFunds) {
-    if (!isServerZone(inst->sourceName)) {
+    if (!inst->privileged) {
       sendApiReply(inst, corr_id, kApiStatusDenied); return;
     }
     if (mlen < sizeof(uint64_t) + 1) {
@@ -2126,7 +2192,7 @@ void handleChildApiCall(std::shared_ptr<Instance> inst,
   // ces.add_peer(pubkey, address) — establish an outbound peering.
   //   Request: [32B pubkey][address bytes]. Reply: [u8 status].
   if (method == kApiMethodPeerAdd) {
-    if (!isServerZone(inst->sourceName)) {
+    if (!inst->privileged) {
       sendApiReply(inst, corr_id, kApiStatusDenied); return;
     }
     if (mlen <= 32 || mlen > 32 + 256) {
@@ -2145,7 +2211,7 @@ void handleChildApiCall(std::shared_ptr<Instance> inst,
   // ces.remove_peer(pubkey) — drop a peering.
   //   Request: [32B pubkey]. Reply: [u8 status][u8 removed].
   if (method == kApiMethodPeerRemove) {
-    if (!isServerZone(inst->sourceName)) {
+    if (!inst->privileged) {
       sendApiReply(inst, corr_id, kApiStatusDenied); return;
     }
     if (mlen < 32) { sendApiReply(inst, corr_id, kApiStatusInternal); return; }
@@ -2163,7 +2229,7 @@ void handleChildApiCall(std::shared_ptr<Instance> inst,
   // ces.grief_peer(pubkey) — raise a peer's grief; the C++ side bans it at the
   //   threshold. Request: [32B pubkey]. Reply: [u8 status].
   if (method == kApiMethodPeerGrief) {
-    if (!isServerZone(inst->sourceName)) {
+    if (!inst->privileged) {
       sendApiReply(inst, corr_id, kApiStatusDenied); return;
     }
     if (mlen < 32) { sendApiReply(inst, corr_id, kApiStatusInternal); return; }
@@ -2179,7 +2245,7 @@ void handleChildApiCall(std::shared_ptr<Instance> inst,
   }
 
   if (method == kApiMethodPeerBan) {
-    if (!isServerZone(inst->sourceName)) {
+    if (!inst->privileged) {
       sendApiReply(inst, corr_id, kApiStatusDenied); return;
     }
     if (mlen < 32) { sendApiReply(inst, corr_id, kApiStatusInternal); return; }
@@ -2196,7 +2262,7 @@ void handleChildApiCall(std::shared_ptr<Instance> inst,
   //   The host applies the reserved domain tag and hashes (server.cpp), so the signed
   //   message is always SHA256(tag || bytes). Request: [bytes]. Reply: [u8 status][sig].
   if (method == kApiMethodServerSign) {
-    if (!isServerZone(inst->sourceName)) {
+    if (!inst->privileged) {
       sendApiReply(inst, corr_id, kApiStatusDenied); return;
     }
     CesServer* server = inst->owner->server_;
@@ -2210,7 +2276,7 @@ void handleChildApiCall(std::shared_ptr<Instance> inst,
   // ces.set_peer_target(credits) — set the reserve-mining target the peer miner
   //   drives toward. Request: [u64 BE]. Reply: [u8 status].
   if (method == kApiMethodPeerTargetSet) {
-    if (!isServerZone(inst->sourceName)) {
+    if (!inst->privileged) {
       sendApiReply(inst, corr_id, kApiStatusDenied); return;
     }
     if (mlen < sizeof(uint64_t)) {
@@ -2226,7 +2292,7 @@ void handleChildApiCall(std::shared_ptr<Instance> inst,
   // ces.peer_target() — read the current reserve-mining target.
   //   Reply: [u8 status][u64 BE target].
   if (method == kApiMethodPeerTargetGet) {
-    if (!isServerZone(inst->sourceName)) {
+    if (!inst->privileged) {
       sendApiReply(inst, corr_id, kApiStatusDenied); return;
     }
     CesServer* server = inst->owner->server_;
@@ -2681,12 +2747,20 @@ inline void sendErrorAndLoop(std::shared_ptr<ReqCtx> ctx, uint8_t status) {
 }
 
 // Verb dispatch forward decls.
-void dispatchLaunch    (std::shared_ptr<ReqCtx> ctx, ces::Bytes pre);
-void dispatchKill      (std::shared_ptr<ReqCtx> ctx, ces::Bytes pre);
-void dispatchList      (std::shared_ptr<ReqCtx> ctx, ces::Bytes pre);
-void dispatchStat      (std::shared_ptr<ReqCtx> ctx, ces::Bytes pre);
-void dispatchInstances (std::shared_ptr<ReqCtx> ctx, ces::Bytes pre);
-void dispatchCall      (std::shared_ptr<ReqCtx> ctx, ces::Bytes pre);
+void dispatchLaunch        (std::shared_ptr<ReqCtx> ctx, ces::Bytes pre);
+void dispatchKill          (std::shared_ptr<ReqCtx> ctx, ces::Bytes pre);
+void dispatchList          (std::shared_ptr<ReqCtx> ctx, ces::Bytes pre);
+void dispatchStat          (std::shared_ptr<ReqCtx> ctx, ces::Bytes pre);
+void dispatchInstances     (std::shared_ptr<ReqCtx> ctx, ces::Bytes pre);
+void dispatchCall          (std::shared_ptr<ReqCtx> ctx, ces::Bytes pre);
+void dispatchResolve       (std::shared_ptr<ReqCtx> ctx, ces::Bytes pre);
+void dispatchServiceCreate (std::shared_ptr<ReqCtx> ctx, ces::Bytes pre);
+void dispatchServiceUpdate (std::shared_ptr<ReqCtx> ctx, ces::Bytes pre);
+void dispatchServiceStart  (std::shared_ptr<ReqCtx> ctx, ces::Bytes pre);
+void dispatchServiceStop   (std::shared_ptr<ReqCtx> ctx, ces::Bytes pre);
+void dispatchServiceList   (std::shared_ptr<ReqCtx> ctx, ces::Bytes pre);
+void dispatchServiceDestroy(std::shared_ptr<ReqCtx> ctx, ces::Bytes pre);
+void dispatchCallByName    (std::shared_ptr<ReqCtx> ctx, ces::Bytes pre);
 
 // ---------------------------------------------------------------------------
 // Helper: compute slot-fee window in credits.
@@ -2747,6 +2821,17 @@ struct LaunchAccept {
 // `upfront` is recorded on the Instance for visibility, not debited
 // here. `now` is the instance's birth wall-clock and the start of its
 // first billing tick.
+struct SpawnServiceOpts {
+  bool isService = false;
+  std::string codePath;
+  std::array<uint8_t, 32> codeSha256{};
+  ces::Bytes preloadedSrc;
+  uint8_t wakePolicy = 0;
+  uint32_t idleSleepS = 0;
+  uint8_t tier = 0;
+  uint64_t memMax = 0;
+};
+
 void allocateAndSpawnInstance(
     CesServer* server, const std::string& name,
     const std::array<uint8_t, 32>& ownerPk,
@@ -2754,7 +2839,8 @@ void allocateAndSpawnInstance(
     std::shared_ptr<LaunchSlot> slot,
     std::shared_ptr<PortLease> portLease,
     std::shared_ptr<PortLease> rpcPortLease,
-    std::function<void(uint64_t pid)> done) {
+    std::function<void(uint64_t pid)> done,
+    const SpawnServiceOpts* svcOpts = nullptr) {
   const auto& cfg = server->_config();
 
   auto workDir = resolveWorkDir(cfg);
@@ -2773,6 +2859,17 @@ void allocateAndSpawnInstance(
   inst->owner = H;
   inst->pid = pid;
   inst->sourceName = name;
+  inst->codePath = (svcOpts && !svcOpts->codePath.empty()) ? svcOpts->codePath : name;
+  inst->isService = (svcOpts && svcOpts->isService);
+  inst->privileged = isServerZone(inst->sourceName) && isServerZone(inst->codePath);
+  if (svcOpts) {
+    inst->codeSha256 = svcOpts->codeSha256;
+    inst->wakePolicy = svcOpts->wakePolicy;
+    inst->idleSleepS = svcOpts->idleSleepS;
+    inst->tier = svcOpts->tier;
+    inst->memMax = svcOpts->memMax;
+  }
+  inst->lastActiveUs = now;
   inst->ownerPk = ownerPk;
   inst->programPubkey = programPubkey;
   inst->programPrivkey = programPrivkey;
@@ -2788,22 +2885,32 @@ void allocateAndSpawnInstance(
     return;
   }
 
-  // Slurp the Lua source before spawning — if the source file is gone
-  // or unreadable on disk, fail cleanly rather than after spawning a
-  // child with nothing to run.
-  auto srcBytes = readSourceBytes(cfg, name);
+  // Slurp the Lua source before spawning — for Compute Services use the
+  // already SHA-256-verified preloaded code bytes from service_code_path.
+  ces::Bytes srcBytes;
+  if (svcOpts && !svcOpts->preloadedSrc.empty()) {
+    srcBytes = svcOpts->preloadedSrc;
+  } else {
+    srcBytes = readSourceBytes(cfg, inst->codePath);
+    if (!srcBytes.empty()) {
+      minx::Hash h = ces::sha256(srcBytes.data(), srcBytes.size());
+      std::memcpy(inst->codeSha256.data(), h.data(), 32);
+    }
+  }
   if (srcBytes.empty()) {
-    LOGWARNING << "source read failed" << SVAR(name);
+    LOGWARNING << "source read failed" << SVAR(inst->codePath);
     ::close(lfd);
     teardownInstance(*inst);
     done(0);
     return;
   }
 
+  const uint64_t procMemMax = (inst->memMax > 0 && inst->memMax < cfg.computeProcessMemMax)
+                                ? inst->memMax : cfg.computeProcessMemMax;
   pid_t ospid = spawnChild(cfg.cesComputeChildBinary,
                            inst->socketPath,
                            cfg.cesComputeUser,
-                           cfg.computeProcessMemMax,
+                           procMemMax,
                            cfg.computeClientPoolSize);
   if (ospid <= 0) {
     LOGWARNING << "spawn failed"
@@ -2836,7 +2943,7 @@ void allocateAndSpawnInstance(
     LOGWARNING << "acceptor assign failed"
                << SVAR(aec.message());
     ::close(lfd);
-    killAndReap(pid);
+    killAndReap(inst->ospid);
     teardownInstance(*inst);
     st->done(0);
     return;
@@ -2971,6 +3078,13 @@ void dispatchLaunch(std::shared_ptr<ReqCtx> ctx, ces::Bytes pre) {
   }
 
   // Source-file owner + balance check via the file handler.
+  // Legacy LAUNCH targets flat .lua files only; permanent services use SERVICE_START.
+  if (FileHandler* fh = reqServer(ctx)->fileHandler()) {
+    ServiceMeta sm;
+    if (fh->readServiceMeta(name, sm, /*includeBalance=*/false, /*requireService=*/true)) {
+      sendErrorAndLoop(ctx, CES_ERROR_BAD_INPUT); return;
+    }
+  }
   std::array<uint8_t, 32> ownerPk{};
   uint64_t fileBalance = 0;
   if (!fhReadOwnerAndBalance(reqServer(ctx), name, ownerPk, fileBalance)) {
@@ -3504,6 +3618,589 @@ void dispatchCall(std::shared_ptr<ReqCtx> ctx, ces::Bytes pre) {
     });
 }
 
+// ---------------------------------------------------------------------------
+// Permanent Compute Service verbs (0x07..0x0e)
+// ---------------------------------------------------------------------------
+
+void putLenPrefixedStr(ces::Bytes& out, const std::string& s) {
+  ces::Buffer::put<uint16_t>(out, static_cast<uint16_t>(s.size()));
+  out.insert(out.end(),
+             reinterpret_cast<const uint8_t*>(s.data()),
+             reinterpret_cast<const uint8_t*>(s.data()) + s.size());
+}
+
+// Wrap a variable-length response payload in a leading [u32 bodyLen] fixed
+// preamble so clients read the entire payload in one readExact().
+ces::Bytes wrapVarResp(const ces::Bytes& body) {
+  ces::Bytes out;
+  out.reserve(sizeof(uint32_t) + body.size());
+  ces::Buffer::put<uint32_t>(out, static_cast<uint32_t>(body.size()));
+  out.insert(out.end(), body.begin(), body.end());
+  return out;
+}
+
+// 0x07 RESOLVE (public, allowMissingOrigin = true)
+//   Req:  [u16 targetLen][target]
+//   Resp: [u32 bodyLen] + ComputeResolveResult wire encoding
+void dispatchResolve(std::shared_ptr<ReqCtx> ctx, ces::Bytes pre) {
+  ces::Buffer buf(std::move(pre));
+  std::string target;
+  try {
+    uint16_t len = buf.get<uint16_t>();
+    if (len == 0 || len > kMaxNameLen) {
+      sendErrorAndLoop(ctx, CES_ERROR_BAD_NAME); return;
+    }
+    target = buf.getBytes<std::string>(len);
+  } catch (const std::out_of_range&) {
+    sendErrorAndLoop(ctx, CES_ERROR_BAD_INPUT); return;
+  }
+
+  CesServer* server = reqServer(ctx);
+  const auto& cfg = server->_config();
+  auto chg = chargeSignerSync(
+      server, ctx->bound.boundPubkey,
+      static_cast<int64_t>(server->discountFee(FeeKind::Query, cfg.feeQuery)),
+      ctx->reqNonce, ctx->reqSigHash,
+      static_cast<int64_t>(cfg.getFeeError()), /*allowMissingOrigin=*/true);
+  if (chg.status != CES_OK) { sendErrorAndLoop(ctx, chg.status); return; }
+
+  ComputeResolveResult r;
+  server->computeHandler()->resolveTarget(target, r);
+
+  ces::Bytes body;
+  body.push_back(r.exists ? 1 : 0);
+  body.push_back(r.state);
+  body.push_back(r.isService ? 1 : 0);
+  putLenPrefixedStr(body, r.path);
+  putLenPrefixedStr(body, r.codePath);
+  body.insert(body.end(), r.codeSha256.begin(), r.codeSha256.end());
+  body.insert(body.end(), r.ownerPubkey.begin(), r.ownerPubkey.end());
+  body.insert(body.end(), r.programPubkey.begin(), r.programPubkey.end());
+  ces::Buffer::put<uint64_t>(body, r.pid);
+  ces::Buffer::put<uint16_t>(body, r.rpcPort);
+  ces::Buffer::put<uint16_t>(body, r.plexPort);
+  body.push_back(r.acceptsConn ? 1 : 0);
+  ces::Buffer::put<uint64_t>(body, r.startedAtUs);
+  body.push_back(r.wakePolicy);
+  ces::Buffer::put<uint32_t>(body, r.idleSleepS);
+  body.push_back(r.tier);
+  ces::Buffer::put<uint64_t>(body, r.memMax);
+  putLenPrefixedStr(body, r.manifestName);
+  putLenPrefixedStr(body, r.manifestVersion);
+  putLenPrefixedStr(body, r.manifestDesc);
+  putLenPrefixedStr(body, r.redirect);
+  sendResponseAndLoop(ctx, CES_OK, wrapVarResp(body));
+}
+
+// 0x08 SERVICE_CREATE (owner)
+//   Req:  [u16 pathLen][path][u16 codePathLen][codePath][32B codeSha256]
+//         [u8 flags][u64 initialDeposit][u8 wakePolicy][u32 idleSleepS]
+//         [u8 tier][u64 memMax]
+//   Resp: [u32 bodyLen][32B progPubkey][32B effectiveSha256]
+//         [u64 balance][u64 costDebited][u64 pid][u64 startedAtUs]
+void dispatchServiceCreate(std::shared_ptr<ReqCtx> ctx, ces::Bytes pre) {
+  ces::Buffer buf(std::move(pre));
+  std::string rawPath, rawCodePath;
+  std::array<uint8_t, 32> codeSha256{};
+  uint8_t flags = 0, wakePolicy = 0, tier = 0;
+  uint64_t initialDeposit = 0, memMax = 0;
+  uint32_t idleSleepS = kDefaultServiceIdleSleepS;
+  try {
+    uint16_t plen = buf.get<uint16_t>();
+    if (plen == 0 || plen > kMaxNameLen) {
+      sendErrorAndLoop(ctx, CES_ERROR_BAD_NAME); return;
+    }
+    rawPath = buf.getBytes<std::string>(plen);
+    uint16_t clen = buf.get<uint16_t>();
+    if (clen == 0 || clen > kMaxNameLen) {
+      sendErrorAndLoop(ctx, CES_ERROR_BAD_NAME); return;
+    }
+    rawCodePath = buf.getBytes<std::string>(clen);
+    codeSha256 = buf.get<std::array<uint8_t, 32>>();
+    flags = buf.get<uint8_t>();
+    initialDeposit = buf.get<uint64_t>();
+    wakePolicy = buf.get<uint8_t>();
+    idleSleepS = buf.get<uint32_t>();
+    tier = buf.get<uint8_t>();
+    memMax = buf.get<uint64_t>();
+  } catch (const std::out_of_range&) {
+    sendErrorAndLoop(ctx, CES_ERROR_BAD_INPUT); return;
+  }
+
+  CesServer* server = reqServer(ctx);
+  FileHandler* fh = server->fileHandler();
+  ComputeHandler* H = server->computeHandler();
+  if (!fh || !H) { sendErrorAndLoop(ctx, CES_ERROR_COMPUTE_NO_FILE_HANDLER); return; }
+
+  std::string canonPath, canonCodePath;
+  if (!H->expandServiceCreatePath(rawPath, canonPath)) {
+    sendErrorAndLoop(ctx, CES_ERROR_BAD_NAME); return;
+  }
+  if (!H->expandServiceCreatePath(rawCodePath, canonCodePath)) {
+    sendErrorAndLoop(ctx, CES_ERROR_BAD_NAME); return;
+  }
+
+  FileHandler::ServiceCreateReq req;
+  req.path = canonPath;
+  req.codePath = canonCodePath;
+  req.codeSha256 = codeSha256;
+  req.pinCode = (flags & kSvcCreateFlagPin) != 0;
+  req.unpinCode = (flags & kSvcCreateFlagUnpin) != 0;
+  req.initialDeposit = initialDeposit;
+  req.wakePolicy = wakePolicy;
+  req.idleSleepS = idleSleepS;
+  req.tier = tier;
+  req.memMax = memMax;
+  req.signer = ctx->bound.boundPubkey;
+  req.reqNonce = ctx->reqNonce;
+  req.reqSigHash = ctx->reqSigHash;
+  const bool autoStart = (flags & kSvcCreateFlagAutoStart) != 0;
+
+  fh->createService(
+      std::move(req),
+      [ctx, H, autoStart](FileHandler::ServiceCreateResp r) mutable {
+        if (r.status != CES_OK) { sendErrorAndLoop(ctx, r.status); return; }
+        auto sendOk = [ctx, meta = r.meta, cost = r.costDebited](
+                          uint64_t pid, uint64_t startedAtUs) {
+          ces::Bytes body;
+          body.insert(body.end(), meta.programPubkey.begin(), meta.programPubkey.end());
+          body.insert(body.end(), meta.codeSha256.begin(), meta.codeSha256.end());
+          ces::Buffer::put<uint64_t>(body, meta.balance);
+          ces::Buffer::put<uint64_t>(body, cost);
+          ces::Buffer::put<uint64_t>(body, pid);
+          ces::Buffer::put<uint64_t>(body, startedAtUs);
+          sendResponseAndLoop(ctx, CES_OK, wrapVarResp(body));
+        };
+        if (!autoStart) { sendOk(0, 0); return; }
+        H->ensureServiceRunning(
+            r.meta.path, /*autoWake=*/false,
+            [ctx, H, sendOk = std::move(sendOk)](uint8_t src, uint64_t pid) mutable {
+              if (src != CES_OK) { sendErrorAndLoop(ctx, src); return; }
+              uint64_t started = 0;
+              if (auto it = H->instances_.find(pid); it != H->instances_.end())
+                started = it->second->startedAtUs;
+              sendOk(pid, started);
+            });
+      },
+      ctx->stream->get_executor());
+}
+
+// 0x09 SERVICE_UPDATE (owner)
+//   Req:  [u16 targetLen][target][u16 mask][u16 codePathLen][codePath]
+//         [32B codeSha256][u8 wakePolicy][u32 idleSleepS][u8 tier][u64 memMax]
+//   Resp: [u32 bodyLen][32B effectiveSha256][u64 pid][u64 startedAtUs]
+//         [u8 wakePolicy][u32 idleSleepS][u8 tier][u64 memMax]
+void dispatchServiceUpdate(std::shared_ptr<ReqCtx> ctx, ces::Bytes pre) {
+  ces::Buffer buf(std::move(pre));
+  std::string rawTarget, rawCodePath;
+  uint16_t mask = 0;
+  std::array<uint8_t, 32> codeSha256{};
+  uint8_t wakePolicy = 0, tier = 0;
+  uint32_t idleSleepS = 0;
+  uint64_t memMax = 0;
+  try {
+    uint16_t tlen = buf.get<uint16_t>();
+    if (tlen == 0 || tlen > kMaxNameLen) {
+      sendErrorAndLoop(ctx, CES_ERROR_BAD_NAME); return;
+    }
+    rawTarget = buf.getBytes<std::string>(tlen);
+    mask = buf.get<uint16_t>();
+    uint16_t clen = buf.get<uint16_t>();
+    if (clen > kMaxNameLen) {
+      sendErrorAndLoop(ctx, CES_ERROR_BAD_NAME); return;
+    }
+    if (clen > 0) rawCodePath = buf.getBytes<std::string>(clen);
+    codeSha256 = buf.get<std::array<uint8_t, 32>>();
+    wakePolicy = buf.get<uint8_t>();
+    idleSleepS = buf.get<uint32_t>();
+    tier = buf.get<uint8_t>();
+    memMax = buf.get<uint64_t>();
+  } catch (const std::out_of_range&) {
+    sendErrorAndLoop(ctx, CES_ERROR_BAD_INPUT); return;
+  }
+
+  CesServer* server = reqServer(ctx);
+  FileHandler* fh = server->fileHandler();
+  ComputeHandler* H = server->computeHandler();
+  if (!fh || !H) { sendErrorAndLoop(ctx, CES_ERROR_COMPUTE_NO_FILE_HANDLER); return; }
+
+  ComputeResolveResult resolved;
+  if (!H->resolveTarget(rawTarget, resolved) || !resolved.exists ||
+      !resolved.isService || !resolved.redirect.empty()) {
+    sendErrorAndLoop(ctx, CES_ERROR_FILE_NOT_FOUND); return;
+  }
+
+  FileHandler::ServiceUpdateReq req;
+  req.path = resolved.path;
+  req.updateCode = (mask & kSvcUpdateMaskCode) != 0;
+  if (req.updateCode) {
+    if (!H->expandServiceCreatePath(rawCodePath, req.codePath)) {
+      sendErrorAndLoop(ctx, CES_ERROR_BAD_NAME); return;
+    }
+  }
+  req.updateCodeSha256 = (mask & kSvcUpdateMaskCodeSha256) != 0;
+  req.codeSha256 = codeSha256;
+  req.pinCode = (mask & kSvcUpdateMaskPin) != 0;
+  req.unpinCode = (mask & kSvcUpdateMaskUnpin) != 0;
+  req.updateWakePolicy = (mask & kSvcUpdateMaskWakePolicy) != 0;
+  req.wakePolicy = wakePolicy;
+  req.updateIdleSleepS = (mask & kSvcUpdateMaskIdleSleepS) != 0;
+  req.idleSleepS = idleSleepS;
+  req.updateTier = (mask & kSvcUpdateMaskTier) != 0;
+  req.tier = tier;
+  req.updateMemMax = (mask & kSvcUpdateMaskMemMax) != 0;
+  req.memMax = memMax;
+  req.signer = ctx->bound.boundPubkey;
+  req.reqNonce = ctx->reqNonce;
+  req.reqSigHash = ctx->reqSigHash;
+
+  FileHandler::ServiceUpdateResp r = fh->updateService(req);
+  if (r.status != CES_OK) { sendErrorAndLoop(ctx, r.status); return; }
+
+  auto sendOk = [ctx, meta = r.meta](uint64_t pid, uint64_t startedAtUs) {
+    ces::Bytes body;
+    body.insert(body.end(), meta.codeSha256.begin(), meta.codeSha256.end());
+    ces::Buffer::put<uint64_t>(body, pid);
+    ces::Buffer::put<uint64_t>(body, startedAtUs);
+    body.push_back(meta.wakePolicy);
+    ces::Buffer::put<uint32_t>(body, meta.idleSleepS);
+    body.push_back(meta.tier);
+    ces::Buffer::put<uint64_t>(body, meta.memMax);
+    sendResponseAndLoop(ctx, CES_OK, wrapVarResp(body));
+  };
+
+  // Check if an Activation is currently live for this service.
+  uint64_t livePid = 0;
+  if (auto nit = H->byName_.find(resolved.path);
+      nit != H->byName_.end() && !nit->second.empty()) {
+    livePid = *nit->second.begin();
+  }
+  const bool wantRestart = (mask & kSvcUpdateMaskRestart) != 0;
+  if (livePid != 0 && wantRestart) {
+    killByPid(*H, livePid);
+    H->ensureServiceRunning(
+        resolved.path, /*autoWake=*/false,
+        [ctx, H, sendOk = std::move(sendOk)](uint8_t src, uint64_t pid) mutable {
+          if (src != CES_OK) { sendErrorAndLoop(ctx, src); return; }
+          uint64_t started = 0;
+          if (auto it = H->instances_.find(pid); it != H->instances_.end())
+            started = it->second->startedAtUs;
+          sendOk(pid, started);
+        });
+    return;
+  }
+  uint64_t started = 0;
+  if (livePid != 0) {
+    if (auto it = H->instances_.find(livePid); it != H->instances_.end()) {
+      it->second->wakePolicy = r.meta.wakePolicy;
+      it->second->idleSleepS = r.meta.idleSleepS;
+      it->second->tier = r.meta.tier;
+      it->second->memMax = r.meta.memMax;
+      started = it->second->startedAtUs;
+    }
+  }
+  sendOk(livePid, started);
+}
+
+// 0x0a SERVICE_START (owner): idempotent singleton start
+//   Req:  [u16 targetLen][target]
+//   Resp: [u64 pid][u64 startedAtUs]
+void dispatchServiceStart(std::shared_ptr<ReqCtx> ctx, ces::Bytes pre) {
+  ces::Buffer buf(std::move(pre));
+  std::string rawTarget;
+  try {
+    uint16_t len = buf.get<uint16_t>();
+    if (len == 0 || len > kMaxNameLen) {
+      sendErrorAndLoop(ctx, CES_ERROR_BAD_NAME); return;
+    }
+    rawTarget = buf.getBytes<std::string>(len);
+  } catch (const std::out_of_range&) {
+    sendErrorAndLoop(ctx, CES_ERROR_BAD_INPUT); return;
+  }
+
+  CesServer* server = reqServer(ctx);
+  ComputeHandler* H = server->computeHandler();
+  ComputeResolveResult resolved;
+  if (!H->resolveTarget(rawTarget, resolved) || !resolved.exists ||
+      !resolved.isService || !resolved.redirect.empty()) {
+    sendErrorAndLoop(ctx, CES_ERROR_FILE_NOT_FOUND); return;
+  }
+  if (std::memcmp(resolved.ownerPubkey.data(),
+                  ctx->bound.boundPubkey.getHash().data(), 32) != 0) {
+    sendErrorAndLoop(ctx, CES_ERROR_NOT_OWNER); return;
+  }
+
+  const auto& cfg = server->_config();
+  auto chg = chargeSignerSync(
+      server, ctx->bound.boundPubkey,
+      static_cast<int64_t>(server->discountFee(FeeKind::Query, cfg.feeQuery)),
+      ctx->reqNonce, ctx->reqSigHash,
+      static_cast<int64_t>(cfg.getFeeError()), /*allowMissingOrigin=*/false);
+  if (chg.status != CES_OK) { sendErrorAndLoop(ctx, chg.status); return; }
+
+  H->ensureServiceRunning(
+      resolved.path, /*autoWake=*/false,
+      [ctx, H](uint8_t rc, uint64_t pid) {
+        if (rc != CES_OK || pid == 0) {
+          sendErrorAndLoop(ctx, rc != CES_OK ? rc : static_cast<uint8_t>(CES_ERROR_INTERNAL));
+          return;
+        }
+        uint64_t started = 0;
+        if (auto it = H->instances_.find(pid); it != H->instances_.end())
+          started = it->second->startedAtUs;
+        ces::Bytes resp;
+        ces::Buffer::put<uint64_t>(resp, pid);
+        ces::Buffer::put<uint64_t>(resp, started);
+        sendResponseAndLoop(ctx, CES_OK, std::move(resp));
+      });
+}
+
+// 0x0b SERVICE_STOP (owner): stop live Activation PID, preserve permanent state
+//   Req:  [u16 targetLen][target]
+//   Resp: [u8 wasRunning]
+void dispatchServiceStop(std::shared_ptr<ReqCtx> ctx, ces::Bytes pre) {
+  ces::Buffer buf(std::move(pre));
+  std::string rawTarget;
+  try {
+    uint16_t len = buf.get<uint16_t>();
+    if (len == 0 || len > kMaxNameLen) {
+      sendErrorAndLoop(ctx, CES_ERROR_BAD_NAME); return;
+    }
+    rawTarget = buf.getBytes<std::string>(len);
+  } catch (const std::out_of_range&) {
+    sendErrorAndLoop(ctx, CES_ERROR_BAD_INPUT); return;
+  }
+
+  CesServer* server = reqServer(ctx);
+  ComputeHandler* H = server->computeHandler();
+  ComputeResolveResult resolved;
+  if (!H->resolveTarget(rawTarget, resolved) || !resolved.exists ||
+      !resolved.isService || !resolved.redirect.empty()) {
+    sendErrorAndLoop(ctx, CES_ERROR_FILE_NOT_FOUND); return;
+  }
+  if (std::memcmp(resolved.ownerPubkey.data(),
+                  ctx->bound.boundPubkey.getHash().data(), 32) != 0) {
+    sendErrorAndLoop(ctx, CES_ERROR_NOT_OWNER); return;
+  }
+
+  const auto& cfg = server->_config();
+  auto chg = chargeSignerSync(
+      server, ctx->bound.boundPubkey,
+      static_cast<int64_t>(server->discountFee(FeeKind::Query, cfg.feeQuery)),
+      ctx->reqNonce, ctx->reqSigHash,
+      static_cast<int64_t>(cfg.getFeeError()), /*allowMissingOrigin=*/false);
+  if (chg.status != CES_OK) { sendErrorAndLoop(ctx, chg.status); return; }
+
+  uint8_t wasRunning = 0;
+  if (!chg.duplicate) {
+    if (auto it = H->byName_.find(resolved.path); it != H->byName_.end()) {
+      std::vector<uint64_t> ids(it->second.begin(), it->second.end());
+      wasRunning = ids.empty() ? 0 : 1;
+      for (uint64_t pid : ids) killByPid(*H, pid);
+    }
+  }
+  ces::Bytes resp;
+  resp.push_back(wasRunning);
+  sendResponseAndLoop(ctx, CES_OK, std::move(resp));
+}
+
+// 0x0c SERVICE_LIST (owner): list all permanent services owned by signer
+//   Req:  (empty after reqNonce)
+//   Resp: [u32 bodyLen][u32 count] + count * service entry
+void dispatchServiceList(std::shared_ptr<ReqCtx> ctx, ces::Bytes /*pre*/) {
+  CesServer* server = reqServer(ctx);
+  FileHandler* fh = server->fileHandler();
+  ComputeHandler* H = server->computeHandler();
+  if (!fh || !H) { sendErrorAndLoop(ctx, CES_ERROR_COMPUTE_NO_FILE_HANDLER); return; }
+
+  const auto& cfg = server->_config();
+  auto chg = chargeSignerSync(
+      server, ctx->bound.boundPubkey,
+      static_cast<int64_t>(server->discountFee(FeeKind::Query, cfg.feeQuery)),
+      ctx->reqNonce, ctx->reqSigHash,
+      static_cast<int64_t>(cfg.getFeeError()), /*allowMissingOrigin=*/false);
+  if (chg.status != CES_OK) { sendErrorAndLoop(ctx, chg.status); return; }
+
+  std::array<uint8_t, 32> ownerArr{};
+  std::memcpy(ownerArr.data(), ctx->bound.boundPubkey.getHash().data(), 32);
+  auto svcs = fh->listServicesByOwner(ownerArr, /*includeBalance=*/true);
+
+  ces::Bytes body;
+  ces::Buffer::put<uint32_t>(body, static_cast<uint32_t>(svcs.size()));
+  for (const auto& s : svcs) {
+    putLenPrefixedStr(body, s.path);
+    putLenPrefixedStr(body, s.codePath);
+    body.insert(body.end(), s.codeSha256.begin(), s.codeSha256.end());
+    body.insert(body.end(), s.programPubkey.begin(), s.programPubkey.end());
+
+    uint8_t state =
+        (s.wakePolicy == static_cast<uint8_t>(ServiceWakePolicy::WakeOnCall))
+            ? static_cast<uint8_t>(ServiceRunState::Hibernated)
+            : static_cast<uint8_t>(ServiceRunState::Offline);
+    uint64_t pid = 0, startedAt = 0, rss = 0;
+    uint32_t cpuBp = 0;
+    uint16_t rpcPort = 0;
+    if (auto nit = H->byName_.find(s.path);
+        nit != H->byName_.end() && !nit->second.empty()) {
+      uint64_t p = *nit->second.begin();
+      if (auto iit = H->instances_.find(p); iit != H->instances_.end()) {
+        state = static_cast<uint8_t>(ServiceRunState::Online);
+        pid = iit->second->pid;
+        startedAt = iit->second->startedAtUs;
+        cpuBp = iit->second->cpuBasisPoints;
+        rss = iit->second->rssBytes;
+        rpcPort = iit->second->rpcPort;
+      }
+    }
+    body.push_back(state);
+    ces::Buffer::put<uint64_t>(body, pid);
+    ces::Buffer::put<uint64_t>(body, s.balance);
+    ces::Buffer::put<uint64_t>(body, startedAt);
+    ces::Buffer::put<uint32_t>(body, cpuBp);
+    ces::Buffer::put<uint64_t>(body, rss);
+    ces::Buffer::put<uint16_t>(body, rpcPort);
+    body.push_back(s.wakePolicy);
+    ces::Buffer::put<uint32_t>(body, s.idleSleepS);
+    body.push_back(s.tier);
+    ces::Buffer::put<uint64_t>(body, s.memMax);
+  }
+  sendResponseAndLoop(ctx, CES_OK, wrapVarResp(body));
+}
+
+// 0x0d SERVICE_DESTROY (owner): kill Activation + delete kFileTypeService + refund
+//   Req:  [u16 targetLen][target]
+//   Resp: [u64 refunded]
+void dispatchServiceDestroy(std::shared_ptr<ReqCtx> ctx, ces::Bytes pre) {
+  ces::Buffer buf(std::move(pre));
+  std::string rawTarget;
+  try {
+    uint16_t len = buf.get<uint16_t>();
+    if (len == 0 || len > kMaxNameLen) {
+      sendErrorAndLoop(ctx, CES_ERROR_BAD_NAME); return;
+    }
+    rawTarget = buf.getBytes<std::string>(len);
+  } catch (const std::out_of_range&) {
+    sendErrorAndLoop(ctx, CES_ERROR_BAD_INPUT); return;
+  }
+
+  CesServer* server = reqServer(ctx);
+  FileHandler* fh = server->fileHandler();
+  ComputeHandler* H = server->computeHandler();
+  if (!fh || !H) { sendErrorAndLoop(ctx, CES_ERROR_COMPUTE_NO_FILE_HANDLER); return; }
+
+  ComputeResolveResult resolved;
+  if (!H->resolveTarget(rawTarget, resolved) || !resolved.exists ||
+      !resolved.isService || !resolved.redirect.empty()) {
+    sendErrorAndLoop(ctx, CES_ERROR_FILE_NOT_FOUND); return;
+  }
+  if (std::memcmp(resolved.ownerPubkey.data(),
+                  ctx->bound.boundPubkey.getHash().data(), 32) != 0) {
+    sendErrorAndLoop(ctx, CES_ERROR_NOT_OWNER); return;
+  }
+
+  // Stop any live Activation first so it cannot touch the store during delete.
+  if (auto it = H->byName_.find(resolved.path); it != H->byName_.end()) {
+    std::vector<uint64_t> ids(it->second.begin(), it->second.end());
+    for (uint64_t pid : ids) killByPid(*H, pid);
+  }
+
+  FileHandler::ServiceDestroyResp r = fh->destroyService(
+      resolved.path, ctx->bound.boundPubkey, ctx->reqNonce, ctx->reqSigHash);
+  if (r.status != CES_OK) { sendErrorAndLoop(ctx, r.status); return; }
+
+  ces::Bytes resp;
+  ces::Buffer::put<uint64_t>(resp, r.refunded);
+  sendResponseAndLoop(ctx, CES_OK, std::move(resp));
+}
+
+// 0x0e CALL_BY_NAME (any signer): paid call by target, auto-waking WakeOnCall
+//   Req preamble: [u16 targetLen][target][u64 value][u32 memoLen][32B memoHash]
+//   Req body:     memo bytes
+//   Resp:         identical to 0x06 CALL ([u32 replyLen][32B sha256] + body)
+void dispatchCallByName(std::shared_ptr<ReqCtx> ctx, ces::Bytes pre) {
+  ces::Buffer buf(std::move(pre));
+  std::string target;
+  uint64_t value = 0;
+  uint32_t memoLen = 0;
+  std::array<uint8_t, 32> memoHash{};
+  try {
+    uint16_t tlen = buf.get<uint16_t>();
+    if (tlen == 0 || tlen > kMaxNameLen) {
+      ctx->errorAndClose(CES_ERROR_BAD_NAME); return;
+    }
+    target = buf.getBytes<std::string>(tlen);
+    value = buf.get<uint64_t>();
+    memoLen = buf.get<uint32_t>();
+    memoHash = buf.get<std::array<uint8_t, 32>>();
+  } catch (const std::out_of_range&) {
+    ctx->errorAndClose(CES_ERROR_BAD_INPUT); return;
+  }
+  if (memoLen > CES_L2_CALL_MAX_MEMO) {
+    ctx->errorAndClose(CES_ERROR_BAD_INPUT); return;
+  }
+
+  auto memo = std::make_shared<ces::Bytes>(memoLen);
+  auto finish = [ctx, target, value, memo, memoHash]() {
+    minx::Hash got = ces::sha256(memo->data(), memo->size());
+    if (std::memcmp(got.data(), memoHash.data(), 32) != 0) {
+      sendErrorAndLoop(ctx, CES_ERROR_INTERNAL); return;
+    }
+    CesServer* server = reqServer(ctx);
+    ComputeHandler* H = server->computeHandler();
+
+    ComputeResolveResult info;
+    if (!H->resolveTarget(target, info) || !info.exists ||
+        !info.redirect.empty()) {
+      sendErrorAndLoop(ctx, CES_ERROR_TARGET_NOT_FOUND); return;
+    }
+    if (info.state == static_cast<uint8_t>(ServiceRunState::Offline)) {
+      sendErrorAndLoop(ctx, CES_ERROR_COMPUTE_SERVICE_OFFLINE); return;
+    }
+
+    // Charge per-op query fee BEFORE any auto-wake so an attacker cannot wake
+    // hibernated services for free. Opt out of dedup (reqNonce=0) like CALL.
+    const auto& cfg = server->_config();
+    auto chg = chargeSignerSync(
+        server, ctx->bound.boundPubkey,
+        static_cast<int64_t>(server->discountFee(FeeKind::Query, cfg.feeQuery)),
+        /*reqNonce=*/0, ctx->reqSigHash,
+        static_cast<int64_t>(cfg.getFeeError()), /*allowMissingOrigin=*/false);
+    if (chg.status != CES_OK) { sendErrorAndLoop(ctx, chg.status); return; }
+
+    auto deliverToPid = [ctx, server, H, value, memo](uint64_t pid) {
+      minx::Hash signer = ctx->bound.boundPubkey.getHash();
+      ces::Bytes blob;
+      ces::Buffer::put<uint64_t>(blob, pid);
+      blob.insert(blob.end(), memo->begin(), memo->end());
+      uint8_t rc = server->enqueueChannelL2Call(H, signer, value,
+                                                std::move(blob), ctx);
+      if (rc != CES_OK) { sendErrorAndLoop(ctx, rc); return; }
+    };
+
+    if (info.state == static_cast<uint8_t>(ServiceRunState::Online)) {
+      deliverToPid(info.pid);
+      return;
+    }
+    // Hibernated WakeOnCall service: wake singleton Activation and deliver!
+    H->ensureServiceRunning(
+        info.path, /*autoWake=*/true,
+        [ctx, deliverToPid = std::move(deliverToPid)](uint8_t wrc, uint64_t pid) {
+          if (wrc != CES_OK || pid == 0) {
+            sendErrorAndLoop(ctx, wrc != CES_OK ? wrc : static_cast<uint8_t>(CES_ERROR_INTERNAL));
+            return;
+          }
+          deliverToPid(pid);
+        });
+  };
+  if (memoLen == 0) { finish(); return; }
+  boost::asio::async_read(
+      *ctx->stream, boost::asio::buffer(*memo),
+      [finish](const boost::system::error_code& ec, std::size_t) {
+        if (ec) return;
+        finish();
+      });
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -3521,17 +4218,25 @@ void ComputeHandler::serve(std::shared_ptr<minx::RudpStream> stream,
   // accepts() also gates "still serving?" — false on stop() ends the loop.
   proto.accepts = [self](uint8_t verb) {
     return !self->stopped_.load() &&
-           verb >= kVerbLaunch && verb <= kVerbCall;
+           verb >= kVerbLaunch && verb <= kVerbCallByName;
   };
   proto.dispatch = [](std::shared_ptr<ReqCtx> ctx, ces::Bytes pre) {
     switch (ctx->verb) {
-      case kVerbLaunch:    dispatchLaunch   (ctx, std::move(pre)); break;
-      case kVerbKill:      dispatchKill     (ctx, std::move(pre)); break;
-      case kVerbList:      dispatchList     (ctx, std::move(pre)); break;
-      case kVerbStat:      dispatchStat     (ctx, std::move(pre)); break;
-      case kVerbInstances: dispatchInstances(ctx, std::move(pre)); break;
-      case kVerbCall:      dispatchCall     (ctx, std::move(pre)); break;
-      default:             ctx->error(CES_ERROR_BAD_INPUT); break;
+      case kVerbLaunch:         dispatchLaunch        (ctx, std::move(pre)); break;
+      case kVerbKill:           dispatchKill          (ctx, std::move(pre)); break;
+      case kVerbList:           dispatchList          (ctx, std::move(pre)); break;
+      case kVerbStat:           dispatchStat          (ctx, std::move(pre)); break;
+      case kVerbInstances:      dispatchInstances     (ctx, std::move(pre)); break;
+      case kVerbCall:           dispatchCall          (ctx, std::move(pre)); break;
+      case kVerbResolve:        dispatchResolve       (ctx, std::move(pre)); break;
+      case kVerbServiceCreate:  dispatchServiceCreate (ctx, std::move(pre)); break;
+      case kVerbServiceUpdate:  dispatchServiceUpdate (ctx, std::move(pre)); break;
+      case kVerbServiceStart:   dispatchServiceStart  (ctx, std::move(pre)); break;
+      case kVerbServiceStop:    dispatchServiceStop   (ctx, std::move(pre)); break;
+      case kVerbServiceList:    dispatchServiceList   (ctx, std::move(pre)); break;
+      case kVerbServiceDestroy: dispatchServiceDestroy(ctx, std::move(pre)); break;
+      case kVerbCallByName:     dispatchCallByName    (ctx, std::move(pre)); break;
+      default:                  ctx->error(CES_ERROR_BAD_INPUT); break;
     }
   };
   cesPlexServe(std::move(stream), std::move(bound), server_,
@@ -3820,6 +4525,7 @@ void ComputeHandler::onApplicationMsg(
   for (uint64_t pid : it->second) {
     auto inst = instances_.find(pid);
     if (inst == instances_.end()) continue;
+    inst->second->lastActiveUs = getMicrosSinceEpoch();
     sendDeliverFrame(inst->second, senderPfx, data + 11, payloadLen);
   }
 }
@@ -3910,9 +4616,335 @@ uint16_t ComputeHandler::testInstanceRpcPort(uint64_t pid) {
 }
 
 // ---------------------------------------------------------------------------
-// /ces/lua/1 + /ces/peer/1 cross-handler primitives — the lua / peer handlers
-// call into these from rpcTaskIO_'s strand. See compute_handler.h.
+// /ces/lua/1 + /ces/peer/1 + Compute Service cross-handler primitives — all
+// run on rpcTaskIO_'s strand. See compute_handler.h.
 // ---------------------------------------------------------------------------
+
+namespace {
+
+std::string hexLower32(const uint8_t* p) {
+  static const char kHex[] = "0123456789abcdef";
+  std::string out(64, '0');
+  for (size_t i = 0; i < 32; ++i) {
+    out[i * 2]     = kHex[p[i] >> 4];
+    out[i * 2 + 1] = kHex[p[i] & 0xF];
+  }
+  return out;
+}
+
+bool validTargetChars(const std::string& s) {
+  if (s.empty() || s.size() > kMaxNameLen) return false;
+  for (unsigned char c : s) {
+    if (c < 0x21 || c == 0x7f) return false;
+  }
+  return true;
+}
+
+bool hasLuaSuffix(const std::string& p) {
+  return p.size() >= 4 && p.compare(p.size() - 4, 4, ".lua") == 0;
+}
+
+} // namespace
+
+bool ComputeHandler::expandServiceCreatePath(const std::string& rawPath,
+                                             std::string& outPath) {
+  outPath.clear();
+  if (!server_ || !validTargetChars(rawPath)) return false;
+  if (rawPath[0] == '/') {
+    if (FileHandler::checkName(rawPath) != CES_OK) return false;
+    outPath = rawPath;
+    return true;
+  }
+  std::string kn, rel;
+  if (rawPath[0] == '@') {
+    auto slash = rawPath.find('/');
+    if (slash == std::string::npos || slash <= 1 || slash + 1 >= rawPath.size())
+      return false;
+    kn = rawPath.substr(1, slash - 1);
+    rel = rawPath.substr(slash + 1);
+  } else if (auto at = rawPath.rfind('@'); at != std::string::npos) {
+    if (at == 0 || at + 1 >= rawPath.size()) return false;
+    rel = rawPath.substr(0, at);
+    kn = rawPath.substr(at + 1);
+    if (rel.find('/') != std::string::npos || kn.find('/') != std::string::npos)
+      return false;
+  } else {
+    return false;
+  }
+  minx::Hash ownerKey{};
+  if (!server_->_l2QueryKeyNameByNameSync(kn, ownerKey)) return false;
+  std::string expanded = "/h/" + hexLower32(ownerKey.data()) + "/" + rel;
+  if (FileHandler::checkName(expanded) != CES_OK) return false;
+  outPath = std::move(expanded);
+  return true;
+}
+
+bool ComputeHandler::resolveTarget(const std::string& rawTarget,
+                                   ComputeResolveResult& out,
+                                   bool allowAliasHop) {
+  out = ComputeResolveResult{};
+  if (!server_) return false;
+  FileHandler* fh = server_->fileHandler();
+  if (!fh || !validTargetChars(rawTarget)) return false;
+  out.plexPort = server_->_rpcBoundPort() ? server_->_rpcBoundPort()
+                                          : server_->_config().rpcPort;
+
+  std::vector<std::string> candidates;
+  auto pushWithLuaFallback = [&](const std::string& p) {
+    if (FileHandler::checkName(p) == CES_OK) {
+      candidates.push_back(p);
+      if (!hasLuaSuffix(p)) {
+        std::string pLua = p + ".lua";
+        if (FileHandler::checkName(pLua) == CES_OK) candidates.push_back(pLua);
+      }
+    }
+  };
+
+  if (rawTarget[0] == '/') {
+    // Explicit zone path (/h/..., /f/..., /p/..., /s/...).
+    if (rawTarget.rfind("/m/", 0) == 0) return false;
+    pushWithLuaFallback(rawTarget);
+  } else if (rawTarget[0] == '@' && rawTarget.find('/') != std::string::npos) {
+    // User-scoped @<keyname>/<rel>
+    auto slash = rawTarget.find('/');
+    std::string kn = rawTarget.substr(1, slash - 1);
+    std::string rel = rawTarget.substr(slash + 1);
+    minx::Hash ownerKey{};
+    if (!kn.empty() && !rel.empty() &&
+        server_->_l2QueryKeyNameByNameSync(kn, ownerKey)) {
+      pushWithLuaFallback("/h/" + hexLower32(ownerKey.data()) + "/" + rel);
+    }
+  } else if (auto at = rawTarget.rfind('@');
+             at != std::string::npos && at > 0 && at + 1 < rawTarget.size() &&
+             rawTarget.find('/') == std::string::npos) {
+    // Single-segment email-style <rel>@<keyname>
+    std::string rel = rawTarget.substr(0, at);
+    std::string kn = rawTarget.substr(at + 1);
+    minx::Hash ownerKey{};
+    if (server_->_l2QueryKeyNameByNameSync(kn, ownerKey)) {
+      pushWithLuaFallback("/h/" + hexLower32(ownerKey.data()) + "/" + rel);
+    }
+  } else if (rawTarget.find('/') == std::string::npos) {
+    // Top-level global @<keyname> or bare <keyname>
+    std::string kn = (rawTarget[0] == '@') ? rawTarget.substr(1) : rawTarget;
+    minx::Hash pk{};
+    if (!kn.empty() && server_->_l2QueryKeyNameByNameSync(kn, pk)) {
+      std::array<uint8_t, 32> pkArr{};
+      std::memcpy(pkArr.data(), pk.data(), 32);
+      std::string foundPath;
+      if (fh->findPathByProgramPubkey(pkArr, foundPath)) {
+        candidates.push_back(foundPath);
+      } else if (allowAliasHop) {
+        std::string aliasStr;
+        if (server_->_l2QueryAccountAliasStringSync(pk, aliasStr) &&
+            aliasStr.rfind("service:", 0) == 0) {
+          std::string dest = aliasStr.substr(8);
+          if (dest.find("://") != std::string::npos) {
+            out.exists = true;
+            out.redirect = dest;
+            return true;
+          }
+          // Local 1-hop non-recursive alias redirect (e.g. "service:/h/.../app").
+          return resolveTarget(dest, out, /*allowAliasHop=*/false);
+        }
+      }
+    }
+  }
+
+  for (const auto& cand : candidates) {
+    ServiceMeta meta;
+    if (!fh->readServiceMeta(cand, meta, /*includeBalance=*/false,
+                             /*requireService=*/false)) {
+      continue;
+    }
+    out.exists = true;
+    out.isService = meta.isService;
+    out.path = meta.path;
+    out.codePath = meta.codePath;
+    out.codeSha256 = meta.codeSha256;
+    out.ownerPubkey = meta.ownerPubkey;
+    out.programPubkey = meta.programPubkey;
+    out.wakePolicy = meta.wakePolicy;
+    out.idleSleepS = meta.idleSleepS;
+    out.tier = meta.tier;
+    out.memMax = meta.memMax;
+
+    auto nit = byName_.find(meta.path);
+    if (nit != byName_.end() && !nit->second.empty()) {
+      uint64_t pid = *nit->second.begin();
+      if (auto iit = instances_.find(pid); iit != instances_.end()) {
+        const auto& inst = *iit->second;
+        out.state = static_cast<uint8_t>(ServiceRunState::Online);
+        out.pid = inst.pid;
+        out.rpcPort = inst.rpcPort;
+        out.acceptsConn = inst.acceptsConnections;
+        out.startedAtUs = inst.startedAtUs;
+        out.manifestName = inst.extName;
+        out.manifestVersion = inst.extVersion;
+        out.manifestDesc = inst.extDescription;
+        return true;
+      }
+    }
+    if (meta.isService &&
+        meta.wakePolicy == static_cast<uint8_t>(ServiceWakePolicy::WakeOnCall)) {
+      out.state = static_cast<uint8_t>(ServiceRunState::Hibernated);
+    } else {
+      out.state = static_cast<uint8_t>(ServiceRunState::Offline);
+    }
+    return true;
+  }
+  return false;
+}
+
+void ComputeHandler::ensureServiceRunning(
+    const std::string& servicePath, bool autoWake,
+    std::function<void(uint8_t rc, uint64_t pid)> done) {
+  if (!server_ || stopped_.load()) {
+    if (done) done(CES_ERROR_COMPUTE_DISABLED, 0);
+    return;
+  }
+  // 1. Already running? Singleton fast path!
+  if (auto nit = byName_.find(servicePath);
+      nit != byName_.end() && !nit->second.empty()) {
+    uint64_t pid = *nit->second.begin();
+    if (auto iit = instances_.find(pid); iit != instances_.end()) {
+      iit->second->lastActiveUs = getMicrosSinceEpoch();
+      if (done) done(CES_OK, pid);
+      return;
+    }
+  }
+  // 2. Wake/start already in flight? Coalesce waiters onto the single spawn!
+  if (auto wit = pendingWakes_.find(servicePath); wit != pendingWakes_.end()) {
+    if (done) wit->second.push_back(std::move(done));
+    return;
+  }
+
+  FileHandler* fh = server_->fileHandler();
+  if (!fh) {
+    if (done) done(CES_ERROR_COMPUTE_NO_FILE_HANDLER, 0);
+    return;
+  }
+  ServiceMeta meta;
+  if (!fh->readServiceMeta(servicePath, meta, /*includeBalance=*/true,
+                           /*requireService=*/true)) {
+    if (done) done(CES_ERROR_FILE_NOT_FOUND, 0);
+    return;
+  }
+  if (autoWake &&
+      meta.wakePolicy == static_cast<uint8_t>(ServiceWakePolicy::Manual)) {
+    if (done) done(CES_ERROR_COMPUTE_SERVICE_OFFLINE, 0);
+    return;
+  }
+
+  // Verify code image readability & SHA-256 pin before charging or spawning.
+  std::string codeStr;
+  std::array<uint8_t, 32> actualSha{};
+  uint8_t crc = fh->readCodeBytesAndSha256(meta.codePath, meta.ownerPubkey,
+                                           codeStr, actualSha);
+  if (crc != CES_OK) {
+    if (done) done(crc, 0);
+    return;
+  }
+  if (meta.hasCodePin && actualSha != meta.codeSha256) {
+    if (done) done(CES_ERROR_COMPUTE_CODE_MISMATCH, 0);
+    return;
+  }
+
+  const auto& cfg = server_->_config();
+  const bool serverZone = isServerZone(meta.path);
+  const bool privileged = serverZone && isServerZone(meta.codePath);
+
+  if (!privileged && launchSlotsInUse(*this) >= cfg.computeMaxInstances) {
+    if (done) done(CES_ERROR_COMPUTE_MAX_INSTANCES, 0);
+    return;
+  }
+
+  uint64_t slot = server_->discountFee(FeeKind::ComputeSlot, slotFeePerSec(cfg));
+  uint64_t upfrontSecs =
+      (meta.wakePolicy == static_cast<uint8_t>(ServiceWakePolicy::WakeOnCall))
+          ? kServiceWakeUpfrontSeconds
+          : kUpfrontSeconds;
+  uint64_t upfront = serverZone ? 0 : slot * upfrontSecs;
+  if (!serverZone && meta.balance < upfront) {
+    if (done) done(CES_ERROR_COMPUTE_FUND_TOO_LOW, 0);
+    return;
+  }
+  if (upfront > 0 && !fhDebitBalance(server_, meta.path, upfront)) {
+    if (done) done(CES_ERROR_COMPUTE_FUND_TOO_LOW, 0);
+    return;
+  }
+
+  // Register coalesced waiter list BEFORE spawning.
+  auto& waiters = pendingWakes_[servicePath];
+  if (done) waiters.push_back(std::move(done));
+
+  uint16_t clientPort = 0, rpcPort = 0;
+  allocateComputePort(*this, cfg, clientPort);
+  auto portLease = std::make_shared<PortLease>(this, clientPort);
+  allocateComputePort(*this, cfg, rpcPort);
+  auto rpcPortLease = std::make_shared<PortLease>(this, rpcPort);
+  auto launchSlot = std::make_shared<LaunchSlot>(this);
+
+  SpawnServiceOpts opts;
+  opts.isService = true;
+  opts.codePath = meta.codePath;
+  opts.codeSha256 = actualSha;
+  opts.preloadedSrc.assign(
+      reinterpret_cast<const uint8_t*>(codeStr.data()),
+      reinterpret_cast<const uint8_t*>(codeStr.data()) + codeStr.size());
+  opts.wakePolicy = meta.wakePolicy;
+  opts.idleSleepS = meta.idleSleepS;
+  opts.tier = meta.tier;
+  opts.memMax = meta.memMax;
+
+  uint64_t now = getMicrosSinceEpoch();
+  allocateAndSpawnInstance(
+      server_, meta.path, meta.ownerPubkey, upfront, now,
+      /*internal=*/privileged, std::move(launchSlot),
+      std::move(portLease), std::move(rpcPortLease),
+      [this, servicePath](uint64_t pid) {
+        auto it = pendingWakes_.find(servicePath);
+        if (it == pendingWakes_.end()) return;
+        auto cbs = std::move(it->second);
+        pendingWakes_.erase(it);
+        uint8_t rc = (pid != 0) ? CES_OK : CES_ERROR_INTERNAL;
+        for (auto& cb : cbs) {
+          if (cb) cb(rc, pid);
+        }
+      },
+      &opts);
+}
+
+void ComputeHandler::waitForListener(uint64_t pid, int timeoutMs,
+                                     std::function<void(uint8_t rc)> done) {
+  auto it = instances_.find(pid);
+  if (it == instances_.end()) {
+    if (done) done(CES_ERROR_COMPUTE_INSTANCE_NOT_FOUND);
+    return;
+  }
+  auto inst = it->second;
+  if (inst->acceptsConnections) {
+    if (done) done(CES_OK);
+    return;
+  }
+  auto io = server_ ? server_->_rpcTaskIOExecutor() : boost::asio::any_io_executor();
+  if (!io) {
+    if (done) done(CES_ERROR_NOT_LISTENING);
+    return;
+  }
+  auto w = std::make_shared<Instance::ListenWaiter>();
+  w->timer = std::make_shared<boost::asio::steady_timer>(io);
+  w->done = std::move(done);
+  inst->listenWaiters.push_back(w);
+  w->timer->expires_after(std::chrono::milliseconds(timeoutMs > 0 ? timeoutMs : 2000));
+  w->timer->async_wait([inst, w](const boost::system::error_code& ec) {
+    if (ec || w->fired) return;
+    w->fired = true;
+    auto& vec = inst->listenWaiters;
+    vec.erase(std::remove(vec.begin(), vec.end(), w), vec.end());
+    if (w->done) w->done(CES_ERROR_NOT_LISTENING);
+  });
+}
 
 bool ComputeHandler::instanceExists(uint64_t pid) {
   return instances_.find(pid) != instances_.end();
@@ -4063,6 +5095,7 @@ uint64_t ComputeHandler::openConnection(uint64_t pid,
   auto it = instances_.find(pid);
   if (it == instances_.end()) return 0;
   auto inst = it->second;
+  inst->lastActiveUs = getMicrosSinceEpoch();
   uint64_t connId = inst->nextConnId++;
   // Body: [u64 conn_id BE][32B user_pubkey].
   ces::Bytes body;
@@ -4078,6 +5111,7 @@ void ComputeHandler::sendConnDataIn(uint64_t pid, uint64_t connId,
                             const uint8_t* data, std::size_t len) {
   auto it = instances_.find(pid);
   if (it == instances_.end()) return;
+  it->second->lastActiveUs = getMicrosSinceEpoch();
   // Body: [u64 conn_id BE][u32 BE len][len bytes].
   ces::Bytes body;
   body.reserve(sizeof(uint64_t) + sizeof(uint32_t) + len);
@@ -4162,6 +5196,7 @@ uint8_t ComputeHandler::cesplexL2Call(const L2CallRequest& req,
   auto it = instances_.find(pid);
   if (it == instances_.end()) return CES_ERROR_COMPUTE_INSTANCE_NOT_FOUND;
   auto inst = it->second;
+  inst->lastActiveUs = getMicrosSinceEpoch();
   // A caller that hung up before this gets its credits back, and nothing runs.
   if (req.caller && !server_->channelAlive(*req.caller)) return CES_ERROR_CONNECTION_LOST;
   // Frame body: [u64 callId][u64 value][32 payer][u32 payloadLen][payload].

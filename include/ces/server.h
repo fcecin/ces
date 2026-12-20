@@ -1632,6 +1632,13 @@ public:
       std::function<void(const std::string& name)> cb,
       boost::asio::any_io_executor cbExecutor);
 
+  // Synchronous L2 read helpers (hop to logicStrand_ via logicSync). Used by
+  // ComputeHandler::resolveTarget for keyname -> pubkey and 1-hop ALIAS_OP_STRING
+  // service redirects. Never call from logicStrand_.
+  bool _l2QueryKeyNameByNameSync(const std::string& name, minx::Hash& outKey);
+  bool _l2QueryAccountAliasStringSync(const minx::Hash& accountKey,
+                                      std::string& outString);
+
   // ---- Extension funding rate gate. A token
   // bucket refilling at cfg_.extFundingPerDay raw units/day, capped at one day's
   // worth. The grant is the only thing bounding what /s/ programs spend at remotes

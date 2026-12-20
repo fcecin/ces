@@ -64,6 +64,100 @@ public:
     std::array<uint8_t, 32> programPubkey{};
   };
 
+  struct ServiceResolveInfo {
+    bool exists = false;
+    uint8_t state = 0;       // 0=offline, 1=hibernated, 2=online
+    bool isService = false;
+    std::string path;
+    std::string codePath;
+    std::array<uint8_t, 32> codeSha256{};
+    std::array<uint8_t, 32> ownerPubkey{};
+    std::array<uint8_t, 32> programPubkey{};
+    uint64_t pid = 0;
+    uint16_t rpcPort = 0;
+    uint16_t plexPort = 0;
+    bool acceptsConn = false;
+    uint64_t startedAtUs = 0;
+    uint8_t wakePolicy = 0;  // 0=manual, 1=wake_on_call, 2=always_on
+    uint32_t idleSleepS = 0;
+    uint8_t tier = 0;        // 0=micro, 1=dedicated
+    uint64_t memMax = 0;
+    std::string manifestName;
+    std::string manifestVersion;
+    std::string manifestDesc;
+    std::string redirect;
+  };
+
+  struct ServiceCreateParams {
+    std::string path;
+    std::string codePath;
+    std::array<uint8_t, 32> codeSha256{};
+    bool pinCode = false;
+    bool unpinCode = false;
+    bool autoStart = false;
+    uint64_t initialDeposit = 0;
+    uint8_t wakePolicy = 0;
+    uint32_t idleSleepS = 600;
+    uint8_t tier = 0;
+    uint64_t memMax = 0;
+  };
+
+  struct ServiceCreateResult {
+    std::array<uint8_t, 32> programPubkey{};
+    std::array<uint8_t, 32> codeSha256{};
+    uint64_t balance = 0;
+    uint64_t costDebited = 0;
+    uint64_t pid = 0;
+    uint64_t startedAtUs = 0;
+  };
+
+  struct ServiceUpdateParams {
+    std::string target;
+    bool updateCode = false;
+    std::string codePath;
+    bool updateCodeSha256 = false;
+    std::array<uint8_t, 32> codeSha256{};
+    bool pinCode = false;
+    bool unpinCode = false;
+    bool updateWakePolicy = false;
+    uint8_t wakePolicy = 0;
+    bool updateIdleSleepS = false;
+    uint32_t idleSleepS = 0;
+    bool updateTier = false;
+    uint8_t tier = 0;
+    bool updateMemMax = false;
+    uint64_t memMax = 0;
+    bool restart = false;
+  };
+
+  struct ServiceUpdateResult {
+    std::array<uint8_t, 32> codeSha256{};
+    uint64_t pid = 0;
+    uint64_t startedAtUs = 0;
+    uint8_t wakePolicy = 0;
+    uint32_t idleSleepS = 0;
+    uint8_t tier = 0;
+    uint64_t memMax = 0;
+  };
+
+  struct ServiceInfo {
+    std::string path;
+    std::string codePath;
+    std::array<uint8_t, 32> codeSha256{};
+    std::array<uint8_t, 32> programPubkey{};
+    uint8_t state = 0;
+    uint64_t pid = 0;
+    uint64_t balance = 0;
+    uint64_t startedAtUs = 0;
+    uint32_t cpuBasisPoints = 0;
+    uint64_t rssBytes = 0;
+    uint16_t rpcPort = 0;
+    uint8_t wakePolicy = 0;
+    uint32_t idleSleepS = 0;
+    uint8_t tier = 0;
+    uint64_t memMax = 0;
+  };
+
   CesComputeClient();
   ~CesComputeClient();
 
@@ -136,6 +230,28 @@ public:
   // With that, as with CES_ERROR_CONNECTION_LOST, the caller does not know the outcome.
   uint8_t call(uint64_t pid, uint64_t value, const ces::Bytes& memo,
                ces::Bytes& reply);
+
+  // ---- Permanent Compute Service verbs (0x07..0x0e) ----
+
+  uint8_t resolve(const std::string& target, ServiceResolveInfo& out);
+
+  uint8_t serviceCreate(const ServiceCreateParams& params,
+                        ServiceCreateResult& out);
+
+  uint8_t serviceUpdate(const ServiceUpdateParams& params,
+                        ServiceUpdateResult& out);
+
+  uint8_t serviceStart(const std::string& target,
+                       uint64_t& outPid, uint64_t& outStartedAtUs);
+
+  uint8_t serviceStop(const std::string& target, bool& outWasRunning);
+
+  uint8_t serviceList(std::vector<ServiceInfo>& out);
+
+  uint8_t serviceDestroy(const std::string& target, uint64_t& outRefunded);
+
+  uint8_t callByName(const std::string& target, uint64_t value,
+                     const ces::Bytes& memo, ces::Bytes& reply);
 
   // Hang up on the call in flight, or on the next one, from any thread
   // (CesPlexChannel::cancel).

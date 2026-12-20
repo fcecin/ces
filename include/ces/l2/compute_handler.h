@@ -91,6 +91,38 @@ struct ComputeExtInfo {
   std::string configDefaults;
 };
 
+// Runtime state of a Compute Service (or flat program) reported by RESOLVE
+// and SERVICE_LIST.
+enum class ServiceRunState : uint8_t {
+  Offline    = 0,  // exists on disk; not running and will not auto-wake
+  Hibernated = 1,  // exists on disk; wake_policy == WakeOnCall, 0 RAM, wakes on demand
+  Online     = 2,  // live Activation PID running right now
+};
+
+struct ComputeResolveResult {
+  bool exists = false;
+  uint8_t state = static_cast<uint8_t>(ServiceRunState::Offline);
+  bool isService = false;
+  std::string path;
+  std::string codePath;
+  std::array<uint8_t, 32> codeSha256{};
+  std::array<uint8_t, 32> ownerPubkey{};
+  std::array<uint8_t, 32> programPubkey{};
+  uint64_t pid = 0;
+  uint16_t rpcPort = 0;
+  uint16_t plexPort = 0;
+  bool acceptsConn = false;
+  uint64_t startedAtUs = 0;
+  uint8_t wakePolicy = 0;
+  uint32_t idleSleepS = 0;
+  uint8_t tier = 0;
+  uint64_t memMax = 0;
+  std::string manifestName;
+  std::string manifestVersion;
+  std::string manifestDesc;
+  std::string redirect;          // non-empty for 1-hop cross-server L1 Alias redirect
+};
+
 class ComputeHandler : public CesPlexHandler {
 public:
   explicit ComputeHandler(CesServer* server);
@@ -212,6 +244,31 @@ public:
   // ---- /ces/lua/1 + /ces/peer/1 cross-handler primitives. Used by the lua /
   // peer handlers; all run on rpcTaskIO_'s strand. ----
 
+  // Live service/target resolution (zero stale DynDNS cache). Accepts explicit
+  // paths (/h/..., /f/..., /p/..., /s/...), @user/rel, rel@user, @keyname, or
+  // bare keyname. Runs on rpcTaskIO_'s strand.
+  bool resolveTarget(const std::string& rawTarget, ComputeResolveResult& out,
+                     bool allowAliasHop = true);
+
+  // Expand a target/shorthand path (such as @alice/lobby or lobby@alice) into a
+  // canonical /h/<owner_hex>/<rel> path even before the service exists on disk.
+  // Explicit /h|/f|/p|/s paths are returned verbatim.
+  bool expandServiceCreatePath(const std::string& rawPath, std::string& outPath);
+
+  // Idempotently ensure a permanent Compute Service has a live singleton
+  // Activation PID. Coalesces concurrent wakeups onto one spawn. If autoWake is
+  // true and wake_policy == Manual, returns CES_ERROR_COMPUTE_SERVICE_OFFLINE.
+  // Runs on rpcTaskIO_'s strand.
+  void ensureServiceRunning(const std::string& servicePath, bool autoWake,
+                            std::function<void(uint8_t rc, uint64_t pid)> done);
+
+  // Wait up to `timeoutMs` for `pid` to open its listener gate (TAG_LISTEN_ON).
+  // Calls `done(CES_OK)` immediately if already listening, or when TAG_LISTEN_ON
+  // arrives; calls `done(CES_ERROR_NOT_LISTENING)` on timeout or
+  // `CES_ERROR_COMPUTE_INSTANCE_NOT_FOUND` if the instance dies before listening.
+  void waitForListener(uint64_t pid, int timeoutMs,
+                       std::function<void(uint8_t rc)> done);
+
   // True iff `pid` is currently registered in the supervisor.
   bool instanceExists(uint64_t pid);
   // True iff the instance has its accept gate open (ces.conn.set_listener).
@@ -285,6 +342,10 @@ public:
 
   std::map<std::array<uint8_t, 8>, std::set<uint64_t>> byPrefix_;
   std::map<std::string, std::set<uint64_t>> byName_;
+  // Coalesced wake-on-call / start waiters per service path (strand-only).
+  // Prevents thundering-herd spawns when multiple calls/attaches hit a
+  // hibernated service concurrently.
+  std::map<std::string, std::vector<std::function<void(uint8_t, uint64_t)>>> pendingWakes_;
   // Source path -> expiry (us) of a spawn in flight. Bridges the async connect-back
   // window so a rapid second enable does not double-launch a singleton extension;
   // byName_ takes over once the child registers. Short TTL -> never a stuck entry.
