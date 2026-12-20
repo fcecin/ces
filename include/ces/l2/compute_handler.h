@@ -48,6 +48,8 @@ class CesServer;
 // that touches it). Held here only through shared_ptr, so the header stays
 // free of its definition.
 struct Instance;
+// Multi-isolate cesluaworkerd shard process state, defined in compute_handler.cpp.
+struct WorkerProc;
 // In-flight EXT_REQ correlation state, also defined in the .cpp.
 struct ExtPending;
 // The CesPlex per-op request (cesplex/session.h); held by shared_ptr for the
@@ -304,6 +306,17 @@ public:
   // sent before then is dropped (the lane is lossy), so a test waits for
   // this instead of sleeping for a guessed time. Any thread.
   bool testInstanceConnected(uint64_t pid);
+  // True iff `pid` is hosted inside a shared cesluaworkerd shard process.
+  bool testInstanceOnWorker(uint64_t pid);
+  // Live worker shard process count & aggregate OS RSS bytes across all workers.
+  uint32_t workerProcessCount();
+  uint64_t totalWorkerRssBytes();
+  // Live pool memory footprint (workers + dedicated children), lock-free read
+  // for CesServer::metricsCompute() l2memBp_ calculation.
+  uint64_t poolMemUsedBytes() const {
+    return poolMemUsedBytes_.load(std::memory_order_relaxed);
+  }
+  uint64_t effectiveMemBudgetBytes() const { return effectiveMemBudgetBytes_; }
 
   // The deadline of the calls of VM runs from now on. Set it on the rpc strand
   // while no call is in flight.
@@ -359,7 +372,14 @@ public:
   uint16_t extCorr_ = 1;
   uint64_t pendingLaunches_ = 0;
   std::set<uint16_t> usedComputePorts_;
+  std::vector<std::shared_ptr<WorkerProc>> workers_;
+  uint64_t nextWorkerId_ = 1;
+  std::string resolvedWorkerBinary_;
+  std::atomic<uint64_t> poolMemUsedBytes_{0};
+  uint64_t effectiveMemBudgetBytes_ = 0;
+  std::string cgroupPath_;
   std::shared_ptr<boost::asio::steady_timer> tickTimer_;
+  std::shared_ptr<boost::asio::steady_timer> idleTimer_;
   std::atomic<bool> tickRunning_{false};
   std::atomic<int> fundingInFlight_{0};
   std::atomic<bool> stopped_{false};

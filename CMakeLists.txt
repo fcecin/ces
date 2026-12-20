@@ -464,7 +464,20 @@ if(CES_NOEXECSTACK_FLAGS)
   target_link_options(cesluajitd PRIVATE ${CES_NOEXECSTACK_FLAGS})
 endif()
 set_target_properties(cesluajitd PROPERTIES OUTPUT_NAME "cesluajitd")
-endif()  # NOT CES_CLIENT_ONLY: server, tools, cesluajitd, and LuaJIT skipped
+
+# Sharded multi-isolate LuaJIT worker daemon (packs 1,000+ micro-tier services).
+add_executable(cesluaworkerd
+  src/cesluaworkerd/main.cpp
+  src/cesluajitd/sha256.cpp
+)
+target_include_directories(cesluaworkerd PRIVATE ${LUAJIT_INCLUDE_DIRS})
+target_link_libraries(cesluaworkerd PRIVATE ${LUAJIT_LIBRARIES} ceslib)
+target_link_directories(cesluaworkerd PRIVATE ${LUAJIT_LIBRARY_DIRS})
+if(CES_NOEXECSTACK_FLAGS)
+  target_link_options(cesluaworkerd PRIVATE ${CES_NOEXECSTACK_FLAGS})
+endif()
+set_target_properties(cesluaworkerd PROPERTIES OUTPUT_NAME "cesluaworkerd")
+endif()  # NOT CES_CLIENT_ONLY: server, tools, cesluajitd, cesluaworkerd, and LuaJIT skipped
 
 # -----------------------------------------------------------------------------
 # 6. OPTIONAL: the hyle consensus engine (core + services) for cesluajitd
@@ -506,6 +519,7 @@ if(CES_MAIL AND NOT CES_CLIENT_ONLY)
   target_link_libraries(ceslib PUBLIC OpenSSL::SSL OpenSSL::Crypto)
   target_compile_definitions(ceslib PUBLIC CES_MAIL=1)
   target_compile_definitions(cesluajitd PRIVATE CES_MAIL=1)
+  target_compile_definitions(cesluaworkerd PRIVATE CES_MAIL=1)
   message(STATUS "CES_MAIL ON: builtin:mail + SMTP/TLS (OpenSSL)")
 endif()
 

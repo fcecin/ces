@@ -329,6 +329,16 @@ constexpr uint8_t kApiStatusTooBig        = 0x06;  // loadable over kLoadableMax
 constexpr uint8_t kApiStatusInternal      = 0xFF;
 
 constexpr uint32_t kIpcMaxFrameLen = 2 * 1024 * 1024;   // 2 MB safety cap
+constexpr uint32_t kWorkerFrameHdrLen = 8 + 1 + 2;      // inst_id + tag + corr
+constexpr uint32_t kWorkerMaxFrameLen = kIpcMaxFrameLen + 8;
+
+// Worker control tags (inst_id == 0 on cesluaworkerd multiplexed Unix socket).
+constexpr uint8_t kWorkerTagHello     = 0xF0;
+constexpr uint8_t kWorkerTagSpawn     = 0xF1;
+constexpr uint8_t kWorkerTagKill      = 0xF2;
+constexpr uint8_t kWorkerTagSpawnAck  = 0xF3;
+constexpr uint8_t kWorkerTagExited    = 0xF4;
+constexpr uint8_t kWorkerTagStats     = 0xF5;
 
 // Per-instance cap on queued outbound IPC frames before a best-effort
 // DELIVER (incoming CES_APP_COMPUTE_MSG) is dropped instead of enqueued.
@@ -388,6 +398,39 @@ inline bool fhGetProgramHash(CesServer* sv, const std::string& name,
 using UnixSocket = boost::asio::local::stream_protocol::socket;
 using UnixAcceptor = boost::asio::local::stream_protocol::acceptor;
 
+struct LaunchSlot;
+
+struct WorkerProc : std::enable_shared_from_this<WorkerProc> {
+  ComputeHandler* owner = nullptr;
+  uint64_t workerId = 0;
+  pid_t ospid = -1;
+  std::string socketPath;
+  std::shared_ptr<UnixAcceptor> acceptor;
+  std::shared_ptr<UnixSocket> sock;
+  std::shared_ptr<boost::asio::steady_timer> acceptTimer;
+  bool connected = false;
+  bool dead = false;
+  bool writing = false;
+  std::deque<std::shared_ptr<ces::Bytes>> outbox;
+  std::array<uint8_t, 4> rxLenBuf{};
+  ces::Bytes rxBodyBuf;
+
+  uint64_t rssBytes = 0;
+  uint64_t lastStatsUs = 0;
+  std::set<uint64_t> isolates;
+
+  std::vector<std::function<void(std::shared_ptr<WorkerProc>)>> onReady;
+
+  struct PendingSpawn {
+    std::shared_ptr<Instance> inst;
+    std::shared_ptr<LaunchSlot> slot;
+    std::shared_ptr<boost::asio::steady_timer> timer;
+    std::function<void(uint64_t)> done;
+    bool settled = false;
+  };
+  std::map<uint64_t, std::shared_ptr<PendingSpawn>> pendingSpawns;
+};
+
 struct Instance : std::enable_shared_from_this<Instance> {
   // Owning handler (per-server). Set at creation; the supervisor state the
   // free helpers touch hangs off here.
@@ -444,6 +487,17 @@ struct Instance : std::enable_shared_from_this<Instance> {
   // asio::local::stream_protocol::socket. All reads and writes run
   // on rpcTaskIO_.
   std::shared_ptr<UnixSocket> peer;
+  // Non-null when this instance runs as a lightweight isolate inside a shared
+  // cesluaworkerd shard process (ospid == -1, peer == nullptr).
+  std::shared_ptr<WorkerProc> worker;
+  bool workerAlreadyExited = false;
+  bool hibernating = false;
+  std::shared_ptr<boost::asio::steady_timer> hibernateTimer;
+  uint32_t activeConnCount = 0;  // mirrored by activeConns.size()
+  std::set<uint64_t> activeConns;
+  uint64_t pendingDebit = 0;
+  uint64_t lastDebitFlushUs = 0;
+  uint64_t lastKnownBalance = 0;
   // Outbound frame queue. Kept serial: when empty and caller wants
   // to write, we start async_write of the new head; completion pops
   // head and, if the queue is non-empty, starts the next write.
@@ -525,11 +579,6 @@ struct ExtPending {
   ces::Bytes reply;            // EXT_REP payload after the status byte
 };
 
-namespace {
-
-// RAII reservation token: ++pendingLaunches_ on construct, -- on destruct.
-// Held (via shared_ptr) across the async LAUNCH chain and released once the
-// instance lands in instances_ or the launch fails.
 struct LaunchSlot {
   ComputeHandler* H;
   explicit LaunchSlot(ComputeHandler* h) : H(h) { ++H->pendingLaunches_; }
@@ -537,6 +586,25 @@ struct LaunchSlot {
   LaunchSlot(const LaunchSlot&) = delete;
   LaunchSlot& operator=(const LaunchSlot&) = delete;
 };
+
+namespace {
+
+inline bool instConnected(const Instance& inst) {
+  return inst.peer != nullptr || (inst.worker != nullptr && !inst.worker->dead);
+}
+
+inline boost::asio::any_io_executor instExecutor(const Instance& inst) {
+  if (inst.peer) return inst.peer->get_executor();
+  return inst.owner->server_->_rpcTaskIOExecutor();
+}
+
+// Forward decls for WorkerProc helpers used by killByPid / enqueueOutbound.
+void enqueueWorkerFrame(std::shared_ptr<WorkerProc> w,
+                        std::shared_ptr<ces::Bytes> frame);
+std::shared_ptr<ces::Bytes> makeWorkerFrame(uint64_t instId, uint8_t tag,
+                                            uint16_t corrId,
+                                            const uint8_t* body, size_t bodyLen);
+void refreshPoolMemUsedBytes(ComputeHandler& H);
 
 // USER launch slots spoken for = user instances + in-flight launches. The LAUNCH cap is
 // checked against this. Operator extensions (internalLaunch) are exempt -- bounded by the
@@ -903,14 +971,48 @@ void killByPid(ComputeHandler& H, uint64_t pid) {
       if (w->done) w->done(CES_ERROR_COMPUTE_INSTANCE_NOT_FOUND);
     }
   }
+  if (inst->hibernateTimer) {
+    boost::system::error_code ec;
+    inst->hibernateTimer->cancel(ec);
+    inst->hibernateTimer.reset();
+  }
+  // Flush any coalesced pending debit before teardown (unless handler stopping).
+  if (!H.stopped_.load() && inst->pendingDebit > 0) {
+    uint64_t pd = inst->pendingDebit;
+    inst->pendingDebit = 0;
+    fhDebitBalance(H.server_, inst->sourceName, pd);
+  }
   // Tear down any /ces/lua/1 connections routed to this instance
   // before we drop the registry entry, so the lua handler can
   // still find it (and so the bytes-and-onClosed cascade fires
   // while the supervisor is still in a coherent state).
   if (CesServer* sv = H.server_; sv && sv->luaHandler())
     sv->luaHandler()->onInstanceDying(pid);
-  killAndReap(inst->ospid);
-  teardownInstance(*inst);
+  if (inst->worker) {
+    auto w = inst->worker;
+    w->isolates.erase(pid);
+    // Settle any pending spawn callback if killed before SPAWN_ACK arrived.
+    if (auto psit = w->pendingSpawns.find(pid); psit != w->pendingSpawns.end()) {
+      auto ps = psit->second;
+      w->pendingSpawns.erase(psit);
+      if (!ps->settled) {
+        ps->settled = true;
+        if (ps->timer) { boost::system::error_code ec; ps->timer->cancel(ec); }
+        ps->slot.reset();
+        if (ps->done) ps->done(0);
+      }
+    }
+    if (!inst->workerAlreadyExited && !w->dead && w->connected) {
+      ces::Bytes kb;
+      ces::Buffer::put<uint64_t>(kb, pid);
+      kb.push_back(0);  // immediate kill
+      enqueueWorkerFrame(w, makeWorkerFrame(0, kWorkerTagKill, 0, kb.data(), kb.size()));
+    }
+    inst->worker.reset();
+  } else {
+    killAndReap(inst->ospid);
+    teardownInstance(*inst);
+  }
   releaseComputePort(H, inst->clientPort);
   releaseComputePort(H, inst->rpcPort);
   // Drop this instance's gossip sink registration (refcounted).
@@ -983,9 +1085,22 @@ std::shared_ptr<ces::Bytes> makeFrame(
 void kickOutboundIfIdle(std::shared_ptr<Instance> inst);
 
 // Enqueue a pre-framed packet for async_write. If the outbox was
-// idle, kicks off the next write.
+// idle, kicks off the next write. Worker-hosted isolates transparently
+// multiplex their inner frame onto the shard's Unix socket.
 void enqueueOutbound(std::shared_ptr<Instance> inst,
                      std::shared_ptr<ces::Bytes> frame) {
+  if (inst->worker) {
+    if (inst->worker->dead || !inst->worker->connected || frame->size() < 7) return;
+    uint32_t innerLen = static_cast<uint32_t>(frame->size() - 4);
+    uint32_t outerLen = innerLen + 8;
+    auto wf = std::make_shared<ces::Bytes>();
+    wf->reserve(4 + outerLen);
+    ces::Buffer::put<uint32_t>(*wf, outerLen);
+    ces::Buffer::put<uint64_t>(*wf, inst->pid);
+    wf->insert(wf->end(), frame->begin() + 4, frame->end());
+    enqueueWorkerFrame(inst->worker, std::move(wf));
+    return;
+  }
   if (!inst->peer) return;
   inst->outbox.push_back(std::move(frame));
   kickOutboundIfIdle(inst);
@@ -1020,7 +1135,13 @@ void sendDeliverFrame(std::shared_ptr<Instance> inst,
   // Best-effort lane: if the child is already deep behind on its outbound
   // queue, drop this message rather than grow the server's memory without
   // bound. A program that wants every message must keep draining.
-  if (inst->peer && inst->outbox.size() >= kMaxDeliverBacklog) {
+  if (inst->worker) {
+    if (inst->worker->outbox.size() >= kMaxDeliverBacklog * 8) {
+      LOGDEBUG << "deliver dropped (worker outbox full)"
+               << VAR(inst->pid) << VAR(inst->worker->outbox.size());
+      return;
+    }
+  } else if (inst->peer && inst->outbox.size() >= kMaxDeliverBacklog) {
     LOGDEBUG << "deliver dropped (outbox full)"
              << VAR(inst->pid) << VAR(inst->outbox.size());
     return;
@@ -1099,7 +1220,7 @@ void fundingWorker(std::shared_ptr<Instance> inst, uint16_t corr,
     LOGDEBUG << "ext funding: transfer to " << destServer
              << " failed; refunded " << amount;
   try {
-    boost::asio::post(inst->peer->get_executor(), [inst, corr, granted]() {
+    boost::asio::post(instExecutor(*inst), [inst, corr, granted]() {
       ces::Bytes tail;
       ces::Buffer::put<uint64_t>(tail, granted);
       sendApiReplyWithBody(inst, corr, kApiStatusOk, tail);
@@ -1141,52 +1262,54 @@ void fundingWorker(std::shared_ptr<Instance> inst, uint16_t corr,
 // - rpc_port: the UDP port the server reserved for this instance's inbound
 //   CesPlex host (/ces/luarpc/1). 0 = none → the instance hosts nothing.
 //   Independent of client_port: an instance may get one, both, or neither.
-void sendBootstrapFrame(std::shared_ptr<Instance> inst,
-                        const uint8_t* src, size_t srcLen) {
+ces::Bytes buildBootstrapBody(const Instance& inst,
+                              const uint8_t* src, size_t srcLen) {
   ces::Bytes body;
-  body.reserve(sizeof(inst->progPrefix) + sizeof(inst->ownerPk)
-               + sizeof(inst->programPubkey) + sizeof(inst->programPrivkey)
+  body.reserve(sizeof(inst.progPrefix) + sizeof(inst.ownerPk)
+               + sizeof(inst.programPubkey) + sizeof(inst.programPrivkey)
                + sizeof(uint16_t) + sizeof(uint16_t) + 1 + 32 + sizeof(uint64_t)
                + sizeof(uint32_t) + srcLen
-               + sizeof(uint16_t) + inst->sourceName.size()
-               + sizeof(uint16_t) + inst->codePath.size()
-               + sizeof(inst->codeSha256) + 1);
+               + sizeof(uint16_t) + inst.sourceName.size()
+               + sizeof(uint16_t) + inst.codePath.size()
+               + sizeof(inst.codeSha256) + 1);
   body.insert(body.end(),
-              inst->progPrefix.begin(), inst->progPrefix.end());
+              inst.progPrefix.begin(), inst.progPrefix.end());
   body.insert(body.end(),
-              inst->ownerPk.begin(), inst->ownerPk.end());
+              inst.ownerPk.begin(), inst.ownerPk.end());
   body.insert(body.end(),
-              inst->programPubkey.begin(), inst->programPubkey.end());
+              inst.programPubkey.begin(), inst.programPubkey.end());
   body.insert(body.end(),
-              inst->programPrivkey.begin(), inst->programPrivkey.end());
-  ces::Buffer::put<uint16_t>(body, inst->clientPort);
-  ces::Buffer::put<uint16_t>(body, inst->rpcPort);
-  body.push_back(inst->privileged ? 1 : 0);
+              inst.programPrivkey.begin(), inst.programPrivkey.end());
+  ces::Buffer::put<uint16_t>(body, inst.clientPort);
+  ces::Buffer::put<uint16_t>(body, inst.rpcPort);
+  body.push_back(inst.privileged ? 1 : 0);
   {
     std::array<uint8_t, 32> ssec{};
-    if (inst->privileged && inst->owner->server_ &&
-        inst->owner->server_->_serverKeyPair().getAlgorithm() == ces::KeyAlgo::ED25519) {
-      const minx::Hash& sk = inst->owner->server_->_serverKeyPair().getPrivateKey();
+    if (inst.privileged && inst.owner->server_ &&
+        inst.owner->server_->_serverKeyPair().getAlgorithm() == ces::KeyAlgo::ED25519) {
+      const minx::Hash& sk = inst.owner->server_->_serverKeyPair().getPrivateKey();
       std::memcpy(ssec.data(), sk.data(), 32);
     }
     body.insert(body.end(), ssec.begin(), ssec.end());
   }
-  ces::Buffer::put<uint64_t>(body, inst->startedAtUs);
+  ces::Buffer::put<uint64_t>(body, inst.startedAtUs);
   ces::Buffer::put<uint32_t>(body, static_cast<uint32_t>(srcLen));
   if (srcLen > 0)
     body.insert(body.end(), src, src + srcLen);
-  // Additive v2 tail (ignored by older children, parsed by cesluajitd &
-  // cesluaworkerd to populate ces.self() and pre-bound ces.kv):
-  //   [u16 self_path_len][self_path][u16 code_path_len][code_path]
-  //   [32B code_sha256][u8 is_service]
   const std::string& effectiveCode =
-      inst->codePath.empty() ? inst->sourceName : inst->codePath;
-  ces::Buffer::put<uint16_t>(body, static_cast<uint16_t>(inst->sourceName.size()));
-  body.insert(body.end(), inst->sourceName.begin(), inst->sourceName.end());
+      inst.codePath.empty() ? inst.sourceName : inst.codePath;
+  ces::Buffer::put<uint16_t>(body, static_cast<uint16_t>(inst.sourceName.size()));
+  body.insert(body.end(), inst.sourceName.begin(), inst.sourceName.end());
   ces::Buffer::put<uint16_t>(body, static_cast<uint16_t>(effectiveCode.size()));
   body.insert(body.end(), effectiveCode.begin(), effectiveCode.end());
-  body.insert(body.end(), inst->codeSha256.begin(), inst->codeSha256.end());
-  body.push_back(inst->isService ? 1 : 0);
+  body.insert(body.end(), inst.codeSha256.begin(), inst.codeSha256.end());
+  body.push_back(inst.isService ? 1 : 0);
+  return body;
+}
+
+void sendBootstrapFrame(std::shared_ptr<Instance> inst,
+                        const uint8_t* src, size_t srcLen) {
+  ces::Bytes body = buildBootstrapBody(*inst, src, srcLen);
   enqueueOutbound(inst, makeFrame(kIpcTagBootstrap, 0,
                                   body.data(), body.size()));
 }
@@ -1337,6 +1460,9 @@ void handleChildFrame(std::shared_ptr<Instance> inst) {
   if (tag == kIpcTagConnClose) {
     if (body.size() < kIpcHdr + sizeof(uint64_t)) return;
     uint64_t connId = ces::Buffer::peek<uint64_t>(body.data() + kIpcHdr);
+    inst->activeConns.erase(connId);
+    inst->activeConnCount = static_cast<uint32_t>(inst->activeConns.size());
+    inst->lastActiveUs = getMicrosSinceEpoch();
     if (CesServer* sv = inst->owner->server_; sv && sv->luaHandler())
       sv->luaHandler()->handleConnClose(inst->pid, connId);
     return;
@@ -1672,7 +1798,7 @@ class InstanceThinkSink : public ThinkSink {
     auto f = makeFrame(kIpcTagThinkPiece, corr_,
                        reinterpret_cast<const uint8_t*>(t.data()), t.size());
     boost::asio::post(ex_, [inst = inst_, f, gone = gone_]() {
-      if (!inst->peer) { *gone = true; return; }
+      if (!instConnected(*inst)) { *gone = true; return; }
       enqueueOutbound(inst, f);
     });
   }
@@ -1757,7 +1883,7 @@ void handleChildApiCall(std::shared_ptr<Instance> inst,
     }
     CesServer* server = inst->owner->server_;
     ThinkHandler* th = server ? server->thinkHandler() : nullptr;
-    if (!th || !inst->peer) { refuse(CES_ERROR_DISABLED); return; }
+    if (!th || !instConnected(*inst)) { refuse(CES_ERROR_DISABLED); return; }
     ThinkFile file;
     size_t off = sizeof(uint32_t) + plen;
     if (mlen >= off + sizeof(uint16_t)) {
@@ -1777,7 +1903,7 @@ void handleChildApiCall(std::shared_ptr<Instance> inst,
     th->submit(payer,
                ThinkInput{std::string(reinterpret_cast<const char*>(mbody + 4), plen)},
                std::make_shared<InstanceThinkSink>(
-                   inst, corr_id, inst->peer->get_executor()),
+                   inst, corr_id, instExecutor(*inst)),
                std::move(file));
     return;
   }
@@ -1813,7 +1939,7 @@ void handleChildApiCall(std::shared_ptr<Instance> inst,
           newBal < 0 ? 0 : newBal));
         sendApiReplyWithBody(inst_cap, corr_id, rc, tail);
       },
-      inst->peer->get_executor());
+      instExecutor(*inst));
     return;
   }
 
@@ -1851,7 +1977,7 @@ void handleChildApiCall(std::shared_ptr<Instance> inst,
           newBal < 0 ? 0 : newBal));
         sendApiReplyWithBody(inst_cap, corr_id, rc, tail);
       },
-      inst->peer->get_executor());
+      instExecutor(*inst));
     return;
   }
 
@@ -2056,7 +2182,7 @@ void handleChildApiCall(std::shared_ptr<Instance> inst,
         ces::Buffer::put<uint32_t>(tail, lastTime);
         sendApiReplyWithBody(inst_cap, corr_id, kApiStatusOk, tail);
       },
-      inst->peer->get_executor());
+      instExecutor(*inst));
     return;
   }
 
@@ -2075,7 +2201,7 @@ void handleChildApiCall(std::shared_ptr<Instance> inst,
         ces::Bytes tail(name.begin(), name.end());
         sendApiReplyWithBody(inst_cap, corr_id, kApiStatusOk, tail);
       },
-      inst->peer->get_executor());
+      instExecutor(*inst));
     return;
   }
 
@@ -2360,7 +2486,7 @@ void handleChildApiCall(std::shared_ptr<Instance> inst,
       [inst_cap, corr_id](uint8_t rc) {
         sendApiReply(inst_cap, corr_id, rc);
       },
-      inst->peer->get_executor());
+      instExecutor(*inst));
     return;
   }
 
@@ -2388,7 +2514,7 @@ void handleChildApiCall(std::shared_ptr<Instance> inst,
   if (!server) {
     sendApiReply(inst, corr_id, kApiStatusInternal); return;
   }
-  auto cbEx = inst->peer->get_executor();
+  auto cbEx = instExecutor(*inst);
 
   FileExecReq req{};
   req.ownerPubkey = inst->ownerPk;
@@ -3026,6 +3152,611 @@ void allocateAndSpawnInstance(
     });
 }
 
+// ---------------------------------------------------------------------------
+// Multi-isolate cesluaworkerd shard pool (Phase 2)
+// ---------------------------------------------------------------------------
+
+std::string resolveWorkerBinaryPath(const CesConfig& cfg) {
+  auto isExec = [](const std::filesystem::path& p) {
+    std::error_code ec;
+    return std::filesystem::exists(p, ec) && !std::filesystem::is_directory(p, ec) &&
+           ::access(p.c_str(), X_OK) == 0;
+  };
+  // If child binary is explicitly set to the no-Lua test mock, do not divert
+  // micro services onto cesluaworkerd unless computeWorkerCount was explicitly set.
+  if (cfg.computeWorkerCount == 0 &&
+      cfg.cesComputeChildBinary.find("cescompmockd") != std::string::npos) {
+    return {};
+  }
+  const std::string& wbin = cfg.cesComputeWorkerBinary;
+  if (wbin.empty()) return {};
+  if (wbin.find('/') != std::string::npos) {
+    return isExec(wbin) ? wbin : std::string{};
+  }
+  // 1. Sibling of cesComputeChildBinary (covers tests & build dirs).
+  if (cfg.cesComputeChildBinary.find('/') != std::string::npos) {
+    auto sib = std::filesystem::path(cfg.cesComputeChildBinary).parent_path() / wbin;
+    if (isExec(sib)) return sib.string();
+  }
+  // 2. Sibling of /proc/self/exe (covers installed ces + cesluaworkerd).
+  {
+    char exePath[4096];
+    ssize_t n = ::readlink("/proc/self/exe", exePath, sizeof(exePath) - 1);
+    if (n > 0) {
+      exePath[n] = '\0';
+      auto sib = std::filesystem::path(exePath).parent_path() / wbin;
+      if (isExec(sib)) return sib.string();
+    }
+  }
+  // 3. PATH lookup.
+  if (const char* pathEnv = std::getenv("PATH")) {
+    std::string ps(pathEnv);
+    size_t pos = 0;
+    while (pos <= ps.size()) {
+      size_t col = ps.find(':', pos);
+      std::string dir = ps.substr(pos, col == std::string::npos ? std::string::npos : col - pos);
+      if (!dir.empty()) {
+        auto cand = std::filesystem::path(dir) / wbin;
+        if (isExec(cand)) return cand.string();
+      }
+      if (col == std::string::npos) break;
+      pos = col + 1;
+    }
+  }
+  return {};
+}
+
+pid_t spawnWorkerBinary(const std::string& binary,
+                        const std::string& sockPath,
+                        const std::string& dropUser,
+                        uint64_t workerAllocMaxBytes) {
+  std::string maxStr = std::to_string(workerAllocMaxBytes);
+  pid_t pid = ::fork();
+  if (pid < 0) return -errno;
+  if (pid == 0) {
+    ::close(STDIN_FILENO);
+    ::close_range(3, ~0U, 0);
+    const char* arg0 = binary.c_str();
+    const char* arg1 = sockPath.c_str();
+    const char* arg2 = dropUser.c_str();
+    const char* arg3 = maxStr.c_str();
+    ::execlp(arg0, arg0, arg1, arg2, arg3, nullptr);
+    std::_Exit(127);
+  }
+  return pid;
+}
+
+std::shared_ptr<ces::Bytes> makeWorkerFrame(uint64_t instId, uint8_t tag,
+                                            uint16_t corrId,
+                                            const uint8_t* body, size_t bodyLen) {
+  uint32_t len = static_cast<uint32_t>(kWorkerFrameHdrLen + bodyLen);
+  ces::Buffer buf(sizeof(uint32_t) + len);
+  buf.put<uint32_t>(len)
+     .put<uint64_t>(instId)
+     .put<uint8_t>(tag)
+     .put<uint16_t>(corrId);
+  if (bodyLen > 0) {
+    buf.putBytes(std::span<const uint8_t>(body, bodyLen));
+  }
+  return std::make_shared<ces::Bytes>(std::move(buf).take());
+}
+
+void handleWorkerDeath(std::shared_ptr<WorkerProc> w);
+void kickWorkerOutboundIfIdle(std::shared_ptr<WorkerProc> w);
+
+void enqueueWorkerFrame(std::shared_ptr<WorkerProc> w,
+                        std::shared_ptr<ces::Bytes> frame) {
+  if (!w || w->dead || !w->sock || !w->connected) return;
+  w->outbox.push_back(std::move(frame));
+  kickWorkerOutboundIfIdle(std::move(w));
+}
+
+void kickWorkerOutboundIfIdle(std::shared_ptr<WorkerProc> w) {
+  if (!w || w->dead || !w->sock || !w->connected) return;
+  if (w->writing || w->outbox.empty()) return;
+  w->writing = true;
+  auto head = w->outbox.front();
+  auto sock = w->sock;
+  boost::asio::async_write(
+      *sock, boost::asio::buffer(*head),
+      [w, sock, head](const boost::system::error_code& ec, std::size_t) {
+        w->writing = false;
+        if (!w->outbox.empty()) w->outbox.pop_front();
+        if (ec) {
+          LOGWARNING << "worker ipc write failed"
+                     << VAR(w->workerId) << SVAR(ec.message());
+          handleWorkerDeath(w);
+          return;
+        }
+        kickWorkerOutboundIfIdle(w);
+      });
+}
+
+void refreshPoolMemUsedBytes(ComputeHandler& H) {
+  uint64_t total = 0;
+  for (const auto& w : H.workers_) {
+    if (!w || w->dead) continue;
+    uint64_t r = w->rssBytes;
+    if (r == 0 && w->ospid > 0) {
+      ProcSample ps;
+      if (readProcSample(w->ospid, ps)) r = ps.rssBytes;
+    }
+    total += r;
+  }
+  for (const auto& [pid, inst] : H.instances_) {
+    if (!inst->worker) total += inst->rssBytes;
+  }
+  H.poolMemUsedBytes_.store(total, std::memory_order_relaxed);
+}
+
+void handleWorkerDeath(std::shared_ptr<WorkerProc> w) {
+  if (!w || w->dead) return;
+  w->dead = true;
+  w->connected = false;
+  if (w->acceptTimer) {
+    boost::system::error_code ec;
+    w->acceptTimer->cancel(ec);
+    w->acceptTimer.reset();
+  }
+  if (w->acceptor) {
+    boost::system::error_code ec;
+    w->acceptor->close(ec);
+    w->acceptor.reset();
+  }
+  if (w->sock) {
+    boost::system::error_code ec;
+    w->sock->close(ec);
+    w->sock.reset();
+  }
+  killAndReap(w->ospid);
+  w->ospid = -1;
+  if (!w->socketPath.empty()) {
+    std::error_code ec;
+    std::filesystem::remove(w->socketPath, ec);
+  }
+  ComputeHandler& H = *w->owner;
+  H.workers_.erase(
+      std::remove(H.workers_.begin(), H.workers_.end(), w),
+      H.workers_.end());
+
+  // Fail any pending connects awaiting this worker.
+  auto readyCbs = std::move(w->onReady);
+  w->onReady.clear();
+  for (auto& cb : readyCbs) {
+    if (cb) cb(nullptr);
+  }
+
+  // Fail any pending spawns awaiting SPAWN_ACK.
+  auto pspawns = std::move(w->pendingSpawns);
+  w->pendingSpawns.clear();
+  for (auto& [pid, ps] : pspawns) {
+    if (!ps->settled) {
+      ps->settled = true;
+      if (ps->timer) { boost::system::error_code ec; ps->timer->cancel(ec); }
+      ps->slot.reset();
+      if (ps->done) ps->done(0);
+    }
+  }
+
+  // Tear down only the isolates hosted on THIS crashed shard.
+  std::vector<uint64_t> ids(w->isolates.begin(), w->isolates.end());
+  w->isolates.clear();
+  for (uint64_t pid : ids) {
+    if (auto it = H.instances_.find(pid); it != H.instances_.end()) {
+      it->second->workerAlreadyExited = true;
+      killByPid(H, pid);
+    }
+  }
+  refreshPoolMemUsedBytes(H);
+}
+
+void handleWorkerFrame(std::shared_ptr<WorkerProc> w) {
+  const auto& body = w->rxBodyBuf;
+  if (body.size() < kWorkerFrameHdrLen) return;
+  uint64_t instId = ces::Buffer::peek<uint64_t>(body.data());
+  uint8_t tag = body[8];
+  const uint8_t* payload = body.data() + kWorkerFrameHdrLen;
+  size_t payloadLen = body.size() - kWorkerFrameHdrLen;
+  ComputeHandler& H = *w->owner;
+
+  if (instId > 0) {
+    auto it = H.instances_.find(instId);
+    if (it == H.instances_.end()) return;
+    auto inst = it->second;
+    // Strip the 8-byte inst_id prefix and reuse handleChildFrame verbatim!
+    inst->rxBodyBuf.assign(body.begin() + 8, body.end());
+    handleChildFrame(inst);
+    return;
+  }
+
+  // Worker control frames (inst_id == 0).
+  if (tag == kWorkerTagHello) {
+    if (payloadLen >= 8) {
+      uint32_t ver = ces::Buffer::peek<uint32_t>(payload);
+      uint32_t pid = ces::Buffer::peek<uint32_t>(payload + 4);
+      LOGDEBUG << "worker hello" << VAR(w->workerId) << VAR(ver) << VAR(pid);
+    }
+    return;
+  }
+  if (tag == kWorkerTagSpawnAck) {
+    if (payloadLen < 9) return;
+    uint64_t pid = ces::Buffer::peek<uint64_t>(payload);
+    uint8_t st = payload[8];
+    std::string err(reinterpret_cast<const char*>(payload + 9), payloadLen - 9);
+    auto psit = w->pendingSpawns.find(pid);
+    if (psit == w->pendingSpawns.end()) return;
+    auto ps = psit->second;
+    w->pendingSpawns.erase(psit);
+    if (ps->settled) return;
+    ps->settled = true;
+    if (ps->timer) { boost::system::error_code ec; ps->timer->cancel(ec); }
+    if (st == 0 && H.instances_.count(pid)) {
+      ps->slot.reset();  // registered in instances_; release launch reservation
+      if (ps->done) ps->done(pid);
+    } else {
+      LOGWARNING << "worker isolate spawn failed"
+                 << VAR(w->workerId) << VAR(pid) << VAR(int(st)) << SVAR(err);
+      if (auto iit = H.instances_.find(pid); iit != H.instances_.end()) {
+        if (!err.empty()) iit->second->lastLog = err;
+        iit->second->workerAlreadyExited = true;
+        killByPid(H, pid);
+      }
+      ps->slot.reset();
+      if (ps->done) ps->done(0);
+    }
+    return;
+  }
+  if (tag == kWorkerTagExited) {
+    if (payloadLen < 9) return;
+    uint64_t pid = ces::Buffer::peek<uint64_t>(payload);
+    uint8_t reason = payload[8];
+    std::string diag(reinterpret_cast<const char*>(payload + 9), payloadLen - 9);
+    std::string deferredWakePath;
+    if (auto iit = H.instances_.find(pid); iit != H.instances_.end()) {
+      auto inst = iit->second;
+      if (!diag.empty()) inst->lastLog = diag;
+      inst->workerAlreadyExited = true;
+      bool wasHibernating = inst->hibernating;
+      std::string srcPath = inst->sourceName;
+      if (reason == 2 || reason == 3) {
+        LOGWARNING << "worker isolate terminated"
+                   << VAR(w->workerId) << VAR(pid) << VAR(int(reason))
+                   << SVAR(srcPath) << SVAR(diag);
+      }
+      killByPid(H, pid);
+      // If a concurrent wake arrived while this isolate was finishing on_sleep(),
+      // trigger the queued wake immediately now that the old Activation is gone.
+      if (wasHibernating && !H.stopped_.load() &&
+          H.pendingWakes_.count(srcPath) && !H.byName_.count(srcPath)) {
+        deferredWakePath = std::move(srcPath);
+      }
+    }
+    if (!deferredWakePath.empty()) {
+      auto wit = H.pendingWakes_.find(deferredWakePath);
+      if (wit != H.pendingWakes_.end()) {
+        auto cbs = std::move(wit->second);
+        H.pendingWakes_.erase(wit);
+        H.ensureServiceRunning(
+            deferredWakePath, /*autoWake=*/false,
+            [cbs = std::move(cbs)](uint8_t rc, uint64_t newPid) {
+              for (const auto& cb : cbs) {
+                if (cb) cb(rc, newPid);
+              }
+            });
+      }
+    }
+    return;
+  }
+  if (tag == kWorkerTagStats) {
+    if (payloadLen < 12) return;
+    uint64_t now = getMicrosSinceEpoch();
+    uint64_t deltaUs = (w->lastStatsUs > 0 && now > w->lastStatsUs)
+                           ? (now - w->lastStatsUs)
+                           : 500'000ULL;
+    if (deltaUs < 1000) deltaUs = 1000;
+    uint64_t workerRss = ces::Buffer::peek<uint64_t>(payload);
+    uint32_t count = ces::Buffer::peek<uint32_t>(payload + 8);
+    w->rssBytes = workerRss;
+    w->lastStatsUs = now;
+    const uint8_t* p = payload + 12;
+    size_t rem = payloadLen - 12;
+    for (uint32_t i = 0; i < count && rem >= 24; ++i, p += 24, rem -= 24) {
+      uint64_t pid = ces::Buffer::peek<uint64_t>(p);
+      uint64_t memBytes = ces::Buffer::peek<uint64_t>(p + 8);
+      uint64_t cpuNs = ces::Buffer::peek<uint64_t>(p + 16);
+      if (auto it = H.instances_.find(pid); it != H.instances_.end()) {
+        auto& inst = *it->second;
+        inst.rssBytes = memBytes;
+        __uint128_t bp = (static_cast<__uint128_t>(cpuNs) * 10000ULL) /
+                         (static_cast<__uint128_t>(deltaUs) * 1000ULL);
+        inst.cpuBasisPoints = static_cast<uint32_t>(bp > 10000 ? 10000 : bp);
+        inst.lastSampleUs = now;
+      }
+    }
+    refreshPoolMemUsedBytes(H);
+    return;
+  }
+}
+
+void startWorkerReader(std::shared_ptr<WorkerProc> w) {
+  auto sock = w->sock;
+  if (!sock || w->dead) return;
+  boost::asio::async_read(
+      *sock, boost::asio::buffer(w->rxLenBuf),
+      [w, sock](const boost::system::error_code& ec, std::size_t) {
+        if (ec) {
+          handleWorkerDeath(w);
+          return;
+        }
+        uint32_t len = ces::Buffer::peek<uint32_t>(w->rxLenBuf.data());
+        if (len < kWorkerFrameHdrLen || len > kWorkerMaxFrameLen) {
+          LOGWARNING << "worker bad frame len" << VAR(w->workerId) << VAR(len);
+          handleWorkerDeath(w);
+          return;
+        }
+        w->rxBodyBuf.assign(len, 0);
+        boost::asio::async_read(
+            *sock, boost::asio::buffer(w->rxBodyBuf),
+            [w, sock](const boost::system::error_code& ec2, std::size_t) {
+              if (ec2) {
+                handleWorkerDeath(w);
+                return;
+              }
+              handleWorkerFrame(w);
+              if (!w->dead && w->sock == sock) startWorkerReader(w);
+            });
+      });
+}
+
+std::shared_ptr<WorkerProc> spawnWorkerProc(ComputeHandler& H) {
+  CesServer* server = H.server_;
+  if (!server || H.resolvedWorkerBinary_.empty() || H.stopped_.load())
+    return nullptr;
+  const auto& cfg = server->_config();
+  auto workDir = resolveWorkDir(cfg);
+  std::error_code ec;
+  std::filesystem::create_directories(workDir, ec);
+
+  auto w = std::make_shared<WorkerProc>();
+  w->owner = &H;
+  w->workerId = H.nextWorkerId_++;
+  w->socketPath = (workDir / ("worker-" + std::to_string(w->workerId) + ".sock")).string();
+  int lfd = createListenSocket(w->socketPath);
+  if (lfd < 0) {
+    LOGWARNING << "worker socket create failed" << VAR(lfd);
+    return nullptr;
+  }
+
+  uint64_t workerAllocMax = 0;
+  if (H.effectiveMemBudgetBytes_ > 0) {
+    uint32_t targetW = cfg.computeWorkerCount > 0 ? cfg.computeWorkerCount : 4u;
+    workerAllocMax = std::max<uint64_t>(
+        64ULL * 1024 * 1024, H.effectiveMemBudgetBytes_ / std::max<uint32_t>(1u, targetW));
+  }
+  pid_t ospid = spawnWorkerBinary(H.resolvedWorkerBinary_, w->socketPath,
+                                  cfg.cesComputeUser, workerAllocMax);
+  if (ospid <= 0) {
+    LOGWARNING << "worker spawn failed" << VAR(ospid) << SVAR(H.resolvedWorkerBinary_);
+    ::close(lfd);
+    std::filesystem::remove(w->socketPath, ec);
+    return nullptr;
+  }
+  w->ospid = ospid;
+
+  auto io = server->_rpcTaskIOExecutor();
+  w->acceptor = std::make_shared<UnixAcceptor>(io);
+  w->sock = std::make_shared<UnixSocket>(io);
+  w->acceptTimer = std::make_shared<boost::asio::steady_timer>(io);
+
+  boost::system::error_code aec;
+  w->acceptor->assign(boost::asio::local::stream_protocol(), lfd, aec);
+  if (aec) {
+    ::close(lfd);
+    killAndReap(w->ospid);
+    std::filesystem::remove(w->socketPath, ec);
+    return nullptr;
+  }
+
+  H.workers_.push_back(w);
+
+  w->acceptTimer->expires_after(std::chrono::milliseconds(3000));
+  w->acceptTimer->async_wait([w](const boost::system::error_code& tec) {
+    if (tec || w->connected || w->dead) return;
+    LOGWARNING << "worker accept timed out" << VAR(w->workerId);
+    handleWorkerDeath(w);
+  });
+
+  w->acceptor->async_accept(
+      *w->sock, [w](const boost::system::error_code& cec) {
+        if (w->dead) return;
+        boost::system::error_code ig;
+        if (w->acceptTimer) { w->acceptTimer->cancel(ig); w->acceptTimer.reset(); }
+        if (w->acceptor) { w->acceptor->close(ig); w->acceptor.reset(); }
+        if (cec || w->owner->stopped_.load()) {
+          handleWorkerDeath(w);
+          return;
+        }
+        w->connected = true;
+        w->lastStatsUs = getMicrosSinceEpoch();
+        LOGINFO << "worker shard ready"
+                << VAR(w->workerId) << VAR(w->ospid);
+        startWorkerReader(w);
+        auto cbs = std::move(w->onReady);
+        w->onReady.clear();
+        for (auto& cb : cbs) {
+          if (cb) cb(w);
+        }
+      });
+  return w;
+}
+
+void pickOrSpawnWorker(ComputeHandler& H,
+                       std::function<void(std::shared_ptr<WorkerProc>)> cb) {
+  if (H.stopped_.load() || H.resolvedWorkerBinary_.empty()) {
+    cb(nullptr);
+    return;
+  }
+  const auto& cfg = H.server_->_config();
+  uint32_t hw = std::thread::hardware_concurrency();
+  uint32_t autoTarget = std::clamp<uint32_t>(hw / 2, 2u, 8u);
+  uint32_t targetWorkers = cfg.computeWorkerCount > 0 ? cfg.computeWorkerCount : autoTarget;
+
+  std::shared_ptr<WorkerProc> best;
+  size_t bestLoad = std::numeric_limits<size_t>::max();
+  for (const auto& w : H.workers_) {
+    if (!w || w->dead) continue;
+    size_t load = w->isolates.size() + w->pendingSpawns.size() + w->onReady.size();
+    if (load < bestLoad) {
+      bestLoad = load;
+      best = w;
+    }
+  }
+
+  // Lazily scale worker count: when computeWorkerCount was explicitly configured,
+  // fan out across shards as soon as each existing shard holds >= 1 isolate; in
+  // auto mode, spawn 1 shard per 32 active micro isolates so tiny workloads stay
+  // at 1 OS worker process while 1K+ workloads spread evenly across shards.
+  const size_t scaleThreshold = (cfg.computeWorkerCount > 0) ? 1u : 32u;
+  if (!best || (H.workers_.size() < targetWorkers && bestLoad >= scaleThreshold)) {
+    auto fresh = spawnWorkerProc(H);
+    if (fresh) {
+      fresh->onReady.push_back(std::move(cb));
+      return;
+    }
+  }
+  if (!best) {
+    cb(nullptr);
+    return;
+  }
+  if (best->connected) {
+    cb(best);
+  } else {
+    best->onReady.push_back(std::move(cb));
+  }
+}
+
+void allocateAndSpawnOnWorker(
+    CesServer* server, const std::string& name,
+    const std::array<uint8_t, 32>& ownerPk,
+    uint64_t upfront, uint64_t now,
+    std::shared_ptr<LaunchSlot> slot,
+    std::function<void(uint64_t pid)> done,
+    const SpawnServiceOpts& svcOpts) {
+  const auto& cfg = server->_config();
+  ComputeHandler* H = server->computeHandler();
+
+  std::array<uint8_t, 32> programPubkey{};
+  std::array<uint8_t, 32> programPrivkey{};
+  fhReadProgramPubkey(server, name, programPubkey);
+  fhReadProgramPrivkey(server, name, programPrivkey);
+
+  uint64_t pid = H->nextPid_++;
+  auto inst = std::make_shared<Instance>();
+  inst->owner = H;
+  inst->pid = pid;
+  inst->sourceName = name;
+  inst->codePath = !svcOpts.codePath.empty() ? svcOpts.codePath : name;
+  inst->codeSha256 = svcOpts.codeSha256;
+  inst->isService = svcOpts.isService;
+  inst->privileged = isServerZone(inst->sourceName) && isServerZone(inst->codePath);
+  inst->wakePolicy = svcOpts.wakePolicy;
+  inst->idleSleepS = svcOpts.idleSleepS;
+  inst->tier = svcOpts.tier;
+  inst->memMax = svcOpts.memMax;
+  inst->startedAtUs = now;
+  inst->lastTickUs = now;
+  inst->lastSampleUs = now;
+  inst->lastDebitFlushUs = now;
+  inst->lastActiveUs = now;
+  inst->ownerPk = ownerPk;
+  inst->programPubkey = programPubkey;
+  inst->programPrivkey = programPrivkey;
+  inst->progPrefix = progPrefixOf(name);
+  inst->ospid = -1;
+  inst->clientPort = 0;  // Lazy UDP ports: 0 ports reserved for micro tier!
+  inst->rpcPort = 0;
+  inst->upfrontDeposit = upfront;
+  inst->internalLaunch = false;
+
+  ces::Bytes srcBytes = svcOpts.preloadedSrc;
+  if (srcBytes.empty()) {
+    srcBytes = readSourceBytes(cfg, inst->codePath);
+    if (!srcBytes.empty()) {
+      minx::Hash h = ces::sha256(srcBytes.data(), srcBytes.size());
+      std::memcpy(inst->codeSha256.data(), h.data(), 32);
+    }
+  }
+  if (srcBytes.empty()) {
+    done(0);
+    return;
+  }
+
+  ces::Bytes bsBody = buildBootstrapBody(*inst, srcBytes.data(), srcBytes.size());
+  pickOrSpawnWorker(
+      *H, [H, server, inst, slot = std::move(slot), bsBody = std::move(bsBody),
+           done = std::move(done)](std::shared_ptr<WorkerProc> w) mutable {
+        if (!w || w->dead || !w->connected || H->stopped_.load()) {
+          slot.reset();
+          done(0);
+          return;
+        }
+        const auto& cfg2 = server->_config();
+        inst->worker = w;
+        H->instances_[inst->pid] = inst;
+        H->byPrefix_[inst->progPrefix].insert(inst->pid);
+        H->byName_[inst->sourceName].insert(inst->pid);
+        w->isolates.insert(inst->pid);
+        server->registerSinkTarget(inst->programPubkey);
+
+        auto ps = std::make_shared<WorkerProc::PendingSpawn>();
+        ps->inst = inst;
+        ps->slot = std::move(slot);
+        ps->done = std::move(done);
+        ps->timer = std::make_shared<boost::asio::steady_timer>(
+            server->_rpcTaskIOExecutor());
+        w->pendingSpawns[inst->pid] = ps;
+
+        uint64_t pidCopy = inst->pid;
+        ps->timer->expires_after(std::chrono::milliseconds(5000));
+        ps->timer->async_wait([w, pidCopy, ps](const boost::system::error_code& ec) {
+          if (ec || ps->settled) return;
+          ps->settled = true;
+          w->pendingSpawns.erase(pidCopy);
+          LOGWARNING << "worker isolate spawn timed out"
+                     << VAR(w->workerId) << VAR(pidCopy);
+          killByPid(*w->owner, pidCopy);
+          ps->slot.reset();
+          if (ps->done) ps->done(0);
+        });
+
+        // Compute per-isolate hard byte ceiling for isolate_alloc.
+        uint64_t isoMemMax = cfg2.computeMicroMemMax > 0
+                                 ? cfg2.computeMicroMemMax
+                                 : DEFAULT_COMPUTE_MICRO_MEM_MAX;
+        if (inst->memMax > 0) {
+          constexpr uint64_t kMinIsolateMem = 256ULL * 1024;
+          uint64_t hardCap = std::max(isoMemMax, cfg2.computeProcessMemMax);
+          isoMemMax = std::clamp<uint64_t>(inst->memMax, kMinIsolateMem, hardCap);
+        }
+        uint32_t quantumMs = cfg2.computeMicroQuantumMs > 0
+                                 ? cfg2.computeMicroQuantumMs
+                                 : DEFAULT_COMPUTE_MICRO_QUANTUM_MS;
+
+        // TAG_ISOLATE_SPAWN:
+        // [u64 inst_id][u64 mem_max][u32 quantum_ms][u8 jit][u8 flags][bootstrap...]
+        ces::Bytes spawnBody;
+        spawnBody.reserve(22 + bsBody.size());
+        ces::Buffer::put<uint64_t>(spawnBody, inst->pid);
+        ces::Buffer::put<uint64_t>(spawnBody, isoMemMax);
+        ces::Buffer::put<uint32_t>(spawnBody, quantumMs);
+        spawnBody.push_back(cfg2.computeMicroJit ? 1 : 0);
+        spawnBody.push_back(0);
+        spawnBody.insert(spawnBody.end(), bsBody.begin(), bsBody.end());
+        enqueueWorkerFrame(
+            w, makeWorkerFrame(0, kWorkerTagSpawn, 0, spawnBody.data(), spawnBody.size()));
+      });
+}
+
 // Charge the bound signer `cost` (with NONCELESS dedup) in one atomic
 // _l2Transact. Returns the status + whether this was a replay; the verb then
 // runs its `after` body inline. allowMissingOrigin lets a no-account signer read
@@ -3430,9 +4161,9 @@ void supervisorTick(ComputeHandler& H) {
 
   std::vector<uint64_t> toKill;
   for (auto& [pid, inst] : H.instances_) {
-    // One tick: procfs sample (CPU delta + RSS) + compound debit.
-    // Runs at cfg.computeTickIntervalMs cadence (default 60 s).
-    sampleInstanceProc(*inst, now);
+    // Worker-hosted isolates get O(1) batched RAM + CPU samples from
+    // TAG_WORKER_STATS instead of per-isolate /proc reads.
+    if (!inst->worker) sampleInstanceProc(*inst, now);
     if (now <= inst->lastTickUs) continue;   // still in prepaid window
     uint64_t elapsedUs = now - inst->lastTickUs;
 
@@ -3490,24 +4221,25 @@ void supervisorTick(ComputeHandler& H) {
     // deferred: a ces.think call holds credits that cover the debit. The
     // tick does not move, so the next tick charges this time too.
 
-    // Reap zombies: if the child exited on its own, drop the
-    // instance. No restart — owner re-LAUNCHes manually.
-    int status = 0;
-    pid_t r = ::waitpid(inst->ospid, &status, WNOHANG);
-    if (r == inst->ospid) {
-      // A child terminated by a signal crashed (e.g. SIGSEGV on a bad shutdown).
-      // Surface it loudly: a silent DEBUG line is why such crashes went unnoticed.
-      if (WIFSIGNALED(status)) {
-        ++H.crashedInstances_;
-        LOGWARNING << "compute instance crashed" << VAR(pid)
-                   << " signal=" << WTERMSIG(status) << SVAR(inst->sourceName);
-      } else {
-        LOGDEBUG << "child exited" << VAR(pid) << VAR(status);
+    // Reap zombies for dedicated per-process children (worker shards detect
+    // isolate exits via TAG_ISOLATE_EXITED and worker crashes via socket EOF).
+    if (!inst->worker && inst->ospid > 0) {
+      int status = 0;
+      pid_t r = ::waitpid(inst->ospid, &status, WNOHANG);
+      if (r == inst->ospid) {
+        if (WIFSIGNALED(status)) {
+          ++H.crashedInstances_;
+          LOGWARNING << "compute instance crashed" << VAR(pid)
+                     << " signal=" << WTERMSIG(status) << SVAR(inst->sourceName);
+        } else {
+          LOGDEBUG << "child exited" << VAR(pid) << VAR(status);
+        }
+        toKill.push_back(pid);
       }
-      toKill.push_back(pid);
     }
   }
   for (uint64_t pid : toKill) killByPid(H, pid);
+  refreshPoolMemUsedBytes(H);
 }
 
 void scheduleNextTick(ComputeHandler& H) {
@@ -4417,6 +5149,8 @@ uint8_t ComputeHandler::start() {
       [this](const std::string& name) { onFileDeleted(*this, name); });
   }
 
+  resolvedWorkerBinary_ = resolveWorkerBinaryPath(cfg);
+
   // Start supervisor timer on rpcTaskIO_.
   auto io = server->_rpcTaskIOExecutor();
   if (!io) {
@@ -4431,6 +5165,7 @@ uint8_t ComputeHandler::start() {
   LOGINFO << "bound"
           << VAR(cfg.computeMaxInstances)
           << SVAR(cfg.cesComputeChildBinary)
+          << SVAR(resolvedWorkerBinary_)
           << SVAR(workDir.string());
   return CES_OK;
 }
@@ -4443,12 +5178,21 @@ void ComputeHandler::stop() {
     boost::system::error_code ec;
     tickTimer_->cancel();
   }
+  if (idleTimer_) {
+    boost::system::error_code ec;
+    idleTimer_->cancel();
+  }
   // Kill all instances. Iterate over a snapshot since killByPid erases.
   std::vector<uint64_t> ids;
   ids.reserve(instances_.size());
   for (auto& [pid, _] : instances_) ids.push_back(pid);
   for (uint64_t pid : ids) killByPid(*this, pid);
+  // Tear down all cesluaworkerd shard processes.
+  auto ws = workers_;
+  for (auto& w : ws) handleWorkerDeath(w);
+  workers_.clear();
   tickTimer_.reset();
+  idleTimer_.reset();
   l2Timer_.reset();
 }
 
@@ -4600,7 +5344,53 @@ bool ComputeHandler::testInstanceConnected(uint64_t pid) {
   if (!ex) return false;
   return runSync(ex, [&]() {
     auto it = instances_.find(pid);
-    return it != instances_.end() && it->second->peer != nullptr;
+    return it != instances_.end() && instConnected(*it->second);
+  });
+}
+
+bool ComputeHandler::testInstanceOnWorker(uint64_t pid) {
+  CesServer* server = server_;
+  if (!server) return false;
+  auto ex = server->_rpcTaskIOExecutor();
+  if (!ex) return false;
+  return runSync(ex, [&]() {
+    auto it = instances_.find(pid);
+    return it != instances_.end() && it->second->worker != nullptr;
+  });
+}
+
+uint32_t ComputeHandler::workerProcessCount() {
+  CesServer* server = server_;
+  if (!server) return 0;
+  auto ex = server->_rpcTaskIOExecutor();
+  if (!ex) return 0;
+  return runSync(ex, [&]() -> uint32_t {
+    uint32_t n = 0;
+    for (const auto& w : workers_) {
+      if (w && !w->dead && w->connected) ++n;
+    }
+    return n;
+  });
+}
+
+uint64_t ComputeHandler::totalWorkerRssBytes() {
+  CesServer* server = server_;
+  if (!server) return 0;
+  auto ex = server->_rpcTaskIOExecutor();
+  if (!ex) return 0;
+  return runSync(ex, [&]() -> uint64_t {
+    uint64_t total = 0;
+    for (const auto& w : workers_) {
+      if (!w || w->dead || w->ospid <= 0) continue;
+      ProcSample ps;
+      if (readProcSample(w->ospid, ps)) {
+        w->rssBytes = ps.rssBytes;
+        total += ps.rssBytes;
+      } else {
+        total += w->rssBytes;
+      }
+    }
+    return total;
   });
 }
 
@@ -4772,7 +5562,7 @@ bool ComputeHandler::resolveTarget(const std::string& rawTarget,
     auto nit = byName_.find(meta.path);
     if (nit != byName_.end() && !nit->second.empty()) {
       uint64_t pid = *nit->second.begin();
-      if (auto iit = instances_.find(pid); iit != instances_.end()) {
+      if (auto iit = instances_.find(pid); iit != instances_.end() && !iit->second->hibernating) {
         const auto& inst = *iit->second;
         out.state = static_cast<uint8_t>(ServiceRunState::Online);
         out.pid = inst.pid;
@@ -4803,11 +5593,16 @@ void ComputeHandler::ensureServiceRunning(
     if (done) done(CES_ERROR_COMPUTE_DISABLED, 0);
     return;
   }
-  // 1. Already running? Singleton fast path!
+  // 1. Already running? Singleton fast path! (If currently draining on_sleep()
+  // hibernation, coalesce onto pendingWakes_ so it restarts cleanly once gone.)
   if (auto nit = byName_.find(servicePath);
       nit != byName_.end() && !nit->second.empty()) {
     uint64_t pid = *nit->second.begin();
     if (auto iit = instances_.find(pid); iit != instances_.end()) {
+      if (iit->second->hibernating) {
+        if (done) pendingWakes_[servicePath].push_back(std::move(done));
+        return;
+      }
       iit->second->lastActiveUs = getMicrosSinceEpoch();
       if (done) done(CES_OK, pid);
       return;
@@ -4878,11 +5673,6 @@ void ComputeHandler::ensureServiceRunning(
   auto& waiters = pendingWakes_[servicePath];
   if (done) waiters.push_back(std::move(done));
 
-  uint16_t clientPort = 0, rpcPort = 0;
-  allocateComputePort(*this, cfg, clientPort);
-  auto portLease = std::make_shared<PortLease>(this, clientPort);
-  allocateComputePort(*this, cfg, rpcPort);
-  auto rpcPortLease = std::make_shared<PortLease>(this, rpcPort);
   auto launchSlot = std::make_shared<LaunchSlot>(this);
 
   SpawnServiceOpts opts;
@@ -4897,22 +5687,40 @@ void ComputeHandler::ensureServiceRunning(
   opts.tier = meta.tier;
   opts.memMax = meta.memMax;
 
+  auto finishWake = [this, servicePath](uint64_t pid) {
+    auto it = pendingWakes_.find(servicePath);
+    if (it == pendingWakes_.end()) return;
+    auto cbs = std::move(it->second);
+    pendingWakes_.erase(it);
+    uint8_t rc = (pid != 0) ? CES_OK : CES_ERROR_INTERNAL;
+    for (auto& cb : cbs) {
+      if (cb) cb(rc, pid);
+    }
+  };
+
   uint64_t now = getMicrosSinceEpoch();
+  const bool useWorkerPool =
+      !privileged &&
+      meta.tier == static_cast<uint8_t>(ServiceTier::Micro) &&
+      !resolvedWorkerBinary_.empty();
+  if (useWorkerPool) {
+    allocateAndSpawnOnWorker(
+        server_, meta.path, meta.ownerPubkey, upfront, now,
+        std::move(launchSlot), std::move(finishWake), opts);
+    return;
+  }
+
+  uint16_t clientPort = 0, rpcPort = 0;
+  allocateComputePort(*this, cfg, clientPort);
+  auto portLease = std::make_shared<PortLease>(this, clientPort);
+  allocateComputePort(*this, cfg, rpcPort);
+  auto rpcPortLease = std::make_shared<PortLease>(this, rpcPort);
+
   allocateAndSpawnInstance(
       server_, meta.path, meta.ownerPubkey, upfront, now,
       /*internal=*/privileged, std::move(launchSlot),
       std::move(portLease), std::move(rpcPortLease),
-      [this, servicePath](uint64_t pid) {
-        auto it = pendingWakes_.find(servicePath);
-        if (it == pendingWakes_.end()) return;
-        auto cbs = std::move(it->second);
-        pendingWakes_.erase(it);
-        uint8_t rc = (pid != 0) ? CES_OK : CES_ERROR_INTERNAL;
-        for (auto& cb : cbs) {
-          if (cb) cb(rc, pid);
-        }
-      },
-      &opts);
+      std::move(finishWake), &opts);
 }
 
 void ComputeHandler::waitForListener(uint64_t pid, int timeoutMs,
@@ -5097,6 +5905,8 @@ uint64_t ComputeHandler::openConnection(uint64_t pid,
   auto inst = it->second;
   inst->lastActiveUs = getMicrosSinceEpoch();
   uint64_t connId = inst->nextConnId++;
+  inst->activeConns.insert(connId);
+  inst->activeConnCount = static_cast<uint32_t>(inst->activeConns.size());
   // Body: [u64 conn_id BE][32B user_pubkey].
   ces::Bytes body;
   body.reserve(sizeof(uint64_t) + sizeof(userPubkey));
@@ -5126,6 +5936,9 @@ void ComputeHandler::sendConnClosed(uint64_t pid, uint64_t connId,
                             uint8_t reason) {
   auto it = instances_.find(pid);
   if (it == instances_.end()) return;
+  it->second->activeConns.erase(connId);
+  it->second->activeConnCount = static_cast<uint32_t>(it->second->activeConns.size());
+  it->second->lastActiveUs = getMicrosSinceEpoch();
   // Body: [u64 conn_id BE][u8 reason].
   ces::Bytes body;
   body.reserve(sizeof(uint64_t) + sizeof(uint8_t));
@@ -5194,7 +6007,8 @@ uint8_t ComputeHandler::cesplexL2Call(const L2CallRequest& req,
   const uint8_t* payload = req.blob.data() + sizeof(uint64_t);
   std::size_t payloadLen = req.blob.size() - sizeof(uint64_t);
   auto it = instances_.find(pid);
-  if (it == instances_.end()) return CES_ERROR_COMPUTE_INSTANCE_NOT_FOUND;
+  if (it == instances_.end() || it->second->hibernating)
+    return CES_ERROR_COMPUTE_INSTANCE_NOT_FOUND;
   auto inst = it->second;
   inst->lastActiveUs = getMicrosSinceEpoch();
   // A caller that hung up before this gets its credits back, and nothing runs.

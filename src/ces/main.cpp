@@ -588,6 +588,13 @@ int main(int argc, char* argv[]) {
   // Operators who want PATH lookup or an absolute path set it
   // explicitly via TOML or --computechildbinary.
   std::string optComputeChildBinary;
+  std::string optComputeWorkerBinary;
+  uint32_t optComputeWorkerCount = 0;
+  uint64_t optComputeMicroMemMax = DEFAULT_COMPUTE_MICRO_MEM_MAX;
+  uint32_t optComputeMicroQuantumMs = DEFAULT_COMPUTE_MICRO_QUANTUM_MS;
+  bool optComputeMicroJit = false;
+  uint64_t optComputeMemBudget = 0;
+  uint32_t optComputeCpuBudgetPct = 0;
   // /s/ extensions — operator-deployed Lua programs in
   // <storeDir>/s/<name>.lua, autolaunched at boot when enabled.
   // Names are arbitrary basenames; CLI flag is repeatable.
@@ -934,6 +941,25 @@ int main(int argc, char* argv[]) {
       "Compute child binary path. Empty default = auto-discover "
       "`cesluajitd` next to ces's own binary (/proc/self/exe), with "
       "bare-name PATH fallback. Set explicitly to bypass discovery.");
+    app.add_option("--computeworkerbinary", optComputeWorkerBinary,
+      "Compute multi-isolate worker binary path (default auto-discover cesluaworkerd)");
+    app.add_option("--computeworkercount", optComputeWorkerCount,
+      "Target cesluaworkerd shard process count (0 = auto-scale)")
+      ->default_val("0");
+    app.add_option("--computemicromemmax", optComputeMicroMemMax,
+      "Per-isolate hard memory ceiling in bytes for micro-tier services")
+      ->default_val(std::to_string(DEFAULT_COMPUTE_MICRO_MEM_MAX));
+    app.add_option("--computemicroquantumms", optComputeMicroQuantumMs,
+      "Per-dispatch CPU hook quantum in ms for micro-tier services")
+      ->default_val(std::to_string(DEFAULT_COMPUTE_MICRO_QUANTUM_MS));
+    app.add_flag("--computemicrojit", optComputeMicroJit,
+      "Enable LuaJIT JIT compiler on micro-tier isolates (default off)");
+    app.add_option("--computemembudget", optComputeMemBudget,
+      "Pool-wide RAM budget in bytes for cgroup v2 / pressure hibernation (0 = 50% host RAM)")
+      ->default_val("0");
+    app.add_option("--computecpubudgetpct", optComputeCpuBudgetPct,
+      "Pool-wide cgroup v2 CPU % cap across host cores (0 = uncapped)")
+      ->default_val("0");
 
     // --- /s/ extensions ---
     // Repeatable: --extension dice --extension chat. Each entry
@@ -1199,6 +1225,20 @@ int main(int argc, char* argv[]) {
                      "--computeuser");
       applyIfDefault("compute_child_binary",     optComputeChildBinary,
                      "--computechildbinary");
+      applyIfDefault("compute_worker_binary",    optComputeWorkerBinary,
+                     "--computeworkerbinary");
+      applyIfDefault("compute_worker_count",     optComputeWorkerCount,
+                     "--computeworkercount");
+      applyIfDefault("compute_micro_mem_max",    optComputeMicroMemMax,
+                     "--computemicromemmax");
+      applyIfDefault("compute_micro_quantum_ms", optComputeMicroQuantumMs,
+                     "--computemicroquantumms");
+      applyIfDefault("compute_micro_jit",        optComputeMicroJit,
+                     "--computemicrojit");
+      applyIfDefault("compute_mem_budget",       optComputeMemBudget,
+                     "--computemembudget");
+      applyIfDefault("compute_cpu_budget_pct",   optComputeCpuBudgetPct,
+                     "--computecpubudgetpct");
 
       // /s/ extensions from config. Names are arbitrary; any
       // truthy entry enables autolaunch of /s/<name>.lua. CLI's
@@ -1600,27 +1640,37 @@ int main(int argc, char* argv[]) {
   config.cesComputeWorkDir      = optComputeWorkDir;
   config.cesComputeUser         = optComputeUser;
   config.cesComputeChildBinary  = optComputeChildBinary;
-  // Auto-discover cesluajitd next to our own binary if the operator
-  // didn't specify a path. Typical install (build dir or /opt/ces/)
-  // has ces and cesluajitd as siblings, so no toml line is needed.
-  // Falls back to bare "cesluajitd" (PATH lookup) if discovery fails.
-  if (config.cesComputeChildBinary.empty()) {
+  config.cesComputeWorkerBinary = optComputeWorkerBinary;
+  config.computeWorkerCount     = optComputeWorkerCount;
+  config.computeMicroMemMax     = optComputeMicroMemMax;
+  config.computeMicroQuantumMs  = optComputeMicroQuantumMs;
+  config.computeMicroJit        = optComputeMicroJit;
+  config.computeMemBudget       = optComputeMemBudget;
+  config.computeCpuBudgetPct    = optComputeCpuBudgetPct;
+  // Auto-discover cesluajitd and cesluaworkerd next to our own binary.
+  {
     char exePath[4096];
     ssize_t n = ::readlink("/proc/self/exe", exePath, sizeof(exePath) - 1);
+    std::filesystem::path exeDir;
     if (n > 0) {
       exePath[n] = '\0';
-      auto candidate =
-        std::filesystem::path(exePath).parent_path() / "cesluajitd";
-      std::error_code ec;
-      if (std::filesystem::exists(candidate, ec)) {
-        config.cesComputeChildBinary = candidate.string();
-        LOGINFO << "compute: auto-discovered cesluajitd next to ces"
-                << SVAR(config.cesComputeChildBinary);
+      exeDir = std::filesystem::path(exePath).parent_path();
+    }
+    auto discover = [&](std::string& field, const char* name) {
+      if (!field.empty()) return;
+      if (!exeDir.empty()) {
+        auto cand = exeDir / name;
+        std::error_code ec;
+        if (std::filesystem::exists(cand, ec)) {
+          field = cand.string();
+          LOGINFO << "compute: auto-discovered " << name << " next to ces"
+                  << SVAR(field);
+        }
       }
-    }
-    if (config.cesComputeChildBinary.empty()) {
-      config.cesComputeChildBinary = "cesluajitd";  // PATH fallback
-    }
+      if (field.empty()) field = name;
+    };
+    discover(config.cesComputeChildBinary, "cesluajitd");
+    discover(config.cesComputeWorkerBinary, "cesluaworkerd");
   }
 
   // /s/ extensions. Dedup via std::set semantics.

@@ -181,6 +181,8 @@ constexpr uint32_t DEFAULT_RPC_RUDP_CHANNEL_IDLE_SECS = 60;
 constexpr uint64_t DEFAULT_EXT_FUNDING_PER_DAY       = 500'000'000;     // 5 credits
 constexpr uint64_t DEFAULT_EXT_LOCAL_BUDGET          = 100'000'000'000; // 1000 credits
 constexpr uint64_t DEFAULT_COMPUTE_PROCESS_MEM_MAX   = 268435456;       // 256 MB
+constexpr uint64_t DEFAULT_COMPUTE_MICRO_MEM_MAX     = 8 * 1024 * 1024; // 8 MiB per micro isolate
+constexpr uint32_t DEFAULT_COMPUTE_MICRO_QUANTUM_MS  = 50;              // 50 ms CPU dispatch slice
 constexpr uint32_t DEFAULT_COMPUTE_CLIENT_POOL_SIZE  = 4;
 constexpr const char* DEFAULT_COMPUTE_USER           = "cesluad";
 constexpr uint64_t DEFAULT_AGENT_DAILY_TOKEN_BUDGET  = 2'000'000;
@@ -569,6 +571,25 @@ struct CesConfig {
   // testing of the plumbing itself (LAUNCH / KILL / inbox delivery)
   // without pulling Lua into the mix.
   std::string cesComputeChildBinary = "cesluajitd";
+  // Sharded multi-isolate worker binary for micro-tier services (Phase 2).
+  // Auto-discovered next to cesComputeChildBinary or /proc/self/exe when bare.
+  std::string cesComputeWorkerBinary = "cesluaworkerd";
+  // Target number of cesluaworkerd shard processes (0 = auto-scale lazily by
+  // active micro isolate count up to clamp(hw/2, 2, 8)).
+  uint32_t computeWorkerCount = 0;
+  // Default per-isolate hard memory cap in bytes for micro-tier services
+  // (enforced via LuaJIT custom allocator; per-service mem_max may clamp lower).
+  uint64_t computeMicroMemMax = DEFAULT_COMPUTE_MICRO_MEM_MAX;
+  // Per-dispatch wall-time CPU hook budget in ms for micro-tier isolates.
+  uint32_t computeMicroQuantumMs = DEFAULT_COMPUTE_MICRO_QUANTUM_MS;
+  // Keep LuaJIT JIT compiler disabled on micro-tier isolates by default to
+  // eliminate per-VM mcode arena overhead at 1,000+ concurrent scripts.
+  bool computeMicroJit = false;
+  // Pool-wide RAM budget in bytes for cgroup v2 memory.max, convex l2memBp_,
+  // and >85% pressure LRU hibernation (0 = auto 50% of host MemTotal).
+  uint64_t computeMemBudget = 0;
+  // Pool-wide cgroup v2 CPU percentage ceiling across all cores (0 = uncapped).
+  uint32_t computeCpuBudgetPct = 0;
 
 #ifdef CES_MAIL
   // Outbound mail relay (ces.mail.send). Empty host => mail is logged + dropped.
