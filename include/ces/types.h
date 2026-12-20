@@ -202,7 +202,13 @@ enum error_code_t : uint8_t {
   // server closed during a call.
   CES_ERROR_UNREACHABLE = 0x2a,
   CES_ERROR_CONNECTION_LOST = 0x2b,
-  CES_ERROR_LAST = CES_ERROR_CONNECTION_LOST
+  // Compute services — code file's current SHA-256 differs from the service's
+  // pinned service_code_sha256.
+  CES_ERROR_COMPUTE_CODE_MISMATCH = 0x2c,
+  // Compute services — target service exists, is not running, and cannot be
+  // auto-woken (wake_policy == manual, or wake failed).
+  CES_ERROR_COMPUTE_SERVICE_OFFLINE = 0x2d,
+  CES_ERROR_LAST = CES_ERROR_COMPUTE_SERVICE_OFFLINE
 };
 
 /// reqNonce value meaning "server assigns nonce, use time-based dedup."
@@ -393,6 +399,8 @@ inline const char* errorString(uint8_t code) {
   case CES_ERROR_UNSUPPORTED:                      return "CES_ERROR_UNSUPPORTED";
   case CES_ERROR_UNREACHABLE:                      return "CES_ERROR_UNREACHABLE";
   case CES_ERROR_CONNECTION_LOST:                  return "CES_ERROR_CONNECTION_LOST";
+  case CES_ERROR_COMPUTE_CODE_MISMATCH:            return "CES_ERROR_COMPUTE_CODE_MISMATCH";
+  case CES_ERROR_COMPUTE_SERVICE_OFFLINE:          return "CES_ERROR_COMPUTE_SERVICE_OFFLINE";
   default:                                         return "UNKNOWN_ERROR";
   }
 }

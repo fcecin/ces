@@ -24,15 +24,19 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include <boost/asio/any_io_executor.hpp>
 
 #include <ces/buffer.h>            // ces::Bytes
 #include <ces/cesplex/mux.h>      // CesPlexHandler, BoundChannelContext
+#include <ces/keys.h>              // ces::PublicKey
+#include <ces/types.h>             // CES_NONCELESS
 #include <ces/util/rent_index.h>
 #include <minx/rudp/rudp_stream.h>
 
@@ -48,6 +52,53 @@ inline bool isServerZone(const std::string& name) {
   return name.size() >= 3 && name[0] == '/' &&
          name[1] == 's' && name[2] == '/';
 }
+
+// File types persisted in sidecars.
+//   Flat:    opaque bytes on disk + real L1 program_pubkey account.
+//   Kv:      logkv directory on disk + per-cell prepaid rent (no L1 account).
+//   Service: logkv directory on disk (permanent state) + real L1 program_pubkey
+//            account (wallet, compute fees, optional L1 keyname) + code binding
+//            and wake/tier policy in sidecar.
+constexpr uint8_t kFileTypeFlat    = 0;
+constexpr uint8_t kFileTypeKv      = 1;
+constexpr uint8_t kFileTypeService = 2;
+
+inline bool isKvBacked(uint8_t type) {
+  return type == kFileTypeKv || type == kFileTypeService;
+}
+inline bool hasProgramAccount(uint8_t type) {
+  return type == kFileTypeFlat || type == kFileTypeService;
+}
+
+enum class ServiceWakePolicy : uint8_t {
+  Manual     = 0,
+  WakeOnCall = 1,
+  AlwaysOn   = 2,
+};
+
+enum class ServiceTier : uint8_t {
+  Micro     = 0,  // packed in cesluaworkerd isolate pool (falls back to cesluajitd if pool disabled)
+  Dedicated = 1,  // standalone cesluajitd OS process
+};
+
+constexpr uint32_t kDefaultServiceIdleSleepS = 600;
+
+struct ServiceMeta {
+  std::string path;
+  std::string codePath;
+  std::array<uint8_t, 32> codeSha256{};  // all-zero = unpinned (follow codePath)
+  std::array<uint8_t, 32> ownerPubkey{};
+  std::array<uint8_t, 32> programPubkey{};
+  uint64_t balance = 0;                  // current L1 program_pubkey balance (when requested)
+  uint64_t createdUs = 0;
+  uint64_t modifiedUs = 0;
+  uint8_t wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::Manual);
+  uint32_t idleSleepS = kDefaultServiceIdleSleepS;
+  uint8_t tier = static_cast<uint8_t>(ServiceTier::Micro);
+  uint64_t memMax = 0;                   // 0 = server default for tier
+  bool isService = false;                // true iff sidecar type == kFileTypeService
+  bool hasCodePin = false;               // true iff codeSha256 is non-zero
+};
 
 // ---------------------------------------------------------------------------
 // In-process verb execution for L2 cross-handler use
@@ -242,6 +293,93 @@ public:
   void registerDeletionCallback(std::function<void(const std::string&)> cb);
 
   // -------------------------------------------------------------------------
+  // Compute Service primitives (kFileTypeService = 2).
+  // -------------------------------------------------------------------------
+
+  // Validate and read a flat Lua code file's bytes + SHA-256 for execution.
+  // Refuses /m/, quarantined files, non-flat files, and paywalled files
+  // (price_per_kb > 0) when caller != owner.
+  uint8_t readCodeBytesAndSha256(const std::string& codePath,
+                                 const std::array<uint8_t, 32>& callerPubkey,
+                                 std::string& outCode,
+                                 std::array<uint8_t, 32>& outSha256,
+                                 std::array<uint8_t, 32>* outCodeOwner = nullptr);
+
+  // Read metadata for a permanent service (or any flat/service file when
+  // requireService == false). Returns false if missing, quarantined, or wrong type.
+  bool readServiceMeta(const std::string& path, ServiceMeta& out,
+                       bool includeBalance = false,
+                       bool requireService = true);
+
+  struct ServiceCreateReq {
+    std::string path;
+    std::string codePath;
+    std::array<uint8_t, 32> codeSha256{}; // non-zero -> explicit pin (must match codePath)
+    bool pinCode = false;                 // force pin even when owner owns codePath
+    bool unpinCode = false;               // explicit opt-out of foreign-code auto-pin
+    uint64_t initialDeposit = 0;
+    uint8_t wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::Manual);
+    uint32_t idleSleepS = kDefaultServiceIdleSleepS;
+    uint8_t tier = static_cast<uint8_t>(ServiceTier::Micro);
+    uint64_t memMax = 0;
+    ces::PublicKey signer;
+    uint32_t reqNonce = CES_NONCELESS;
+    uint64_t reqSigHash = 0;
+  };
+  struct ServiceCreateResp {
+    uint8_t status = CES_ERROR_INTERNAL;
+    ServiceMeta meta;
+    uint64_t costDebited = 0;
+  };
+  void createService(ServiceCreateReq req,
+                     std::function<void(ServiceCreateResp)> cb,
+                     boost::asio::any_io_executor cbExecutor);
+
+  struct ServiceUpdateReq {
+    std::string path;
+    bool updateCode = false;
+    std::string codePath;
+    bool updateCodeSha256 = false;
+    std::array<uint8_t, 32> codeSha256{}; // all-zero clears pin (unless pinCode set)
+    bool pinCode = false;                 // recompute & pin SHA-256 of effective codePath
+    bool unpinCode = false;               // explicit opt-out of foreign-code auto-pin
+    bool updateWakePolicy = false;
+    uint8_t wakePolicy = 0;
+    bool updateIdleSleepS = false;
+    uint32_t idleSleepS = 0;
+    bool updateTier = false;
+    uint8_t tier = 0;
+    bool updateMemMax = false;
+    uint64_t memMax = 0;
+    ces::PublicKey signer;
+    uint32_t reqNonce = CES_NONCELESS;
+    uint64_t reqSigHash = 0;
+  };
+  struct ServiceUpdateResp {
+    uint8_t status = CES_ERROR_INTERNAL;
+    ServiceMeta meta;
+  };
+  ServiceUpdateResp updateService(const ServiceUpdateReq& req);
+
+  struct ServiceDestroyResp {
+    uint8_t status = CES_ERROR_INTERNAL;
+    uint64_t refunded = 0;
+  };
+  ServiceDestroyResp destroyService(const std::string& path,
+                                    const ces::PublicKey& signer,
+                                    uint32_t reqNonce,
+                                    uint64_t reqSigHash);
+
+  // O(1) reverse lookup: program_pubkey -> CES path (services and flat files).
+  bool findPathByProgramPubkey(const std::array<uint8_t, 32>& programPubkey,
+                               std::string& outPath);
+
+  // List all permanent Compute Services owned by `ownerPubkey`.
+  std::vector<ServiceMeta> listServicesByOwner(
+      const std::array<uint8_t, 32>& ownerPubkey,
+      bool includeBalance = false);
+
+  // -------------------------------------------------------------------------
   // Operator / content-moderation primitives (never exposed on wire or Lua).
   // All paths in /m/ (private mail) are strictly excluded. quarantineFile and
   // adminDeleteFile also refuse /s/ (operator/server zone).
@@ -344,6 +482,12 @@ public:
       fileEventCallbacks_;
   std::mutex quarantineIndexMutex_;
   std::map<std::string, AdminFileInfo> quarantinedFiles_;
+  // Leaf lock guarding O(1) program-pubkey and per-owner service indexes.
+  std::mutex serviceIndexMutex_;
+  std::unordered_map<std::string, std::string> programPubkeyIndex_;
+  std::unordered_map<std::string, std::string> pathToProgramPubkeyHex_;
+  std::unordered_map<std::string, std::string> pathToOwnerHex_;
+  std::unordered_map<std::string, std::map<std::string, ServiceMeta>> servicesByOwner_;
   std::unique_ptr<FileKvCache> kv_;
 
 private:

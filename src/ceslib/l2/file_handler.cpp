@@ -155,10 +155,8 @@ constexpr uint8_t kVerbDelete   = 0x08;
 constexpr uint8_t kVerbAppend   = 0x09;  // extend-write N bytes past size
 constexpr uint8_t kVerbResize   = 0x0a;  // set new size (sparse extend or truncate)
 
-// File types stored in the sidecar. A flat file is opaque bytes; a kv file is
-// a logkv key-value store whose content path is a directory of logkv files.
-constexpr uint8_t kFileTypeFlat = 0;
-constexpr uint8_t kFileTypeKv   = 1;
+// File types (kFileTypeFlat, kFileTypeKv, kFileTypeService) and helpers
+// (isKvBacked, hasProgramAccount) are declared in <ces/l2/file_handler.h>.
 
 // kv-file verbs. Exec-only except kVerbKvDeposit, which also has a wire path
 // (external funders bind /ces/file/1 and fund a key).
@@ -592,10 +590,19 @@ struct Sidecar {
   // on demand. Cleared back to all-zero by any content-mutating
   // verb (WRITE, APPEND, RESIZE) so the next mint recomputes.
   std::array<uint8_t, 32> program_hash{};
-  // kFileTypeFlat (opaque bytes) or kFileTypeKv (logkv key-value store whose
-  // content path is a directory). Optional in the sidecar; sidecars written
-  // before this field load as flat.
+  // kFileTypeFlat (opaque bytes), kFileTypeKv (logkv key-value store), or
+  // kFileTypeService (permanent compute service: logkv store + L1 program
+  // account + code binding & wake/tier policy). Optional in the sidecar;
+  // sidecars written before this field load as flat.
   uint8_t type = kFileTypeFlat;
+  // Compute service metadata (written only when type == kFileTypeService).
+  std::string service_code_path;
+  std::array<uint8_t, 32> service_code_sha256{}; // all-zero = unpinned
+  uint8_t service_wake_policy =
+      static_cast<uint8_t>(ServiceWakePolicy::Manual);
+  uint32_t service_idle_sleep_s = kDefaultServiceIdleSleepS;
+  uint8_t service_tier = static_cast<uint8_t>(ServiceTier::Micro);
+  uint64_t service_mem_max = 0;
   // Optional operator quarantine metadata (written only when quarantined).
   // When true, wire/program READ/STAT/WRITE/APPEND/RESIZE/KV return
   // FILE_NOT_FOUND while admin inspection/release/delete remain available.
@@ -604,6 +611,69 @@ struct Sidecar {
   std::string quarantine_category;
   uint64_t quarantined_us = 0;
 };
+
+bool isNonZero32(const std::array<uint8_t, 32>& a) {
+  for (auto b : a) if (b != 0) return true;
+  return false;
+}
+
+ServiceMeta sidecarToServiceMeta(const Sidecar& s) {
+  ServiceMeta m;
+  m.path = s.name;
+  m.codePath = (s.type == kFileTypeService) ? s.service_code_path : s.name;
+  m.codeSha256 = s.service_code_sha256;
+  m.ownerPubkey = s.owner_pubkey;
+  m.programPubkey = s.program_pubkey;
+  m.createdUs = s.created_us;
+  m.modifiedUs = s.modified_us;
+  m.wakePolicy = s.service_wake_policy;
+  m.idleSleepS = s.service_idle_sleep_s;
+  m.tier = s.service_tier;
+  m.memMax = s.service_mem_max;
+  m.isService = (s.type == kFileTypeService);
+  m.hasCodePin = isNonZero32(s.service_code_sha256);
+  return m;
+}
+
+void unindexFile(FileHandler* fh, const std::string& name) {
+  if (!fh || name.empty()) return;
+  std::lock_guard<std::mutex> lk(fh->serviceIndexMutex_);
+  auto pit = fh->pathToProgramPubkeyHex_.find(name);
+  if (pit != fh->pathToProgramPubkeyHex_.end()) {
+    auto it = fh->programPubkeyIndex_.find(pit->second);
+    if (it != fh->programPubkeyIndex_.end() && it->second == name)
+      fh->programPubkeyIndex_.erase(it);
+    fh->pathToProgramPubkeyHex_.erase(pit);
+  }
+  auto oit = fh->pathToOwnerHex_.find(name);
+  if (oit != fh->pathToOwnerHex_.end()) {
+    auto sit = fh->servicesByOwner_.find(oit->second);
+    if (sit != fh->servicesByOwner_.end()) {
+      sit->second.erase(name);
+      if (sit->second.empty()) fh->servicesByOwner_.erase(sit);
+    }
+    fh->pathToOwnerHex_.erase(oit);
+  }
+}
+
+void indexSidecar(FileHandler* fh, const Sidecar& sc) {
+  if (!fh || sc.name.empty()) return;
+  if (sc.quarantined || isMailZone(sc.name)) {
+    unindexFile(fh, sc.name);
+    return;
+  }
+  std::lock_guard<std::mutex> lk(fh->serviceIndexMutex_);
+  if (hasProgramAccount(sc.type) && isNonZero32(sc.program_pubkey)) {
+    std::string progHex = hexOf(sc.program_pubkey.data(), 32);
+    fh->programPubkeyIndex_[progHex] = sc.name;
+    fh->pathToProgramPubkeyHex_[sc.name] = progHex;
+  }
+  if (sc.type == kFileTypeService) {
+    std::string ownerHex = hexOf(sc.owner_pubkey.data(), 32);
+    fh->servicesByOwner_[ownerHex][sc.name] = sidecarToServiceMeta(sc);
+    fh->pathToOwnerHex_[sc.name] = ownerHex;
+  }
+}
 
 bool writeSidecar(const std::filesystem::path& path, const Sidecar& s) {
   // Serialize through tomlplusplus (symmetric with readSidecar) so name is
@@ -629,6 +699,21 @@ bool writeSidecar(const std::filesystem::path& path, const Sidecar& s) {
   tbl.insert_or_assign("program_hash",
                        hexOf(s.program_hash.data(), s.program_hash.size()));
   tbl.insert_or_assign("type", static_cast<int64_t>(s.type));
+  if (s.type == kFileTypeService) {
+    tbl.insert_or_assign("service_code_path", s.service_code_path);
+    if (isNonZero32(s.service_code_sha256)) {
+      tbl.insert_or_assign("service_code_sha256",
+                           hexOf(s.service_code_sha256.data(),
+                                 s.service_code_sha256.size()));
+    }
+    tbl.insert_or_assign("service_wake_policy",
+                         static_cast<int64_t>(s.service_wake_policy));
+    tbl.insert_or_assign("service_idle_sleep_s",
+                         static_cast<int64_t>(s.service_idle_sleep_s));
+    tbl.insert_or_assign("service_tier", static_cast<int64_t>(s.service_tier));
+    tbl.insert_or_assign("service_mem_max",
+                         static_cast<int64_t>(s.service_mem_max));
+  }
   if (s.quarantined) {
     tbl.insert_or_assign("quarantined", true);
     if (!s.quarantine_reason.empty())
@@ -714,6 +799,27 @@ bool readSidecar(const std::filesystem::path& path, Sidecar& s) {
   uint64_t typeVal = kFileTypeFlat;
   getU64("type", typeVal);
   s.type = static_cast<uint8_t>(typeVal);
+  if (s.type == kFileTypeService) {
+    getStr("service_code_path", s.service_code_path);
+    std::string codeShaHex;
+    if (getStr("service_code_sha256", codeShaHex)) {
+      if (!hexTo(codeShaHex, s.service_code_sha256.data(),
+                 s.service_code_sha256.size())) {
+        s.service_code_sha256.fill(0);
+      }
+    } else {
+      s.service_code_sha256.fill(0);
+    }
+    uint64_t wp = 0, idleS = kDefaultServiceIdleSleepS, tier = 0, memMax = 0;
+    if (getU64("service_wake_policy", wp))
+      s.service_wake_policy = static_cast<uint8_t>(wp);
+    if (getU64("service_idle_sleep_s", idleS))
+      s.service_idle_sleep_s = static_cast<uint32_t>(idleS);
+    if (getU64("service_tier", tier))
+      s.service_tier = static_cast<uint8_t>(tier);
+    if (getU64("service_mem_max", memMax))
+      s.service_mem_max = memMax;
+  }
   s.quarantined = tbl["quarantined"].value_or<bool>(false);
   if (s.quarantined) {
     getStr("quarantine_reason", s.quarantine_reason);
@@ -1021,6 +1127,7 @@ bool reconcileOneServerZoneFile(CesServer* server, const std::string& dir,
 
   // Top up the program account to the per-extension local budget (deficit only).
   topUpProgramAccountToCap(server, out);
+  indexSidecar(server->fileHandler(), out);
   return true;
 }
 
@@ -1052,9 +1159,9 @@ bool chargeRentOrDelete(CesServer* server,
   // exhaustion. Caller may skip writing the sidecar (last_rent_us
   // is never advanced).
   if (isServerZone(sc.name)) return true;
-  // kv files pay rent per cell (the daily sweep counts down each cell's prepaid
-  // header), not per whole-file byte, and have no program account to debit.
-  if (sc.type == kFileTypeKv) return true;
+  // kv and service files pay storage rent per cell (the daily sweep counts
+  // down each cell's prepaid header), not per whole-file byte.
+  if (isKvBacked(sc.type)) return true;
   uint64_t now = getMicrosSinceEpoch();
   // The elapsed rent follows the multiplier over the elapsed time.
   uint64_t indexNow = server && server->fileHandler()
@@ -1096,6 +1203,7 @@ bool chargeRentOrDelete(CesServer* server,
       std::lock_guard lk(server->fileHandler()->storeMetaMutex_);
       adjustStoreMeta(server->fileHandler(), dir, -1, -static_cast<int64_t>(sc.size));
     }
+    unindexFile(server->fileHandler(), sc.name);
     notifyDeletion(server, sc.name);
     return false;
   }
@@ -1121,7 +1229,7 @@ bool isQuarantineTtlExpired(const Sidecar& sc, uint64_t nowUs,
 }
 
 void refundProgramAccountToOwner(CesServer* server, const Sidecar& sc) {
-  if (!server || sc.type != kFileTypeFlat) return;
+  if (!server || !hasProgramAccount(sc.type)) return;
   minx::Hash prog{}, owner{};
   std::memcpy(prog.data(), sc.program_pubkey.data(), 32);
   std::memcpy(owner.data(), sc.owner_pubkey.data(), 32);
@@ -1423,30 +1531,47 @@ inline L2Billing signerBilling(const ces::PublicKey& signer, uint32_t reqNonce,
   };
 }
 
-struct CreateOutcome { uint8_t status; uint64_t fileBalance; uint64_t costDebited; };
+struct CreateOutcome { uint8_t status; uint64_t fileBalance; uint64_t costDebited; Sidecar sidecar{}; };
 
-// CREATE core, shared by both adapters; runs after the async zone gate.
-// Off-strand: path/cap/GC/upfront checks, keypair gen, file + sidecar write.
-// One transaction: dedup, charge (feeQuery + initialDeposit), account mint.
+struct ServiceSidecarInit {
+  std::string codePath;
+  std::array<uint8_t, 32> codeSha256{};
+  uint8_t wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::Manual);
+  uint32_t idleSleepS = kDefaultServiceIdleSleepS;
+  uint8_t tier = static_cast<uint8_t>(ServiceTier::Micro);
+  uint64_t memMax = 0;
+};
+
+// CREATE core, shared by both adapters and createService; runs after the async
+// zone gate. Off-strand: path/cap/GC/upfront checks, keypair gen, file + sidecar
+// write. One transaction: dedup, charge (feeQuery + initialDeposit), account mint.
 CreateOutcome createCore(CesServer* server, const std::string& name,
                          uint64_t size, uint64_t pricePerKb,
                          uint64_t initialDeposit, const minx::Hash& caller,
-                         const L2Billing& bill, uint8_t type = kFileTypeFlat) {
+                         const L2Billing& bill, uint8_t type = kFileTypeFlat,
+                         const ServiceSidecarInit* svcInit = nullptr) {
   const auto& cfg = server->_config();
   uint8_t rc = checkPathConflict(cfg.cesFileStoreDir, name, /*createMode=*/true);
   if (rc != CES_OK) return { rc, 0, 0 };
   const bool serverZone = isServerZone(name);
+  const bool kvBacked = isKvBacked(type);
+  const uint64_t capCheckSize =
+      (type == kFileTypeService) ? kKvCompactFloorBytes : size;
   if (!serverZone) {
     std::lock_guard lk(server->fileHandler()->storeMetaMutex_);
     uint8_t capRc = checkCapAndMaybeGc(server, cfg.cesFileStoreDir, cfg.cesFileStoreMaxBytes,
-                                       cfg.feeFileRent, size);
+                                       cfg.feeFileRent, capCheckSize);
     if (capRc != CES_OK) return { capRc, 0, 0 };
   }
   uint64_t upfrontBurn = 0;
   if (serverZone || type == kFileTypeKv) {
-    // /s/ is unmetered; a kv store starts empty and has no store-level pot
-    // (cells are funded, and burned, per-key). Neither mints a program account.
+    // /s/ is unmetered; a plain kv store starts empty and has no store-level pot
+    // (cells are funded, and burned, per-key).
     initialDeposit = 0;
+  } else if (type == kFileTypeService) {
+    // Services pay KV storage per cell (sweepKvRent) and compute upfront at
+    // start; 100% of initialDeposit lands in the service's program account.
+    upfrontBurn = 0;
   } else {
     upfrontBurn = computeOwedRent(size, cfg.feeFileRent, 0, kGcDebounceUs,
                                   server->fileHandler()->rentBpWith(size));
@@ -1466,10 +1591,9 @@ CreateOutcome createCore(CesServer* server, const std::string& name,
     L2ChargeResult c = bill(t, costDebited);
     if (c.rc != CES_OK) { status = c.rc; return; }
     if (c.duplicate) { duplicate = true; status = CES_OK; return; }
-    // Flat files hold a real, withdrawable balance in a program account. kv
-    // files hold none: each cell carries prepaid rent burned at deposit, so no
-    // account is minted (the sidecar keypair stays, unbacked).
-    if (type != kFileTypeKv)
+    // Flat files and Compute Services hold a real, withdrawable balance in a
+    // program account. Plain kv files hold none (prepaid rent burned per cell).
+    if (hasProgramAccount(type))
       t.credit(progPub, static_cast<int64_t>(programAccountInitial));
     status = CES_OK;
   });
@@ -1481,8 +1605,8 @@ CreateOutcome createCore(CesServer* server, const std::string& name,
   std::error_code ec;
   std::filesystem::create_directories(cPath.parent_path(), ec);
   if (ec) return { CES_ERROR_INTERNAL, 0, 0 };
-  if (type == kFileTypeKv) {
-    // kv content is a directory: the driver creates it, logkv uses it.
+  if (kvBacked) {
+    // kv and service content is a directory: the driver creates it, logkv uses it.
     std::filesystem::create_directory(cPath, ec);
     if (ec) return { CES_ERROR_INTERNAL, 0, 0 };
     std::lock_guard<std::mutex> lk(server->fileHandler()->kv_->mutex);
@@ -1504,26 +1628,39 @@ CreateOutcome createCore(CesServer* server, const std::string& name,
   std::memcpy(s.program_pubkey.data(), progPub.data(), 32);
   std::memcpy(s.program_privkey.data(), progPriv.data(), 32);
   s.price_per_kb = pricePerKb;
-  // A flat file's sidecar size is its byte length; a kv store's is its estimated
-  // disk use (live + events), which starts at the compaction floor.
-  s.size = (type == kFileTypeKv) ? kKvCompactFloorBytes : size;
+  // A flat file's sidecar size is its byte length; a kv/service store's is its
+  // estimated disk use (live + events), which starts at the compaction floor.
+  s.size = kvBacked ? kKvCompactFloorBytes : size;
   s.type = type;
+  if (type == kFileTypeService && svcInit) {
+    s.service_code_path = svcInit->codePath;
+    s.service_code_sha256 = svcInit->codeSha256;
+    s.service_wake_policy = svcInit->wakePolicy;
+    s.service_idle_sleep_s = svcInit->idleSleepS;
+    s.service_tier = svcInit->tier;
+    s.service_mem_max = svcInit->memMax;
+  }
   s.created_us = getMicrosSinceEpoch();
   s.modified_us = s.created_us;
   markRentCharged(s, s.created_us, server->fileHandler()->rentIndex());
   if (!writeSidecar(sPath, s)) {
-    std::filesystem::remove(cPath, ec);
+    if (kvBacked) std::filesystem::remove_all(cPath, ec);
+    else          std::filesystem::remove(cPath, ec);
     return { CES_ERROR_INTERNAL, 0, 0 };
   }
+  if (serverZone && type == kFileTypeService) {
+    topUpProgramAccountToCap(server, s);
+  }
+  indexSidecar(server->fileHandler(), s);
   if (!serverZone) {
     std::lock_guard lk(server->fileHandler()->storeMetaMutex_);
     adjustStoreMeta(server->fileHandler(), cfg.cesFileStoreDir, +1,
-        static_cast<int64_t>(type == kFileTypeKv ? kKvCompactFloorBytes : size));
+        static_cast<int64_t>(kvBacked ? kKvCompactFloorBytes : size));
   }
   noteServerZoneMutation(server, name);
   notifyFileEvent(server, "create", name, s.size,
                   hexOf(s.owner_pubkey.data(), s.owner_pubkey.size()));
-  return { CES_OK, programAccountInitial, costDebited };
+  return { CES_OK, programAccountInitial, costDebited, s };
 }
 
 void dispatchCreate(std::shared_ptr<ReqCtx> ctx, ces::Bytes pre) {
@@ -1613,6 +1750,7 @@ WriteOutcome writeCore(CesServer* server, const std::string& name,
   Sidecar sc{};
   if (!readSidecar(sPath, sc)) return { CES_ERROR_FILE_NOT_FOUND, 0 };
   if (sc.quarantined) return { CES_ERROR_FILE_NOT_FOUND, 0 };
+  if (isKvBacked(sc.type)) return { CES_ERROR_BAD_INPUT, 0 };
   if (!chargeRentOrDelete(server, cPath, sPath, sc, cfg.feeFileRent, cfg.cesFileStoreDir))
     return { CES_ERROR_FILE_NOT_FOUND, 0 };
   if (std::memcmp(sc.owner_pubkey.data(), caller.data(), 32) != 0)
@@ -1737,6 +1875,7 @@ ReadOutcome readCore(CesServer* server, const std::string& name,
   Sidecar sc{};
   if (!loadSidecar(server, cfg.cesFileStoreDir, name, sc)) return { CES_ERROR_FILE_NOT_FOUND, {} };
   if (sc.quarantined) return { CES_ERROR_FILE_NOT_FOUND, {} };
+  if (isKvBacked(sc.type)) return { CES_ERROR_BAD_INPUT, {} };
   if (!chargeRentOrDelete(server, cPath, sPath, sc, cfg.feeFileRent, cfg.cesFileStoreDir))
     return { CES_ERROR_FILE_NOT_FOUND, {} };
   writeSidecar(sPath, sc);
@@ -2062,7 +2201,7 @@ StatOutcome statCore(CesServer* server, const std::string& name,
   // a no-op for kv) so there is no rent advance to persist -- skip the sidecar
   // write. Flat files persist the rent advance.
   uint64_t reportSize = sc.size;
-  if (sc.type == kFileTypeKv) {
+  if (isKvBacked(sc.type)) {
     std::lock_guard<std::mutex> kvLk(server->fileHandler()->kv_->mutex);
     if (kvStoreOpenLocked(server, cfg.cesFileStoreDir, name))
       reportSize = server->fileHandler()->kv_->liveBytes[
@@ -2165,10 +2304,19 @@ DeleteOutcome deleteCore(CesServer* server, const std::string& name,
   if (status != CES_OK) return { status, 0 };
   if (mutated) {
     uint64_t size = sc.size;
+    if (isKvBacked(sc.type) && server->fileHandler() && server->fileHandler()->kv_) {
+      std::lock_guard<std::mutex> klk(server->fileHandler()->kv_->mutex);
+      std::string key = cPath.string();
+      server->fileHandler()->kv_->stores.erase(key);
+      server->fileHandler()->kv_->liveBytes.erase(key);
+      server->fileHandler()->kv_->reservedBytes.erase(key);
+      server->fileHandler()->kv_->mutationGen.erase(key);
+    }
     std::error_code ec;
-    if (sc.type == kFileTypeKv) std::filesystem::remove_all(cPath, ec);
-    else                        std::filesystem::remove(cPath, ec);
+    if (isKvBacked(sc.type)) std::filesystem::remove_all(cPath, ec);
+    else                     std::filesystem::remove(cPath, ec);
     std::filesystem::remove(sPath, ec);
+    unindexFile(server->fileHandler(), name);
     if (!isServerZone(name)) {
       std::lock_guard lk(server->fileHandler()->storeMetaMutex_);
       adjustStoreMeta(server->fileHandler(), cfg.cesFileStoreDir, -1, -static_cast<int64_t>(size));
@@ -2248,6 +2396,7 @@ AppendOutcome appendCore(CesServer* server, const std::string& name,
   Sidecar sc{};
   if (!readSidecar(sPath, sc)) return { CES_ERROR_FILE_NOT_FOUND, 0, 0 };
   if (sc.quarantined) return { CES_ERROR_FILE_NOT_FOUND, 0, 0 };
+  if (isKvBacked(sc.type)) return { CES_ERROR_BAD_INPUT, 0, 0 };
   if (!chargeRentOrDelete(server, cPath, sPath, sc, cfg.feeFileRent, cfg.cesFileStoreDir))
     return { CES_ERROR_FILE_NOT_FOUND, 0, 0 };
   writeSidecar(sPath, sc);
@@ -2384,6 +2533,7 @@ ResizeOutcome resizeCore(CesServer* server, const std::string& name,
   Sidecar sc{};
   if (!readSidecar(sPath, sc)) return { CES_ERROR_FILE_NOT_FOUND, 0, 0 };
   if (sc.quarantined) return { CES_ERROR_FILE_NOT_FOUND, 0, 0 };
+  if (isKvBacked(sc.type)) return { CES_ERROR_BAD_INPUT, 0, 0 };
   if (!chargeRentOrDelete(server, cPath, sPath, sc, cfg.feeFileRent, cfg.cesFileStoreDir))
     return { CES_ERROR_FILE_NOT_FOUND, 0, 0 };
   writeSidecar(sPath, sc);
@@ -2579,7 +2729,7 @@ KvPutOutcome kvPutCore(CesServer* server, const std::string& name,
   Sidecar sc{};
   if (!readSidecar(sPath, sc)) return { CES_ERROR_FILE_NOT_FOUND, 0, 0 };
   if (sc.quarantined) return { CES_ERROR_FILE_NOT_FOUND, 0, 0 };
-  if (sc.type != kFileTypeKv) return { CES_ERROR_BAD_INPUT, 0, 0 };
+  if (!isKvBacked(sc.type)) return { CES_ERROR_BAD_INPUT, 0, 0 };
   if (std::memcmp(sc.owner_pubkey.data(), caller.data(), 32) != 0)
     return { CES_ERROR_NOT_OWNER, 0, 0 };
 
@@ -2652,7 +2802,7 @@ KvDepositOutcome kvDepositCore(CesServer* server, const std::string& name,
   Sidecar sc{};
   if (!readSidecar(sPath, sc)) return { CES_ERROR_FILE_NOT_FOUND, 0 };
   if (sc.quarantined) return { CES_ERROR_FILE_NOT_FOUND, 0 };
-  if (sc.type != kFileTypeKv) return { CES_ERROR_BAD_INPUT, 0 };
+  if (!isKvBacked(sc.type)) return { CES_ERROR_BAD_INPUT, 0 };
   logkv::Bytes k = toLogkvBytes(key);
 
   std::lock_guard<std::mutex> kvLk(server->fileHandler()->kv_->mutex);
@@ -2698,7 +2848,7 @@ KvGetOutcome kvGetCore(CesServer* server, const std::string& name,
   Sidecar sc{};
   if (!readSidecar(sPath, sc)) return { CES_ERROR_FILE_NOT_FOUND, {}, false };
   if (sc.quarantined) return { CES_ERROR_FILE_NOT_FOUND, {}, false };
-  if (sc.type != kFileTypeKv) return { CES_ERROR_BAD_INPUT, {}, false };
+  if (!isKvBacked(sc.type)) return { CES_ERROR_BAD_INPUT, {}, false };
 
   std::lock_guard<std::mutex> kvLk(server->fileHandler()->kv_->mutex);
   KvStore* st = kvStoreOpenLocked(server, cfg.cesFileStoreDir, name);
@@ -2724,7 +2874,7 @@ KvEraseOutcome kvEraseCore(CesServer* server, const std::string& name,
   Sidecar sc{};
   if (!readSidecar(sPath, sc)) return { CES_ERROR_FILE_NOT_FOUND, 0 };
   if (sc.quarantined) return { CES_ERROR_FILE_NOT_FOUND, 0 };
-  if (sc.type != kFileTypeKv) return { CES_ERROR_BAD_INPUT, 0 };
+  if (!isKvBacked(sc.type)) return { CES_ERROR_BAD_INPUT, 0 };
   if (std::memcmp(sc.owner_pubkey.data(), caller.data(), 32) != 0)
     return { CES_ERROR_NOT_OWNER, 0 };
   uint64_t live = 0;
@@ -2759,7 +2909,7 @@ KvIterOutcome kvIterCore(CesServer* server, const std::string& name,
   Sidecar sc{};
   if (!readSidecar(sPath, sc)) return { CES_ERROR_FILE_NOT_FOUND, {} };
   if (sc.quarantined) return { CES_ERROR_FILE_NOT_FOUND, {} };
-  if (sc.type != kFileTypeKv) return { CES_ERROR_BAD_INPUT, {} };
+  if (!isKvBacked(sc.type)) return { CES_ERROR_BAD_INPUT, {} };
 
   std::lock_guard<std::mutex> kvLk(server->fileHandler()->kv_->mutex);
   KvStore* st = kvStoreOpenLocked(server, cfg.cesFileStoreDir, name);
@@ -2786,7 +2936,7 @@ KvRangeOutcome kvRangeCore(CesServer* server, const std::string& name,
   Sidecar sc{};
   if (!readSidecar(sPath, sc)) return { CES_ERROR_FILE_NOT_FOUND, {}, {}, {} };
   if (sc.quarantined) return { CES_ERROR_FILE_NOT_FOUND, {}, {}, {} };
-  if (sc.type != kFileTypeKv) return { CES_ERROR_BAD_INPUT, {}, {}, {} };
+  if (!isKvBacked(sc.type)) return { CES_ERROR_BAD_INPUT, {}, {}, {} };
 
   if (maxBytes == 0 || maxBytes > kKvRangeMaxBytes) maxBytes = kKvRangeMaxBytes;
   const bool hasHi = !hi.empty();
@@ -2905,8 +3055,12 @@ uint64_t gcReclaim(CesServer* server, const std::string& dir, int64_t feeRent,
         const std::filesystem::path& cp, Sidecar& s) {
       if (bytesNeeded > 0 && reclaimed >= bytesNeeded) return;
       // /s/ files are exempt from rent-based GC - unmetered by
-      // definition.
+      // definition. Permanent compute services pay per-cell KV rent + L1
+      // account rent (never whole-file byte GC) and quarantine-TTL services
+      // are reaped by sweepQuarantine() rather than here so we never take
+      // kv_->mutex under storeMetaMutex_.
       if (isServerZone(s.name)) return;
+      if (s.type == kFileTypeService) return;
       // The same price as the rent charge (owedRentOf), and the credits
       // that a call in flight holds for the account count as its own.
       // Flat quarantined files past quarantine_ttl_hours are also reaped
@@ -2922,9 +3076,10 @@ uint64_t gcReclaim(CesServer* server, const std::string& dir, int64_t feeRent,
         // Dead. Delete content + sidecar. Best-effort rmdir of
         // empty parents.
         std::error_code ec;
-        if (s.type == kFileTypeKv) std::filesystem::remove_all(cp, ec);
-        else                       std::filesystem::remove(cp, ec);
+        if (isKvBacked(s.type)) std::filesystem::remove_all(cp, ec);
+        else                    std::filesystem::remove(cp, ec);
         std::filesystem::remove(sp, ec);
+        unindexFile(server ? server->fileHandler() : nullptr, s.name);
         if (server && server->fileHandler()) {
           std::lock_guard qlk(server->fileHandler()->quarantineIndexMutex_);
           server->fileHandler()->quarantinedFiles_.erase(s.name);
@@ -3011,6 +3166,9 @@ void deleteExhaustedSource(CesServer* server, const std::string& sourceName) {
   auto cPath = resolveContentPath(cfg.cesFileStoreDir, sourceName);
   Sidecar sc{};
   const bool haveSc = readSidecar(sPath, sc);
+  // Permanent compute services survive wallet exhaustion intact: their KV cells
+  // already prepaid their own rent, and the owner can top up the wallet later.
+  if (haveSc && sc.type == kFileTypeService) return;
   uint64_t size = haveSc ? sc.size : 0;
   // A call in flight holds credits of this account that come back when it
   // ends. The source is not exhausted while it has a hold; the op fails.
@@ -3018,6 +3176,7 @@ void deleteExhaustedSource(CesServer* server, const std::string& sourceName) {
   std::error_code ec;
   std::filesystem::remove(cPath, ec);
   std::filesystem::remove(sPath, ec);
+  unindexFile(server->fileHandler(), sourceName);
   std::filesystem::path p = cPath.parent_path();
   std::filesystem::path base = cfg.cesFileStoreDir;
   while (p != base) {
@@ -3474,11 +3633,11 @@ void FileHandler::sweepKvRent() {
   const int64_t feeRent = cfg.feeFileRent;
   const uint64_t now = getMicrosSinceEpoch();
 
-  // Collect metered kv-store names first (the walk does not hold the kv mutex).
+  // Collect metered kv-backed store names first (the walk does not hold the kv mutex).
   std::vector<std::string> stores;
   walkFileStore(cfg.cesFileStoreDir,
     [&](const std::filesystem::path&, const std::filesystem::path&, Sidecar& s) {
-      if (s.type == kFileTypeKv && !isServerZone(s.name)) stores.push_back(s.name);
+      if (isKvBacked(s.type) && !isServerZone(s.name)) stores.push_back(s.name);
     });
 
   for (const auto& name : stores) {
@@ -3489,7 +3648,7 @@ void FileHandler::sweepKvRent() {
       auto sPath = resolveSidecarPath(cfg.cesFileStoreDir, name);
       Sidecar sc{};
       if (!readSidecar(sPath, sc)) continue;       // GC'd between walk and now
-      if (sc.type != kFileTypeKv) continue;
+      if (!isKvBacked(sc.type)) continue;
 
       uint64_t liveBytes = 0;
       {
@@ -3636,6 +3795,27 @@ bool FileHandler::getProgramHash(
     return false;
   }
 
+  // Permanent Compute Service: content path is a logkv directory, not Lua code.
+  // Hash sha256(code_bytes || service_path) directly from service_code_path.
+  if (sc.type == kFileTypeService) {
+    std::string code;
+    std::array<uint8_t, 32> codeSha{};
+    if (readCodeBytesAndSha256(sc.service_code_path, sc.owner_pubkey, code, codeSha) != CES_OK)
+      return false;
+    if (isNonZero32(sc.service_code_sha256) && codeSha != sc.service_code_sha256)
+      return false;
+    CryptoPP::SHA256 hasher;
+    if (!code.empty()) {
+      hasher.Update(reinterpret_cast<const CryptoPP::byte*>(code.data()), code.size());
+    }
+    hasher.Update(reinterpret_cast<const CryptoPP::byte*>(name.data()), name.size());
+    std::array<uint8_t, 32> digest{};
+    hasher.Final(reinterpret_cast<CryptoPP::byte*>(digest.data()));
+    if (!isNonZero32(digest)) return false;
+    outHash = digest;
+    return true;
+  }
+
   // Cached?
   bool cached = false;
   for (auto b : sc.program_hash) if (b != 0) { cached = true; break; }
@@ -3709,10 +3889,15 @@ bool FileHandler::debitBalance(const std::string& name, uint64_t amount,
     return false;
   }
   if (insufficient) {
-    // Debit exhaustion - treat exactly like rent exhaustion: delete.
+    // Permanent compute services keep their KV state, sidecar, and name intact
+    // when compute wallet balance runs dry — only the ephemeral Activation PID
+    // gets killed by ComputeHandler::supervisorTick.
+    if (sc.type == kFileTypeService) return false;
+    // Flat file debit exhaustion - treat exactly like rent exhaustion: delete.
     std::error_code ec;
     std::filesystem::remove(cPath, ec);
     std::filesystem::remove(sPath, ec);
+    unindexFile(server->fileHandler(), sc.name);
     {
       std::filesystem::path p = cPath.parent_path();
       std::filesystem::path base = cfg.cesFileStoreDir;
@@ -3892,8 +4077,8 @@ bool FileHandler::adminReadFile(const std::string& name, uint64_t maxBytes,
   if (!readSidecar(sPath, sc)) return false;
   outFileType = sc.type;
 
-  // Public KV store: serialize bounded "key: value\n" text and hash in one pass.
-  if (sc.type == kFileTypeKv) {
+  // Public KV or Service store: serialize bounded "key: value\n" text and hash in one pass.
+  if (isKvBacked(sc.type)) {
     if (!kv_) return false;
     std::lock_guard<std::mutex> kvLk(kv_->mutex);
     KvStore* st = kvStoreOpenLocked(server_, dir, name);
@@ -4056,6 +4241,7 @@ bool hashOpenFlatFileOffThread(FILE* fp, uint64_t offset, uint64_t want,
 
 struct AuditOpenSnapshot {
   bool isKv = false;
+  uint8_t origType = kFileTypeFlat;
   uint64_t size = 0;
   uint64_t modifiedUs = 0;
   uint64_t kvMutationGen = 0;
@@ -4126,8 +4312,9 @@ bool FileHandler::auditReadPublicFile(
         snap->programPubkey = sc.program_pubkey;
         snap->ownerHex = std::move(ownerHex);
         snap->modifiedUs = sc.modified_us;
+        snap->origType = sc.type;
 
-        if (sc.type == kFileTypeKv) {
+        if (isKvBacked(sc.type)) {
           snap->isKv = true;
           // Copy bounded KV bytes on rpcTaskIO_ without hashing; SHA-256 runs
           // off-thread below so rpcTaskIO_ is not stalled by hashing.
@@ -4250,6 +4437,7 @@ bool FileHandler::quarantineFile(const std::string& name,
       std::lock_guard lk(quarantineIndexMutex_);
       quarantinedFiles_[name] = sidecarToAdminInfo(sc);
     }
+    unindexFile(this, name);
     // Terminate any running compute (cesluajitd) instances sourced from this file.
     notifyDeletion(server_, name);
     LOGWARNING << "file: quarantined" << SVAR(name) << SVAR(sc.quarantine_category)
@@ -4288,7 +4476,8 @@ bool FileHandler::quarantineFileIfMatch(const std::string& name,
         snap->ownerHex = std::move(curOwner);
         snap->modifiedUs = sc.modified_us;
         snap->size = sc.size;
-        if (sc.type == kFileTypeKv) {
+        snap->origType = sc.type;
+        if (isKvBacked(sc.type)) {
           snap->isKv = true;
           return serializeKvForAuditLocked(server_, kv_.get(), dir, name,
                                            snap->kvData, nullptr,
@@ -4323,14 +4512,14 @@ bool FileHandler::quarantineFileIfMatch(const std::string& name,
   const std::array<uint8_t, 32> expOwner = snap->ownerPubkey;
   const std::array<uint8_t, 32> expProg = snap->programPubkey;
   const bool isKv = snap->isKv;
+  const uint8_t expType = snap->origType;
   return runSerializedOnRpcTask(
       server_, stopped_,
       [this, dir, name, expectedOwnerHex, expectedSha256Hex, reason, category,
-       expMod, expSize, expKvGen, expOwner, expProg, isKv]() -> bool {
+       expMod, expSize, expKvGen, expOwner, expProg, isKv, expType]() -> bool {
         auto sPath = resolveSidecarPath(dir, name);
         Sidecar sc{};
         if (!readSidecar(sPath, sc) || sc.quarantined) return false;
-        const uint8_t expType = isKv ? kFileTypeKv : kFileTypeFlat;
         if (sc.type != expType || sc.owner_pubkey != expOwner ||
             sc.program_pubkey != expProg || sc.modified_us != expMod ||
             sc.size != expSize) {
@@ -4354,6 +4543,7 @@ bool FileHandler::quarantineFileIfMatch(const std::string& name,
           std::lock_guard lk(quarantineIndexMutex_);
           quarantinedFiles_[name] = sidecarToAdminInfo(sc);
         }
+        unindexFile(this, name);
         notifyDeletion(server_, name);
         LOGWARNING << "file: quarantined" << SVAR(name)
                    << SVAR(sc.quarantine_category)
@@ -4386,6 +4576,7 @@ bool FileHandler::unquarantineFile(const std::string& name) {
       std::lock_guard lk(quarantineIndexMutex_);
       quarantinedFiles_.erase(name);
     }
+    indexSidecar(this, sc);
     LOGINFO << "file: unquarantined" << SVAR(name);
     notifyFileEvent(server_, "unquarantine", name, sc.size,
                     hexOf(sc.owner_pubkey.data(), sc.owner_pubkey.size()));
@@ -4409,7 +4600,7 @@ bool FileHandler::adminDeleteFile(const std::string& name) {
     // Refund any remaining prepaid rent balance from the file's program account
     // back to its owner so credits are never permanently orphaned in the ledger.
     refundProgramAccountToOwner(server_, sc);
-    if (sc.type == kFileTypeKv && kv_) {
+    if (isKvBacked(sc.type) && kv_) {
       std::lock_guard<std::mutex> klk(kv_->mutex);
       std::string key = cPath.string();
       kv_->stores.erase(key);
@@ -4418,9 +4609,10 @@ bool FileHandler::adminDeleteFile(const std::string& name) {
       kv_->mutationGen.erase(key);
     }
     std::error_code ec;
-    if (sc.type == kFileTypeKv) std::filesystem::remove_all(cPath, ec);
-    else                        std::filesystem::remove(cPath, ec);
+    if (isKvBacked(sc.type)) std::filesystem::remove_all(cPath, ec);
+    else                     std::filesystem::remove(cPath, ec);
     std::filesystem::remove(sPath, ec);
+    unindexFile(this, name);
     {
       std::lock_guard lk(quarantineIndexMutex_);
       quarantinedFiles_.erase(name);
@@ -4466,7 +4658,8 @@ bool FileHandler::adminDeleteFileIfMatch(const std::string& name,
         snap->ownerHex = std::move(ownerHex);
         snap->modifiedUs = sc.modified_us;
         snap->size = sc.size;
-        if (sc.type == kFileTypeKv) {
+        snap->origType = sc.type;
+        if (isKvBacked(sc.type)) {
           snap->isKv = true;
           return serializeKvForAuditLocked(server_, kv_.get(), dir, name,
                                            snap->kvData, nullptr,
@@ -4501,15 +4694,15 @@ bool FileHandler::adminDeleteFileIfMatch(const std::string& name,
   const std::array<uint8_t, 32> expOwner = snap->ownerPubkey;
   const std::array<uint8_t, 32> expProg = snap->programPubkey;
   const bool isKv = snap->isKv;
+  const uint8_t expType = snap->origType;
   return runSerializedOnRpcTask(
       server_, stopped_,
       [this, dir, name, expectedOwnerHex, expectedSha256Hex, expMod, expSize,
-       expKvGen, expOwner, expProg, isKv]() -> bool {
+       expKvGen, expOwner, expProg, isKv, expType]() -> bool {
         auto sPath = resolveSidecarPath(dir, name);
         auto cPath = resolveContentPath(dir, name);
         Sidecar sc{};
         if (!readSidecar(sPath, sc) || sc.quarantined) return false;
-        const uint8_t expType = isKv ? kFileTypeKv : kFileTypeFlat;
         if (sc.type != expType || sc.owner_pubkey != expOwner ||
             sc.program_pubkey != expProg || sc.modified_us != expMod ||
             sc.size != expSize) {
@@ -4526,7 +4719,7 @@ bool FileHandler::adminDeleteFileIfMatch(const std::string& name,
         (void)expectedSha256Hex;
         uint64_t size = sc.size;
         refundProgramAccountToOwner(server_, sc);
-        if (sc.type == kFileTypeKv && kv_) {
+        if (isKvBacked(sc.type) && kv_) {
           std::lock_guard<std::mutex> klk(kv_->mutex);
           std::string key = cPath.string();
           kv_->stores.erase(key);
@@ -4535,9 +4728,10 @@ bool FileHandler::adminDeleteFileIfMatch(const std::string& name,
           kv_->mutationGen.erase(key);
         }
         std::error_code ec;
-        if (sc.type == kFileTypeKv) std::filesystem::remove_all(cPath, ec);
-        else                        std::filesystem::remove(cPath, ec);
+        if (isKvBacked(sc.type)) std::filesystem::remove_all(cPath, ec);
+        else                     std::filesystem::remove(cPath, ec);
         std::filesystem::remove(sPath, ec);
+        unindexFile(this, name);
         {
           std::lock_guard lk(quarantineIndexMutex_);
           quarantinedFiles_.erase(name);
@@ -4602,7 +4796,7 @@ size_t FileHandler::sweepQuarantine() {
     uint64_t size = sc.size;
     std::string ownerHex = hexOf(sc.owner_pubkey.data(), sc.owner_pubkey.size());
     if (ttlDead) refundProgramAccountToOwner(server_, sc);
-    if (sc.type == kFileTypeKv && kv_) {
+    if (isKvBacked(sc.type) && kv_) {
       std::lock_guard<std::mutex> klk(kv_->mutex);
       std::string key = cPath.string();
       kv_->stores.erase(key);
@@ -4611,9 +4805,10 @@ size_t FileHandler::sweepQuarantine() {
       kv_->mutationGen.erase(key);
     }
     std::error_code ec;
-    if (sc.type == kFileTypeKv) std::filesystem::remove_all(cPath, ec);
-    else                        std::filesystem::remove(cPath, ec);
+    if (isKvBacked(sc.type)) std::filesystem::remove_all(cPath, ec);
+    else                     std::filesystem::remove(cPath, ec);
     std::filesystem::remove(sPath, ec);
+    unindexFile(this, name);
     {
       std::lock_guard lk(quarantineIndexMutex_);
       quarantinedFiles_.erase(name);
@@ -4764,6 +4959,18 @@ void FileHandler::sweepExtensionBudget() {
     if (!loadSidecar(server, dir, name, sc)) continue;
     if (topUpProgramAccountToCap(server, sc)) ++topped;
   }
+  // Also top up /s/ Compute Services (directories, skipped by is_regular_file above).
+  std::array<uint8_t, 32> srvPk{};
+  std::memcpy(srvPk.data(),
+              server->_serverKeyPair().getPublicKeyAsHash().data(), 32);
+  for (const auto& svc : listServicesByOwner(srvPk, false)) {
+    if (!isServerZone(svc.path)) continue;
+    Sidecar sc{};
+    if (readSidecar(resolveSidecarPath(dir, svc.path), sc) &&
+        topUpProgramAccountToCap(server, sc)) {
+      ++topped;
+    }
+  }
   LOGINFO << "extension budget swept" << VAR(topped);
 }
 
@@ -4835,8 +5042,24 @@ void FileHandler::startupReconcile() {
   regenerateServerIndex(server, dir);
   StoreMeta m{};
   std::map<std::string, AdminFileInfo> qIndex;
-  walkFileStore(dir, [&m, &qIndex](const std::filesystem::path&,
-                                   const std::filesystem::path&, Sidecar& s) {
+  std::unordered_map<std::string, std::string> progIdx;
+  std::unordered_map<std::string, std::string> pathToProg;
+  std::unordered_map<std::string, std::string> pathToOwner;
+  std::unordered_map<std::string, std::map<std::string, ServiceMeta>> svcByOwner;
+  walkFileStore(dir, [&](const std::filesystem::path&,
+                         const std::filesystem::path&, Sidecar& s) {
+    if (!s.quarantined && !isMailZone(s.name)) {
+      if (hasProgramAccount(s.type) && isNonZero32(s.program_pubkey)) {
+        std::string progHex = hexOf(s.program_pubkey.data(), 32);
+        progIdx[progHex] = s.name;
+        pathToProg[s.name] = progHex;
+      }
+      if (s.type == kFileTypeService) {
+        std::string ownerHex = hexOf(s.owner_pubkey.data(), 32);
+        svcByOwner[ownerHex][s.name] = sidecarToServiceMeta(s);
+        pathToOwner[s.name] = ownerHex;
+      }
+    }
     // /s/ files live outside the cap - don't count them.
     if (isServerZone(s.name)) return;
     m.total_files += 1;
@@ -4847,6 +5070,13 @@ void FileHandler::startupReconcile() {
   {
     std::lock_guard qlk(quarantineIndexMutex_);
     quarantinedFiles_ = std::move(qIndex);
+  }
+  {
+    std::lock_guard slk(serviceIndexMutex_);
+    programPubkeyIndex_ = std::move(progIdx);
+    pathToProgramPubkeyHex_ = std::move(pathToProg);
+    pathToOwnerHex_ = std::move(pathToOwner);
+    servicesByOwner_ = std::move(svcByOwner);
   }
   std::lock_guard lk(server->fileHandler()->storeMetaMutex_);
   writeStoreMeta(server->fileHandler(), storeMetaPath(dir), m);
@@ -4950,6 +5180,334 @@ bool FileHandler::storeStats(uint64_t& outTotalFiles, uint64_t& outTotalBytes) {
   outTotalFiles = m.total_files;
   outTotalBytes = m.total_bytes;
   return true;
+}
+
+// ---------------------------------------------------------------------------
+// Compute Service primitives (kFileTypeService = 2)
+// ---------------------------------------------------------------------------
+
+uint8_t FileHandler::readCodeBytesAndSha256(
+    const std::string& codePath,
+    const std::array<uint8_t, 32>& callerPubkey,
+    std::string& outCode,
+    std::array<uint8_t, 32>& outSha256,
+    std::array<uint8_t, 32>* outCodeOwner) {
+  outCode.clear();
+  outSha256.fill(0);
+  if (!server_) return CES_ERROR_DISABLED;
+  uint8_t rc = validateCesFileName(codePath);
+  if (rc != CES_OK) return rc;
+  if (isMailZone(codePath)) return CES_ERROR_NOT_OWNER;
+  const auto& cfg = server_->_config();
+  const std::string& dir = cfg.cesFileStoreDir;
+  auto sPath = resolveSidecarPath(dir, codePath);
+  auto cPath = resolveContentPath(dir, codePath);
+  Sidecar sc{};
+  if (!loadSidecar(server_, dir, codePath, sc)) return CES_ERROR_FILE_NOT_FOUND;
+  if (sc.quarantined) return CES_ERROR_FILE_NOT_FOUND;
+  if (sc.type != kFileTypeFlat) return CES_ERROR_BAD_INPUT;
+  if (!chargeRentOrDelete(server_, cPath, sPath, sc, cfg.feeFileRent, dir))
+    return CES_ERROR_FILE_NOT_FOUND;
+  if (!isServerZone(codePath)) writeSidecar(sPath, sc);
+
+  const bool isOwner = (sc.owner_pubkey == callerPubkey);
+  if (sc.price_per_kb > 0 && !isOwner) return CES_ERROR_NOT_OWNER;
+  constexpr uint64_t kMaxCodeBytes = 4ull * 1024 * 1024;
+  if (sc.size == 0 || sc.size > kMaxCodeBytes) return CES_ERROR_BAD_INPUT;
+
+  std::ifstream f(cPath, std::ios::binary);
+  if (!f) return CES_ERROR_FILE_NOT_FOUND;
+  outCode.resize(static_cast<size_t>(sc.size));
+  f.read(outCode.data(), static_cast<std::streamsize>(sc.size));
+  if (f.gcount() != static_cast<std::streamsize>(sc.size)) {
+    outCode.clear();
+    return CES_ERROR_INTERNAL;
+  }
+
+  CryptoPP::SHA256 hasher;
+  hasher.Update(reinterpret_cast<const CryptoPP::byte*>(outCode.data()),
+                outCode.size());
+  hasher.Final(reinterpret_cast<CryptoPP::byte*>(outSha256.data()));
+  if (outCodeOwner) *outCodeOwner = sc.owner_pubkey;
+  return CES_OK;
+}
+
+bool FileHandler::readServiceMeta(const std::string& path, ServiceMeta& out,
+                                  bool includeBalance, bool requireService) {
+  out = ServiceMeta{};
+  if (!server_ || validateCesFileName(path) != CES_OK) return false;
+  if (isMailZone(path)) return false;
+  const std::string& dir = server_->_config().cesFileStoreDir;
+  Sidecar sc{};
+  if (!loadSidecar(server_, dir, path, sc)) return false;
+  if (sc.quarantined) return false;
+  if (requireService && sc.type != kFileTypeService) return false;
+  if (!requireService && !hasProgramAccount(sc.type)) return false;
+  out = sidecarToServiceMeta(sc);
+  if (includeBalance) out.balance = readProgramAccountBalance(server_, sc);
+  return true;
+}
+
+void FileHandler::createService(ServiceCreateReq req,
+                                std::function<void(ServiceCreateResp)> cb,
+                                boost::asio::any_io_executor cbExecutor) {
+  auto reply = [cb = std::move(cb), cbExecutor](ServiceCreateResp r) mutable {
+    boost::asio::post(cbExecutor, [cb = std::move(cb), r = std::move(r)]() mutable {
+      cb(std::move(r));
+    });
+  };
+  if (!server_ || stopped_.load()) {
+    ServiceCreateResp r; r.status = CES_ERROR_DISABLED;
+    reply(std::move(r));
+    return;
+  }
+  uint8_t rc = validateCesFileName(req.path);
+  if (rc != CES_OK) {
+    ServiceCreateResp r; r.status = rc;
+    reply(std::move(r));
+    return;
+  }
+  if (isMailZone(req.path)) {
+    ServiceCreateResp r; r.status = CES_ERROR_BAD_NAME;
+    reply(std::move(r));
+    return;
+  }
+  if (req.wakePolicy > static_cast<uint8_t>(ServiceWakePolicy::AlwaysOn) ||
+      req.tier > static_cast<uint8_t>(ServiceTier::Dedicated)) {
+    ServiceCreateResp r; r.status = CES_ERROR_BAD_INPUT;
+    reply(std::move(r));
+    return;
+  }
+
+  const minx::Hash callerHash = req.signer.getHash();
+  std::array<uint8_t, 32> callerArr{};
+  std::memcpy(callerArr.data(), callerHash.data(), 32);
+
+  // Validate codePath readability + compute/verify SHA-256 pin before zone check.
+  std::string codeBytes;
+  std::array<uint8_t, 32> actualSha{};
+  std::array<uint8_t, 32> codeOwner{};
+  uint8_t codeRc = readCodeBytesAndSha256(req.codePath, callerArr, codeBytes,
+                                          actualSha, &codeOwner);
+  if (codeRc != CES_OK) {
+    ServiceCreateResp r; r.status = codeRc;
+    reply(std::move(r));
+    return;
+  }
+  std::array<uint8_t, 32> effectivePin{};
+  if (isNonZero32(req.codeSha256)) {
+    if (req.codeSha256 != actualSha) {
+      ServiceCreateResp r; r.status = CES_ERROR_COMPUTE_CODE_MISMATCH;
+      reply(std::move(r));
+      return;
+    }
+    effectivePin = req.codeSha256;
+  } else if (req.pinCode || (codeOwner != callerArr && !req.unpinCode)) {
+    // Safe default: pin foreign code SHA-256 so third-party authors cannot
+    // silently backdoor an existing installation.
+    effectivePin = actualSha;
+  }
+
+  std::string pathCopy = req.path;
+  checkZoneOwnership(
+      server_, pathCopy, callerArr, cbExecutor,
+      [this, req = std::move(req), callerHash, effectivePin,
+       reply = std::move(reply)](uint8_t zoneRc) mutable {
+        if (zoneRc != CES_OK) {
+          ServiceCreateResp r; r.status = zoneRc;
+          reply(std::move(r));
+          return;
+        }
+        const auto& cfg = server_->_config();
+        ServiceSidecarInit init;
+        init.codePath = req.codePath;
+        init.codeSha256 = effectivePin;
+        init.wakePolicy = req.wakePolicy;
+        init.idleSleepS = req.idleSleepS;
+        init.tier = req.tier;
+        init.memMax = req.memMax;
+        CreateOutcome out = createCore(
+            server_, req.path, /*size=*/0, /*pricePerKb=*/0,
+            req.initialDeposit, callerHash,
+            signerBilling(req.signer, req.reqNonce, req.reqSigHash,
+                          static_cast<int64_t>(cfg.getFeeError())),
+            kFileTypeService, &init);
+        ServiceCreateResp resp;
+        resp.status = out.status;
+        resp.costDebited = out.costDebited;
+        if (out.status == CES_OK) {
+          if (out.sidecar.name.empty()) {
+            // Idempotent duplicate replay: reload existing service meta.
+            readServiceMeta(req.path, resp.meta, /*includeBalance=*/true,
+                            /*requireService=*/true);
+          } else {
+            resp.meta = sidecarToServiceMeta(out.sidecar);
+            resp.meta.balance = readProgramAccountBalance(server_, out.sidecar);
+          }
+        }
+        reply(std::move(resp));
+      });
+}
+
+FileHandler::ServiceUpdateResp FileHandler::updateService(
+    const ServiceUpdateReq& req) {
+  ServiceUpdateResp resp;
+  if (!server_ || stopped_.load()) {
+    resp.status = CES_ERROR_DISABLED;
+    return resp;
+  }
+  uint8_t rc = validateCesFileName(req.path);
+  if (rc != CES_OK) { resp.status = rc; return resp; }
+  if (isMailZone(req.path)) { resp.status = CES_ERROR_BAD_NAME; return resp; }
+  if ((req.updateWakePolicy &&
+       req.wakePolicy > static_cast<uint8_t>(ServiceWakePolicy::AlwaysOn)) ||
+      (req.updateTier &&
+       req.tier > static_cast<uint8_t>(ServiceTier::Dedicated))) {
+    resp.status = CES_ERROR_BAD_INPUT;
+    return resp;
+  }
+
+  const auto& cfg = server_->_config();
+  const std::string& dir = cfg.cesFileStoreDir;
+  auto sPath = resolveSidecarPath(dir, req.path);
+  Sidecar sc{};
+  if (!readSidecar(sPath, sc) || sc.quarantined) {
+    resp.status = CES_ERROR_FILE_NOT_FOUND;
+    return resp;
+  }
+  if (sc.type != kFileTypeService) {
+    resp.status = CES_ERROR_BAD_INPUT;
+    return resp;
+  }
+  const minx::Hash callerHash = req.signer.getHash();
+  if (std::memcmp(sc.owner_pubkey.data(), callerHash.data(), 32) != 0) {
+    resp.status = CES_ERROR_NOT_OWNER;
+    return resp;
+  }
+
+  std::string newCodePath = req.updateCode ? req.codePath : sc.service_code_path;
+  std::array<uint8_t, 32> newCodeSha = sc.service_code_sha256;
+  if (req.updateCode || req.updateCodeSha256 || req.pinCode || req.unpinCode) {
+    std::string codeBytes;
+    std::array<uint8_t, 32> actualSha{};
+    std::array<uint8_t, 32> codeOwner{};
+    uint8_t codeRc = readCodeBytesAndSha256(newCodePath, sc.owner_pubkey,
+                                            codeBytes, actualSha, &codeOwner);
+    if (codeRc != CES_OK) { resp.status = codeRc; return resp; }
+    if (req.updateCodeSha256 && isNonZero32(req.codeSha256)) {
+      if (req.codeSha256 != actualSha) {
+        resp.status = CES_ERROR_COMPUTE_CODE_MISMATCH;
+        return resp;
+      }
+      newCodeSha = req.codeSha256;
+    } else if (req.pinCode) {
+      newCodeSha = actualSha;
+    } else if (req.unpinCode || req.updateCodeSha256) {
+      newCodeSha.fill(0);
+    } else if (req.updateCode) {
+      if (codeOwner != sc.owner_pubkey) newCodeSha = actualSha;
+      else                              newCodeSha.fill(0);
+    }
+  }
+
+  uint8_t status = CES_ERROR_INTERNAL;
+  bool mutated = false;
+  auto bill = signerBilling(req.signer, req.reqNonce, req.reqSigHash,
+                            static_cast<int64_t>(cfg.getFeeError()));
+  server_->_l2Transact([&](ces::LedgerTxn& t) {
+    L2ChargeResult c = bill(t, cfg.feeQuery);
+    if (c.rc != CES_OK) { status = c.rc; return; }
+    status = CES_OK;
+    mutated = !c.duplicate;
+  });
+  if (status != CES_OK) { resp.status = status; return resp; }
+
+  if (mutated) {
+    sc.service_code_path = newCodePath;
+    sc.service_code_sha256 = newCodeSha;
+    if (req.updateWakePolicy) sc.service_wake_policy = req.wakePolicy;
+    if (req.updateIdleSleepS) sc.service_idle_sleep_s = req.idleSleepS;
+    if (req.updateTier)       sc.service_tier = req.tier;
+    if (req.updateMemMax)     sc.service_mem_max = req.memMax;
+    sc.modified_us = std::max(sc.modified_us + 1, getMicrosSinceEpoch());
+    if (!writeSidecar(sPath, sc)) {
+      resp.status = CES_ERROR_INTERNAL;
+      return resp;
+    }
+    indexSidecar(this, sc);
+  }
+  resp.status = CES_OK;
+  resp.meta = sidecarToServiceMeta(sc);
+  resp.meta.balance = readProgramAccountBalance(server_, sc);
+  return resp;
+}
+
+FileHandler::ServiceDestroyResp FileHandler::destroyService(
+    const std::string& path,
+    const ces::PublicKey& signer,
+    uint32_t reqNonce,
+    uint64_t reqSigHash) {
+  ServiceDestroyResp resp;
+  if (!server_ || stopped_.load()) {
+    resp.status = CES_ERROR_DISABLED;
+    return resp;
+  }
+  const auto& cfg = server_->_config();
+  Sidecar sc{};
+  if (!readSidecar(resolveSidecarPath(cfg.cesFileStoreDir, path), sc) ||
+      sc.quarantined) {
+    resp.status = CES_ERROR_FILE_NOT_FOUND;
+    return resp;
+  }
+  if (sc.type != kFileTypeService) {
+    resp.status = CES_ERROR_BAD_INPUT;
+    return resp;
+  }
+  minx::Hash signerHash = signer.getHash();
+  DeleteOutcome out = deleteCore(
+      server_, path, signerHash, signerHash,
+      signerBilling(signer, reqNonce, reqSigHash,
+                    static_cast<int64_t>(cfg.getFeeError())));
+  resp.status = out.status;
+  resp.refunded = out.refunded;
+  return resp;
+}
+
+bool FileHandler::findPathByProgramPubkey(
+    const std::array<uint8_t, 32>& programPubkey,
+    std::string& outPath) {
+  outPath.clear();
+  if (!isNonZero32(programPubkey)) return false;
+  std::string progHex = hexOf(programPubkey.data(), 32);
+  std::lock_guard<std::mutex> lk(serviceIndexMutex_);
+  auto it = programPubkeyIndex_.find(progHex);
+  if (it == programPubkeyIndex_.end()) return false;
+  outPath = it->second;
+  return true;
+}
+
+std::vector<ServiceMeta> FileHandler::listServicesByOwner(
+    const std::array<uint8_t, 32>& ownerPubkey,
+    bool includeBalance) {
+  std::vector<ServiceMeta> out;
+  std::string ownerHex = hexOf(ownerPubkey.data(), 32);
+  {
+    std::lock_guard<std::mutex> lk(serviceIndexMutex_);
+    auto it = servicesByOwner_.find(ownerHex);
+    if (it != servicesByOwner_.end()) {
+      out.reserve(it->second.size());
+      for (const auto& [path, meta] : it->second) out.push_back(meta);
+    }
+  }
+  if (includeBalance && server_) {
+    for (auto& m : out) {
+      minx::Hash pk{};
+      std::memcpy(pk.data(), m.programPubkey.data(), 32);
+      int64_t bal = server_->_l2ProgramAccountBalanceSync(pk);
+      m.balance = bal < 0 ? 0 : static_cast<uint64_t>(bal);
+    }
+  }
+  return out;
 }
 
 
