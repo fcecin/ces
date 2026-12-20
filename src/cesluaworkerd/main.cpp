@@ -27,6 +27,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
@@ -50,6 +51,7 @@
 #include <poll.h>
 #include <pwd.h>
 #include <signal.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/types.h>
@@ -177,18 +179,23 @@ constexpr size_t   kThinkPromptMax     = kIpcMaxFrameLen - 3 - 2 - 4 - 2 - 1024;
 constexpr uint64_t kStatsIntervalNs       = 500'000'000ULL;  // 500 ms
 constexpr uint64_t kGracefulSleepUs       = 150'000ULL;      // 150 ms for on_sleep()
 constexpr int      kHookInstructionStep   = 10000;
-constexpr size_t   kMaxTimersPerIsolate   = 64;
+constexpr size_t   kMaxEveryTimersPerIsolate = 64;
+constexpr size_t   kMaxSleepTimersPerIsolate = 512;
 constexpr size_t   kMaxChannelsPerIsolate = 64;
 constexpr size_t   kMaxCorosPerIsolate    = 512;
+constexpr size_t   kMaxConnsPerIsolate    = 256;
 constexpr size_t   kMaxInboxFrames        = 128;
 constexpr size_t   kMaxConnPendingFrames  = 256;
+constexpr size_t   kMaxConnPendingBytes   = 512u * 1024u;
 constexpr size_t   kMaxGossipQFrames      = 128;
 constexpr size_t   kMaxL2CallQFrames      = 256;
 constexpr size_t   kMaxTxBytesPerIsolate  = 2u * 1024u * 1024u;
 constexpr size_t   kMaxPatternSubject     = 256u * 1024u;
 constexpr size_t   kMaxPatternLen         = 256u;
 constexpr size_t   kMaxPatternQuantifiers = 6u;
-constexpr uint32_t kMaxSpinStreak         = 4u;
+constexpr size_t   kMaxPatternOptionals   = 8u;
+constexpr uint32_t kMaxFullCpuStreak      = 10u;
+constexpr uint32_t kMaxNonIdleResumes     = 2048u;
 constexpr size_t   kMaxResumesPerStep     = 32u;
 
 constexpr const char* kRegListenerTable = "ces.conn.listener";
@@ -386,9 +393,11 @@ struct Isolate {
   uint64_t quantum_ns = 50'000'000ULL;
   uint64_t slice_deadline_ns = 0;  // CLOCK_THREAD_CPUTIME_ID deadline
   uint64_t cpu_ns_delta = 0;
-  uint32_t spin_streak = 0;
+  uint32_t full_cpu_streak = 0;
+  uint32_t non_idle_resumes = 0;
   size_t channel_count = 0;
   size_t tx_queued_bytes = 0;
+  size_t conn_pending_bytes = 0;
 
   // Lifecycle state
   bool spawn_ack_sent = false;
@@ -464,6 +473,8 @@ struct Worker {
   std::vector<uint64_t> reap_list;
   uint64_t last_stats_ns = 0;
   size_t reaped_since_trim = 0;
+  size_t worker_alloc_max = 0;
+  std::atomic<uint64_t>* active_inst_shm = nullptr;
 
   bool enqueue_frame(uint64_t inst_id, uint8_t tag, uint16_t corr_id,
                      const uint8_t* body, size_t body_len) {
@@ -472,11 +483,14 @@ struct Worker {
     uint32_t len = static_cast<uint32_t>(kWorkerFrameHdrLen + body_len);
     size_t wireLen = 4 + size_t(len);
     Isolate* iso = nullptr;
+    const bool isDataFrame = (tag == TAG_CONN_DATA_OUT || tag == TAG_GOSSIP_OUT);
     if (inst_id > 0) {
       auto it = isolates.find(inst_id);
       if (it != isolates.end()) {
         iso = it->second.get();
-        if (iso->tx_queued_bytes + wireLen > kMaxTxBytesPerIsolate) {
+        // Throttle noisy data/gossip floods without ever dropping control or
+        // paid-call reply frames (TAG_L2_CALL_REPLY, TAG_API_CALL, TAG_CONN_CLOSE).
+        if (isDataFrame && iso->tx_queued_bytes + wireLen > kMaxTxBytesPerIsolate) {
           return false;
         }
       }
@@ -532,8 +546,19 @@ Isolate* g_cur = nullptr;
 
 struct ActiveGuard {
   Isolate* prev;
-  explicit ActiveGuard(Isolate* iso) : prev(g_cur) { g_cur = iso; }
-  ~ActiveGuard() { g_cur = prev; }
+  explicit ActiveGuard(Isolate* iso) : prev(g_cur) {
+    g_cur = iso;
+    if (iso && iso->worker && iso->worker->active_inst_shm) {
+      iso->worker->active_inst_shm->store(iso->inst_id, std::memory_order_relaxed);
+    }
+  }
+  ~ActiveGuard() {
+    if (g_cur && g_cur->worker && g_cur->worker->active_inst_shm) {
+      g_cur->worker->active_inst_shm->store(
+          prev ? prev->inst_id : 0ULL, std::memory_order_relaxed);
+    }
+    g_cur = prev;
+  }
 };
 
 inline Isolate* cur_iso() { return g_cur; }
@@ -662,26 +687,101 @@ int lua_check_fatal(lua_State* L) {
 
 // Bound Lua pattern matching and string.rep so C-side pattern backtracking
 // (ReDoS) or huge rep allocations cannot stall the shared worker shard.
+// Properly parses Lua pattern syntax ([...], % escapes, captures) and enforces
+// the combinatorial upper bound C(N+q, q) <= 2e6 on backtracking quantifiers.
 int lua_check_pattern_args(lua_State* L) {
   size_t slen = 0, plen = 0;
   luaL_checklstring(L, 1, &slen);
   const char* pat = luaL_checklstring(L, 2, &plen);
   bool plain = lua_toboolean(L, 3) != 0;
+  if (plain) return 0;  // plain substring search is O(N), no backtracking
   if (slen > kMaxPatternSubject) {
     return luaL_error(L, "string pattern subject exceeds 256 KiB limit");
   }
-  if (plain) return 0;
   if (plen > kMaxPatternLen) {
     return luaL_error(L, "string pattern exceeds 256 byte limit");
   }
   size_t quantifiers = 0;
-  for (size_t i = 0; i < plen; ++i) {
-    if (pat[i] == '%') { ++i; continue; }
-    if (pat[i] == '*' || pat[i] == '+' || pat[i] == '-' || pat[i] == '?') {
-      if (++quantifiers > kMaxPatternQuantifiers) {
-        return luaL_error(L, "string pattern has too many repetition quantifiers");
+  size_t optionals = 0;
+  bool itemQuantifiable = false;
+  for (size_t i = 0; i < plen; ) {
+    char c = pat[i];
+    if (c == '%') {
+      if (i + 1 >= plen) break;
+      char nc = pat[i + 1];
+      if (nc == 'b') {
+        i += (i + 3 < plen) ? 4 : plen - i;
+        itemQuantifiable = false;
+      } else if (nc == 'f' && i + 2 < plen && pat[i + 2] == '[') {
+        i += 3;
+        if (i < plen && pat[i] == '^') ++i;
+        if (i < plen && pat[i] == ']') ++i;
+        while (i < plen && pat[i] != ']') {
+          if (pat[i] == '%' && i + 1 < plen) i += 2;
+          else ++i;
+        }
+        if (i < plen) ++i;
+        itemQuantifiable = false;
+      } else if (nc >= '1' && nc <= '9') {
+        i += 2;
+        itemQuantifiable = false;
+      } else {
+        i += 2;
+        itemQuantifiable = true;
       }
+      continue;
     }
+    if (c == '[') {
+      ++i;
+      if (i < plen && pat[i] == '^') ++i;
+      if (i < plen && pat[i] == ']') ++i;
+      while (i < plen && pat[i] != ']') {
+        if (pat[i] == '%' && i + 1 < plen) i += 2;
+        else ++i;
+      }
+      if (i < plen) ++i;
+      itemQuantifiable = true;
+      continue;
+    }
+    if (c == '(' || c == ')') {
+      ++i;
+      itemQuantifiable = false;
+      continue;
+    }
+    if (itemQuantifiable && (c == '*' || c == '+' || c == '-')) {
+      ++quantifiers;
+      itemQuantifiable = false;
+      ++i;
+      continue;
+    }
+    if (itemQuantifiable && c == '?') {
+      ++optionals;
+      itemQuantifiable = false;
+      ++i;
+      continue;
+    }
+    if ((i == 0 && c == '^') || (i + 1 == plen && c == '$')) {
+      itemQuantifiable = false;
+    } else {
+      itemQuantifiable = true;
+    }
+    ++i;
+  }
+  if (quantifiers > kMaxPatternQuantifiers || optionals > kMaxPatternOptionals) {
+    return luaL_error(L, "string pattern has too many repetition quantifiers");
+  }
+  // Exact worst-case backtracking ceiling: C(slen + q, q) <= ~2e6 (< 5 ms in C).
+  static constexpr size_t kMaxSubjectByQ[] = {
+      262144u,  // q == 0: 256 KiB
+       65536u,  // q == 1: 64 KiB
+        2000u,  // q == 2: ~2M steps
+         200u,  // q == 3: ~1.3M steps
+          64u,  // q == 4: ~810K steps
+          36u,  // q == 5: ~750K steps
+          24u,  // q == 6: ~590K steps (fits ISO timestamps)
+  };
+  if (slen > kMaxSubjectByQ[quantifiers]) {
+    return luaL_error(L, "string pattern subject too large for quantifier count");
   }
   return 0;
 }
@@ -756,6 +856,7 @@ void load_safe_libs(lua_State* L) {
     lua_call(L, 1, 0);
   }
   static const char* const kRemoveGlobals[] = {
+      "coroutine",
       "load", "loadstring", "dofile", "loadfile",
       "getfenv", "setfenv",
       "collectgarbage", "gcinfo",
@@ -2232,9 +2333,10 @@ int setup_handler_co(Isolate* iso, lua_State* mainL, lua_State* co, const Frame&
 
 int lua_ces_every(lua_State* L) {
   Isolate* iso = cur_iso();
-  size_t activeTimers = 0;
-  for (const auto& t : iso->timers) if (t.active) ++activeTimers;
-  if (activeTimers >= kMaxTimersPerIsolate)
+  size_t activeEvery = 0;
+  for (const auto& t : iso->timers)
+    if (t.active && t.resume_co == nullptr) ++activeEvery;
+  if (activeEvery >= kMaxEveryTimersPerIsolate)
     return luaL_error(L, "ces.every: timer limit exceeded");
   lua_Number ms = luaL_checknumber(L, 1);
   luaL_checktype(L, 2, LUA_TFUNCTION);
@@ -2278,10 +2380,11 @@ int lua_ces_sleep(lua_State* L) {
   Isolate* iso = cur_iso();
   if (!io_yieldable(L))
     return luaL_error(L, "ces.sleep: only inside scheduler coroutine");
-  size_t activeTimers = 0;
-  for (const auto& t : iso->timers) if (t.active) ++activeTimers;
-  if (activeTimers >= kMaxTimersPerIsolate)
-    return luaL_error(L, "ces.sleep: timer limit exceeded");
+  size_t activeSleeps = 0;
+  for (const auto& t : iso->timers)
+    if (t.active && t.resume_co != nullptr) ++activeSleeps;
+  if (activeSleeps >= kMaxSleepTimersPerIsolate)
+    return luaL_error(L, "ces.sleep: concurrent sleep limit exceeded");
   lua_Number ms = luaL_checknumber(L, 1);
   if (ms < 0) ms = 0;
   uint64_t iv = static_cast<uint64_t>(ms * 1000.0);
@@ -2734,19 +2837,34 @@ void resume_coro(Isolate* iso, lua_State* co, int nargs, uint64_t budget_ns) {
     }
   }
 
+  // Belt-and-suspenders scrub: remove any residual wait handles pointing at co
+  // before unref so a finished coroutine can never be resumed again.
+  iso->parked.erase(co);
+  if (iso->recv_waiter == co) iso->recv_waiter = nullptr;
+  for (auto& t : iso->timers) {
+    if (t.resume_co == co) { t.active = false; t.resume_co = nullptr; }
+    if (t.busy_co == co) t.busy_co = nullptr;
+  }
+  if (auto cw = iso->chan_waiters.find(co); cw != iso->chan_waiters.end()) {
+    Channel* ch = cw->second.ch;
+    if (ch) {
+      ch->recvers.erase(std::remove(ch->recvers.begin(), ch->recvers.end(), co),
+                        ch->recvers.end());
+    }
+    iso->chan_waiters.erase(cw);
+  }
+  for (auto iit = iso->io_waiters.begin(); iit != iso->io_waiters.end(); ) {
+    if (iit->second.co == co) iit = iso->io_waiters.erase(iit);
+    else ++iit;
+  }
+
   auto it = iso->coro_refs.find(co);
   if (it != iso->coro_refs.end()) {
-    luaL_unref(mainL, LUA_REGISTRYINDEX, it->second);
+    int ref = it->second;
     iso->coro_refs.erase(it);
+    protected_run(iso, [&](lua_State* L) { luaL_unref(L, LUA_REGISTRYINDEX, ref); });
   }
   iso->error_co.erase(co);
-
-  for (auto& t : iso->timers) {
-    if (t.busy_co == co) {
-      t.busy_co = nullptr;
-      break;
-    }
-  }
 
   auto h = iso->handler_co.find(co);
   if (h != iso->handler_co.end()) {
@@ -2757,14 +2875,25 @@ void resume_coro(Isolate* iso, lua_State* co, int nargs, uint64_t budget_ns) {
     if (ce != iso->conn_exec.end()) {
       ce->second.busy = false;
       if (isClose) {
-        remove_conn(mainL, id);
+        for (const auto& pf : ce->second.pending) {
+          iso->conn_pending_bytes = (iso->conn_pending_bytes >= pf.body.size())
+              ? (iso->conn_pending_bytes - pf.body.size()) : 0;
+        }
         iso->conn_exec.erase(id);
+        protected_run(iso, [&](lua_State* L) { remove_conn(L, id); });
       } else {
         iso->conn_advance.push_back(id);
       }
     }
   }
 }
+
+struct StepBudget {
+  uint64_t deadline_ns = 0;
+  size_t resumes = 0;
+  bool time_up() const { return thread_cpu_ns() >= deadline_ns; }
+  bool exhausted() const { return resumes >= kMaxResumesPerStep || time_up(); }
+};
 
 void drain_think(Isolate* iso) {
   while (!iso->think_q.empty() && !iso->dead) {
@@ -2798,8 +2927,8 @@ void drain_think(Isolate* iso) {
   }
 }
 
-void drain_io_completions(Isolate* iso) {
-  while (!iso->io_ready.empty() && !iso->dead) {
+void drain_io_completions(Isolate* iso, StepBudget& step) {
+  while (!iso->io_ready.empty() && !iso->dead && !step.exhausted()) {
     drain_think(iso);
     if (iso->dead) return;
     Frame f = std::move(iso->io_ready.front());
@@ -2809,7 +2938,7 @@ void drain_io_completions(Isolate* iso) {
     lua_State* co = it->second.co;
     IoDecoder decode = std::move(it->second.decode);
     iso->io_waiters.erase(it);
-    if (!iso->parked.erase(co)) continue;
+    if (!iso->parked.erase(co) || !iso->coro_refs.count(co)) continue;
     int n = 0;
     bool ok = protected_run(iso, [&](lua_State*) {
       if (f.body.empty()) {
@@ -2824,18 +2953,21 @@ void drain_io_completions(Isolate* iso) {
     });
     if (!ok) return;
     resume_coro(iso, co, n);
+    ++step.resumes;
   }
 }
 
-void drain_inbox(Isolate* iso) {
-  if (iso->dead || !iso->recv_waiter || iso->inbox.empty()) return;
+void drain_inbox(Isolate* iso, StepBudget& step) {
+  if (iso->dead || !iso->recv_waiter || iso->inbox.empty() || step.exhausted()) return;
   lua_State* co = iso->recv_waiter;
   iso->recv_waiter = nullptr;
   iso->parked.erase(co);
+  if (!iso->coro_refs.count(co)) return;
   Frame f = std::move(iso->inbox.front());
   iso->inbox.pop_front();
   if (f.body.size() < 8) {
     resume_coro(iso, co, 0);
+    ++step.resumes;
     return;
   }
   bool ok = protected_run(iso, [&](lua_State*) {
@@ -2846,9 +2978,10 @@ void drain_inbox(Isolate* iso) {
   });
   if (!ok) return;
   resume_coro(iso, co, 2);
+  ++step.resumes;
 }
 
-void conn_advance(Isolate* iso, uint64_t id) {
+void conn_advance(Isolate* iso, uint64_t id, StepBudget& step) {
   if (iso->dead) return;
   auto it = iso->conn_exec.find(id);
   if (it == iso->conn_exec.end()) return;
@@ -2856,6 +2989,8 @@ void conn_advance(Isolate* iso, uint64_t id) {
   if (ce.busy || ce.pending.empty()) return;
   Frame f = std::move(ce.pending.front());
   ce.pending.pop_front();
+  iso->conn_pending_bytes = (iso->conn_pending_bytes >= f.body.size())
+      ? (iso->conn_pending_bytes - f.body.size()) : 0;
   bool isClose = (f.tag == TAG_CONN_CLOSED);
 
   lua_State* co = nullptr;
@@ -2868,6 +3003,10 @@ void conn_advance(Isolate* iso, uint64_t id) {
       luaL_unref(mainL, LUA_REGISTRYINDEX, ref);
       if (isClose) {
         remove_conn(mainL, id);
+        for (const auto& pf : ce.pending) {
+          iso->conn_pending_bytes = (iso->conn_pending_bytes >= pf.body.size())
+              ? (iso->conn_pending_bytes - pf.body.size()) : 0;
+        }
         iso->conn_exec.erase(id);
       } else {
         iso->conn_advance.push_back(id);
@@ -2879,14 +3018,17 @@ void conn_advance(Isolate* iso, uint64_t id) {
     ce.busy = true;
     iso->handler_co[co] = HandlerCo{id, isClose};
   });
-  if (ok && co && nargs >= 0) resume_coro(iso, co, nargs);
+  if (ok && co && nargs >= 0) {
+    resume_coro(iso, co, nargs);
+    ++step.resumes;
+  }
 }
 
-void drain_conn_advance(Isolate* iso) {
-  while (!iso->conn_advance.empty() && !iso->dead) {
+void drain_conn_advance(Isolate* iso, StepBudget& step) {
+  while (!iso->conn_advance.empty() && !iso->dead && !step.exhausted()) {
     uint64_t id = iso->conn_advance.front();
     iso->conn_advance.pop_front();
-    conn_advance(iso, id);
+    conn_advance(iso, id, step);
   }
 }
 
@@ -2970,9 +3112,9 @@ void drain_l2call(Isolate* iso) {
     }
     std::vector<uint8_t> rb;
     put_u64(rb, callId);
-    rb.push_back(haveHandler ? 0 : 1);
-    if (haveHandler && iso->l2call_wait.size() < kMaxL2CallQFrames)
-      iso->l2call_wait[callId] = std::move(f);
+    bool accept = haveHandler && (iso->l2call_wait.size() < kMaxL2CallQFrames);
+    rb.push_back(accept ? 0 : 1);
+    if (accept) iso->l2call_wait[callId] = std::move(f);
     iso->worker->enqueue_frame(iso->inst_id, TAG_L2_CALL_RESULT, 0, rb.data(), rb.size());
   }
   while (!iso->l2call_go_q.empty() && !iso->dead) {
@@ -2987,18 +3129,20 @@ void drain_l2call(Isolate* iso) {
   }
 }
 
-void fire_due_timers(Isolate* iso, uint64_t now) {
+void fire_due_timers(Isolate* iso, uint64_t now, StepBudget& step) {
   if (iso->dead) return;
   if (iso->hibernating && iso->sleep_deadline_us > 0 && now >= iso->sleep_deadline_us) {
     mark_dead(iso, EXIT_REASON_KILLED, "hibernated (on_sleep deadline)");
     return;
   }
   if (iso->timers.empty()) return;
-  for (size_t i = 0; i < iso->timers.size() && !iso->dead; ++i) {
+  for (size_t i = 0; i < iso->timers.size() && !iso->dead && !step.exhausted(); ++i) {
     if (!iso->timers[i].active || iso->timers[i].next_us > now) continue;
     if (iso->timers[i].resume_co) {
-      iso->ready.push_back({iso->timers[i].resume_co, 0});
+      lua_State* rco = iso->timers[i].resume_co;
       iso->timers[i].active = false;
+      iso->timers[i].resume_co = nullptr;
+      if (iso->coro_refs.count(rco)) iso->ready.push_back({rco, 0});
       continue;
     }
     int ref = iso->timers[i].ref;
@@ -3015,7 +3159,10 @@ void fire_due_timers(Isolate* iso, uint64_t now) {
           lua_pop(L, 1);
         }
       });
-      if (ok && co) resume_coro(iso, co, 0);
+      if (ok && co) {
+        resume_coro(iso, co, 0);
+        ++step.resumes;
+      }
     }
     if (!iso->dead && i < iso->timers.size() && iso->timers[i].ref == ref &&
         iso->timers[i].active) {
@@ -3030,18 +3177,18 @@ void fire_due_timers(Isolate* iso, uint64_t now) {
       iso->timers.end());
 }
 
-void drain_chan_timeouts(Isolate* iso, uint64_t now) {
+void drain_chan_timeouts(Isolate* iso, uint64_t now, StepBudget& step) {
   if (iso->dead || iso->chan_waiters.empty()) return;
   std::vector<lua_State*> due;
   for (auto& kv : iso->chan_waiters)
     if (kv.second.deadline_us <= now) due.push_back(kv.first);
   for (lua_State* co : due) {
-    if (iso->dead) return;
+    if (iso->dead || step.exhausted()) return;
     auto it = iso->chan_waiters.find(co);
     if (it == iso->chan_waiters.end()) continue;
     Channel* ch = it->second.ch;
     iso->chan_waiters.erase(it);
-    if (!iso->parked.erase(co)) continue;
+    if (!iso->parked.erase(co) || !iso->coro_refs.count(co)) continue;
     for (auto rit = ch->recvers.begin(); rit != ch->recvers.end(); ++rit) {
       if (*rit == co) { ch->recvers.erase(rit); break; }
     }
@@ -3050,45 +3197,61 @@ void drain_chan_timeouts(Isolate* iso, uint64_t now) {
       lua_pushnil(co);
       lua_pushstring(co, "timeout");
     });
-    if (ok) resume_coro(iso, co, 2);
+    if (ok) {
+      resume_coro(iso, co, 2);
+      ++step.resumes;
+    }
   }
 }
 
-void drain_ready(Isolate* iso, uint64_t step_deadline_ns) {
-  size_t resumes = 0;
+void drain_ready(Isolate* iso, StepBudget& step) {
   while (!iso->ready.empty() && !iso->dead) {
-    if (resumes >= kMaxResumesPerStep || thread_cpu_ns() >= step_deadline_ns) {
-      // Yield back to the worker poll() loop so sibling isolates, KILL frames,
-      // and TAG_WORKER_STATS never starve under ces.spawn/chan ping-pong loops.
-      if (++iso->spin_streak >= kMaxSpinStreak) {
-        host_log(iso, 4, "isolate CPU spin streak exceeded");
-        mark_dead(iso, EXIT_REASON_CPU, "cpu quantum exceeded (runaway coroutine loop)");
-      }
+    if (step.exhausted()) {
+      // Defer remaining ready coroutines to the next round-robin pass so
+      // sibling isolates, KILL frames, and TAG_WORKER_STATS never starve.
       return;
     }
     ReadyCoro rc = iso->ready.front();
     iso->ready.pop_front();
-    uint64_t now_cpu = thread_cpu_ns();
-    uint64_t rem_ns = (step_deadline_ns > now_cpu) ? (step_deadline_ns - now_cpu) : 1;
-    resume_coro(iso, rc.co, rc.nargs, std::min(iso->quantum_ns, rem_ns));
-    ++resumes;
+    if (!iso->coro_refs.count(rc.co)) continue;
+    // Always give each coroutine its own full quantum_ns (never kill innocent
+    // coroutines merely for straddling a step boundary).
+    resume_coro(iso, rc.co, rc.nargs);
+    ++step.resumes;
+    if (++iso->non_idle_resumes >= kMaxNonIdleResumes && !iso->ready.empty()) {
+      host_log(iso, 4, "isolate runaway coroutine loop");
+      mark_dead(iso, EXIT_REASON_CPU, "cpu quantum exceeded (runaway coroutine loop)");
+      return;
+    }
   }
-  if (iso->ready.empty()) iso->spin_streak = 0;
+  if (iso->ready.empty()) iso->non_idle_resumes = 0;
 }
 
 void step_isolate(Isolate* iso) {
   if (!iso || iso->dead) return;
-  uint64_t step_deadline_ns = thread_cpu_ns() + iso->quantum_ns;
+  StepBudget step{thread_cpu_ns() + iso->quantum_ns, 0};
   uint64_t now = wall_now_us();
-  fire_due_timers(iso, now);
-  drain_chan_timeouts(iso, now);
+  fire_due_timers(iso, now, step);
+  drain_chan_timeouts(iso, now, step);
   drain_think(iso);
-  drain_io_completions(iso);
-  drain_inbox(iso);
-  drain_conn_advance(iso);
+  drain_io_completions(iso, step);
+  drain_inbox(iso, step);
+  drain_conn_advance(iso, step);
   drain_gossip(iso);
   drain_l2call(iso);
-  drain_ready(iso, step_deadline_ns);
+  drain_ready(iso, step);
+  if (iso->dead) return;
+  // Detect sustained 100%-CPU continuous burn across consecutive passes
+  // without ever going idle, while letting legitimate multi-coro bursts finish.
+  bool stillBusy = !iso->ready.empty() || !iso->conn_advance.empty();
+  if (step.time_up() && stillBusy) {
+    if (++iso->full_cpu_streak >= kMaxFullCpuStreak) {
+      host_log(iso, 4, "isolate sustained CPU saturation");
+      mark_dead(iso, EXIT_REASON_CPU, "cpu quantum exceeded (sustained saturation)");
+    }
+  } else {
+    iso->full_cpu_streak = 0;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -3116,6 +3279,17 @@ void handle_spawn(Worker& w, const uint8_t* body, size_t len) {
   if (inst_id == 0 || w.isolates.count(inst_id)) {
     send_fail(SPAWN_STATUS_BAD, "duplicate or zero inst_id");
     return;
+  }
+  // Admission check against worker_alloc_max without ever OOM-killing siblings.
+  if (w.worker_alloc_max > 0) {
+    size_t liveBytes = 0;
+    for (const auto& [_, existing] : w.isolates) {
+      if (existing && !existing->dead) liveBytes += existing->budget.used;
+    }
+    if (liveBytes + 256u * 1024u > w.worker_alloc_max) {
+      send_fail(SPAWN_STATUS_OOM, "worker memory budget reached");
+      return;
+    }
   }
 
   const uint8_t* bs = body + kSpawnHdr;
@@ -3220,7 +3394,6 @@ void handle_spawn(Worker& w, const uint8_t* body, size_t len) {
 
   // Init slice gets 4x the normal quantum to cover module setup cleanly.
   resume_coro(raw, raw->main_co, 0, raw->quantum_ns * 4);
-  if (!raw->dead) step_isolate(raw);
 }
 
 void handle_kill(Worker& w, const uint8_t* body, size_t len) {
@@ -3274,20 +3447,55 @@ void dispatch_isolate_frame(Worker& w, uint64_t inst_id, Frame f) {
              f.tag == TAG_CONN_CLOSED) {
     if (f.body.size() >= 8) {
       uint64_t cid = get_u64(f.body.data());
-      auto& q = iso->conn_exec[cid].pending;
-      if (q.size() < kMaxConnPendingFrames || f.tag == TAG_CONN_CLOSED) {
-        q.push_back(std::move(f));
-        iso->conn_advance.push_back(cid);
+      if (f.tag == TAG_CONN_OPENED && !iso->conn_exec.count(cid) &&
+          iso->conn_exec.size() >= kMaxConnsPerIsolate) {
+        std::vector<uint8_t> cb;
+        put_u64(cb, cid);
+        w.enqueue_frame(inst_id, TAG_CONN_CLOSE, 0, cb.data(), cb.size());
+        return;
       }
+      auto& q = iso->conn_exec[cid].pending;
+      if (f.tag == TAG_CONN_DATA_IN &&
+          (q.size() >= kMaxConnPendingFrames ||
+           iso->conn_pending_bytes + f.body.size() > kMaxConnPendingBytes)) {
+        // Close backpressured connection cleanly instead of silently dropping
+        // chunks and corrupting the byte stream.
+        for (const auto& pf : q) {
+          iso->conn_pending_bytes = (iso->conn_pending_bytes >= pf.body.size())
+              ? (iso->conn_pending_bytes - pf.body.size()) : 0;
+        }
+        q.clear();
+        std::vector<uint8_t> cb;
+        put_u64(cb, cid);
+        w.enqueue_frame(inst_id, TAG_CONN_CLOSE, 0, cb.data(), cb.size());
+        Frame closedF;
+        closedF.tag = TAG_CONN_CLOSED;
+        closedF.body = cb;
+        closedF.body.push_back(1);
+        q.push_back(std::move(closedF));
+        iso->conn_pending_bytes += q.back().body.size();
+        iso->conn_advance.push_back(cid);
+        return;
+      }
+      iso->conn_pending_bytes += f.body.size();
+      q.push_back(std::move(f));
+      iso->conn_advance.push_back(cid);
     }
   } else if (f.tag == TAG_GOSSIP_IN) {
     if (iso->gossip_q.size() < kMaxGossipQFrames) iso->gossip_q.push_back(std::move(f));
   } else if (f.tag == TAG_L2_CALL_IN) {
-    if (iso->l2call_q.size() < kMaxL2CallQFrames) iso->l2call_q.push_back(std::move(f));
+    if (iso->l2call_q.size() < kMaxL2CallQFrames) {
+      iso->l2call_q.push_back(std::move(f));
+    } else if (f.body.size() >= 8) {
+      // Queue full: explicitly reject so caller is never charged for a dropped call.
+      std::vector<uint8_t> rb;
+      put_u64(rb, get_u64(f.body.data()));
+      rb.push_back(1);
+      w.enqueue_frame(inst_id, TAG_L2_CALL_RESULT, 0, rb.data(), rb.size());
+    }
   } else if (f.tag == TAG_L2_CALL_GO) {
     iso->l2call_go_q.push_back(std::move(f));
   }
-  step_isolate(iso);
 }
 
 void reap_dead_isolates(Worker& w) {
@@ -3552,7 +3760,22 @@ int main(int argc, char** argv) {
 
   int fd = connect_unix_socket(sock_path);
   if (fd < 0) return 1;
+
+  // Map host-created 64-byte shared state file (<sock_path>.run) BEFORE dropping
+  // privileges so the host watchdog can identify any hung isolate with 0 syscalls.
+  std::atomic<uint64_t>* active_shm = nullptr;
+  {
+    std::string run_path = std::string(sock_path) + ".run";
+    int rfd = ::open(run_path.c_str(), O_RDWR);
+    if (rfd >= 0) {
+      void* p = ::mmap(nullptr, 64, PROT_READ | PROT_WRITE, MAP_SHARED, rfd, 0);
+      ::close(rfd);
+      if (p != MAP_FAILED) active_shm = static_cast<std::atomic<uint64_t>*>(p);
+    }
+  }
+
   if (!drop_privileges_if_root(drop_user)) {
+    if (active_shm) ::munmap(active_shm, 64);
     ::close(fd);
     return 1;
   }
@@ -3563,7 +3786,8 @@ int main(int argc, char** argv) {
 
   Worker w;
   w.sock_fd = fd;
-  (void)worker_alloc_max;  // Per-isolate caps + host cgroup v2 memory.max govern pool RAM.
+  w.worker_alloc_max = worker_alloc_max;
+  w.active_inst_shm = active_shm;
   w.last_stats_ns = mono_now_ns();
 
   // Send TAG_WORKER_HELLO immediately.
@@ -3590,6 +3814,10 @@ int main(int argc, char** argv) {
     for (uint64_t id : dueIds) {
       auto it = w.isolates.find(id);
       if (it != w.isolates.end()) step_isolate(it->second.get());
+      // Keep stats heartbeat and TX drain flowing even under heavy multi-isolate load.
+      maybe_send_stats(w);
+      if (!w.tx_q.empty()) w.flush_tx();
+      if (w.socket_dead) break;
     }
     reap_dead_isolates(w);
     maybe_send_stats(w);
@@ -3631,6 +3859,10 @@ int main(int argc, char** argv) {
     }
   }
   w.isolates.clear();
+  if (w.active_inst_shm) {
+    ::munmap(w.active_inst_shm, 64);
+    w.active_inst_shm = nullptr;
+  }
   ::close(w.sock_fd);
   return 0;
 }

@@ -604,21 +604,32 @@ setmetatable(_G, {
 })
 function on_l2call(memo)
   if memo == "f1" then
-    local ok, err = pcall(function()
-      local co = coroutine.create(function() ces.sleep(20) end)
-      local cok, cerr = coroutine.resume(co)
-      if not cok then error(cerr) end
-    end)
-    -- Churn garbage to force GC of the unreferenced user coroutine (no UAF).
-    for i = 1, 250 do local _ = string.rep("g", 1024) end
-    return ok and "UNEXPECTED_OK" or ("BLOCKED:" .. tostring(err))
+    return "CORO=" .. tostring(coroutine)
   elseif memo == "f2" then
     local ch = ces.chan()
     local mt = getmetatable(ch)
     return "MT=" .. tostring(mt)
   elseif memo == "f5" then
-    local ok, err = pcall(string.find, string.rep("a", 40), string.rep("a*", 40) .. "b")
-    return ok and "UNEXPECTED_OK" or ("BLOCKED:" .. tostring(err))
+    -- Both classic ReDoS and 6-quantifier 300B backtracking must be rejected,
+    -- while real ISO timestamps and >256KiB plain finds succeed!
+    local ok1 = pcall(string.find, string.rep("a", 40), string.rep("a*", 40) .. "b")
+    local ok2 = pcall(string.find, string.rep("a", 300), "a*a*a*a*a*a*b")
+    local y, mo, d = string.match("2026-12-20 18:00:00", "(%d+)-(%d+)-(%d+) (%d+):(%d+):(%d+)")
+    local pf = string.find(string.rep("x", 300000) .. "NEEDLE", "NEEDLE", 1, true)
+    if ok1 or ok2 then return "UNEXPECTED_OK" end
+    return "BLOCKED:" .. tostring(y) .. "-" .. tostring(mo) .. "-" .. tostring(d) .. ":" .. tostring(pf)
+  elseif memo == "h3" then
+    -- 150 concurrent ready coroutines must complete without false runaway kill!
+    local done = 0
+    local ch = ces.chan()
+    for i = 1, 150 do
+      ces.spawn(function()
+        done = done + 1
+        if done == 150 then ch:send("all150") end
+      end)
+    end
+    local v = ch:recv(2000)
+    return "H3=" .. tostring(v) .. ":" .. tostring(done)
   elseif memo == "f8" then
     ces.kv:put("k1", string.rep("Z", 16384), 100000)
     local rows = ces.kv:range("", "", 50000000)
@@ -673,21 +684,23 @@ ces.run()
     return std::string(rep.begin(), rep.end());
   };
 
-  // F1: coroutine.create cannot park on ces.sleep (no UAF).
-  std::string rF1 = callStr("aprobe@alice", "f1");
-  BOOST_CHECK_MESSAGE(rF1.find("BLOCKED:") == 0, rF1);
+  // F1: raw coroutine library completely removed from sandbox (cannot bypass scheduler).
+  BOOST_CHECK_EQUAL(callStr("aprobe@alice", "f1"), "CORO=nil");
 
   // F2: ces.chan() metatable is hidden (false).
   BOOST_CHECK_EQUAL(callStr("aprobe@alice", "f2"), "MT=false");
 
-  // F5: catastrophic backtracking ReDoS rejected immediately.
+  // F5 + M5: ReDoS rejected immediately while ISO timestamps & >256KiB plain find work!
   auto tRe0 = std::chrono::steady_clock::now();
   std::string rF5 = callStr("aprobe@alice", "f5");
   auto reMs = std::chrono::duration_cast<std::chrono::milliseconds>(
                   std::chrono::steady_clock::now() - tRe0)
                   .count();
-  BOOST_CHECK_MESSAGE(rF5.find("BLOCKED:") == 0, rF5);
+  BOOST_CHECK_EQUAL(rF5, "BLOCKED:2026-12-20:300001");
   BOOST_CHECK_LT(reMs, 200);
+
+  // H3: 150 concurrent ready coroutines succeed cleanly without false spin kill!
+  BOOST_CHECK_EQUAL(callStr("aprobe@alice", "h3"), "H3=all150:150");
 
   // F8: oversized kv:range limit clamped safely to IPC frame ceiling.
   BOOST_CHECK_EQUAL(callStr("aprobe@alice", "f8"), "ROWS=1");

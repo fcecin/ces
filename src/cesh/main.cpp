@@ -108,12 +108,21 @@ void printConnectFailed(const std::string& service, uint8_t rc) {
     std::cerr << "no server answered at that address\n";
 }
 
-// Strip ASCII control characters (including ESC, CR, LF, NUL, DEL) before
-// printing remote-controlled strings to a terminal (prevents ANSI spoofing).
+// Strip ASCII C0/DEL and UTF-8 C1 (U+0080..U+009F, including 8-bit CSI U+009B)
+// control characters before printing remote-controlled strings to a terminal.
 std::string termSafe(const std::string& s) {
   std::string out;
   out.reserve(s.size());
-  for (unsigned char c : s) {
+  for (size_t i = 0; i < s.size(); ++i) {
+    unsigned char c = static_cast<unsigned char>(s[i]);
+    if (c == 0xC2 && i + 1 < s.size()) {
+      unsigned char c2 = static_cast<unsigned char>(s[i + 1]);
+      if (c2 >= 0x80 && c2 <= 0x9F) {
+        out.push_back('?');
+        ++i;
+        continue;
+      }
+    }
     out.push_back((c < 0x20 || c == 0x7f) ? '?' : static_cast<char>(c));
   }
   return out;
@@ -225,7 +234,6 @@ const char* wakePolicyName(uint8_t wp) {
 bool parseWakePolicy(const std::string& s, uint8_t& out) {
   if (s == "manual") { out = 0; return true; }
   if (s == "wake_on_call" || s == "wake-on-call" || s == "ondemand") { out = 1; return true; }
-  if (s == "always_on" || s == "always-on") { out = 2; return true; }
   return false;
 }
 
@@ -949,7 +957,7 @@ int ceshRun(int argc, char* argv[]) {
   cmd_csvc_create->add_option("--deposit", svc_deposit_arg,
       "Initial credits deposited into the service wallet (raw units)");
   cmd_csvc_create->add_option("--wake", svc_wake_arg,
-      "Wake policy: manual, wake_on_call, always_on (default: manual)");
+      "Wake policy: manual, wake_on_call (default: manual)");
   cmd_csvc_create->add_option("--idle-sleep", svc_idle_sleep_arg,
       "Idle seconds before wake_on_call auto-hibernates (default: 600)");
   cmd_csvc_create->add_option("--tier", svc_tier_arg,
@@ -984,7 +992,7 @@ int ceshRun(int argc, char* argv[]) {
     "policy", "Update a service's wake policy, idle sleep, tier, or memory cap");
   cmd_csvc_policy->add_option("target", svc_target_arg, "Service target")->required();
   cmd_csvc_policy->add_option("--wake", svc_wake_arg,
-      "Wake policy: manual, wake_on_call, always_on");
+      "Wake policy: manual, wake_on_call");
   cmd_csvc_policy->add_option("--idle-sleep", svc_idle_sleep_arg,
       "Idle seconds before wake_on_call auto-hibernates");
   cmd_csvc_policy->add_option("--tier", svc_tier_arg,

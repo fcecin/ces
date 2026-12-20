@@ -71,6 +71,7 @@
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/write.hpp>
 
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -416,7 +417,9 @@ struct WorkerProc : std::enable_shared_from_this<WorkerProc> {
   ces::Bytes rxBodyBuf;
 
   uint64_t rssBytes = 0;
-  uint64_t lastStatsUs = 0;
+  uint64_t lastStatsMonoUs = 0;
+  std::string runStatePath;
+  std::atomic<uint64_t>* activeInstShm = nullptr;
   std::set<uint64_t> isolates;
 
   std::vector<std::function<void(std::shared_ptr<WorkerProc>)>> onReady;
@@ -425,7 +428,7 @@ struct WorkerProc : std::enable_shared_from_this<WorkerProc> {
     std::shared_ptr<Instance> inst;
     std::shared_ptr<LaunchSlot> slot;
     std::shared_ptr<boost::asio::steady_timer> timer;
-    std::function<void(uint64_t)> done;
+    std::function<void(uint64_t, bool)> done;  // (pid, hostFailure)
     bool settled = false;
   };
   std::map<uint64_t, std::shared_ptr<PendingSpawn>> pendingSpawns;
@@ -982,7 +985,16 @@ void killByPid(ComputeHandler& H, uint64_t pid) {
   if (!H.stopped_.load() && inst->pendingDebit > 0) {
     uint64_t pd = inst->pendingDebit;
     inst->pendingDebit = 0;
-    fhDebitBalance(H.server_, inst->sourceName, pd);
+    if (!isServerZone(inst->sourceName)) {
+      bool deferred = false;
+      if (!fhDebitBalance(H.server_, inst->sourceName, pd, &deferred) && !deferred) {
+        std::array<uint8_t, 32> tmpOwner{};
+        uint64_t remBal = 0;
+        if (fhReadOwnerAndBalance(H.server_, inst->sourceName, tmpOwner, remBal) && remBal > 0) {
+          fhDebitBalance(H.server_, inst->sourceName, std::min(remBal, pd));
+        }
+      }
+    }
   }
   // Tear down any /ces/lua/1 connections routed to this instance
   // before we drop the registry entry, so the lua handler can
@@ -1001,7 +1013,7 @@ void killByPid(ComputeHandler& H, uint64_t pid) {
         ps->settled = true;
         if (ps->timer) { boost::system::error_code ec; ps->timer->cancel(ec); }
         ps->slot.reset();
-        if (ps->done) ps->done(0);
+        if (ps->done) ps->done(0, /*hostFailure=*/false);
       }
     }
     if (!inst->workerAlreadyExited && !w->dead && w->connected) {
@@ -3314,7 +3326,9 @@ void initComputeCgroup(ComputeHandler& H) {
   }
 
   for (const auto& candBase : candidates) {
-    pruneStaleCgroups(candBase);
+    // Only prune stale directories under our own cgroup base (never across a
+    // shared parent slice where other PID namespaces might coexist).
+    if (candBase == base) pruneStaleCgroups(candBase);
     (void)writeTextFile((candBase / "cgroup.subtree_control").string(), "+memory +cpu\n");
     auto cgDir = candBase / dirName;
     std::error_code ec;
@@ -3524,6 +3538,15 @@ void handleWorkerDeath(std::shared_ptr<WorkerProc> w) {
   }
   killAndReap(w->ospid);
   w->ospid = -1;
+  if (w->activeInstShm) {
+    ::munmap(w->activeInstShm, 64);
+    w->activeInstShm = nullptr;
+  }
+  if (!w->runStatePath.empty()) {
+    std::error_code ec;
+    std::filesystem::remove(w->runStatePath, ec);
+    w->runStatePath.clear();
+  }
   if (!w->socketPath.empty()) {
     std::error_code ec;
     std::filesystem::remove(w->socketPath, ec);
@@ -3540,7 +3563,7 @@ void handleWorkerDeath(std::shared_ptr<WorkerProc> w) {
     if (cb) cb(nullptr);
   }
 
-  // Fail any pending spawns awaiting SPAWN_ACK.
+  // Fail any pending spawns awaiting SPAWN_ACK (host/worker crash -> refund).
   auto pspawns = std::move(w->pendingSpawns);
   w->pendingSpawns.clear();
   for (auto& [pid, ps] : pspawns) {
@@ -3548,7 +3571,7 @@ void handleWorkerDeath(std::shared_ptr<WorkerProc> w) {
       ps->settled = true;
       if (ps->timer) { boost::system::error_code ec; ps->timer->cancel(ec); }
       ps->slot.reset();
-      if (ps->done) ps->done(0);
+      if (ps->done) ps->done(0, /*hostFailure=*/true);
     }
   }
 
@@ -3614,7 +3637,7 @@ void handleWorkerFrame(std::shared_ptr<WorkerProc> w) {
     if (ps->timer) { boost::system::error_code ec; ps->timer->cancel(ec); }
     if (st == 0 && H.instances_.count(pid)) {
       ps->slot.reset();  // registered in instances_; release launch reservation
-      if (ps->done) ps->done(pid);
+      if (ps->done) ps->done(pid, /*hostFailure=*/false);
     } else {
       LOGWARNING << "worker isolate spawn failed"
                  << VAR(w->workerId) << VAR(pid) << VAR(int(st)) << SVAR(err);
@@ -3624,7 +3647,10 @@ void handleWorkerFrame(std::shared_ptr<WorkerProc> w) {
         killByPid(H, pid);
       }
       ps->slot.reset();
-      if (ps->done) ps->done(0);
+      // Only refund upfront on host-side worker capacity rejection (not tenant
+      // script syntax/runtime error, ces.exit(), or tenant OOM during init).
+      bool hostCapFail = (st == 3 && err.find("worker memory budget") != std::string::npos);
+      if (ps->done) ps->done(0, hostCapFail);
     }
     return;
   }
@@ -3650,22 +3676,30 @@ void handleWorkerFrame(std::shared_ptr<WorkerProc> w) {
   }
   if (tag == kWorkerTagStats) {
     if (payloadLen < 12) return;
+    auto monoUsNow = []() -> uint64_t {
+      return static_cast<uint64_t>(
+          std::chrono::duration_cast<std::chrono::microseconds>(
+              std::chrono::steady_clock::now().time_since_epoch())
+              .count());
+    };
+    uint64_t nowMono = monoUsNow();
     uint64_t now = getMicrosSinceEpoch();
-    uint64_t deltaUs = (w->lastStatsUs > 0 && now > w->lastStatsUs)
-                           ? (now - w->lastStatsUs)
+    uint64_t deltaUs = (w->lastStatsMonoUs > 0 && nowMono > w->lastStatsMonoUs)
+                           ? (nowMono - w->lastStatsMonoUs)
                            : 500'000ULL;
     if (deltaUs < 1000) deltaUs = 1000;
     uint64_t workerRss = ces::Buffer::peek<uint64_t>(payload);
     uint32_t count = ces::Buffer::peek<uint32_t>(payload + 8);
     w->rssBytes = workerRss;
-    w->lastStatsUs = now;
+    w->lastStatsMonoUs = nowMono;
     const uint8_t* p = payload + 12;
     size_t rem = payloadLen - 12;
     for (uint32_t i = 0; i < count && rem >= 24; ++i, p += 24, rem -= 24) {
       uint64_t pid = ces::Buffer::peek<uint64_t>(p);
       uint64_t memBytes = ces::Buffer::peek<uint64_t>(p + 8);
       uint64_t cpuNs = ces::Buffer::peek<uint64_t>(p + 16);
-      if (auto it = H.instances_.find(pid); it != H.instances_.end()) {
+      if (auto it = H.instances_.find(pid);
+          it != H.instances_.end() && it->second->worker == w) {
         auto& inst = *it->second;
         inst.rssBytes = memBytes;
         __uint128_t bp = (static_cast<__uint128_t>(cpuNs) * 10000ULL) /
@@ -3733,6 +3767,22 @@ std::shared_ptr<WorkerProc> spawnWorkerProc(ComputeHandler& H) {
     LOGWARNING << "worker socket create failed" << VAR(lfd);
     return nullptr;
   }
+  // Create 64-byte shared state file (<socketPath>.run) so the host watchdog
+  // can identify the exact active isolate if a shard ever hangs.
+  w->runStatePath = w->socketPath + ".run";
+  {
+    int rfd = ::open(w->runStatePath.c_str(), O_CREAT | O_RDWR | O_TRUNC, 0660);
+    if (rfd >= 0) {
+      if (::ftruncate(rfd, 64) == 0) {
+        void* p = ::mmap(nullptr, 64, PROT_READ | PROT_WRITE, MAP_SHARED, rfd, 0);
+        if (p != MAP_FAILED) {
+          w->activeInstShm = static_cast<std::atomic<uint64_t>*>(p);
+          w->activeInstShm->store(0, std::memory_order_relaxed);
+        }
+      }
+      ::close(rfd);
+    }
+  }
 
   uint64_t workerAllocMax = 0;
   if (H.effectiveMemBudgetBytes_ > 0) {
@@ -3786,7 +3836,10 @@ std::shared_ptr<WorkerProc> spawnWorkerProc(ComputeHandler& H) {
           return;
         }
         w->connected = true;
-        w->lastStatsUs = getMicrosSinceEpoch();
+        w->lastStatsMonoUs = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now().time_since_epoch())
+                .count());
         LOGINFO << "worker shard ready"
                 << VAR(w->workerId) << VAR(w->ospid);
         startWorkerReader(w);
@@ -3847,7 +3900,7 @@ void allocateAndSpawnOnWorker(
     const std::array<uint8_t, 32>& ownerPk,
     uint64_t upfront, uint64_t now,
     std::shared_ptr<LaunchSlot> slot,
-    std::function<void(uint64_t pid)> done,
+    std::function<void(uint64_t pid, bool hostFailure)> done,
     const SpawnServiceOpts& svcOpts) {
   const auto& cfg = server->_config();
   ComputeHandler* H = server->computeHandler();
@@ -3901,7 +3954,7 @@ void allocateAndSpawnOnWorker(
     }
   }
   if (srcBytes.empty()) {
-    done(0);
+    done(0, /*hostFailure=*/true);
     return;
   }
 
@@ -3911,7 +3964,7 @@ void allocateAndSpawnOnWorker(
            done = std::move(done)](std::shared_ptr<WorkerProc> w) mutable {
         if (!w || w->dead || !w->connected || H->stopped_.load()) {
           slot.reset();
-          done(0);
+          done(0, /*hostFailure=*/true);
           return;
         }
         const auto& cfg2 = server->_config();
@@ -3940,7 +3993,8 @@ void allocateAndSpawnOnWorker(
                      << VAR(w->workerId) << VAR(pidCopy);
           killByPid(*w->owner, pidCopy);
           ps->slot.reset();
-          if (ps->done) ps->done(0);
+          // Tenant script failed to call ces.run() within 5s: do not refund upfront.
+          if (ps->done) ps->done(0, /*hostFailure=*/false);
         });
 
         // Compute per-isolate hard byte ceiling for isolate_alloc.
@@ -4395,19 +4449,32 @@ bool flushInstanceDebit(ComputeHandler& H, Instance& inst, uint64_t now,
   return false;
 }
 
-void checkWorkerWatchdog(ComputeHandler& H, uint64_t now) {
-  constexpr uint64_t kWorkerStatsTimeoutUs = 10'000'000ULL;  // 10s (stats arrive every 500ms)
+void checkWorkerWatchdog(ComputeHandler& H) {
+  constexpr uint64_t kWorkerStatsTimeoutUs = 10'000'000ULL;  // 10s monotonic
+  uint64_t nowMono = static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::microseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+          .count());
   std::vector<std::shared_ptr<WorkerProc>> stalled;
   for (const auto& w : H.workers_) {
     if (!w || w->dead || !w->connected) continue;
-    if (w->lastStatsUs > 0 && now > w->lastStatsUs + kWorkerStatsTimeoutUs) {
+    if (w->lastStatsMonoUs > 0 && nowMono > w->lastStatsMonoUs + kWorkerStatsTimeoutUs) {
       stalled.push_back(w);
     }
   }
   for (auto& w : stalled) {
+    uint64_t culpritPid = w->activeInstShm
+        ? w->activeInstShm->load(std::memory_order_relaxed) : 0ULL;
+    std::string culpritSrc;
+    if (culpritPid > 0) {
+      if (auto it = H.instances_.find(culpritPid); it != H.instances_.end()) {
+        culpritSrc = it->second->sourceName;
+      }
+    }
     LOGERROR << "worker shard unresponsive (watchdog); killing shard"
              << VAR(w->workerId) << VAR(w->ospid)
-             << " stale_ms=" << ((now - w->lastStatsUs) / 1000ULL);
+             << " stale_ms=" << ((nowMono - w->lastStatsMonoUs) / 1000ULL)
+             << VAR(culpritPid) << SVAR(culpritSrc);
     handleWorkerDeath(w);
   }
 }
@@ -4454,7 +4521,7 @@ void hibernateInstance(ComputeHandler& H, std::shared_ptr<Instance> inst) {
 void idleCheckTick(ComputeHandler& H) {
   if (!H.server_ || H.stopped_.load()) return;
   uint64_t now = getMicrosSinceEpoch();
-  checkWorkerWatchdog(H, now);
+  checkWorkerWatchdog(H);
   if (H.instances_.empty()) return;
 
   // Never hibernate an Activation with an in-flight paid L2 call.
@@ -4521,7 +4588,7 @@ void supervisorTick(ComputeHandler& H, bool forceFlush = false) {
   if (!server) return;
   const auto& cfg = server->_config();
   uint64_t now = getMicrosSinceEpoch();
-  checkWorkerWatchdog(H, now);
+  checkWorkerWatchdog(H);
 
   // Discounted rates for this tick. The metrics pulse refreshes the
   // FeeKind multipliers from l2cpu (slot/cpu) and l2mem (rss/bucket),
@@ -6124,9 +6191,10 @@ void ComputeHandler::ensureServiceRunning(
   opts.tier = meta.tier;
   opts.memMax = meta.memMax;
 
-  auto finishWake = [this, servicePath, upfront, serverZone](uint64_t pid) {
-    if (pid == 0 && upfront > 0 && !serverZone && server_) {
-      // Refund upfront commitment on host-side spawn failure/timeout.
+  auto finishWake = [this, servicePath, upfront, serverZone](uint64_t pid, bool hostFailure) {
+    if (pid == 0 && hostFailure && upfront > 0 && !serverZone && server_) {
+      // Refund upfront commitment only on host/worker failure (never on tenant
+      // script errors, ces.exit(), or 5s init timeouts).
       fhCreditBalance(server_, servicePath, upfront);
     }
     auto it = pendingWakes_.find(servicePath);
@@ -6161,7 +6229,9 @@ void ComputeHandler::ensureServiceRunning(
       server_, meta.path, meta.ownerPubkey, upfront, now,
       /*internal=*/privileged, std::move(launchSlot),
       std::move(portLease), std::move(rpcPortLease),
-      std::move(finishWake), &opts);
+      [finishWake = std::move(finishWake)](uint64_t pid) mutable {
+        finishWake(pid, /*hostFailure=*/false);
+      }, &opts);
 }
 
 void ComputeHandler::waitForListener(uint64_t pid, int timeoutMs,

@@ -341,11 +341,14 @@ void LuaHandler::readAttachVerb(std::shared_ptr<LuaConnCtx> ctx) {
                   if (info.state ==
                           static_cast<uint8_t>(ServiceRunState::Hibernated) &&
                       info.isService) {
-                    // Charge the caller feeQuery before waking a hibernated
-                    // service so a dust account cannot loop bind/attach/close
-                    // to drain the service wallet's wake upfront for free.
+                    // Charge the caller at least base feeQuery before waking a
+                    // hibernated service (never discounted to 0 on an idle box).
                     const auto& cfg = server_->_config();
-                    uint64_t wakeFee = server_->discountFee(FeeKind::Query, cfg.feeQuery);
+                    uint64_t baseQuery = cfg.feeQuery > 0
+                        ? static_cast<uint64_t>(cfg.feeQuery) : 0ULL;
+                    uint64_t wakeFee = std::max<uint64_t>(
+                        server_->discountFee(FeeKind::Query, cfg.feeQuery),
+                        baseQuery);
                     uint8_t feeRc = CES_OK;
                     if (wakeFee > 0) {
                       minx::Hash signerHash = ctx->bound.boundPubkey.getHash();
