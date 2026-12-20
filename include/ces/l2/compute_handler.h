@@ -299,6 +299,7 @@ public:
 
   // ---- Test hooks (see comments at the definitions). ----
   void testForceTick();
+  void testForceIdleCheck();
   std::size_t testFloodDeliver(uint64_t pid, std::size_t count);
   uint16_t testInstanceClientPort(uint64_t pid);
   uint16_t testInstanceRpcPort(uint64_t pid);

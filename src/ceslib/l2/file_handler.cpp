@@ -51,9 +51,11 @@
 
 #include <boost/unordered/unordered_flat_map.hpp>
 
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <sys/resource.h>
 #include <unordered_map>
 
 #include <cryptopp/sha.h>
@@ -391,6 +393,65 @@ using KvStore = logkv::Store<KvMap, logkv::Bytes, logkv::Bytes>;
 struct FileKvCache {
   std::mutex mutex;
   std::unordered_map<std::string, std::unique_ptr<KvStore>> stores;
+  // Bounded LRU over open logkv::Store handles so 1,000+ installed/running
+  // kFileTypeService stores never exhaust RLIMIT_NOFILE (e.g. default 1024).
+  // Front = most recently used; back = eviction victim.
+  std::list<std::string> lruOrder;
+  std::unordered_map<std::string, std::list<std::string>::iterator> lruPos;
+  size_t maxOpenStores = 128;
+
+  FileKvCache() {
+    rlimit rl{};
+    if (::getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur > 0) {
+      size_t target = static_cast<size_t>(rl.rlim_cur / 4);
+      maxOpenStores = std::clamp<size_t>(target, 32, 512);
+    }
+  }
+
+  void touchLocked(const std::string& key) {
+    auto it = lruPos.find(key);
+    if (it != lruPos.end()) {
+      lruOrder.splice(lruOrder.begin(), lruOrder, it->second);
+    } else {
+      lruOrder.push_front(key);
+      lruPos[key] = lruOrder.begin();
+    }
+  }
+
+  void evictIfFullLocked() {
+    while (stores.size() >= maxOpenStores && !lruOrder.empty()) {
+      std::string victim = std::move(lruOrder.back());
+      lruOrder.pop_back();
+      lruPos.erase(victim);
+      if (auto sit = stores.find(victim); sit != stores.end()) {
+        try { sit->second->flush(true); } catch (...) {}
+        stores.erase(sit);
+      }
+      liveBytes.erase(victim);
+      reservedBytes.erase(victim);
+    }
+  }
+
+  void dropKeyLocked(const std::string& key) {
+    if (auto lit = lruPos.find(key); lit != lruPos.end()) {
+      lruOrder.erase(lit->second);
+      lruPos.erase(lit);
+    }
+    stores.erase(key);
+    liveBytes.erase(key);
+    reservedBytes.erase(key);
+    mutationGen.erase(key);
+  }
+
+  void clearAllLocked() {
+    for (auto& [k, st] : stores) {
+      try { st->flush(true); } catch (...) {}
+    }
+    stores.clear();
+    lruOrder.clear();
+    lruPos.clear();
+  }
+
   // Live byte size per open store: sum of (key + stored value) bytes in the RAM
   // map. Seeded from the map on open, updated by the mutation cores, re-derived
   // on the daily sweep. Drives event-log compaction. Keyed by absolute content
@@ -420,7 +481,8 @@ constexpr uint64_t kKvCompactFloorBytes = 64 * 1024;
 // the kv cache mutex.
 KvStore* kvStoreOpenLocked(CesServer* server, const std::string& dir,
                            const std::string& name) {
-  auto& stores = server->fileHandler()->kv_->stores;
+  auto& kv = *server->fileHandler()->kv_;
+  auto& stores = kv.stores;
   auto cPath = resolveContentPath(dir, name);
   // Cache key is the ABSOLUTE content path, not the bare CES name: a logical
   // name reused across store dirs (a stop/start with dir reuse) must not alias.
@@ -433,22 +495,24 @@ KvStore* kvStoreOpenLocked(CesServer* server, const std::string& dir,
     // reports FILE_NOT_FOUND. This lazy check lets delete paths just
     // remove_all the dir without taking the kv mutex (avoids a lock-order
     // inversion with gcReclaim, which deletes under the store-meta mutex).
-    if (std::filesystem::is_directory(cPath, ec)) return it->second.get();
-    stores.erase(it);
-    server->fileHandler()->kv_->liveBytes.erase(key);
-    server->fileHandler()->kv_->reservedBytes.erase(key);
-    server->fileHandler()->kv_->mutationGen.erase(key);
+    if (std::filesystem::is_directory(cPath, ec)) {
+      kv.touchLocked(key);
+      return it->second.get();
+    }
+    kv.dropKeyLocked(key);
     return nullptr;
   }
   if (!std::filesystem::is_directory(cPath, ec)) return nullptr;
+  kv.evictIfFullLocked();
   try {
     auto st = std::make_unique<KvStore>(cPath.string());   // loads existing data
     KvStore* raw = st.get();
     // Seed the live byte size from the just-loaded map.
     uint64_t lb = 0;
-    for (auto& kv : raw->getObjects()) lb += kv.first.size() + kv.second.size();
+    for (auto& entry : raw->getObjects()) lb += entry.first.size() + entry.second.size();
     stores.emplace(key, std::move(st));
-    server->fileHandler()->kv_->liveBytes[key] = lb;
+    kv.touchLocked(key);
+    kv.liveBytes[key] = lb;
     return raw;
   } catch (...) {
     return nullptr;
@@ -2307,10 +2371,7 @@ DeleteOutcome deleteCore(CesServer* server, const std::string& name,
     if (isKvBacked(sc.type) && server->fileHandler() && server->fileHandler()->kv_) {
       std::lock_guard<std::mutex> klk(server->fileHandler()->kv_->mutex);
       std::string key = cPath.string();
-      server->fileHandler()->kv_->stores.erase(key);
-      server->fileHandler()->kv_->liveBytes.erase(key);
-      server->fileHandler()->kv_->reservedBytes.erase(key);
-      server->fileHandler()->kv_->mutationGen.erase(key);
+      server->fileHandler()->kv_->dropKeyLocked(key);
     }
     std::error_code ec;
     if (isKvBacked(sc.type)) std::filesystem::remove_all(cPath, ec);
@@ -3529,8 +3590,7 @@ void FileHandler::stop() {
   // Release kv handles so logkv flushes and a rebind reloads from disk. Each
   // mutation already flushed, so the flush here is belt-and-braces.
   std::lock_guard<std::mutex> lk(kv_->mutex);
-  for (auto& [k, st] : kv_->stores) { try { st->flush(true); } catch (...) {} }
-  kv_->stores.clear();
+  kv_->clearAllLocked();
 }
 
 void FileHandler::cesplexInfo(
@@ -4603,10 +4663,7 @@ bool FileHandler::adminDeleteFile(const std::string& name) {
     if (isKvBacked(sc.type) && kv_) {
       std::lock_guard<std::mutex> klk(kv_->mutex);
       std::string key = cPath.string();
-      kv_->stores.erase(key);
-      kv_->liveBytes.erase(key);
-      kv_->reservedBytes.erase(key);
-      kv_->mutationGen.erase(key);
+      kv_->dropKeyLocked(key);
     }
     std::error_code ec;
     if (isKvBacked(sc.type)) std::filesystem::remove_all(cPath, ec);
@@ -4722,10 +4779,7 @@ bool FileHandler::adminDeleteFileIfMatch(const std::string& name,
         if (isKvBacked(sc.type) && kv_) {
           std::lock_guard<std::mutex> klk(kv_->mutex);
           std::string key = cPath.string();
-          kv_->stores.erase(key);
-          kv_->liveBytes.erase(key);
-          kv_->reservedBytes.erase(key);
-          kv_->mutationGen.erase(key);
+          kv_->dropKeyLocked(key);
         }
         std::error_code ec;
         if (isKvBacked(sc.type)) std::filesystem::remove_all(cPath, ec);
@@ -4799,10 +4853,7 @@ size_t FileHandler::sweepQuarantine() {
     if (isKvBacked(sc.type) && kv_) {
       std::lock_guard<std::mutex> klk(kv_->mutex);
       std::string key = cPath.string();
-      kv_->stores.erase(key);
-      kv_->liveBytes.erase(key);
-      kv_->reservedBytes.erase(key);
-      kv_->mutationGen.erase(key);
+      kv_->dropKeyLocked(key);
     }
     std::error_code ec;
     if (isKvBacked(sc.type)) std::filesystem::remove_all(cPath, ec);

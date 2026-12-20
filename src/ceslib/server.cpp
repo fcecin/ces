@@ -5306,8 +5306,27 @@ void CesServer::metricsCompute() {
   uint64_t l2cpuRaw = static_cast<uint64_t>(loadavg * 10000.0 / hwc);
   l2cpuBp_.store(clampBp(l2cpuRaw));
 
-  // l2mem: /proc/meminfo (MemTotal-MemAvailable)/MemTotal.
-  l2memBp_.store(clampBp(readMemUsedBp()));
+  // l2mem: max(host RAM pressure, compute pool budget pressure), with a convex
+  // ramp above 70% (7000 bp) so RSS & bucket fees escalate steeply well before
+  // cgroup memory.max / host OOM.
+  {
+    uint64_t hostMemBp = readMemUsedBp();
+    uint64_t poolMemBp = 0;
+    if (computeHandler_) {
+      uint64_t budget = computeHandler_->effectiveMemBudgetBytes();
+      uint64_t used   = computeHandler_->poolMemUsedBytes();
+      if (budget > 0 && used > 0) {
+        poolMemBp = (used >= budget) ? 10000ULL : (used * 10000ULL / budget);
+      }
+    }
+    uint64_t rawMemBp = std::max(hostMemBp, poolMemBp);
+    uint64_t shapedBp = rawMemBp;
+    if (rawMemBp > 7000 && rawMemBp < 10000) {
+      uint64_t rem = 10000 - rawMemBp;
+      shapedBp = 10000 - (rem * rem) / 3000;
+    }
+    l2memBp_.store(clampBp(shapedBp));
+  }
 
   // l1memac, l1memas: store sizes — must be read on logicStrand_.
   postLogic([this]() {

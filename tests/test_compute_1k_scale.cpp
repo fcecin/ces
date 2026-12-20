@@ -1,0 +1,576 @@
+// ===========================================================================
+// Phase 2 Scale, Isolation & Resource Governance Tests:
+//   - cesluaworkerd multi-isolate sharded LuaJIT GC64 pool
+//   - Lazy UDP ports (0 ports for micro tier)
+//   - Idle auto-hibernation (with Lua on_sleep() flush) + fast cold wake
+//   - >85% memory-pressure LRU hibernation + convex l2memBp_
+//   - Hard per-isolate OOM & runaway CPU preemption (even inside pcall)
+//   - 1,000+ concurrent live Lua scripts on ONE node (< 250 MiB total RAM)
+// ===========================================================================
+
+#define BOOST_TEST_DYN_LINK
+#include "test_common.h"
+#include "test_e2e_common.h"
+
+#include <ces/l2/compute_client.h>
+#include <ces/l2/compute_handler.h>
+#include <ces/l2/file_client.h>
+#include <ces/l2/file_handler.h>
+#include <ces/server.h>
+
+#include <atomic>
+#include <chrono>
+#include <cstring>
+#include <iostream>
+#include <memory>
+#include <string>
+#include <thread>
+#include <vector>
+
+using namespace ces;
+
+namespace {
+
+struct ScaleServer {
+  std::unique_ptr<CesServer> server;
+  fs::path tempDir;
+  uint16_t serverPort = 0;
+  uint16_t rpcPort = 0;
+  KeyPair alice;
+  KeyPair visitor;
+
+  explicit ScaleServer(const std::function<void(CesConfig&)>& customize) {
+    blog::init();
+    blog::set_level(blog::fatal);
+    blog::set_level("plex", blog::fatal);
+
+    tempDir = makeUniqueTempDir("compute_scale");
+    minx::Hash serverPriv;
+    serverPriv.fill(0xCE);
+
+    CesConfig cfg = makeTestConfig(
+        tempDir, serverPriv, std::numeric_limits<uint64_t>::max());
+    cfg.rpcPort = 0;
+    cfg.rpcAutoPort = true;
+    cfg.rpcRudpMaxChannelsPerPeer = 32;
+    cfg.cesplexMounts = {
+      {"/ces/file/1",    "builtin:file"},
+      {"/ces/compute/1", "builtin:compute"},
+      {"/ces/lua/1",     "builtin:lua"},
+    };
+    cfg.cesFileStoreMaxBytes = 256ull * 1024 * 1024;
+    cfg.feeFileRent = 1;
+    cfg.computeMaxInstances = 128;
+    cfg.feeComputeSlotSec = 1;
+    cfg.cesComputeChildBinary = ces::e2e::findBinary("cesluajitd");
+    cfg.cesComputeWorkerBinary = ces::e2e::findBinary("cesluaworkerd");
+    cfg.cesComputeUser = "";
+    cfg.cesComputeWorkDir = (tempDir / "cescompute").string();
+
+    if (customize) customize(cfg);
+
+    server = std::make_unique<CesServer>(cfg);
+    serverPort = server->start(0);
+    BOOST_REQUIRE_GT(serverPort, 0);
+    rpcPort = server->_rpcBoundPort();
+    BOOST_REQUIRE_GT(rpcPort, 0);
+
+    server->_brr(alice.getPublicKeyAsHash(),   500'000'000'000);
+    server->_brr(visitor.getPublicKeyAsHash(), 500'000'000'000);
+    BOOST_REQUIRE(server->_registerKeyName(alice.getPublicKeyAsHash(), "alice"));
+    wait_net();
+  }
+
+  ~ScaleServer() {
+    if (server) server->stop();
+    boost::system::error_code ec;
+    fs::remove_all(tempDir, ec);
+  }
+
+  void uploadFile(const KeyPair& who, const std::string& path,
+                  const std::string& content, uint64_t deposit = 5'000'000) {
+    CesFileClient fc;
+    CES_REQUIRE_OK(fc.connect("127.0.0.1", rpcPort, who));
+    uint64_t fb = 0, cost = 0;
+    CES_REQUIRE_OK(fc.create(path, content.size(), /*price=*/0, deposit, fb, cost));
+    ces::Bytes bytes(content.begin(), content.end());
+    CES_REQUIRE_OK(fc.write(path, 0, bytes, fb));
+    fc.disconnect();
+  }
+};
+
+}  // namespace
+
+BOOST_AUTO_TEST_SUITE(ComputeScalePhase2Tests)
+
+BOOST_AUTO_TEST_CASE(MicroServicesUseZeroUdpPortsAndDedicatedUsesCesluajitd) {
+  ScaleServer env([](CesConfig& cfg) {
+    cfg.computeMaxInstances = 32;
+    cfg.computeWorkerCount = 2;
+    cfg.computePortCount = 4;
+    cfg.computePortBase = findFreeUdpPortRange(4);
+  });
+
+  const std::string code = R"lua(
+function on_l2call(memo)
+  local cur = tonumber(ces.kv:get("n") or "0") + 1
+  ces.kv:put("n", tostring(cur), 100000)
+  return ces.self().path .. ":" .. tostring(cur) .. ":" .. tostring(ces.rpc_port())
+end
+ces.run()
+)lua";
+  env.uploadFile(env.alice, "/p/zero_port.lua", code);
+
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", env.rpcPort, env.alice));
+
+  // Start 10 micro-tier services even though only 4 UDP ports exist!
+  std::vector<uint64_t> microPids;
+  for (int i = 0; i < 10; ++i) {
+    CesComputeClient::ServiceCreateParams p;
+    p.path = "m" + std::to_string(i) + "@alice";
+    p.codePath = "/p/zero_port.lua";
+    p.initialDeposit = 10'000'000;
+    p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::WakeOnCall);
+    p.tier = static_cast<uint8_t>(ServiceTier::Micro);
+    p.autoStart = true;
+    CesComputeClient::ServiceCreateResult r;
+    CES_REQUIRE_OK(cc.serviceCreate(p, r));
+    BOOST_REQUIRE_GT(r.pid, 0u);
+    microPids.push_back(r.pid);
+    BOOST_CHECK(env.server->computeHandler()->testInstanceOnWorker(r.pid));
+    BOOST_CHECK_EQUAL(env.server->computeHandler()->testInstanceClientPort(r.pid), 0u);
+    BOOST_CHECK_EQUAL(env.server->computeHandler()->testInstanceRpcPort(r.pid), 0u);
+  }
+  BOOST_CHECK_LE(env.server->computeHandler()->workerProcessCount(), 2u);
+
+  for (int i = 0; i < 10; ++i) {
+    ces::Bytes rep;
+    CES_REQUIRE_OK(cc.callByName("m" + std::to_string(i) + "@alice", 0, {}, rep));
+    std::string s(rep.begin(), rep.end());
+    BOOST_CHECK(s.find("/m" + std::to_string(i) + ":1:0") != std::string::npos);
+  }
+
+  // Dedicated tier still spawns on cesluajitd and receives UDP ports.
+  CesComputeClient::ServiceCreateParams dp;
+  dp.path = "ded@alice";
+  dp.codePath = "/p/zero_port.lua";
+  dp.initialDeposit = 10'000'000;
+  dp.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::Manual);
+  dp.tier = static_cast<uint8_t>(ServiceTier::Dedicated);
+  dp.autoStart = true;
+  CesComputeClient::ServiceCreateResult dr;
+  CES_REQUIRE_OK(cc.serviceCreate(dp, dr));
+  BOOST_REQUIRE_GT(dr.pid, 0u);
+  BOOST_CHECK(!env.server->computeHandler()->testInstanceOnWorker(dr.pid));
+  BOOST_CHECK_GT(env.server->computeHandler()->testInstanceClientPort(dr.pid), 0u);
+  BOOST_CHECK_GT(env.server->computeHandler()->testInstanceRpcPort(dr.pid), 0u);
+
+  cc.disconnect();
+}
+
+BOOST_AUTO_TEST_CASE(IdleAutoHibernationRunsOnSleepAndWakesFast) {
+  ScaleServer env([](CesConfig& cfg) {
+    cfg.computeMaxInstances = 16;
+    cfg.computeWorkerCount = 1;
+  });
+
+  const std::string code = R"lua(
+local pending = nil
+function on_l2call(memo)
+  if memo:sub(1, 4) == "set:" then
+    pending = memo:sub(5)
+    return "staged"
+  end
+  return ces.kv:get("flushed") or "none"
+end
+function on_sleep()
+  if pending then
+    ces.kv:put("flushed", pending, 100000)
+  end
+end
+ces.run()
+)lua";
+  env.uploadFile(env.alice, "/p/sleeper.lua", code);
+
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", env.rpcPort, env.alice));
+
+  CesComputeClient::ServiceCreateParams p;
+  p.path = "nap@alice";
+  p.codePath = "/p/sleeper.lua";
+  p.initialDeposit = 20'000'000;
+  p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::WakeOnCall);
+  p.idleSleepS = 1;
+  p.autoStart = true;
+  CesComputeClient::ServiceCreateResult cr;
+  CES_REQUIRE_OK(cc.serviceCreate(p, cr));
+  BOOST_REQUIRE_GT(cr.pid, 0u);
+  uint64_t pid1 = cr.pid;
+
+  // Stage state in RAM only (NOT in KV yet — only on_sleep() writes it!).
+  ces::Bytes rep;
+  std::string setCmd = "set:saved_by_on_sleep";
+  CES_REQUIRE_OK(cc.callByName("nap@alice", 0,
+                               ces::Bytes(setCmd.begin(), setCmd.end()), rep));
+  BOOST_CHECK_EQUAL(std::string(rep.begin(), rep.end()), "staged");
+
+  // Wait for 1-second idle_sleep_s + 1Hz idle check + on_sleep() flush!
+  bool hibernated = false;
+  for (int i = 0; i < 40; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    CesComputeClient::ServiceResolveInfo ri;
+    CES_REQUIRE_OK(cc.resolve("nap@alice", ri));
+    if (ri.state == static_cast<uint8_t>(ServiceRunState::Hibernated) && ri.pid == 0) {
+      hibernated = true;
+      break;
+    }
+  }
+  BOOST_REQUIRE_MESSAGE(hibernated, "service did not auto-hibernate after idle_sleep_s=1");
+
+  // Measure cold-wake latency into the already-warm cesluaworkerd shard!
+  auto t0 = std::chrono::steady_clock::now();
+  CES_REQUIRE_OK(cc.callByName("nap@alice", 0, {'g', 'e', 't'}, rep));
+  auto wakeMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - t0)
+                    .count();
+  std::cout << "[BENCH] Hibernated micro-service cold wake + CALL_BY_NAME RTT: "
+            << wakeMs << " ms\n";
+  BOOST_CHECK_EQUAL(std::string(rep.begin(), rep.end()), "saved_by_on_sleep");
+  BOOST_CHECK_LT(wakeMs, 250);
+
+  CesComputeClient::ServiceResolveInfo ri2;
+  CES_REQUIRE_OK(cc.resolve("nap@alice", ri2));
+  BOOST_CHECK_EQUAL(ri2.state, static_cast<uint8_t>(ServiceRunState::Online));
+  BOOST_CHECK_NE(ri2.pid, pid1);
+
+  cc.disconnect();
+}
+
+BOOST_AUTO_TEST_CASE(PressureLruHibernationAndConvexL2MemBp) {
+  ScaleServer env([](CesConfig& cfg) {
+    cfg.computeMaxInstances = 16;
+    cfg.computeWorkerCount = 1;
+    // Tiny 1 MiB pool budget so the live worker RSS (> 2 MiB) exceeds 85% immediately.
+    cfg.computeMemBudget = 1ULL * 1024 * 1024;
+    cfg.feeDiscountEnabled = true;
+  });
+
+  const std::string code = R"lua(
+function on_l2call() return "ok" end
+ces.run()
+)lua";
+  env.uploadFile(env.alice, "/p/lru.lua", code);
+
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", env.rpcPort, env.alice));
+
+  for (int i = 0; i < 3; ++i) {
+    CesComputeClient::ServiceCreateParams p;
+    p.path = "lru" + std::to_string(i) + "@alice";
+    p.codePath = "/p/lru.lua";
+    p.initialDeposit = 20'000'000;
+    p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::WakeOnCall);
+    p.idleSleepS = 3600;  // far from idle expiry
+    p.autoStart = true;
+    CesComputeClient::ServiceCreateResult r;
+    CES_REQUIRE_OK(cc.serviceCreate(p, r));
+    BOOST_REQUIRE_GT(r.pid, 0u);
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+
+  // Trigger a forced idle check + metrics tick: pool RSS > 1 MiB budget ->
+  // l2memBp_ hits 10000 and idle WakeOnCall services are LRU-hibernated!
+  env.server->computeHandler()->testForceIdleCheck();
+  env.server->runMetricsTickOnce();
+  BOOST_CHECK_GE(env.server->getL2memBp(), 9000);
+
+  bool anyHibernated = false;
+  for (int attempt = 0; attempt < 20 && !anyHibernated; ++attempt) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    CesComputeClient::ServiceResolveInfo ri;
+    CES_REQUIRE_OK(cc.resolve("lru0@alice", ri));
+    if (ri.state == static_cast<uint8_t>(ServiceRunState::Hibernated)) {
+      anyHibernated = true;
+    }
+  }
+  BOOST_CHECK_MESSAGE(anyHibernated, "oldest WakeOnCall service should be LRU-hibernated under >85% budget pressure");
+
+  cc.disconnect();
+}
+
+BOOST_AUTO_TEST_CASE(OomBombAndCpuRunawayPreemptionContainToSingleIsolate) {
+  ScaleServer env([](CesConfig& cfg) {
+    cfg.computeMaxInstances = 16;
+    cfg.computeWorkerCount = 1;       // pack ALL isolates into ONE worker process!
+    cfg.computeMicroQuantumMs = 40;   // 40 ms hard CPU quantum
+  });
+
+  const std::string canaryCode = R"lua(
+local mem_hits = 0
+function on_l2call()
+  mem_hits = mem_hits + 1
+  return "alive:" .. tostring(mem_hits)
+end
+ces.run()
+)lua";
+  // Adversarial OOM bomb wrapped in pcall to verify pcall cannot swallow OOM.
+  const std::string oomCode = R"lua(
+function on_l2call()
+  local t = {}
+  while true do
+    pcall(function()
+      while true do
+        t[#t + 1] = string.rep("A", 65536)
+      end
+    end)
+  end
+  return "unreachable"
+end
+ces.run()
+)lua";
+  // Adversarial CPU infinite loop wrapped in pcall to verify pcall cannot swallow preemption.
+  const std::string spinCode = R"lua(
+function on_l2call()
+  while true do
+    pcall(function()
+      while true do end
+    end)
+  end
+  return "unreachable"
+end
+ces.run()
+)lua";
+
+  env.uploadFile(env.alice, "/p/canary.lua", canaryCode);
+  env.uploadFile(env.alice, "/p/oom.lua", oomCode);
+  env.uploadFile(env.alice, "/p/spin.lua", spinCode);
+
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", env.rpcPort, env.alice));
+
+  auto makeSvc = [&](const std::string& name, const std::string& codePath,
+                     uint64_t memMax) -> uint64_t {
+    CesComputeClient::ServiceCreateParams p;
+    p.path = name;
+    p.codePath = codePath;
+    p.initialDeposit = 20'000'000;
+    p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::Manual);
+    p.memMax = memMax;
+    p.autoStart = true;
+    CesComputeClient::ServiceCreateResult r;
+    CES_REQUIRE_OK(cc.serviceCreate(p, r));
+    BOOST_REQUIRE_GT(r.pid, 0u);
+    BOOST_REQUIRE(env.server->computeHandler()->testInstanceOnWorker(r.pid));
+    return r.pid;
+  };
+
+  uint64_t canaryPid = makeSvc("canary@alice", "/p/canary.lua", 2 * 1024 * 1024);
+  uint64_t oomPid    = makeSvc("oom@alice",    "/p/oom.lua",    512 * 1024);
+  uint64_t spinPid   = makeSvc("spin@alice",   "/p/spin.lua",   1 * 1024 * 1024);
+  (void)oomPid;
+  (void)spinPid;
+  BOOST_REQUIRE_EQUAL(env.server->computeHandler()->workerProcessCount(), 1u);
+
+  ces::Bytes rep;
+  CES_REQUIRE_OK(cc.callByName("canary@alice", 0, {}, rep));
+  BOOST_CHECK_EQUAL(std::string(rep.begin(), rep.end()), "alive:1");
+
+  // 1. Trigger OOM bomb on the SAME worker process!
+  ces::Bytes oomRep;
+  (void)cc.callByName("oom@alice", 0, {}, oomRep);
+  // oom@alice must be dead (Offline), worker still alive, canary untouched!
+  bool oomDead = false;
+  for (int i = 0; i < 30; ++i) {
+    CesComputeClient::ServiceResolveInfo ri;
+    CES_REQUIRE_OK(cc.resolve("oom@alice", ri));
+    if (ri.state == static_cast<uint8_t>(ServiceRunState::Offline)) {
+      oomDead = true;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+  BOOST_CHECK_MESSAGE(oomDead, "OOM-bomb isolate must be killed by isolate_alloc");
+  BOOST_CHECK_EQUAL(env.server->computeHandler()->workerProcessCount(), 1u);
+  BOOST_CHECK(env.server->computeHandler()->instanceExists(canaryPid));
+  CES_REQUIRE_OK(cc.callByName("canary@alice", 0, {}, rep));
+  BOOST_CHECK_EQUAL(std::string(rep.begin(), rep.end()), "alive:2");
+
+  // 2. Trigger CPU infinite loop on the SAME worker process!
+  auto tSpin0 = std::chrono::steady_clock::now();
+  ces::Bytes spinRep;
+  (void)cc.callByName("spin@alice", 0, {}, spinRep);
+  auto spinElapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::steady_clock::now() - tSpin0)
+                           .count();
+  BOOST_CHECK_LT(spinElapsedMs, 1000);
+  bool spinDead = false;
+  for (int i = 0; i < 30; ++i) {
+    CesComputeClient::ServiceResolveInfo ri;
+    CES_REQUIRE_OK(cc.resolve("spin@alice", ri));
+    if (ri.state == static_cast<uint8_t>(ServiceRunState::Offline)) {
+      spinDead = true;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+  BOOST_CHECK_MESSAGE(spinDead, "CPU-runaway isolate must be preempted and killed");
+  BOOST_CHECK_EQUAL(env.server->computeHandler()->workerProcessCount(), 1u);
+
+  // Canary on the EXACT SAME worker process stayed alive with intact RAM state!
+  auto tCanary0 = std::chrono::steady_clock::now();
+  CES_REQUIRE_OK(cc.callByName("canary@alice", 0, {}, rep));
+  auto canaryMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                      std::chrono::steady_clock::now() - tCanary0)
+                      .count();
+  BOOST_CHECK_EQUAL(std::string(rep.begin(), rep.end()), "alive:3");
+  BOOST_CHECK_LT(canaryMs, 100);
+
+  cc.disconnect();
+}
+
+BOOST_AUTO_TEST_CASE(OneThousandConcurrentLiveScriptsOnOneNode) {
+  constexpr int kTotalScripts = 1000;
+  constexpr int kWorkers = 4;
+  constexpr int kClientThreads = 8;
+
+  ScaleServer env([](CesConfig& cfg) {
+    cfg.computeMaxInstances = 1500;
+    cfg.computeWorkerCount = kWorkers;
+    cfg.computeMicroMemMax = 4ULL * 1024 * 1024;
+    cfg.computeMicroQuantumMs = 50;
+    cfg.computeMicroJit = false;
+    cfg.computeTickIntervalMs = 60000;
+    cfg.rpcRudpMaxChannelsPerPeer = 32;
+  });
+
+  // Realistic service script using ces.self(), ces.kv, in-memory state, and on_l2call.
+  const std::string code = R"lua(
+local local_hits = 0
+local self_info = ces.self()
+function on_l2call(memo)
+  local_hits = local_hits + 1
+  if memo == "kv" then
+    local cur = tonumber(ces.kv:get("n") or "0") + 1
+    ces.kv:put("n", tostring(cur), 100000)
+    return self_info.path .. "|kv=" .. tostring(cur) .. "|mem=" .. tostring(local_hits)
+  end
+  return self_info.path .. "|mem=" .. tostring(local_hits)
+end
+ces.run()
+)lua";
+  env.uploadFile(env.alice, "/p/scale1k.lua", code);
+
+  // Spin up 1,000 concurrent live micro-tier services across 8 parallel client channels!
+  auto tStart = std::chrono::steady_clock::now();
+  std::atomic<int> failures{0};
+  std::vector<std::thread> threads;
+  threads.reserve(kClientThreads);
+  for (int t = 0; t < kClientThreads; ++t) {
+    threads.emplace_back([&, t]() {
+      CesComputeClient cc;
+      if (cc.connect("127.0.0.1", env.rpcPort, env.alice) != CES_OK) {
+        failures.fetch_add(1000);
+        return;
+      }
+      int lo = (t * kTotalScripts) / kClientThreads;
+      int hi = ((t + 1) * kTotalScripts) / kClientThreads;
+      for (int i = lo; i < hi; ++i) {
+        CesComputeClient::ServiceCreateParams p;
+        p.path = "s" + std::to_string(i) + "@alice";
+        p.codePath = "/p/scale1k.lua";
+        p.initialDeposit = 5'000'000;
+        p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::WakeOnCall);
+        p.tier = static_cast<uint8_t>(ServiceTier::Micro);
+        p.autoStart = true;
+        CesComputeClient::ServiceCreateResult r;
+        if (cc.serviceCreate(p, r) != CES_OK || r.pid == 0) {
+          failures.fetch_add(1);
+        }
+      }
+      cc.disconnect();
+    });
+  }
+  for (auto& th : threads) th.join();
+  auto spawnMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                     std::chrono::steady_clock::now() - tStart)
+                     .count();
+  BOOST_REQUIRE_EQUAL(failures.load(), 0);
+
+  // Let worker stats tick at least once so RSS & pool memory gauges refresh.
+  std::this_thread::sleep_for(std::chrono::milliseconds(600));
+
+  auto snap = env.server->computeHandler()->snapshot();
+  uint32_t wCount = env.server->computeHandler()->workerProcessCount();
+  uint64_t totalRss = env.server->computeHandler()->totalWorkerRssBytes();
+  double rssMiB = static_cast<double>(totalRss) / (1024.0 * 1024.0);
+  double kiBPerScript = static_cast<double>(totalRss) / (1024.0 * kTotalScripts);
+
+  std::cout << "[BENCH 1K] Live scripts: " << snap.size()
+            << " | Worker OS procs: " << wCount
+            << " | Total worker RSS: " << rssMiB << " MiB"
+            << " (" << kiBPerScript << " KiB/script)"
+            << " | 1K create+start time: " << spawnMs << " ms\n";
+
+  BOOST_CHECK_EQUAL(snap.size(), static_cast<size_t>(kTotalScripts));
+  BOOST_CHECK_EQUAL(wCount, static_cast<uint32_t>(kWorkers));
+  BOOST_CHECK_GT(totalRss, 0u);
+  BOOST_CHECK_LT(totalRss, 250ULL * 1024 * 1024);  // Hard target: < 250 MiB for 1,000 live scripts!
+
+  // Call a spread of services across all 4 workers and verify isolated KV + RAM state.
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", env.rpcPort, env.alice));
+  for (int idx : {0, 1, 250, 500, 750, 999}) {
+    ces::Bytes rep;
+    std::string target = "s" + std::to_string(idx) + "@alice";
+    CES_REQUIRE_OK(cc.callByName(target, 0, {'k', 'v'}, rep));
+    std::string s(rep.begin(), rep.end());
+    BOOST_CHECK(s.find("/s" + std::to_string(idx) + "|kv=1|mem=1") != std::string::npos);
+  }
+
+  // Stop s500 -> Hibernated -> measure cold wake latency into a warm 250-script shard!
+  bool wasRunning = false;
+  CES_REQUIRE_OK(cc.serviceStop("s500@alice", wasRunning));
+  BOOST_CHECK(wasRunning);
+
+  auto tWake0 = std::chrono::steady_clock::now();
+  ces::Bytes wrep;
+  CES_REQUIRE_OK(cc.callByName("s500@alice", 0, {'k', 'v'}, wrep));
+  auto wakeUs = std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - tWake0)
+                    .count();
+  std::cout << "[BENCH 1K] Cold wake into 1,000-script node (CALL_BY_NAME RTT): "
+            << (static_cast<double>(wakeUs) / 1000.0) << " ms\n";
+  // Persistent KV incremented from 1 -> 2, while fresh RAM mem=1!
+  std::string ws(wrep.begin(), wrep.end());
+  BOOST_CHECK(ws.find("/s500|kv=2|mem=1") != std::string::npos);
+  BOOST_CHECK_LT(wakeUs, 100'000);  // < 100 ms end-to-end RUDP + spawn + KV + reply
+
+  // Detonate an OOM-bomb inside the live 1,000-script cluster: 999+ siblings survive!
+  env.uploadFile(env.alice, "/p/oom1k.lua",
+                 "function on_l2call() local t={} while true do t[#t+1]=string.rep('x',65536) end end\nces.run()\n");
+  CesComputeClient::ServiceCreateParams bp;
+  bp.path = "oom1k@alice";
+  bp.codePath = "/p/oom1k.lua";
+  bp.initialDeposit = 5'000'000;
+  bp.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::Manual);
+  bp.memMax = 512 * 1024;
+  bp.autoStart = true;
+  CesComputeClient::ServiceCreateResult br;
+  CES_REQUIRE_OK(cc.serviceCreate(bp, br));
+  ces::Bytes brep;
+  (void)cc.callByName("oom1k@alice", 0, {}, brep);
+
+  BOOST_CHECK_EQUAL(env.server->computeHandler()->workerProcessCount(),
+                    static_cast<uint32_t>(kWorkers));
+  for (int idx : {0, 500, 999}) {
+    ces::Bytes rep;
+    CES_REQUIRE_OK(cc.callByName("s" + std::to_string(idx) + "@alice", 0, {}, rep));
+    std::string s(rep.begin(), rep.end());
+    BOOST_CHECK(s.find("/s" + std::to_string(idx) + "|mem=2") != std::string::npos);
+  }
+
+  cc.disconnect();
+}
+
+BOOST_AUTO_TEST_SUITE_END()

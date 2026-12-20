@@ -605,6 +605,7 @@ std::shared_ptr<ces::Bytes> makeWorkerFrame(uint64_t instId, uint8_t tag,
                                             uint16_t corrId,
                                             const uint8_t* body, size_t bodyLen);
 void refreshPoolMemUsedBytes(ComputeHandler& H);
+void applyChildProcessContainment(const ComputeHandler& H, pid_t ospid);
 
 // USER launch slots spoken for = user instances + in-flight launches. The LAUNCH cap is
 // checked against this. Operator extensions (internalLaunch) are exempt -- bounded by the
@@ -2996,6 +2997,13 @@ void allocateAndSpawnInstance(
     inst->memMax = svcOpts->memMax;
   }
   inst->lastActiveUs = now;
+  inst->lastDebitFlushUs = now;
+  {
+    std::array<uint8_t, 32> tmpOwner{};
+    uint64_t bal = 0;
+    if (fhReadOwnerAndBalance(server, name, tmpOwner, bal))
+      inst->lastKnownBalance = bal;
+  }
   inst->ownerPk = ownerPk;
   inst->programPubkey = programPubkey;
   inst->programPrivkey = programPrivkey;
@@ -3047,6 +3055,7 @@ void allocateAndSpawnInstance(
     return;
   }
   inst->ospid = ospid;
+  applyChildProcessContainment(*H, ospid);
 
   auto io = server->_rpcTaskIOExecutor();
   auto st = std::make_shared<LaunchAccept>();
@@ -3150,6 +3159,109 @@ void allocateAndSpawnInstance(
       if (inst->sourceName.rfind("/s/", 0) == 0) regenerateInstanceCatalog(H);
       st->done(inst->pid);
     });
+}
+
+// ---------------------------------------------------------------------------
+// Cgroup v2 pool containment & oom_score_adj (Linux, best-effort)
+// ---------------------------------------------------------------------------
+
+uint64_t readHostMemTotalBytes() {
+  std::ifstream f("/proc/meminfo");
+  std::string key;
+  uint64_t kb = 0;
+  std::string unit;
+  while (f >> key >> kb >> unit) {
+    if (key == "MemTotal:") return kb * 1024ULL;
+  }
+  return 0;
+}
+
+bool writeTextFile(const std::string& path, const std::string& content) {
+  int fd = ::open(path.c_str(), O_WRONLY | O_CLOEXEC);
+  if (fd < 0) return false;
+  ssize_t w = ::write(fd, content.data(), content.size());
+  ::close(fd);
+  return w == static_cast<ssize_t>(content.size());
+}
+
+void initComputeCgroup(ComputeHandler& H) {
+  const auto& cfg = H.server_->_config();
+  uint64_t budget = cfg.computeMemBudget;
+  if (budget == 0) {
+    uint64_t hostMem = readHostMemTotalBytes();
+    budget = (hostMem > 0) ? (hostMem / 2) : (512ULL * 1024 * 1024);
+  }
+  H.effectiveMemBudgetBytes_ = budget;
+
+  // Locate current cgroup v2 unified path from /proc/self/cgroup ("0::<path>").
+  std::string selfCg;
+  {
+    std::ifstream f("/proc/self/cgroup");
+    std::string line;
+    while (std::getline(f, line)) {
+      if (line.rfind("0::", 0) == 0) {
+        selfCg = line.substr(3);
+        break;
+      }
+    }
+  }
+  if (selfCg.empty()) return;
+  std::filesystem::path base("/sys/fs/cgroup");
+  if (selfCg != "/") {
+    std::string rel = (selfCg[0] == '/') ? selfCg.substr(1) : selfCg;
+    base /= rel;
+  }
+  // Best-effort enable memory + cpu controllers on parent subtree.
+  (void)writeTextFile((base / "cgroup.subtree_control").string(), "+memory +cpu\n");
+
+  std::ostringstream tag;
+  tag << "ces.compute." << ::getpid() << "." << std::hex
+      << reinterpret_cast<uintptr_t>(&H);
+  auto cgDir = base / tag.str();
+  std::error_code ec;
+  if (!std::filesystem::create_directory(cgDir, ec) &&
+      !std::filesystem::is_directory(cgDir, ec)) {
+    return;
+  }
+  // Verify we can actually control memory.max in this cgroup; if not (e.g.
+  // non-delegated user session), remove the empty dir and run cleanly without.
+  uint64_t highBytes = (budget * 85ULL) / 100ULL;
+  if (!writeTextFile((cgDir / "memory.max").string(),
+                     std::to_string(budget) + "\n")) {
+    std::filesystem::remove(cgDir, ec);
+    return;
+  }
+  (void)writeTextFile((cgDir / "memory.high").string(),
+                      std::to_string(highBytes) + "\n");
+  if (cfg.computeCpuBudgetPct > 0) {
+    uint64_t ncpus = std::max<uint64_t>(1, std::thread::hardware_concurrency());
+    uint64_t quotaUs = (uint64_t(cfg.computeCpuBudgetPct) * ncpus * 100000ULL) / 100ULL;
+    if (quotaUs < 1000) quotaUs = 1000;
+    (void)writeTextFile((cgDir / "cpu.max").string(),
+                        std::to_string(quotaUs) + " 100000\n");
+  }
+  H.cgroupPath_ = cgDir.string();
+  LOGINFO << "compute cgroup v2 active"
+          << SVAR(H.cgroupPath_) << VAR(budget) << VAR(highBytes)
+          << VAR(cfg.computeCpuBudgetPct);
+}
+
+void applyChildProcessContainment(const ComputeHandler& H, pid_t ospid) {
+  if (ospid <= 0) return;
+  if (!H.cgroupPath_.empty()) {
+    (void)writeTextFile(H.cgroupPath_ + "/cgroup.procs",
+                        std::to_string(ospid) + "\n");
+  }
+  // Bias the Linux OOM killer to sacrifice L2 compute processes before ces L1.
+  (void)writeTextFile("/proc/" + std::to_string(ospid) + "/oom_score_adj",
+                      "500\n");
+}
+
+void cleanupComputeCgroup(ComputeHandler& H) {
+  if (H.cgroupPath_.empty()) return;
+  std::error_code ec;
+  std::filesystem::remove(H.cgroupPath_, ec);
+  H.cgroupPath_.clear();
 }
 
 // ---------------------------------------------------------------------------
@@ -3542,6 +3654,7 @@ std::shared_ptr<WorkerProc> spawnWorkerProc(ComputeHandler& H) {
     return nullptr;
   }
   w->ospid = ospid;
+  applyChildProcessContainment(H, ospid);
 
   auto io = server->_rpcTaskIOExecutor();
   w->acceptor = std::make_shared<UnixAcceptor>(io);
@@ -3668,6 +3781,13 @@ void allocateAndSpawnOnWorker(
   inst->lastSampleUs = now;
   inst->lastDebitFlushUs = now;
   inst->lastActiveUs = now;
+  inst->lastDebitFlushUs = now;
+  {
+    std::array<uint8_t, 32> tmpOwner{};
+    uint64_t bal = 0;
+    if (fhReadOwnerAndBalance(server, name, tmpOwner, bal))
+      inst->lastKnownBalance = bal;
+  }
   inst->ownerPk = ownerPk;
   inst->programPubkey = programPubkey;
   inst->programPrivkey = programPrivkey;
@@ -3972,12 +4092,14 @@ void dispatchList(std::shared_ptr<ReqCtx> ctx, ces::Bytes /* pre */) {
                     + inst->sourceName.size());
       ces::Buffer::put<uint64_t>(resp, inst->startedAtUs);
       // file_balance as of now — a convenience for clients. We read
-      // it via the file handler (rent-roll included). If the file
-      // was deleted out from under us, report 0.
+      // it via the file handler (rent-roll included) and subtract any
+      // coalesced pendingDebit not yet flushed to disk.
       std::array<uint8_t, 32> opk{};
       uint64_t bal = 0;
       fhReadOwnerAndBalance(reqServer(ctx), inst->sourceName, opk, bal);
-      ces::Buffer::put<uint64_t>(resp, bal);
+      inst->lastKnownBalance = bal;
+      uint64_t displayBal = (bal > inst->pendingDebit) ? (bal - inst->pendingDebit) : 0;
+      ces::Buffer::put<uint64_t>(resp, displayBal);
       // CPU basis points + RSS bytes from last supervisor sample.
       ces::Buffer::put<uint32_t>(resp, inst->cpuBasisPoints);
       ces::Buffer::put<uint64_t>(resp, inst->rssBytes);
@@ -4025,6 +4147,9 @@ void dispatchStat(std::shared_ptr<ReqCtx> ctx, ces::Bytes pre) {
   std::array<uint8_t, 32> ownerPk{};
   uint64_t fileBalance = 0;
   fhReadOwnerAndBalance(reqServer(ctx), name, ownerPk, fileBalance);
+  it->second->lastKnownBalance = fileBalance;
+  if (fileBalance > it->second->pendingDebit) fileBalance -= it->second->pendingDebit;
+  else fileBalance = 0;
 
   const auto& cfg = reqServer(ctx)->_config();
   const ces::PublicKey& signer = ctx->bound.boundPubkey;
@@ -4135,10 +4260,152 @@ void dispatchInstances(std::shared_ptr<ReqCtx> ctx,
 }
 
 // ---------------------------------------------------------------------------
-// Supervisor tick — per-second slot-fee debit + SIGKILL on exhaustion.
+// Supervisor tick — lazy sidecar debit coalescing + eviction on exhaustion,
+// plus lightweight 1Hz idle & >85% memory-pressure LRU auto-hibernation.
 // ---------------------------------------------------------------------------
 
-void supervisorTick(ComputeHandler& H) {
+bool flushInstanceDebit(ComputeHandler& H, Instance& inst, uint64_t now,
+                        bool* deferredOut = nullptr) {
+  if (deferredOut) *deferredOut = false;
+  if (inst.pendingDebit == 0) return true;
+  if (isServerZone(inst.sourceName)) {
+    inst.pendingDebit = 0;
+    inst.lastDebitFlushUs = now;
+    return true;
+  }
+  bool deferred = false;
+  if (fhDebitBalance(H.server_, inst.sourceName, inst.pendingDebit, &deferred)) {
+    if (inst.lastKnownBalance > inst.pendingDebit)
+      inst.lastKnownBalance -= inst.pendingDebit;
+    else
+      inst.lastKnownBalance = 0;
+    inst.pendingDebit = 0;
+    inst.lastDebitFlushUs = now;
+    return true;
+  }
+  if (deferred) {
+    if (deferredOut) *deferredOut = true;
+    return true;
+  }
+  inst.pendingDebit = 0;
+  return false;
+}
+
+void hibernateInstance(ComputeHandler& H, std::shared_ptr<Instance> inst) {
+  if (!inst || inst->hibernating) return;
+  uint64_t now = getMicrosSinceEpoch();
+  uint64_t pid = inst->pid;
+  // Flush any coalesced pending debit before putting the Activation to sleep.
+  if (!flushInstanceDebit(H, *inst, now)) {
+    killByPid(H, pid);
+    return;
+  }
+  if (inst->worker && !inst->worker->dead && inst->worker->connected) {
+    inst->hibernating = true;
+    ces::Bytes kb;
+    ces::Buffer::put<uint64_t>(kb, pid);
+    kb.push_back(1);  // graceful=1 -> invoke optional Lua on_sleep()
+    enqueueWorkerFrame(
+        inst->worker,
+        makeWorkerFrame(0, kWorkerTagKill, 0, kb.data(), kb.size()));
+    auto io = H.server_ ? H.server_->_rpcTaskIOExecutor()
+                        : boost::asio::any_io_executor();
+    if (io) {
+      inst->hibernateTimer = std::make_shared<boost::asio::steady_timer>(io);
+      inst->hibernateTimer->expires_after(std::chrono::milliseconds(250));
+      ComputeHandler* Hp = &H;
+      std::string srcPath = inst->sourceName;
+      inst->hibernateTimer->async_wait(
+          [Hp, pid, srcPath](const boost::system::error_code& ec) {
+            if (ec || Hp->stopped_.load()) return;
+            if (!Hp->instances_.count(pid)) return;
+            killByPid(*Hp, pid);
+            // If a concurrent wake arrived while waiting for on_sleep(), fire it now.
+            auto wit = Hp->pendingWakes_.find(srcPath);
+            if (wit != Hp->pendingWakes_.end() && !Hp->byName_.count(srcPath)) {
+              auto cbs = std::move(wit->second);
+              Hp->pendingWakes_.erase(wit);
+              Hp->ensureServiceRunning(
+                  srcPath, /*autoWake=*/false,
+                  [cbs = std::move(cbs)](uint8_t rc, uint64_t newPid) {
+                    for (const auto& cb : cbs) {
+                      if (cb) cb(rc, newPid);
+                    }
+                  });
+            }
+          });
+    }
+    LOGDEBUG << "hibernating micro service" << VAR(pid) << SVAR(inst->sourceName);
+  } else {
+    killByPid(H, pid);
+    LOGDEBUG << "hibernated dedicated service" << VAR(pid) << SVAR(inst->sourceName);
+  }
+}
+
+void idleCheckTick(ComputeHandler& H) {
+  if (!H.server_ || H.stopped_.load() || H.instances_.empty()) return;
+  uint64_t now = getMicrosSinceEpoch();
+
+  // Never hibernate an Activation with an in-flight paid L2 call.
+  std::set<uint64_t> busyPids;
+  for (const auto& [callId, pl2] : H.pendingL2_) busyPids.insert(pl2.pid);
+
+  std::vector<std::shared_ptr<Instance>> toHibernate;
+  std::vector<std::shared_ptr<Instance>> lruCandidates;
+
+  for (auto& [pid, inst] : H.instances_) {
+    if (!inst->isService || inst->hibernating) continue;
+    if (inst->wakePolicy != static_cast<uint8_t>(ServiceWakePolicy::WakeOnCall)) continue;
+    if (!inst->activeConns.empty() || busyPids.count(pid)) continue;
+
+    if (inst->idleSleepS > 0 &&
+        now >= inst->lastActiveUs + uint64_t(inst->idleSleepS) * 1'000'000ULL) {
+      toHibernate.push_back(inst);
+    } else {
+      lruCandidates.push_back(inst);
+    }
+  }
+
+  // >85% memory-pressure LRU hibernation: shed oldest-idle WakeOnCall services
+  // until projected pool usage drops below 75% of effectiveMemBudgetBytes_.
+  refreshPoolMemUsedBytes(H);
+  uint64_t budget = H.effectiveMemBudgetBytes_;
+  uint64_t used = H.poolMemUsedBytes();
+  if (budget > 0 && used > (budget * 85ULL) / 100ULL && !lruCandidates.empty()) {
+    std::sort(lruCandidates.begin(), lruCandidates.end(),
+              [](const std::shared_ptr<Instance>& a,
+                 const std::shared_ptr<Instance>& b) {
+                return a->lastActiveUs < b->lastActiveUs;
+              });
+    uint64_t target = (budget * 75ULL) / 100ULL;
+    uint64_t projected = used;
+    size_t shed = 0;
+    for (auto& inst : lruCandidates) {
+      if (projected <= target || shed >= 64) break;
+      toHibernate.push_back(inst);
+      uint64_t est = std::max<uint64_t>(inst->rssBytes, 64ULL * 1024);
+      projected = (projected > est) ? (projected - est) : 0;
+      ++shed;
+    }
+  }
+
+  for (auto& inst : toHibernate) {
+    if (H.instances_.count(inst->pid)) hibernateInstance(H, inst);
+  }
+}
+
+void scheduleNextIdleCheck(ComputeHandler& H) {
+  if (!H.idleTimer_ || !H.tickRunning_.load()) return;
+  H.idleTimer_->expires_after(std::chrono::seconds(1));
+  ComputeHandler* Hp = &H;
+  H.idleTimer_->async_wait([Hp](const boost::system::error_code& ec) {
+    if (ec) return;
+    idleCheckTick(*Hp);
+    scheduleNextIdleCheck(*Hp);
+  });
+}
+
+void supervisorTick(ComputeHandler& H, bool forceFlush = false) {
   CesServer* server = H.server_;
   if (!server) return;
   const auto& cfg = server->_config();
@@ -4159,67 +4426,74 @@ void supervisorTick(ComputeHandler& H) {
     static_cast<uint64_t>(cfg.feeBucketByteSec > 0
                             ? cfg.feeBucketByteSec : 0));
 
+  const uint64_t flushThreshold = std::max<uint64_t>(100'000ULL, slot * 600ULL);
+  constexpr uint64_t kDebitCoalesceMaxUs = 600'000'000ULL;  // 10 minutes
+
   std::vector<uint64_t> toKill;
   for (auto& [pid, inst] : H.instances_) {
     // Worker-hosted isolates get O(1) batched RAM + CPU samples from
     // TAG_WORKER_STATS instead of per-isolate /proc reads.
     if (!inst->worker) sampleInstanceProc(*inst, now);
-    if (now <= inst->lastTickUs) continue;   // still in prepaid window
-    uint64_t elapsedUs = now - inst->lastTickUs;
+    if (now > inst->lastTickUs) {
+      uint64_t elapsedUs = now - inst->lastTickUs;
 
-    // Slot: flat overhead. debit = slot * elapsed_sec.
-    __uint128_t slotDebit =
-      static_cast<__uint128_t>(slot) * elapsedUs / 1'000'000ull;
+      __uint128_t slotDebit =
+        static_cast<__uint128_t>(slot) * elapsedUs / 1'000'000ull;
 
-    // RAM: byte-day → debit = rssBytes * rate * elapsed_sec / 86400.
-    __uint128_t rssDebit = 0;
-    if (rssRate > 0 && inst->rssBytes > 0) {
-      rssDebit = static_cast<__uint128_t>(inst->rssBytes)
-               * static_cast<__uint128_t>(rssRate)
-               * static_cast<__uint128_t>(elapsedUs)
-               / (static_cast<__uint128_t>(86400ull) * 1'000'000ull);
-    }
+      __uint128_t rssDebit = 0;
+      if (rssRate > 0 && inst->rssBytes > 0) {
+        rssDebit = static_cast<__uint128_t>(inst->rssBytes)
+                 * static_cast<__uint128_t>(rssRate)
+                 * static_cast<__uint128_t>(elapsedUs)
+                 / (static_cast<__uint128_t>(86400ull) * 1'000'000ull);
+      }
 
-    // CPU: core-second. debit = cpuBp * rate * elapsed_sec / 10000.
-    __uint128_t cpuDebit = 0;
-    if (cpuRate > 0 && inst->cpuBasisPoints > 0) {
-      cpuDebit = static_cast<__uint128_t>(inst->cpuBasisPoints)
-               * static_cast<__uint128_t>(cpuRate)
-               * static_cast<__uint128_t>(elapsedUs)
-               / (static_cast<__uint128_t>(10000ull) * 1'000'000ull);
-    }
+      __uint128_t cpuDebit = 0;
+      if (cpuRate > 0 && inst->cpuBasisPoints > 0) {
+        cpuDebit = static_cast<__uint128_t>(inst->cpuBasisPoints)
+                 * static_cast<__uint128_t>(cpuRate)
+                 * static_cast<__uint128_t>(elapsedUs)
+                 / (static_cast<__uint128_t>(10000ull) * 1'000'000ull);
+      }
 
-    // Bucket capacity rent: sum committedBytes across all of this
-    // instance's buckets, debit at the per-byte-second rate.
-    // committedBytes is the worst-case footprint declared at
-    // bucket_new (max_entries × max_entry_bytes) — predictable,
-    // not sampled.
-    __uint128_t bucketDebit = 0;
-    if (bucketRate > 0 && !inst->buckets.empty()) {
-      uint64_t totalBytes = 0;
-      for (auto& [_bid, lb] : inst->buckets) totalBytes += lb.committedBytes;
-      if (totalBytes > 0) {
-        bucketDebit = static_cast<__uint128_t>(totalBytes)
-                    * static_cast<__uint128_t>(bucketRate)
-                    * static_cast<__uint128_t>(elapsedUs)
-                    / 1'000'000ull;
+      __uint128_t bucketDebit = 0;
+      if (bucketRate > 0 && !inst->buckets.empty()) {
+        uint64_t totalBytes = 0;
+        for (auto& [_bid, lb] : inst->buckets) totalBytes += lb.committedBytes;
+        if (totalBytes > 0) {
+          bucketDebit = static_cast<__uint128_t>(totalBytes)
+                      * static_cast<__uint128_t>(bucketRate)
+                      * static_cast<__uint128_t>(elapsedUs)
+                      / 1'000'000ull;
+        }
+      }
+
+      __uint128_t total = slotDebit + rssDebit + cpuDebit + bucketDebit;
+      uint64_t debit = (total > static_cast<__uint128_t>(UINT64_MAX))
+        ? UINT64_MAX : static_cast<uint64_t>(total);
+      if (debit > 0) {
+        inst->pendingDebit = (UINT64_MAX - inst->pendingDebit < debit)
+                                 ? UINT64_MAX
+                                 : (inst->pendingDebit + debit);
+        inst->lastTickUs = now;
+        // Coalesce small ticks into periodic sidecar writes to avoid 1K/min
+        // disk IOPS, while flushing immediately when balance is low, threshold
+        // is reached, tick interval is fast (tests), or forceFlush is requested.
+        const bool shouldFlush =
+            forceFlush ||
+            cfg.computeTickIntervalMs < 10000 ||
+            inst->pendingDebit >= flushThreshold ||
+            (inst->lastDebitFlushUs == 0) ||
+            (now >= inst->lastDebitFlushUs + kDebitCoalesceMaxUs) ||
+            (inst->lastKnownBalance == 0) ||
+            (inst->pendingDebit >= inst->lastKnownBalance / 4);
+        if (shouldFlush) {
+          if (!flushInstanceDebit(H, *inst, now)) {
+            toKill.push_back(pid);
+          }
+        }
       }
     }
-
-    __uint128_t total = slotDebit + rssDebit + cpuDebit + bucketDebit;
-    // Clamp to uint64 max (reaching it would mean a misconfigured rate, not
-    // real usage).
-    uint64_t debit = (total > static_cast<__uint128_t>(UINT64_MAX))
-      ? UINT64_MAX : static_cast<uint64_t>(total);
-    if (debit == 0) continue;
-    bool deferred = false;
-    if (fhDebitBalance(server, inst->sourceName, debit, &deferred)) {
-      inst->lastTickUs = now;
-    } else if (!deferred) {
-      toKill.push_back(pid);
-    }
-    // deferred: a ces.think call holds credits that cover the debit. The
-    // tick does not move, so the next tick charges this time too.
 
     // Reap zombies for dedicated per-process children (worker shards detect
     // isolate exits via TAG_ISOLATE_EXITED and worker crashes via socket EOF).
@@ -4772,10 +5046,16 @@ void dispatchServiceList(std::shared_ptr<ReqCtx> ctx, ces::Bytes /*pre*/) {
     uint64_t pid = 0, startedAt = 0, rss = 0;
     uint32_t cpuBp = 0;
     uint16_t rpcPort = 0;
-    if (auto nit = H->byName_.find(s.path);
-        nit != H->byName_.end() && !nit->second.empty()) {
-      uint64_t p = *nit->second.begin();
-      if (auto iit = H->instances_.find(p); iit != H->instances_.end()) {
+  uint64_t balance = s.balance;
+  if (auto nit = H->byName_.find(s.path);
+      nit != H->byName_.end() && !nit->second.empty()) {
+    uint64_t p = *nit->second.begin();
+    if (auto iit = H->instances_.find(p); iit != H->instances_.end()) {
+      iit->second->lastKnownBalance = s.balance;
+      balance = (s.balance > iit->second->pendingDebit)
+                    ? (s.balance - iit->second->pendingDebit)
+                    : 0;
+      if (!iit->second->hibernating) {
         state = static_cast<uint8_t>(ServiceRunState::Online);
         pid = iit->second->pid;
         startedAt = iit->second->startedAtUs;
@@ -4784,9 +5064,10 @@ void dispatchServiceList(std::shared_ptr<ReqCtx> ctx, ces::Bytes /*pre*/) {
         rpcPort = iit->second->rpcPort;
       }
     }
-    body.push_back(state);
-    ces::Buffer::put<uint64_t>(body, pid);
-    ces::Buffer::put<uint64_t>(body, s.balance);
+  }
+  body.push_back(state);
+  ces::Buffer::put<uint64_t>(body, pid);
+  ces::Buffer::put<uint64_t>(body, balance);
     ces::Buffer::put<uint64_t>(body, startedAt);
     ces::Buffer::put<uint32_t>(body, cpuBp);
     ces::Buffer::put<uint64_t>(body, rss);
@@ -5150,17 +5431,20 @@ uint8_t ComputeHandler::start() {
   }
 
   resolvedWorkerBinary_ = resolveWorkerBinaryPath(cfg);
+  initComputeCgroup(*this);
 
-  // Start supervisor timer on rpcTaskIO_.
+  // Start supervisor timer + 1Hz idle/pressure hibernation timer on rpcTaskIO_.
   auto io = server->_rpcTaskIOExecutor();
   if (!io) {
     LOGERROR << "rpcTaskIO not available";
     return CES_ERROR_INTERNAL;
   }
   tickTimer_ = std::make_shared<boost::asio::steady_timer>(io);
+  idleTimer_ = std::make_shared<boost::asio::steady_timer>(io);
   l2Timer_ = std::make_shared<boost::asio::steady_timer>(io);
   tickRunning_.store(true);
   scheduleNextTick(*this);
+  scheduleNextIdleCheck(*this);
 
   LOGINFO << "bound"
           << VAR(cfg.computeMaxInstances)
@@ -5191,6 +5475,7 @@ void ComputeHandler::stop() {
   auto ws = workers_;
   for (auto& w : ws) handleWorkerDeath(w);
   workers_.clear();
+  cleanupComputeCgroup(*this);
   tickTimer_.reset();
   idleTimer_.reset();
   l2Timer_.reset();
@@ -5295,13 +5580,21 @@ void ComputeHandler::testForceTick() {
   std::condition_variable cv;
   bool done = false;
   boost::asio::post(ex, [&]() {
-    supervisorTick(*this);
+    supervisorTick(*this, /*forceFlush=*/true);
     std::lock_guard lk(m);
     done = true;
     cv.notify_all();
   });
   std::unique_lock lk(m);
   cv.wait(lk, [&]{ return done; });
+}
+
+void ComputeHandler::testForceIdleCheck() {
+  CesServer* server = server_;
+  if (!server) return;
+  auto ex = server->_rpcTaskIOExecutor();
+  if (!ex) return;
+  runSync(ex, [&]() { idleCheckTick(*this); });
 }
 
 size_t ComputeHandler::testFloodDeliver(uint64_t pid, size_t count) {
