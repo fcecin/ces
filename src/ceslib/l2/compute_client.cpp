@@ -377,6 +377,9 @@ uint8_t CesComputeClient::resolve(const std::string& target,
     out.manifestVersion = getStr16(buf);
     out.manifestDesc    = getStr16(buf);
     out.redirect        = getStr16(buf);
+    // An older server ends the reply here.
+    if (buf.remaining() >= out.runningCodeSha256.size())
+      out.runningCodeSha256 = buf.get<std::array<uint8_t, 32>>();
   } catch (const std::out_of_range&) {
     return CES_ERROR_INTERNAL;
   }

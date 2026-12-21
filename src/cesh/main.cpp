@@ -2908,6 +2908,9 @@ int ceshRun(int argc, char* argv[]) {
           print_field("Code",       termSafe(info.codePath));
           if (isNonZeroSha(info.codeSha256))
             print_field("CodeSha256", ces::bytesToHex(info.codeSha256));
+          if (isNonZeroSha(info.runningCodeSha256) &&
+              info.runningCodeSha256 != info.codeSha256)
+            print_field("Running Code", ces::bytesToHex(info.runningCodeSha256));
           print_field("ProgramKey", ces::bytesToHex(info.programPubkey));
           print_field("Pid",        info.pid);
           print_field("PlexPort",   info.plexPort);

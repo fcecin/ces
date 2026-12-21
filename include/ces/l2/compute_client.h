@@ -70,7 +70,10 @@ public:
     bool isService = false;
     std::string path;
     std::string codePath;
-    std::array<uint8_t, 32> codeSha256{};
+    std::array<uint8_t, 32> codeSha256{};  // the pin on disk, zero = none
+    // The code that runs. Zero when nothing runs, or when the server is older
+    // than this field.
+    std::array<uint8_t, 32> runningCodeSha256{};
     std::array<uint8_t, 32> ownerPubkey{};
     std::array<uint8_t, 32> programPubkey{};
     uint64_t pid = 0;
@@ -80,7 +83,7 @@ public:
     uint64_t startedAtUs = 0;
     uint8_t wakePolicy = 0;  // 0=manual, 1=wake_on_call
     uint32_t idleSleepS = 0;
-    uint8_t tier = 0;        // 0=micro, 1=dedicated
+    uint8_t tier = 0;        // 0=micro, 1=dedicated. Online: the tier that runs
     uint64_t memMax = 0;
     std::string manifestName;
     std::string manifestVersion;

@@ -20,6 +20,8 @@
 #include <ces/l2/file_handler.h>
 #include <ces/ramfilestore.h>
 #include <ces/server.h>
+#include <ces/util/hex.h>
+#include <ces/util/sync_call.h>
 
 #include <boost/asio/buffer.hpp>
 #include <boost/asio/executor_work_guard.hpp>
@@ -1047,6 +1049,105 @@ BOOST_AUTO_TEST_CASE(ResolveShowsAFlatFileOnlyWhileItRuns) {
 
   ac.disconnect();
   bc.disconnect();
+}
+
+// RESOLVE gives the code pin on disk and the code that runs. They differ after
+// an update with no restart, until the restart. The tier is the tier that runs.
+BOOST_AUTO_TEST_CASE(ResolveGivesTheCodeAndTheTierThatRun) {
+  const std::string v1 = "function on_l2call() return 'v1' end\nces.run()\n";
+  const std::string v2 = "function on_l2call() return 'v2' end\nces.run()\n";
+  uploadFile(alice, "/p/run_v1.lua", v1);
+  uploadFile(alice, "/p/run_v2.lua", v2);
+  auto shaOf = [](const std::string& code) {
+    std::array<uint8_t, 32> a{};
+    const minx::Hash h =
+        ces::sha256(reinterpret_cast<const uint8_t*>(code.data()), code.size());
+    std::memcpy(a.data(), h.data(), a.size());
+    return a;
+  };
+  const std::array<uint8_t, 32> zero{};
+
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", rpcPort, alice));
+  CesComputeClient::ServiceCreateParams p;
+  p.path = "run@alice";
+  p.codePath = "/p/run_v1.lua";
+  p.pinCode = true;
+  p.initialDeposit = 20'000'000;
+  CesComputeClient::ServiceCreateResult cr;
+  CES_REQUIRE_OK(cc.serviceCreate(p, cr));
+
+  // Nothing runs yet: the pin is there, and no running code.
+  CesComputeClient::ServiceResolveInfo ri;
+  CES_REQUIRE_OK(cc.resolve("run@alice", ri));
+  BOOST_CHECK_EQUAL(ri.state, static_cast<uint8_t>(ServiceRunState::Hibernated));
+  BOOST_CHECK(ri.codeSha256 == shaOf(v1));
+  BOOST_CHECK(ri.runningCodeSha256 == zero);
+
+  uint64_t pid = 0, started = 0;
+  CES_REQUIRE_OK(cc.serviceStart("run@alice", pid, started));
+  CES_REQUIRE_OK(cc.resolve("run@alice", ri));
+  BOOST_CHECK(ri.codeSha256 == shaOf(v1));
+  BOOST_CHECK(ri.runningCodeSha256 == shaOf(v1));
+  BOOST_CHECK_EQUAL(ri.tier, static_cast<uint8_t>(ServiceTier::Micro));
+
+  // An update of the code and the tier with no restart: v1 runs on, as micro.
+  CesComputeClient::ServiceUpdateParams up;
+  up.target = "run@alice";
+  up.updateCode = true;
+  up.codePath = "/p/run_v2.lua";
+  up.pinCode = true;
+  up.updateTier = true;
+  up.tier = static_cast<uint8_t>(ServiceTier::Dedicated);
+  CesComputeClient::ServiceUpdateResult ur;
+  CES_REQUIRE_OK(cc.serviceUpdate(up, ur));
+  BOOST_CHECK_EQUAL(ur.pid, pid);
+  CES_REQUIRE_OK(cc.resolve("run@alice", ri));
+  BOOST_CHECK(ri.codeSha256 == shaOf(v2));
+  BOOST_CHECK(ri.runningCodeSha256 == shaOf(v1));
+  BOOST_CHECK_EQUAL(ri.tier, static_cast<uint8_t>(ServiceTier::Micro));
+  ces::Bytes rep;
+  CES_REQUIRE_OK(cc.callByName("run@alice", 0, {}, rep));
+  BOOST_CHECK_EQUAL(std::string(rep.begin(), rep.end()), "v1");
+
+  // The command line: both hashes in the JSON, and "Running Code" for a person.
+  const std::string cesh =
+      ces::e2e::findCeshBinary() + " -l fatal --server localhost:" +
+      std::to_string(serverPort) + " --rpc-port " + std::to_string(rpcPort);
+  const std::string env = "CESH_WALLET=\"" + alice.getPrivateKeyHexStr() + "\" ";
+  auto hex = [](const std::array<uint8_t, 32>& a) { return ces::bytesToHex(a); };
+  auto json = ces::e2e::runExpect(env + cesh + " -q compute service resolve run@alice");
+  BOOST_CHECK_EQUAL(json.exitCode, 0);
+  ces::e2e::assertContains(json.out, "\"codeSha256\":\"" + hex(shaOf(v2)) + "\"");
+  ces::e2e::assertContains(json.out, "\"runningCodeSha256\":\"" + hex(shaOf(v1)) + "\"");
+  auto human = ces::e2e::runExpect(env + cesh + " compute service resolve run@alice");
+  ces::e2e::assertContains(human.out, "Running Code:");
+  ces::e2e::assertContains(human.out, hex(shaOf(v1)));
+
+  // The restart runs v2 in its own process.
+  stopService(cc, "run@alice");
+  CES_REQUIRE_OK(cc.serviceStart("run@alice", pid, started));
+  CES_REQUIRE_OK(cc.resolve("run@alice", ri));
+  BOOST_CHECK(ri.codeSha256 == shaOf(v2));
+  BOOST_CHECK(ri.runningCodeSha256 == shaOf(v2));
+  BOOST_CHECK_EQUAL(ri.tier, static_cast<uint8_t>(ServiceTier::Dedicated));
+  human = ces::e2e::runExpect(env + cesh + " compute service resolve run@alice");
+  ces::e2e::assertNotContains(human.out, "Running Code:");
+
+  // A flat /s/ program runs in its own cesluajitd.
+  BOOST_REQUIRE(server->fileHandler()->writeServerFile("/s/flat_tier.lua", v1));
+  CES_REQUIRE_OK(runSync(server->_rpcTaskIOExecutor(), [&] {
+    return server->computeHandler()->launchInternal("/s/flat_tier.lua");
+  }));
+  // The launch goes on after launchInternal returns.
+  BOOST_REQUIRE(waitUntil([&] {
+    return cc.resolve("/s/flat_tier.lua", ri) == CES_OK && ri.exists;
+  }));
+  BOOST_CHECK(!ri.isService);
+  BOOST_CHECK_EQUAL(ri.tier, static_cast<uint8_t>(ServiceTier::Dedicated));
+  BOOST_CHECK(ri.codeSha256 == zero);
+  BOOST_CHECK(ri.runningCodeSha256 == shaOf(v1));
+  cc.disconnect();
 }
 
 // A service that names no wake policy wakes on a call, from the client

@@ -125,6 +125,8 @@ std::string serviceResolveJson(const ces::CesComputeClient::ServiceResolveInfo& 
   o += ",\"path\":\"" + jesc(r.path) + "\"";
   o += ",\"codePath\":\"" + jesc(r.codePath) + "\"";
   o += ",\"codeSha256\":\"" + (isNonZeroSha(r.codeSha256) ? ces::bytesToHex(r.codeSha256) : "") + "\"";
+  o += ",\"runningCodeSha256\":\"" +
+       (isNonZeroSha(r.runningCodeSha256) ? ces::bytesToHex(r.runningCodeSha256) : "") + "\"";
   o += ",\"ownerPubkey\":\"" + ces::bytesToHex(r.ownerPubkey) + "\"";
   o += ",\"programPubkey\":\"" + ces::bytesToHex(r.programPubkey) + "\"";
   o += ",\"pid\":" + std::to_string(r.pid);

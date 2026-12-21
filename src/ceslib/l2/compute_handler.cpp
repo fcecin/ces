@@ -4869,6 +4869,8 @@ void dispatchResolve(std::shared_ptr<ReqCtx> ctx, ces::Bytes pre) {
   putLenPrefixedStr(body, r.manifestVersion);
   putLenPrefixedStr(body, r.manifestDesc);
   putLenPrefixedStr(body, r.redirect);
+  // New fields go at the end: an older client does not read them.
+  body.insert(body.end(), r.runningCodeSha256.begin(), r.runningCodeSha256.end());
   sendResponseAndLoop(ctx, CES_OK, wrapVarResp(body));
 }
 
@@ -6067,6 +6069,9 @@ bool ComputeHandler::resolveTarget(const std::string& rawTarget,
 
     if (live) {
       out.state = static_cast<uint8_t>(ServiceRunState::Online);
+      out.runningCodeSha256 = live->codeSha256;
+      out.tier = static_cast<uint8_t>(live->worker ? ServiceTier::Micro
+                                                   : ServiceTier::Dedicated);
       out.pid = live->pid;
       out.rpcPort = live->rpcPort;
       out.acceptsConn = live->acceptsConnections;
