@@ -1166,6 +1166,14 @@ local function handle(memo)
   if op == "stat" then return show(ces.kv:stat(key)) end
   if op == "other" then return show(ces.store("/p/nothere"):stat(key)) end
   if op == "nan" then return tostring((select(2, ces.kv:deposit(key, 0/0)))) end
+  if op == "fcreate" then
+    local ok, err = ces.file_create("/p/" .. key, 100, 0, tonumber(amount))
+    return ok and "ok" or ("nil," .. tostring(err))
+  end
+  if op == "fdep" then
+    local bal, err = ces.file_deposit("/p/" .. key, tonumber(amount))
+    return bal and "ok" or ("nil," .. tostring(err))
+  end
   local bal, err = ces.kv:deposit(key, tonumber(amount))
   return bal and string.format("%.0f", bal) or ("nil," .. tostring(err))
 end
@@ -1231,9 +1239,30 @@ ces.run()
         BOOST_CHECK_EQUAL(ask(std::string("deposit k ") + bad), "nil,bad args");
       BOOST_CHECK_EQUAL(ask("nan k"), "bad args");
 
-      // A deposit or put never takes the reserve for the shell rent. No other
-      // debit runs here: the supervisor bills after its tick only.
-      lowerWallet(cr.programPubkey, reserve() + 700);
+      // A deposit, put, file_create, or file_deposit never takes the reserve
+      // for the shell rent. No other debit runs here: the supervisor bills
+      // after its tick only.
+      const std::string ftarget = "svcres" + name;
+      const uint64_t fq = static_cast<uint64_t>(server->_config().feeQuery);
+      lowerWallet(cr.programPubkey, reserve() + fq + 200);
+      BOOST_CHECK_EQUAL(ask("fcreate " + ftarget + " 201"),
+                        lua(CES_ERROR_INSUFFICIENT_BALANCE));
+      BOOST_CHECK_EQUAL(wallet(cr.programPubkey), reserve() + fq + 200);
+      BOOST_CHECK_EQUAL(ask("fcreate " + ftarget + " 200"), "ok");
+      BOOST_CHECK_EQUAL(wallet(cr.programPubkey), reserve());
+
+      BOOST_REQUIRE(server->fileHandler()->creditBalance(home(alice) + name, fq + 500));
+      BOOST_CHECK_EQUAL(ask("fdep " + ftarget + " 501"),
+                        lua(CES_ERROR_INSUFFICIENT_BALANCE));
+      BOOST_CHECK_EQUAL(wallet(cr.programPubkey), reserve() + fq + 500);
+      BOOST_CHECK_EQUAL(ask("fdep " + ftarget + " 500"), "ok");
+      BOOST_CHECK_EQUAL(wallet(cr.programPubkey), reserve());
+      BOOST_CHECK_EQUAL(ask("fdep " + ftarget + " 1"),
+                        lua(CES_ERROR_INSUFFICIENT_BALANCE));
+      BOOST_CHECK_EQUAL(wallet(cr.programPubkey), reserve());
+
+      BOOST_REQUIRE(server->fileHandler()->creditBalance(home(alice) + name, 700));
+      BOOST_CHECK_EQUAL(wallet(cr.programPubkey), reserve() + 700);
       BOOST_CHECK_EQUAL(ask("deposit k 701"), lua(CES_ERROR_INSUFFICIENT_BALANCE));
       BOOST_CHECK_EQUAL(wallet(cr.programPubkey), reserve() + 700);
       BOOST_CHECK_EQUAL(ask("put k2 701"), "nil");

@@ -131,7 +131,6 @@ void Session::closeAll() {
   closeLink(compute_);
   closeLink(think_);
   closeLink(mail_);
-  sessionServerKey_.clear();
   main_.reset();
   miner_.reset();
 }

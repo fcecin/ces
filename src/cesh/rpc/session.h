@@ -227,7 +227,8 @@ private:
   Clock::time_point mainUsed_{};
   std::unique_ptr<CesClient> miner_;
   bool minerCacheOnly_ = false;
-  // TOFU-pinned server key for this session, cleared on closeAll().
+  // TOFU-pinned server key for the lifetime of this Session (reset only when
+  // SessionPool::closeAll() destroys the Session).
   std::string sessionServerKey_;
   Link<CesFileClient> file_;
   Link<CesComputeClient> compute_;

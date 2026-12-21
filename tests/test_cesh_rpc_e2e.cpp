@@ -730,8 +730,28 @@ BOOST_AUTO_TEST_CASE(ServerKeyPinningTofuAndRpcPortReset) {
   BOOST_CHECK_EQUAL(str(rpc->ok("file_stat", p({{"path", "pin.txt"}, {"timeout_ms", 12000}})), "remote"),
                     home() + "pin.txt");
 
+  // 4. Regression (Round-2 P1): TOFU pin survives internal Session::closeAll()
+  //    during dead-link retry; a server with a different key taking over the
+  //    same main port is still rejected with SERVER_KEY_MISMATCH until explicit
+  //    close_sessions destroys the Session.
   rogue->stop();
   rogue.reset();
+  server->stop();
+  server.reset();
+  rogue = std::make_unique<CesServer>(rogueCfg);
+  BOOST_REQUIRE_EQUAL(rogue->start(port), port);
+  rogue->_brr(owner.getPublicKeyAsHash(), 50'000'000'000);
+  // No quiet time: file_stat hits dead kept file_ link -> internal closeAll()
+  // -> reconnects to rogue on `port` -> MUST reject with SERVER_KEY_MISMATCH!
+  rpc->err("file_stat", p({{"path", "pin.txt"}, {"timeout_ms", 12000}}),
+           "SERVER_KEY_MISMATCH", true);
+  // Explicit close_sessions clears the session and allows re-TOFU on fresh Session.
+  rpc->ok("close_sessions", {});
+  rpc->err("file_stat", p({{"path", "pin.txt"}}), "FILE_NOT_FOUND", true);
+
+  rogue->stop();
+  rogue.reset();
+  start(port);
   boost::system::error_code ec;
   fs::remove_all(rogueDir, ec);
 }
