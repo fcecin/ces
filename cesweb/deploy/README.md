@@ -59,6 +59,11 @@ HOST=$HOST DOMAIN=your.public.host bash deploy.sh
 ssh $HOST 'certbot --nginx -d your.public.host'   # issue the cert, then re-run deploy.sh
 ```
 
+The site serves `/.well-known/acme-challenge/` on :80 from `/var/www/acme`. So a
+box whose certificate renews with the webroot authenticator
+(`certbot certonly --webroot -w /var/www/acme`) keeps its renewals after a
+`deploy.sh` run.
+
 ## Redeploy
 
 ```bash
