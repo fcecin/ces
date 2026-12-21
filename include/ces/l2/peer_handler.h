@@ -21,6 +21,7 @@
 #include <minx/rudp/rudp_stream.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <map>
 #include <memory>
@@ -107,6 +108,13 @@ public:
   // on rpcTaskIO_); dials it kicks off finish async, poll isLinked.
   void reconcileNow();
 
+  // Test hook: override keepalive interval, dead-channel timeout, and optional
+  // reconcile interval (0 keeps current) and re-arm timers on rpcTaskIO_.
+  void _testSetTimings(
+      std::chrono::milliseconds keepaliveInterval,
+      std::chrono::milliseconds keepaliveTimeout,
+      std::chrono::milliseconds reconcileInterval = std::chrono::milliseconds(0));
+
 private:
   // `bulk` selects which of a link's two channels a per-channel op acts on.
   void teardownLink(std::shared_ptr<PeerLink> link);
@@ -114,14 +122,23 @@ private:
   void establishChannel(std::shared_ptr<PeerLink> link, bool bulk);
   void channelReadLoop(std::shared_ptr<PeerLink> link, bool bulk);
   void kickWrite(std::shared_ptr<PeerLink> link, bool bulk);
+  void enqueueControlFrame(std::shared_ptr<PeerLink> link, bool bulk,
+                           uint8_t kind);
   void dialChannel(std::shared_ptr<PeerLink> link, bool bulk);
   void dialPeer(const minx::Hash& ckey, const minx::SockAddr& endpoint);
   void reconcileOnce();
   void scheduleReconcile();
+  void keepaliveTick();
+  void scheduleKeepalive();
+  std::chrono::milliseconds keepaliveTickInterval() const;
 
   CesServer* server_;
   std::atomic<bool> running_{false};
   std::shared_ptr<boost::asio::steady_timer> reconcileTimer_;
+  std::shared_ptr<boost::asio::steady_timer> keepaliveTimer_;
+  std::chrono::milliseconds reconcileInterval_{15000};
+  std::chrono::milliseconds keepaliveInterval_{15000};
+  std::chrono::milliseconds keepaliveTimeout_{45000};
   // rpcTaskIO_-only: the live links keyed by peer pubkey.
   std::map<minx::Hash, std::shared_ptr<PeerLink>> links_;
   // Cross-thread mirror of established link keys (web dashboard / tests).

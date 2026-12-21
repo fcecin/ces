@@ -7036,7 +7036,6 @@ std::vector<PeerLinkTarget> CesServer::_peerLinkTargets() {
     // Only reachable peers are mesh targets. An unreachable peer (the peer
     // miner flips this on probe failure) drops out of the set, so the
     // reconcile tears its link down; it reappears when reachable again.
-    // This is the liveness signal that replaces a channel keepalive.
     if (!p.reachable) continue;
     if (p.bannedUntil != 0 && minx::getSecsSinceEpoch() < p.bannedUntil) continue;
     if (!p.outbound && !p.verified) continue;
@@ -7080,12 +7079,19 @@ void CesServer::_testAddPeerWithRpc(const minx::Hash& ckey,
                                     const std::string& declaredAddr,
                                     const boost::asio::ip::address& ip,
                                     uint16_t rpcPort, bool outbound) {
+  uint16_t mainPort = rpcPort;
+  if (auto colon = declaredAddr.rfind(':'); colon != std::string::npos) {
+    try {
+      unsigned long port = std::stoul(declaredAddr.substr(colon + 1));
+      if (port > 0 && port <= 65535) mainPort = static_cast<uint16_t>(port);
+    } catch (...) {}
+  }
   std::lock_guard lock(peerTableMutex_);
   for (auto& p : peerTable_) {
     if (p.ckey == ckey) {
       p.declaredAddress = declaredAddr;
       p.resolvedIP = ip;
-      p.resolvedEndpoint = minx::SockAddr(ip, rpcPort);
+      p.resolvedEndpoint = minx::SockAddr(ip, mainPort);
       p.resolvedEndpointValid = true;
       p.rpcPort = rpcPort;
       p.reachable = true;
@@ -7097,7 +7103,7 @@ void CesServer::_testAddPeerWithRpc(const minx::Hash& ckey,
   pe.ckey = ckey;
   pe.declaredAddress = declaredAddr;
   pe.resolvedIP = ip;
-  pe.resolvedEndpoint = minx::SockAddr(ip, rpcPort);
+  pe.resolvedEndpoint = minx::SockAddr(ip, mainPort);
   pe.resolvedEndpointValid = true;
   pe.rpcPort = rpcPort;
   pe.reachable = true;

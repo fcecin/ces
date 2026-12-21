@@ -50,8 +50,16 @@ namespace ces {
 namespace {
 
 // Reconcile cadence: dial missing links, regenerate a link's missing channel,
-// drop links whose peer left the table. No keepalive role (channels persistent).
-constexpr int kReconcileIntervalMs = 15000;
+// drop links whose peer left the table.
+constexpr int kDefaultReconcileIntervalMs = 15000;
+// Keepalive cadence on established channels: send a ping after this much
+// inbound silence, and close the channel after kDefaultKeepaliveTimeoutMs with
+// no inbound bytes. Empty-service control frames ([u32 3][u16 0][u8 kind])
+// carry ping/pong without colliding with extension service names.
+constexpr int kDefaultKeepaliveIntervalMs = 15000;
+constexpr int kDefaultKeepaliveTimeoutMs  = 45000;
+constexpr uint8_t kKeepalivePing = 0x01;
+constexpr uint8_t kKeepalivePong = 0x02;
 // Bind-handshake deadline; a dial whose peer never replies is torn down and
 // retried on the next reconcile.
 constexpr int kDialTimeoutSec = 10;
@@ -75,6 +83,11 @@ uint64_t nowMicros() {
 
 }  // namespace
 
+struct OutFrame {
+  std::shared_ptr<ces::Bytes> bytes;
+  uint8_t ctrlKind = 0;   // 0 = app frame, kKeepalivePing, or kKeepalivePong
+};
+
 // One physical RUDP channel of a link (control or bulk). A link holds two.
 struct PeerChannel {
   uint32_t channelId = 0;
@@ -83,8 +96,12 @@ struct PeerChannel {
   bool dialing = false;                    // a dial handshake is in flight
   std::array<uint8_t, 8 * 1024> readBuf{};
   ces::Bytes rxBuf;                        // inbound framing accumulator
-  std::deque<std::shared_ptr<ces::Bytes>> writeQueue;
+  std::deque<OutFrame> writeQueue;
   bool writing = false;
+  bool pingQueued = false;
+  bool pongQueued = false;
+  std::chrono::steady_clock::time_point lastRx{};
+  std::chrono::steady_clock::time_point lastPingSent{};
   std::shared_ptr<boost::asio::steady_timer> dialTimer;   // dial phase
 
   bool up() const { return established && stream != nullptr; }
@@ -127,7 +144,11 @@ PeerLinkActions computePeerLinkActions(
 // PeerHandler
 // ---------------------------------------------------------------------------
 
-PeerHandler::PeerHandler(CesServer* server) : server_(server) {}
+PeerHandler::PeerHandler(CesServer* server)
+  : server_(server),
+    reconcileInterval_(kDefaultReconcileIntervalMs),
+    keepaliveInterval_(kDefaultKeepaliveIntervalMs),
+    keepaliveTimeout_(kDefaultKeepaliveTimeoutMs) {}
 
 PeerHandler::~PeerHandler() { stop(); }
 
@@ -140,9 +161,17 @@ void PeerHandler::teardownLink(std::shared_ptr<PeerLink> link) {
       ch->dialTimer.reset();
     }
     if (ch->stream) {
-      ch->stream->shutdown(kRudpStreamCloseTimeout);
+      // Close immediately so dead RUDP slots are freed before reconnect.
+      ch->stream->close();
       ch->stream.reset();
     }
+    ch->established = false;
+    ch->dialing = false;
+    ch->writing = false;
+    ch->pingQueued = false;
+    ch->pongQueued = false;
+    ch->rxBuf.clear();
+    ch->writeQueue.clear();
   }
   {
     std::lock_guard<std::mutex> lk(linkMutex_);
@@ -163,12 +192,14 @@ void PeerHandler::closeChannel(std::shared_ptr<PeerLink> link, bool bulk) {
     ch.dialTimer.reset();
   }
   if (ch.stream) {
-    ch.stream->shutdown(kRudpStreamCloseTimeout);
+    ch.stream->close();
     ch.stream.reset();
   }
   ch.established = false;
   ch.dialing = false;
   ch.writing = false;
+  ch.pingQueued = false;
+  ch.pongQueued = false;
   ch.rxBuf.clear();
   ch.writeQueue.clear();
   if (!link->anyUp()) {
@@ -183,8 +214,13 @@ void PeerHandler::establishChannel(std::shared_ptr<PeerLink> link, bool bulk) {
   if (link->closed) return;
   PeerChannel& ch = bulk ? link->bulk : link->ctrl;
   const bool wasUp = link->anyUp();
+  const auto now = std::chrono::steady_clock::now();
   ch.established = true;
   ch.dialing = false;
+  ch.pingQueued = false;
+  ch.pongQueued = false;
+  ch.lastRx = now;
+  ch.lastPingSent = now;
   if (ch.dialTimer) {
     boost::system::error_code ec;
     ch.dialTimer->cancel();
@@ -207,14 +243,17 @@ void PeerHandler::channelReadLoop(std::shared_ptr<PeerLink> link, bool bulk) {
   auto stream = setup.stream;
   stream->async_read_some(
     boost::asio::buffer(setup.readBuf),
-    [this, link, bulk](const boost::system::error_code& ec, std::size_t n) {
+    [this, link, bulk, stream](const boost::system::error_code& ec, std::size_t n) {
       if (link->closed) return;
       PeerChannel& ch = bulk ? link->bulk : link->ctrl;
+      if (ch.stream != stream) return;
       if (ec) { closeChannel(link, bulk); return; }
       if (n > 0) {
+        ch.lastRx = std::chrono::steady_clock::now();
         ch.rxBuf.insert(ch.rxBuf.end(), ch.readBuf.data(), ch.readBuf.data() + n);
       }
       // Frames: [u32 total][u16 service_len][service][payload].
+      // service_len == 0 is reserved for link control frames (keepalive ping/pong).
       size_t off = 0;
       while (ch.rxBuf.size() - off >= sizeof(uint32_t)) {
         uint32_t total = ces::Buffer::peek<uint32_t>(ch.rxBuf.data() + off);
@@ -229,12 +268,17 @@ void PeerHandler::channelReadLoop(std::shared_ptr<PeerLink> link, bool bulk) {
           closeChannel(link, bulk);
           return;
         }
-        std::string service(reinterpret_cast<const char*>(f + sizeof(uint16_t)), slen);
         const uint8_t* payload = f + sizeof(uint16_t) + slen;
         size_t plen = total - sizeof(uint16_t) - slen;
-        if (ComputeHandler* h = server_->computeHandler())
-          h->routePeerMsg(service, link->ckey, payload, plen);
-        if (link->closed) return;
+        if (slen == 0) {
+          if (plen == 1 && payload[0] == kKeepalivePing)
+            enqueueControlFrame(link, bulk, kKeepalivePong);
+        } else {
+          std::string service(reinterpret_cast<const char*>(f + sizeof(uint16_t)), slen);
+          if (ComputeHandler* h = server_->computeHandler())
+            h->routePeerMsg(service, link->ckey, payload, plen);
+        }
+        if (link->closed || ch.stream != stream) return;
         off += sizeof(uint32_t) + total;
       }
       if (off > 0) {
@@ -248,18 +292,48 @@ void PeerHandler::kickWrite(std::shared_ptr<PeerLink> link, bool bulk) {
   PeerChannel& ch = bulk ? link->bulk : link->ctrl;
   if (ch.writing || ch.writeQueue.empty() || link->closed || !ch.stream) return;
   ch.writing = true;
-  auto head = ch.writeQueue.front();
+  auto head = ch.writeQueue.front().bytes;
   auto stream = ch.stream;
   boost::asio::async_write(
     *stream, boost::asio::buffer(*head),
-    [this, link, bulk, head](const boost::system::error_code& ec, std::size_t) {
+    [this, link, bulk, stream, head](const boost::system::error_code& ec, std::size_t) {
       if (link->closed) return;
       PeerChannel& ch = bulk ? link->bulk : link->ctrl;
+      if (ch.stream != stream) return;
       ch.writing = false;
-      if (!ch.writeQueue.empty()) ch.writeQueue.pop_front();
+      if (!ch.writeQueue.empty()) {
+        uint8_t doneKind = ch.writeQueue.front().ctrlKind;
+        ch.writeQueue.pop_front();
+        if (doneKind == kKeepalivePing) ch.pingQueued = false;
+        if (doneKind == kKeepalivePong) ch.pongQueued = false;
+      }
       if (ec) { closeChannel(link, bulk); return; }
       kickWrite(link, bulk);
     });
+}
+
+void PeerHandler::enqueueControlFrame(std::shared_ptr<PeerLink> link,
+                                      bool bulk, uint8_t kind) {
+  if (!link || link->closed) return;
+  PeerChannel& ch = bulk ? link->bulk : link->ctrl;
+  if (!ch.up()) return;
+  if (kind == kKeepalivePing && ch.pingQueued) return;
+  if (kind == kKeepalivePong && ch.pongQueued) return;
+
+  auto frame = std::make_shared<ces::Bytes>();
+  frame->reserve(sizeof(uint32_t) + sizeof(uint16_t) + 1);
+  ces::Buffer::put<uint32_t>(*frame, static_cast<uint32_t>(sizeof(uint16_t) + 1));
+  ces::Buffer::put<uint16_t>(*frame, 0);
+  frame->push_back(kind);
+
+  if (kind == kKeepalivePing) ch.pingQueued = true;
+  if (kind == kKeepalivePong) ch.pongQueued = true;
+
+  // Place ahead of queued app frames while leaving any in-flight front() intact.
+  auto pos = ch.writeQueue.begin();
+  if (ch.writing && !ch.writeQueue.empty()) ++pos;
+  ch.writeQueue.insert(pos, OutFrame{std::move(frame), kind});
+  kickWrite(link, bulk);
 }
 
 void PeerHandler::dialChannel(std::shared_ptr<PeerLink> link, bool bulk) {
@@ -346,6 +420,12 @@ void PeerHandler::reconcileOnce() {
     if (!link->closed && link->outbound) outbound.push_back(link);
   for (const auto& link : outbound) {
     if (link->closed) continue;
+    for (const auto& p : peers) {
+      if (p.ckey == link->ckey && p.dialable) {
+        link->endpoint = p.endpoint;
+        break;
+      }
+    }
     if (!link->ctrl.up() && !link->ctrl.dialing) dialChannel(link, /*bulk=*/false);
     if (link->anyUp() && !link->bulk.up() && !link->bulk.dialing)
       dialChannel(link, /*bulk=*/true);
@@ -354,14 +434,62 @@ void PeerHandler::reconcileOnce() {
 
 void PeerHandler::scheduleReconcile() {
   if (!reconcileTimer_ || !running_.load()) return;
-  reconcileTimer_->expires_after(
-    std::chrono::milliseconds(kReconcileIntervalMs));
+  reconcileTimer_->expires_after(reconcileInterval_);
   auto t = reconcileTimer_;
   t->async_wait([this, t](const boost::system::error_code& ec) {
     if (ec) return;
     if (!running_.load()) return;
     reconcileOnce();
     scheduleReconcile();
+  });
+}
+
+std::chrono::milliseconds PeerHandler::keepaliveTickInterval() const {
+  auto base = std::min(keepaliveInterval_, keepaliveTimeout_);
+  auto step = base / 3;
+  return step.count() >= 50 ? step : std::chrono::milliseconds(50);
+}
+
+void PeerHandler::keepaliveTick() {
+  const auto now = std::chrono::steady_clock::now();
+  std::vector<std::shared_ptr<PeerLink>> snap;
+  snap.reserve(links_.size());
+  for (const auto& [k, link] : links_)
+    if (link && !link->closed) snap.push_back(link);
+
+  bool dropped = false;
+  for (const auto& link : snap) {
+    if (link->closed) continue;
+    for (bool bulk : {false, true}) {
+      if (link->closed) break;
+      PeerChannel& ch = bulk ? link->bulk : link->ctrl;
+      if (!ch.up()) continue;
+      const auto sinceRx = now - ch.lastRx;
+      if (sinceRx >= keepaliveTimeout_) {
+        LOGINFO << "peer " << (bulk ? "bulk" : "control")
+                << " channel keepalive timeout"
+                << SVAR(minx::hashToString(link->ckey));
+        closeChannel(link, bulk);
+        dropped = true;
+      } else if (sinceRx >= keepaliveInterval_ &&
+                 (now - ch.lastPingSent) >= keepaliveInterval_) {
+        ch.lastPingSent = now;
+        enqueueControlFrame(link, bulk, kKeepalivePing);
+      }
+    }
+  }
+  if (dropped) reconcileOnce();
+}
+
+void PeerHandler::scheduleKeepalive() {
+  if (!keepaliveTimer_ || !running_.load()) return;
+  keepaliveTimer_->expires_after(keepaliveTickInterval());
+  auto t = keepaliveTimer_;
+  t->async_wait([this, t](const boost::system::error_code& ec) {
+    if (ec) return;
+    if (!running_.load()) return;
+    keepaliveTick();
+    scheduleKeepalive();
   });
 }
 
@@ -399,7 +527,7 @@ void PeerHandler::serve(std::shared_ptr<minx::RudpStream> stream,
   }
   PeerChannel& ch = bulk ? link->bulk : link->ctrl;
   if (ch.stream) {  // drop a stale half-open stream in this slot
-    ch.stream->shutdown(kRudpStreamCloseTimeout);
+    ch.stream->close();
     ch.stream.reset();
   }
   ch.stream = std::move(stream);
@@ -412,10 +540,12 @@ void PeerHandler::start() {
   auto exec = server_->_rpcTaskIOExecutor();
   if (!exec) return;
   reconcileTimer_ = std::make_shared<boost::asio::steady_timer>(exec);
+  keepaliveTimer_ = std::make_shared<boost::asio::steady_timer>(exec);
   boost::asio::post(exec, [this]() {
     if (!running_.load()) return;
     reconcileOnce();
     scheduleReconcile();
+    scheduleKeepalive();
   });
 }
 
@@ -425,6 +555,11 @@ void PeerHandler::stop() {
     boost::system::error_code ec;
     reconcileTimer_->cancel();
     reconcileTimer_.reset();
+  }
+  if (keepaliveTimer_) {
+    boost::system::error_code ec;
+    keepaliveTimer_->cancel();
+    keepaliveTimer_.reset();
   }
   for (auto& [k, link] : links_) {
     link->closed = true;
@@ -467,14 +602,30 @@ void PeerHandler::reconcileNow() {
   runSync(exec, [this]() { reconcileOnce(); });
 }
 
+void PeerHandler::_testSetTimings(std::chrono::milliseconds keepaliveInterval,
+                                  std::chrono::milliseconds keepaliveTimeout,
+                                  std::chrono::milliseconds reconcileInterval) {
+  auto exec = server_->_rpcTaskIOExecutor();
+  if (!exec) return;
+  runSync(exec, [this, keepaliveInterval, keepaliveTimeout, reconcileInterval]() {
+    if (keepaliveInterval.count() > 0) keepaliveInterval_ = keepaliveInterval;
+    if (keepaliveTimeout.count() > 0) keepaliveTimeout_ = keepaliveTimeout;
+    if (reconcileInterval.count() > 0) reconcileInterval_ = reconcileInterval;
+    if (running_.load()) {
+      scheduleKeepalive();
+      if (reconcileInterval.count() > 0) scheduleReconcile();
+    }
+  });
+}
+
 void PeerHandler::sendMessage(const minx::Hash& destKey,
                               const std::string& service,
                               const uint8_t* data, std::size_t len) {
+  if (service.empty() || service.size() > 0xFFFF) return;
   auto it = links_.find(destKey);
   if (it == links_.end()) return;
   auto link = it->second;
   if (link->closed || !link->anyUp()) return;
-  if (service.size() > 0xFFFF) return;
   uint32_t total =
     static_cast<uint32_t>(sizeof(uint16_t) + service.size() + len);
   if (total > kMaxPeerFrame) return;
@@ -494,7 +645,7 @@ void PeerHandler::sendMessage(const minx::Hash& destKey,
   ces::Buffer::put<uint16_t>(*frame, static_cast<uint16_t>(service.size()));
   frame->insert(frame->end(), service.begin(), service.end());
   if (len > 0) frame->insert(frame->end(), data, data + len);
-  ch.writeQueue.push_back(frame);
+  ch.writeQueue.push_back(OutFrame{std::move(frame), 0});
   kickWrite(link, bulk);
 }
 
