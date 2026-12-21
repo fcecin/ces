@@ -151,12 +151,28 @@ struct ServiceFixture {
     const int64_t b = server->_l2ProgramAccountBalanceSync(h);
     return b < 0 ? 0 : static_cast<uint64_t>(b);
   }
-  // Take all credits out of the wallet of the file at `path`.
-  void emptyWallet(const std::string& path,
-                   const std::array<uint8_t, 32>& programPubkey) {
-    for (int i = 0; i < 5 && wallet(programPubkey) > 0; ++i)
-      server->fileHandler()->debitBalance(path, wallet(programPubkey));
-    BOOST_REQUIRE_EQUAL(wallet(programPubkey), 0u);
+  // The credits that a compute debit leaves in the wallet of a service.
+  uint64_t reserve() { return server->fileHandler()->serviceComputeReserve(); }
+  // Lower a wallet to `target` credits in the ledger. This rolls no rent.
+  void lowerWallet(const std::array<uint8_t, 32>& programPubkey,
+                   uint64_t target) {
+    minx::Hash h{};
+    std::memcpy(h.data(), programPubkey.data(), 32);
+    const uint64_t bal = wallet(programPubkey);
+    BOOST_REQUIRE_GE(bal, target);
+    if (bal > target)
+      BOOST_REQUIRE(server->_l2DebitProgramAccountSync(
+          h, static_cast<int64_t>(bal - target)).ok);
+    BOOST_REQUIRE_EQUAL(wallet(programPubkey), target);
+  }
+  // A compute bill that the wallet of the service at `path` cannot pay. The
+  // debit fails and leaves the reserve.
+  void exhaust(const std::string& path,
+               const std::array<uint8_t, 32>& programPubkey) {
+    BOOST_REQUIRE_GT(wallet(programPubkey), reserve());
+    BOOST_REQUIRE(!server->fileHandler()->debitBalance(
+        path, std::numeric_limits<uint64_t>::max()));
+    BOOST_REQUIRE_EQUAL(wallet(programPubkey), reserve());
   }
   // Move the last rent charge of `path` back by `ageUs`, as if that time had
   // passed at the full rent multiplier (10000 bp).
@@ -364,6 +380,24 @@ uint64_t shellRent(uint64_t us) {
   return static_cast<uint64_t>(static_cast<__uint128_t>(kShellBytes) * kRentFee *
                                us / kDayUs);
 }
+
+// A server where one second of an Activation costs 1'000'000 raw units, so
+// the supervisor bills a real amount in a short test.
+constexpr uint64_t kSlotFee = 1'000'000;
+
+struct ServiceBillFixture : ServiceFixture {
+  ServiceBillFixture()
+      : ServiceFixture([](CesConfig& c) {
+          c.feeComputeSlotSec = static_cast<int64_t>(kSlotFee);
+        }) {}
+  // Run one supervisor tick, which bills each Activation.
+  void tick() { server->computeHandler()->testForceTick(); }
+  bool running(uint64_t pid) {
+    return runSync(server->_rpcTaskIOExecutor(), [&] {
+      return server->computeHandler()->instanceExists(pid);
+    });
+  }
+};
 
 struct ServiceRentFixture : ServiceFixture {
   ServiceRentFixture()
@@ -672,6 +706,7 @@ ces.run()
   // must return false WITHOUT deleting the permanent service or its KV!
   std::string svcPath = "/h/" + hex32(alice.getPublicKeyAsHash()) + "/vault";
   BOOST_CHECK(!server->fileHandler()->debitBalance(svcPath, 999'999'999'999ULL));
+  BOOST_CHECK_EQUAL(wallet(cr.programPubkey), reserve());
 
   // Service STILL exists on disk and its KV data is untouched!
   CesComputeClient::ServiceResolveInfo ri;
@@ -1109,11 +1144,15 @@ BOOST_FIXTURE_TEST_CASE(ServiceCreateNeedsTheUpfrontShellRent, ServiceRentFixtur
   sc.disconnect();
 }
 
-// When the compute bill empties the wallet, the Activation ends and the
-// service stays, with its KV state, so a deposit from anyone starts it again.
-// A service whose wallet stays empty is removed when its shell rent is due,
-// at the next touch.
-BOOST_AUTO_TEST_CASE(AnExhaustedServiceStaysUntilItsShellRentIsDue) {
+// A compute bill never takes the last 24 hours of shell rent from the wallet
+// of a service (FileHandler::serviceComputeReserve). When the bill is more
+// than the wallet has above that reserve, the supervisor takes the credits
+// above it. Then the Activation ends, and the service stays with its KV
+// state. The reserve does not pay for a wake. A deposit from anyone starts
+// the service again. With no deposit, the shell rent uses the reserve, and the
+// first touch after more than 24 hours of rent removes the service.
+BOOST_FIXTURE_TEST_CASE(AnExhaustedServiceStaysUntilItsShellRentIsDue,
+                        ServiceBillFixture) {
   const std::string code = R"lua(
 function on_l2call(memo)
   if memo == "save" then
@@ -1130,7 +1169,7 @@ ces.run()
   CesComputeClient::ServiceCreateParams p;
   p.path = "keep@alice";
   p.codePath = "/p/keep.lua";
-  p.initialDeposit = 10'000'000;
+  p.initialDeposit = 500'000'000;
   p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::WakeOnCall);
   p.autoStart = true;
   CesComputeClient::ServiceCreateResult cr;
@@ -1140,17 +1179,22 @@ ces.run()
   CES_REQUIRE_OK(cc.callByName("keep@alice", 0, bytesOf("save"), rep));
   BOOST_CHECK_EQUAL(strOf(rep), "saved");
   const std::string svc = home(alice) + "keep";
+  auto walletNow = [&] { return wallet(cr.programPubkey); };
+  // One day of rent on 4096 bytes, at fee_file_rent = 1.
+  BOOST_REQUIRE_EQUAL(reserve(), 4096u);
+  // The 60 seconds of slot fee that a wake_on_call start pays.
+  const uint64_t wake = 60 * kSlotFee;
 
-  // The wallet is empty, and the supervisor bills the running Activation.
-  emptyWallet(svc, cr.programPubkey);
+  // The wallet has 50'000 above the reserve, and a tick bills 100'000 for
+  // each 100 ms. The supervisor takes the 50'000 and ends the Activation.
+  lowerWallet(cr.programPubkey, reserve() + 50'000);
   BOOST_REQUIRE(waitUntil([&] {
-    server->computeHandler()->testForceTick();
-    return !runSync(server->_rpcTaskIOExecutor(), [&] {
-      return server->computeHandler()->instanceExists(cr.pid);
-    });
+    tick();
+    return !running(cr.pid);
   }, kTestWaitLimit, std::chrono::milliseconds(100)));
+  BOOST_CHECK_EQUAL(walletNow(), reserve());
 
-  // The service is there, asleep, and cannot pay for a wake.
+  // The service is there, asleep, with its cells. A touch takes nothing.
   CesComputeClient::ServiceResolveInfo ri;
   CES_REQUIRE_OK(cc.resolve("keep@alice", ri));
   BOOST_REQUIRE(ri.exists);
@@ -1159,26 +1203,42 @@ ces.run()
   BOOST_CHECK_EQUAL(ri.pid, 0u);
   BOOST_CHECK(fs::exists(sidecarOf(svc)));
   BOOST_CHECK(fs::is_directory(contentOf(svc)));
+  BOOST_CHECK_EQUAL(walletNow(), reserve());
+
+  // The reserve does not pay for a wake, and a refused wake takes nothing.
   CES_CHECK_RC_EQ(cc.callByName("keep@alice", 0, {}, rep),
                   CES_ERROR_COMPUTE_FUND_TOO_LOW);
+  BOOST_CHECK_EQUAL(walletNow(), reserve());
 
-  // A deposit from another account brings it back, with its state.
-  {
-    CesFileClient fc;
-    CES_REQUIRE_OK(fc.connect("127.0.0.1", rpcPort, visitor));
-    uint64_t bal = 0;
-    CES_REQUIRE_OK(fc.deposit(svc, 5'000'000, bal));
-    BOOST_CHECK_EQUAL(bal, 5'000'000u);
-    fc.disconnect();
-  }
+  // A wake needs its fee above the reserve. One credit less is not sufficient.
+  CesFileClient fc;
+  CES_REQUIRE_OK(fc.connect("127.0.0.1", rpcPort, visitor));
+  uint64_t bal = 0;
+  CES_REQUIRE_OK(fc.deposit(svc, wake - 1, bal));
+  BOOST_CHECK_EQUAL(bal, reserve() + wake - 1);
+  CES_CHECK_RC_EQ(cc.callByName("keep@alice", 0, {}, rep),
+                  CES_ERROR_COMPUTE_FUND_TOO_LOW);
+  BOOST_CHECK_EQUAL(walletNow(), reserve() + wake - 1);
+
+  // The deposit of another account brings the service back, with its state.
+  // The wake fee leaves the reserve in the wallet.
+  CES_REQUIRE_OK(fc.deposit(svc, 1, bal));
+  BOOST_CHECK_EQUAL(bal, reserve() + wake);
+  fc.disconnect();
   CES_REQUIRE_OK(cc.callByName("keep@alice", 0, {}, rep));
   BOOST_CHECK_EQUAL(strOf(rep), "precious_state");
-
-  // The wallet is empty again, and 30 days of shell rent fall due. The next
-  // touch removes the service.
   stopService(cc, "keep@alice");
-  emptyWallet(svc, cr.programPubkey);
-  ageRent(svc, 30 * kDayUs);
+  BOOST_REQUIRE_EQUAL(walletNow(), reserve());
+
+  // 23 hours of shell rent fall due with no deposit. The reserve pays them.
+  ageRent(svc, 23 * kHourUs);
+  CES_REQUIRE_OK(cc.resolve("keep@alice", ri));
+  BOOST_REQUIRE(ri.exists);
+  BOOST_CHECK_EQUAL(walletNow(), reserve() - reserve() * 23 / 24);
+
+  // Two more hours fall due, which is more than the wallet has. The next
+  // touch removes the service.
+  ageRent(svc, 2 * kHourUs);
   CES_REQUIRE_OK(cc.resolve("keep@alice", ri));
   BOOST_CHECK(!ri.exists);
   BOOST_CHECK(!fs::exists(sidecarOf(svc)));
@@ -1188,6 +1248,126 @@ ces.run()
   for (const auto& s : svcs) BOOST_CHECK_NE(s.path, svc);
   CES_CHECK_RC_EQ(cc.callByName("keep@alice", 0, {}, rep),
                   CES_ERROR_TARGET_NOT_FOUND);
+  cc.disconnect();
+}
+
+// A debit of a service wallet has three results. When the wallet covers the
+// amount and the reserve, the debit takes the amount. When a hold of a call
+// in flight covers the shortfall, the debit waits and takes nothing. In each
+// other case the debit takes the credits above the reserve and fails. The
+// service stays each time.
+BOOST_AUTO_TEST_CASE(AServiceDebitLeavesTheReserve) {
+  uploadFile(alice, "/p/noop.lua",
+             "function on_l2call() return 'ok' end\nces.run()\n");
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", rpcPort, alice));
+  CesComputeClient::ServiceCreateParams p;
+  p.path = "floor@alice";
+  p.codePath = "/p/noop.lua";
+  p.initialDeposit = 10'000'000;
+  p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::Manual);
+  CesComputeClient::ServiceCreateResult cr;
+  CES_REQUIRE_OK(cc.serviceCreate(p, cr));
+  const std::string svc = home(alice) + "floor";
+  FileHandler* fh = server->fileHandler();
+  const uint64_t r = reserve();
+  BOOST_REQUIRE_EQUAL(r, 4096u);
+  auto walletNow = [&] { return wallet(cr.programPubkey); };
+  minx::Hash prog{};
+  std::memcpy(prog.data(), cr.programPubkey.data(), 32);
+  bool deferred = true;
+
+  // The wallet covers the amount and the reserve.
+  lowerWallet(cr.programPubkey, r + 1000);
+  BOOST_CHECK(fh->debitBalance(svc, 1000, &deferred));
+  BOOST_CHECK(!deferred);
+  BOOST_CHECK_EQUAL(walletNow(), r);
+
+  // One credit short. The debit takes the 999 above the reserve and fails.
+  BOOST_REQUIRE(fh->creditBalance(svc, 999));
+  BOOST_CHECK(!fh->debitBalance(svc, 1000, &deferred));
+  BOOST_CHECK(!deferred);
+  BOOST_CHECK_EQUAL(walletNow(), r);
+
+  // At the reserve, and below it, a debit takes nothing.
+  BOOST_CHECK(!fh->debitBalance(svc, 1, &deferred));
+  BOOST_CHECK(!deferred);
+  BOOST_CHECK_EQUAL(walletNow(), r);
+  lowerWallet(cr.programPubkey, r - 10);
+  BOOST_CHECK(!fh->debitBalance(svc, 1, &deferred));
+  BOOST_CHECK(!deferred);
+  BOOST_CHECK_EQUAL(walletNow(), r - 10);
+
+  // A hold covers the shortfall. The debit waits and takes nothing.
+  BOOST_REQUIRE(fh->creditBalance(svc, 510));
+  server->accountHolds().add(prog, 500);
+  BOOST_CHECK(!fh->debitBalance(svc, 1000, &deferred));
+  BOOST_CHECK(deferred);
+  BOOST_CHECK_EQUAL(walletNow(), r + 500);
+
+  // The hold is one credit short. The debit does not wait.
+  server->accountHolds().remove(prog, 1);
+  BOOST_CHECK(!fh->debitBalance(svc, 1000, &deferred));
+  BOOST_CHECK(!deferred);
+  BOOST_CHECK_EQUAL(walletNow(), r);
+
+  // The largest amount does not wrap, with the hold there or not.
+  BOOST_REQUIRE(fh->creditBalance(svc, 500));
+  BOOST_CHECK(!fh->debitBalance(svc, std::numeric_limits<uint64_t>::max(),
+                                &deferred));
+  BOOST_CHECK(!deferred);
+  BOOST_CHECK_EQUAL(walletNow(), r);
+  server->accountHolds().remove(prog, 499);
+  BOOST_REQUIRE(fh->creditBalance(svc, 500));
+  BOOST_CHECK(!fh->debitBalance(svc, std::numeric_limits<uint64_t>::max(),
+                                &deferred));
+  BOOST_CHECK(!deferred);
+  BOOST_CHECK_EQUAL(walletNow(), r);
+
+  CesComputeClient::ServiceResolveInfo ri;
+  CES_REQUIRE_OK(cc.resolve("floor@alice", ri));
+  BOOST_CHECK(ri.exists);
+  BOOST_CHECK(ri.isService);
+  cc.disconnect();
+}
+
+// A stop bills the Activation the fees that are pending. That debit leaves
+// the reserve also.
+BOOST_FIXTURE_TEST_CASE(AStopBillLeavesTheReserve, ServiceBillFixture) {
+  uploadFile(alice, "/p/noop.lua",
+             "function on_l2call() return 'ok' end\nces.run()\n");
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", rpcPort, alice));
+  CesComputeClient::ServiceCreateParams p;
+  p.path = "halt@alice";
+  p.codePath = "/p/noop.lua";
+  p.initialDeposit = 500'000'000;
+  p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::WakeOnCall);
+  p.autoStart = true;
+  CesComputeClient::ServiceCreateResult cr;
+  CES_REQUIRE_OK(cc.serviceCreate(p, cr));
+  BOOST_REQUIRE_GT(cr.pid, 0u);
+  const std::string svc = home(alice) + "halt";
+  minx::Hash prog{};
+  std::memcpy(prog.data(), cr.programPubkey.data(), 32);
+
+  // A hold makes each bill of a tick wait, so the fees stay pending. After
+  // the second tick they are more than the 50'000 above the reserve.
+  lowerWallet(cr.programPubkey, reserve() + 50'000);
+  server->accountHolds().add(prog, 1'000'000'000'000ull);
+  tick();
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  tick();
+  server->accountHolds().remove(prog, 1'000'000'000'000ull);
+  BOOST_REQUIRE(running(cr.pid));
+  BOOST_REQUIRE_GE(wallet(cr.programPubkey), reserve());
+
+  stopService(cc, "halt@alice");
+  BOOST_CHECK_EQUAL(wallet(cr.programPubkey), reserve());
+  CesComputeClient::ServiceResolveInfo ri;
+  CES_REQUIRE_OK(cc.resolve("halt@alice", ri));
+  BOOST_CHECK(ri.exists);
+  BOOST_CHECK_EQUAL(wallet(cr.programPubkey), reserve());
   cc.disconnect();
 }
 
@@ -1230,9 +1410,19 @@ ces.run()
   BOOST_REQUIRE_EQUAL(wallet(cr2.programPubkey), 10'000'000u);
   const std::string svc2 = home(alice) + "stay";
 
-  // 30 days pass for the two. `gone` has an empty wallet.
+  // A third service has only its reserve, and owes 23 hours of rent.
+  CesComputeClient::ServiceCreateParams p3 = p2;
+  p3.path = "nap@alice";
+  CesComputeClient::ServiceCreateResult cr3;
+  CES_REQUIRE_OK(cc.serviceCreate(p3, cr3));
+  const std::string svc3 = home(alice) + "nap";
+  exhaust(svc3, cr3.programPubkey);
+  ageRent(svc3, 23 * kHourUs);
+
+  // 30 days pass for the other two. A compute bill left `gone` only its
+  // reserve.
   stopService(cc, "gone@alice");
-  emptyWallet(svc, cr.programPubkey);
+  exhaust(svc, cr.programPubkey);
   ageRent(svc, 30 * kDayUs);
   ageRent(svc2, 30 * kDayUs);
   uint64_t files0 = 0, bytes0 = 0;
@@ -1257,6 +1447,11 @@ ces.run()
   CesComputeClient::ServiceResolveInfo ri;
   CES_REQUIRE_OK(cc.resolve("gone@alice", ri));
   BOOST_CHECK(!ri.exists);
+
+  // The GC left the service whose reserve covers its rent.
+  BOOST_CHECK(fs::exists(sidecarOf(svc3)));
+  BOOST_CHECK(fs::is_directory(contentOf(svc3)));
+  BOOST_CHECK_EQUAL(wallet(cr3.programPubkey), reserve());
 
   // The GC left the service that can pay, and took no rent from it. The next
   // touch takes the 30 days of rent on 4096 bytes, at fee_file_rent = 1.
@@ -1374,8 +1569,14 @@ ces.run()
                         what << ": second drop " << (w - walletNow()));
   };
   oneHourThrough("resolve", touch);
-  oneHourThrough("failed debit", [&] {
-    BOOST_CHECK(!fh->debitBalance(svc, 999'999'999'999'999ull));
+  oneHourThrough("deferred debit", [&] {
+    minx::Hash prog{};
+    std::memcpy(prog.data(), cr.programPubkey.data(), 32);
+    server->accountHolds().add(prog, 999'999'999'999'999ull);
+    bool deferred = false;
+    BOOST_CHECK(!fh->debitBalance(svc, 999'999'999'999'999ull, &deferred));
+    BOOST_CHECK(deferred);
+    server->accountHolds().remove(prog, 999'999'999'999'999ull);
   });
   oneHourThrough("program hash", [&] {
     std::array<uint8_t, 32> h{};
@@ -1393,6 +1594,17 @@ ces.run()
   touch();
   BOOST_CHECK_GE(w + 1 - walletNow(), hour);
   BOOST_CHECK_LE(w + 1 - walletNow(), hour + slack);
+
+  // A debit that the wallet cannot pay rolls the hour, then takes the credits
+  // above the reserve. It records the rent charge also.
+  touch();
+  BOOST_REQUIRE_EQUAL(reserve(), shellRent(kDayUs));
+  BOOST_REQUIRE_GT(walletNow(), reserve() + hour + slack);
+  ageRent(svc, kHourUs);
+  BOOST_CHECK(!fh->debitBalance(svc, 999'999'999'999'999ull));
+  BOOST_CHECK_EQUAL(walletNow(), reserve());
+  touch();
+  BOOST_CHECK_LE(reserve() - walletNow(), slack);
 
   fc.disconnect();
   cc.disconnect();

@@ -1135,6 +1135,36 @@ void creditProgramAccount(CesServer* server, const Sidecar& sc, uint64_t amount)
   server->_l2CreditProgramAccountSync(pubkey, static_cast<int64_t>(amount));
 }
 
+enum class ServiceDebit { Paid, Deferred, Short };
+
+// Debit `amount` from the wallet of a service in one ledger transaction, and
+// leave `reserve` there. A debit that cannot leave it takes the credits above
+// the reserve. The transaction reads the holds with the balance. A call lists
+// its hold before the burn and removes it after the refund, so the sum is
+// never too low.
+ServiceDebit debitServiceWallet(CesServer* server, const Sidecar& sc,
+                                uint64_t amount, uint64_t reserve) {
+  if (!sidecarHasProgramAccount(sc)) return ServiceDebit::Short;
+  minx::Hash prog{};
+  std::memcpy(prog.data(), sc.program_pubkey.data(), 32);
+  const __uint128_t need = static_cast<__uint128_t>(amount) + reserve;
+  ServiceDebit out = ServiceDebit::Short;
+  server->_l2Transact([&](ces::LedgerTxn& t) {
+    const int64_t raw = t.balance(prog);
+    const uint64_t bal = raw > 0 ? static_cast<uint64_t>(raw) : 0;
+    if (bal >= need) {
+      if (t.debitAccount(prog, amount)) out = ServiceDebit::Paid;
+      return;
+    }
+    if (static_cast<__uint128_t>(bal) + server->accountHolds().of(prog) >= need) {
+      out = ServiceDebit::Deferred;
+      return;
+    }
+    if (bal > reserve) t.debitAccount(prog, bal - reserve);
+  });
+  return out;
+}
+
 // Top up a /s/ program account to the server's per-extension local budget (credit
 // only the deficit, never burn). Shared by the boot/lazy reconcile and the daily
 // sweep. cap 0 = off. Returns true if it credited.
@@ -4018,6 +4048,13 @@ bool FileHandler::getProgramHash(
   return true;
 }
 
+uint64_t FileHandler::serviceComputeReserve() const {
+  if (!server_) return 0;
+  const auto& cfg = server_->_config();
+  if (cfg.feeFileRent <= 0) return 0;
+  return computeOwedRent(kStoreBaseBytes, cfg.feeFileRent, 0, kUsecsPerDay);
+}
+
 bool FileHandler::debitBalance(const std::string& name, uint64_t amount,
                                bool* deferred) {
   if (deferred) *deferred = false;
@@ -4040,6 +4077,20 @@ bool FileHandler::debitBalance(const std::string& name, uint64_t amount,
     return false; // chargeRentOrDelete already notified
   }
 
+  // A service stays, and the compute supervisor ends its Activation only.
+  // Its shell rent removes it later (chargeRentOrDelete, gcReclaim).
+  if (sc.type == kFileTypeService) {
+    const ServiceDebit d =
+        debitServiceWallet(server, sc, amount, serviceComputeReserve());
+    if (d == ServiceDebit::Paid) {
+      sc.modified_us = std::max(sc.modified_us, getMicrosSinceEpoch());
+      return writeSidecar(sPath, sc);
+    }
+    if (rentCharged) writeSidecar(sPath, sc);
+    if (d == ServiceDebit::Deferred && deferred) *deferred = true;
+    return false;
+  }
+
   auto debit = debitProgramAccount(server, sc, amount);
   bool insufficient = !debit.ok;
 
@@ -4052,12 +4103,6 @@ bool FileHandler::debitBalance(const std::string& name, uint64_t amount,
     return false;
   }
   if (insufficient) {
-    // A service stays, and the compute supervisor ends its Activation only.
-    // Its shell rent removes it later (chargeRentOrDelete, gcReclaim).
-    if (sc.type == kFileTypeService) {
-      if (rentCharged) writeSidecar(sPath, sc);
-      return false;
-    }
     // Flat file debit exhaustion - treat exactly like rent exhaustion: delete.
     std::error_code ec;
     std::filesystem::remove(cPath, ec);

@@ -285,12 +285,17 @@ public:
                          ces::Bytes& outContent);
   // Debit `amount` from the file's program account (rolls rent first). The
   // file is DELETED if the post-roll balance cannot cover it; returns false.
-  // A service is not deleted for that (only for its rent); returns false.
   // When a call in flight holds credits of the account (CesServer::
   // accountHolds) that cover the shortfall, the file stays, nothing is
   // debited, the result is false and `*deferred` (when given) is true.
+  // A service stays (only its rent removes it). Its debit must leave
+  // serviceComputeReserve() in the wallet. A debit that cannot do so takes
+  // the credits above the reserve and returns false.
   bool debitBalance(const std::string& name, uint64_t amount,
                     bool* deferred = nullptr);
+  // The credits that a debit leaves in the wallet of a service. They are 24
+  // hours of rent on its 4 KiB shell at the base price, or 0 with no file rent.
+  uint64_t serviceComputeReserve() const;
   // Credit `amount` into the file's program account (rolls rent first).
   bool creditBalance(const std::string& name, uint64_t amount);
   // sha256(file_content || file_path), cached in the sidecar until the file

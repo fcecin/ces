@@ -985,16 +985,8 @@ void killByPid(ComputeHandler& H, uint64_t pid) {
   if (!H.stopped_.load() && inst->pendingDebit > 0) {
     uint64_t pd = inst->pendingDebit;
     inst->pendingDebit = 0;
-    if (!isServerZone(inst->sourceName)) {
-      bool deferred = false;
-      if (!fhDebitBalance(H.server_, inst->sourceName, pd, &deferred) && !deferred) {
-        std::array<uint8_t, 32> tmpOwner{};
-        uint64_t remBal = 0;
-        if (fhReadOwnerAndBalance(H.server_, inst->sourceName, tmpOwner, remBal) && remBal > 0) {
-          fhDebitBalance(H.server_, inst->sourceName, std::min(remBal, pd));
-        }
-      }
-    }
+    if (!isServerZone(inst->sourceName))
+      fhDebitBalance(H.server_, inst->sourceName, pd);
   }
   // Tear down any /ces/lua/1 connections routed to this instance
   // before we drop the registry entry, so the lua handler can
@@ -4439,13 +4431,6 @@ bool flushInstanceDebit(ComputeHandler& H, Instance& inst, uint64_t now,
     if (deferredOut) *deferredOut = true;
     return true;
   }
-  // Never forgive partial accrued debt on exhaustion: collect whatever remains
-  // in the service wallet (up to owed) before terminating the Activation.
-  std::array<uint8_t, 32> tmpOwner{};
-  uint64_t remBal = 0;
-  if (fhReadOwnerAndBalance(H.server_, inst.sourceName, tmpOwner, remBal) && remBal > 0) {
-    fhDebitBalance(H.server_, inst.sourceName, std::min(remBal, owed));
-  }
   inst.lastKnownBalance = 0;
   inst.pendingDebit = 0;
   return false;
@@ -6179,7 +6164,8 @@ void ComputeHandler::ensureServiceRunning(
           ? kServiceWakeUpfrontSeconds
           : kUpfrontSeconds;
   uint64_t upfront = serverZone ? 0 : slot * upfrontSecs;
-  if (!serverZone && meta.balance < upfront) {
+  if (!serverZone && (meta.balance < upfront ||
+                      meta.balance - upfront < fh->serviceComputeReserve())) {
     if (done) done(CES_ERROR_COMPUTE_FUND_TOO_LOW, 0);
     return;
   }
