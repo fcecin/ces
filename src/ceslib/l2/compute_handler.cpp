@@ -2993,6 +2993,26 @@ uint64_t slotFeePerSec(const CesConfig& cfg) {
   return static_cast<uint64_t>(s);
 }
 
+uint64_t serviceWakeUpfront(const CesServer* server, const ServiceMeta& meta) {
+  if (isServerZone(meta.path)) return 0;
+  const auto& cfg = server->_config();
+  const uint64_t slot =
+      server->discountFee(FeeKind::ComputeSlot, slotFeePerSec(cfg));
+  const uint64_t upfrontSecs =
+      (meta.wakePolicy == static_cast<uint8_t>(ServiceWakePolicy::WakeOnCall))
+          ? kServiceWakeUpfrontSeconds
+          : kUpfrontSeconds;
+  return slot * upfrontSecs;
+}
+
+bool serviceHasWakeFunds(const CesServer* server, const FileHandler* fh,
+                         const ServiceMeta& meta) {
+  if (isServerZone(meta.path)) return true;
+  const uint64_t upfront = serviceWakeUpfront(server, meta);
+  return meta.balance >= upfront &&
+         meta.balance - upfront >= fh->serviceComputeReserve();
+}
+
 // ---------------------------------------------------------------------------
 // LAUNCH
 // ---------------------------------------------------------------------------
@@ -4886,6 +4906,8 @@ void dispatchResolve(std::shared_ptr<ReqCtx> ctx, ces::Bytes pre) {
   putLenPrefixedStr(body, r.redirect);
   // New fields go at the end: an older client does not read them.
   body.insert(body.end(), r.runningCodeSha256.begin(), r.runningCodeSha256.end());
+  body.push_back(r.canWake ? 1 : 0);
+  body.push_back(r.lowBalance ? 1 : 0);
   sendResponseAndLoop(ctx, CES_OK, wrapVarResp(body));
 }
 
@@ -6094,13 +6116,33 @@ bool ComputeHandler::resolveTarget(const std::string& rawTarget,
       out.manifestName = live->extName;
       out.manifestVersion = live->extVersion;
       out.manifestDesc = live->extDescription;
+      out.canWake = true;
+      out.lowBalance = false;
       return true;
     }
-    // Only a service gets here.
+    // Only a service gets here. Check wake funding from ledger balance without
+    // waking the service.
     out.state = static_cast<uint8_t>(
         meta.wakePolicy == static_cast<uint8_t>(ServiceWakePolicy::WakeOnCall)
             ? ServiceRunState::Hibernated
             : ServiceRunState::Offline);
+    if (isServerZone(meta.path)) {
+      out.canWake = true;
+      out.lowBalance = false;
+    } else {
+      bool hasProg = false;
+      for (uint8_t b : meta.programPubkey) {
+        if (b != 0) { hasProg = true; break; }
+      }
+      if (hasProg) {
+        minx::Hash progKey{};
+        std::memcpy(progKey.data(), meta.programPubkey.data(), 32);
+        const int64_t rawBal = server_->_l2ProgramAccountBalanceSync(progKey);
+        meta.balance = rawBal < 0 ? 0 : static_cast<uint64_t>(rawBal);
+      }
+      out.canWake = serviceHasWakeFunds(server_, fh, meta);
+      out.lowBalance = !out.canWake;
+    }
     return true;
   }
   return false;
@@ -6181,14 +6223,8 @@ void ComputeHandler::ensureServiceRunning(
     return;
   }
 
-  uint64_t slot = server_->discountFee(FeeKind::ComputeSlot, slotFeePerSec(cfg));
-  uint64_t upfrontSecs =
-      (meta.wakePolicy == static_cast<uint8_t>(ServiceWakePolicy::WakeOnCall))
-          ? kServiceWakeUpfrontSeconds
-          : kUpfrontSeconds;
-  uint64_t upfront = serverZone ? 0 : slot * upfrontSecs;
-  if (!serverZone && (meta.balance < upfront ||
-                      meta.balance - upfront < fh->serviceComputeReserve())) {
+  const uint64_t upfront = serviceWakeUpfront(server_, meta);
+  if (!serviceHasWakeFunds(server_, fh, meta)) {
     if (done) done(CES_ERROR_COMPUTE_FUND_TOO_LOW, 0);
     return;
   }

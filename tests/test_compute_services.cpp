@@ -1950,4 +1950,146 @@ ces.run()
   cc.disconnect();
 }
 
+// RESOLVE reports canWake and lowBalance from balance/metadata without waking
+// hibernated or offline services.
+BOOST_AUTO_TEST_CASE(ResolveReportsCanWakeAndLowBalanceWithoutWaking) {
+  const std::string code = "function on_l2call() return 'awake' end\nces.run()\n";
+  uploadFile(alice, "/p/canwake.lua", code);
+
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", rpcPort, alice));
+  CesFileClient fc;
+  CES_REQUIRE_OK(fc.connect("127.0.0.1", rpcPort, alice));
+
+  // Missing target: exists == false, canWake == false, lowBalance == false.
+  CesComputeClient::ServiceResolveInfo ri;
+  CES_REQUIRE_OK(cc.resolve("nosuch@alice", ri));
+  BOOST_CHECK(!ri.exists);
+  BOOST_CHECK(!ri.canWake);
+  BOOST_CHECK(!ri.lowBalance);
+
+  // Funded hibernated service resolves canWake == true without waking.
+  CesComputeClient::ServiceCreateParams p;
+  p.path = "nap@alice";
+  p.codePath = "/p/canwake.lua";
+  p.initialDeposit = 20'000'000;
+  p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::WakeOnCall);
+  CesComputeClient::ServiceCreateResult cr;
+  CES_REQUIRE_OK(cc.serviceCreate(p, cr));
+  BOOST_REQUIRE_EQUAL(cr.pid, 0u);
+  const std::string svc = home(alice) + "nap";
+
+  CES_REQUIRE_OK(cc.resolve("nap@alice", ri));
+  BOOST_REQUIRE(ri.exists);
+  BOOST_CHECK(ri.isService);
+  BOOST_CHECK_EQUAL(ri.state, static_cast<uint8_t>(ServiceRunState::Hibernated));
+  BOOST_CHECK_EQUAL(ri.pid, 0u);
+  BOOST_CHECK(ri.canWake);
+  BOOST_CHECK(!ri.lowBalance);
+
+  // Drain down to serviceComputeReserve(): RESOLVE reports canWake == false,
+  // lowBalance == true without waking the service.
+  const uint64_t r = reserve();
+  const uint64_t wakeUpfront = 60;  // kServiceWakeUpfrontSeconds * feeComputeSlotSec(1)
+  lowerWallet(cr.programPubkey, r);
+  CES_REQUIRE_OK(cc.resolve("nap@alice", ri));
+  BOOST_REQUIRE(ri.exists);
+  BOOST_CHECK_EQUAL(ri.state, static_cast<uint8_t>(ServiceRunState::Hibernated));
+  BOOST_CHECK_EQUAL(ri.pid, 0u);
+  BOOST_CHECK(!ri.canWake);
+  BOOST_CHECK(ri.lowBalance);
+
+  // Check cesh CLI JSON and human output while drained.
+  const std::string cesh =
+      ces::e2e::findCeshBinary() + " -l fatal --server localhost:" +
+      std::to_string(serverPort) + " --rpc-port " + std::to_string(rpcPort);
+  const std::string env = "CESH_WALLET=\"" + alice.getPrivateKeyHexStr() + "\" ";
+  auto json = ces::e2e::runExpect(env + cesh + " -q compute service resolve nap@alice");
+  BOOST_CHECK_EQUAL(json.exitCode, 0);
+  ces::e2e::assertContains(json.out, "\"canWake\":false");
+  ces::e2e::assertContains(json.out, "\"lowBalance\":true");
+  auto human = ces::e2e::runExpect(env + cesh + " compute service resolve nap@alice");
+  ces::e2e::assertContains(human.out, "CanWake:");
+  ces::e2e::assertContains(human.out, "LowBalance:");
+
+  // Predicts COMPUTE_FUND_TOO_LOW accurately, and 1 credit short is still false.
+  ces::Bytes rep;
+  CES_CHECK_RC_EQ(cc.callByName("nap@alice", 0, {}, rep),
+                  CES_ERROR_COMPUTE_FUND_TOO_LOW);
+  uint64_t bal = 0;
+  CES_REQUIRE_OK(fc.deposit(svc, wakeUpfront - 1, bal));
+  BOOST_CHECK_EQUAL(bal, r + wakeUpfront - 1);
+  CES_REQUIRE_OK(cc.resolve("nap@alice", ri));
+  BOOST_CHECK_EQUAL(ri.state, static_cast<uint8_t>(ServiceRunState::Hibernated));
+  BOOST_CHECK_EQUAL(ri.pid, 0u);
+  BOOST_CHECK(!ri.canWake);
+  BOOST_CHECK(ri.lowBalance);
+
+  // One more credit reaches reserve + wakeUpfront: RESOLVE reports canWake == true
+  // and keeps the service hibernated.
+  CES_REQUIRE_OK(fc.deposit(svc, 1, bal));
+  BOOST_CHECK_EQUAL(bal, r + wakeUpfront);
+  CES_REQUIRE_OK(cc.resolve("nap@alice", ri));
+  BOOST_CHECK_EQUAL(ri.state, static_cast<uint8_t>(ServiceRunState::Hibernated));
+  BOOST_CHECK_EQUAL(ri.pid, 0u);
+  BOOST_CHECK(ri.canWake);
+  BOOST_CHECK(!ri.lowBalance);
+
+  json = ces::e2e::runExpect(env + cesh + " -q compute service resolve nap@alice");
+  ces::e2e::assertContains(json.out, "\"canWake\":true");
+  ces::e2e::assertContains(json.out, "\"lowBalance\":false");
+  human = ces::e2e::runExpect(env + cesh + " compute service resolve nap@alice");
+  ces::e2e::assertNotContains(human.out, "LowBalance:");
+
+  // Waking now succeeds; while online canWake is true and lowBalance is false.
+  CES_REQUIRE_OK(cc.callByName("nap@alice", 0, {}, rep));
+  BOOST_CHECK_EQUAL(strOf(rep), "awake");
+  CES_REQUIRE_OK(cc.resolve("nap@alice", ri));
+  BOOST_CHECK_EQUAL(ri.state, static_cast<uint8_t>(ServiceRunState::Online));
+  BOOST_CHECK_GT(ri.pid, 0u);
+  BOOST_CHECK(ri.canWake);
+  BOOST_CHECK(!ri.lowBalance);
+
+  // Manual (offline) service uses the 900s upfront window.
+  CesComputeClient::ServiceCreateParams mp;
+  mp.path = "man@alice";
+  mp.codePath = "/p/canwake.lua";
+  mp.initialDeposit = 20'000'000;
+  mp.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::Manual);
+  CesComputeClient::ServiceCreateResult mcr;
+  CES_REQUIRE_OK(cc.serviceCreate(mp, mcr));
+  const uint64_t manualUpfront = 15 * 60;
+  lowerWallet(mcr.programPubkey, r + manualUpfront - 1);
+  CES_REQUIRE_OK(cc.resolve("man@alice", ri));
+  BOOST_CHECK_EQUAL(ri.state, static_cast<uint8_t>(ServiceRunState::Offline));
+  BOOST_CHECK_EQUAL(ri.pid, 0u);
+  BOOST_CHECK(!ri.canWake);
+  BOOST_CHECK(ri.lowBalance);
+  uint64_t mpid = 0, mstarted = 0;
+  CES_CHECK_RC_EQ(cc.serviceStart("man@alice", mpid, mstarted),
+                  CES_ERROR_COMPUTE_FUND_TOO_LOW);
+  CES_REQUIRE_OK(fc.deposit(home(alice) + "man", 1, bal));
+  CES_REQUIRE_OK(cc.resolve("man@alice", ri));
+  BOOST_CHECK_EQUAL(ri.state, static_cast<uint8_t>(ServiceRunState::Offline));
+  BOOST_CHECK_EQUAL(ri.pid, 0u);
+  BOOST_CHECK(ri.canWake);
+  BOOST_CHECK(!ri.lowBalance);
+
+  // Live non-service flat /s/ target: canWake == true, lowBalance == false.
+  BOOST_REQUIRE(server->fileHandler()->writeServerFile("/s/flat_canwake.lua", code));
+  CES_REQUIRE_OK(runSync(server->_rpcTaskIOExecutor(), [&] {
+    return server->computeHandler()->launchInternal("/s/flat_canwake.lua");
+  }));
+  BOOST_REQUIRE(waitUntil([&] {
+    return cc.resolve("/s/flat_canwake.lua", ri) == CES_OK && ri.exists;
+  }));
+  BOOST_CHECK(!ri.isService);
+  BOOST_CHECK_EQUAL(ri.state, static_cast<uint8_t>(ServiceRunState::Online));
+  BOOST_CHECK(ri.canWake);
+  BOOST_CHECK(!ri.lowBalance);
+
+  fc.disconnect();
+  cc.disconnect();
+}
+
 BOOST_AUTO_TEST_SUITE_END()

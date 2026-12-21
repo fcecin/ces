@@ -138,6 +138,8 @@ std::string serviceResolveJson(const ces::CesComputeClient::ServiceResolveInfo& 
   o += ",\"idleSleepS\":" + std::to_string(r.idleSleepS);
   o += ",\"tier\":\"" + std::string(serviceTierName(r.tier)) + "\"";
   o += ",\"memMax\":" + std::to_string(r.memMax);
+  o += ",\"canWake\":" + std::string(r.canWake ? "true" : "false");
+  o += ",\"lowBalance\":" + std::string(r.lowBalance ? "true" : "false");
   o += ",\"manifest\":{\"name\":\"" + jesc(r.manifestName) +
        "\",\"version\":\"" + jesc(r.manifestVersion) +
        "\",\"description\":\"" + jesc(r.manifestDesc) + "\"}";

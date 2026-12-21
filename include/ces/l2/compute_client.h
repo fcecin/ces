@@ -89,6 +89,8 @@ public:
     std::string manifestVersion;
     std::string manifestDesc;
     std::string redirect;
+    bool canWake = false;
+    bool lowBalance = false;
   };
 
   struct ServiceCreateParams {

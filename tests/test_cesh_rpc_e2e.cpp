@@ -478,6 +478,31 @@ BOOST_AUTO_TEST_CASE(AServiceFromCreateToDestroy) {
   rpc->err("service_create", p({{"path", "poor@owner"}, {"code_path", home() + "v1.lua"},
                                 {"deposit", 1000}, {"start", true}}),
            "COMPUTE_FUND_TOO_LOW", false);
+  // Resolving a drained hibernated service reports canWake=false, lowBalance=true
+  // without waking it.
+  json::object pr = rpc->ok("service_resolve", p({{"target", "poor@owner"}}));
+  BOOST_CHECK_EQUAL(str(pr, "state"), "hibernated");
+  BOOST_CHECK_EQUAL(num(pr, "pid"), 0);
+  BOOST_CHECK(!pr.at("canWake").as_bool());
+  BOOST_CHECK(pr.at("lowBalance").as_bool());
+  // Top up to exact serviceComputeReserve(): still cannot wake.
+  const uint64_t res = server->fileHandler()->serviceComputeReserve();
+  const uint64_t poorBal = json::value_to<uint64_t>(
+      rpc->ok("file_stat", p({{"path", "poor"}})).at("balance"));
+  BOOST_REQUIRE_LT(poorBal, res);
+  rpc->ok("file_deposit", p({{"path", "poor"}, {"amount", res - poorBal}}));
+  pr = rpc->ok("service_resolve", p({{"target", "poor@owner"}}));
+  BOOST_CHECK_EQUAL(str(pr, "state"), "hibernated");
+  BOOST_CHECK_EQUAL(num(pr, "pid"), 0);
+  BOOST_CHECK(!pr.at("canWake").as_bool());
+  BOOST_CHECK(pr.at("lowBalance").as_bool());
+  // Deposit wake upfront (60s * slot 1): canWake flips to true, still hibernated.
+  rpc->ok("file_deposit", p({{"path", "poor"}, {"amount", 60}}));
+  pr = rpc->ok("service_resolve", p({{"target", "poor@owner"}}));
+  BOOST_CHECK_EQUAL(str(pr, "state"), "hibernated");
+  BOOST_CHECK_EQUAL(num(pr, "pid"), 0);
+  BOOST_CHECK(pr.at("canWake").as_bool());
+  BOOST_CHECK(!pr.at("lowBalance").as_bool());
   rpc->ok("service_destroy", p({{"target", "poor@owner"}}));
 
   json::object r = rpc->ok("service_create", p({{"path", "app@owner"}, {"pin", true},
@@ -492,7 +517,12 @@ BOOST_AUTO_TEST_CASE(AServiceFromCreateToDestroy) {
   BOOST_CHECK_EQUAL(str(r, "state"), "online");
   BOOST_CHECK_EQUAL(str(r, "tier"), "micro");
   BOOST_CHECK_EQUAL(str(r, "runningCodeSha256"), shaHex(v1));
-  BOOST_CHECK(!rpc->ok("service_resolve", p({{"target", "none@owner"}})).at("exists").as_bool());
+  BOOST_CHECK(r.at("canWake").as_bool());
+  BOOST_CHECK(!r.at("lowBalance").as_bool());
+  const json::object missing = rpc->ok("service_resolve", p({{"target", "none@owner"}}));
+  BOOST_CHECK(!missing.at("exists").as_bool());
+  BOOST_CHECK(!missing.at("canWake").as_bool());
+  BOOST_CHECK(!missing.at("lowBalance").as_bool());
 
   // A memo with newlines and any bytes, larger than the 8 KiB of a command line.
   std::string memo;

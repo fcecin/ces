@@ -127,6 +127,8 @@ struct ComputeResolveResult {
   std::string manifestVersion;
   std::string manifestDesc;
   std::string redirect;          // non-empty for 1-hop cross-server L1 Alias redirect
+  bool canWake = false;          // true if online or wallet covers wake/start above reserve
+  bool lowBalance = false;       // true if local target exists and !canWake
 };
 
 class ComputeHandler : public CesPlexHandler {

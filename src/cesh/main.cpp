@@ -2923,6 +2923,9 @@ int ceshRun(int argc, char* argv[]) {
           print_field("RpcPort",    info.rpcPort);
           print_field("Listening",  info.acceptsConn ? "yes" : "no");
           print_field("WakePolicy", wakePolicyName(info.wakePolicy));
+          print_field("CanWake",    info.canWake ? "yes" : "no");
+          if (info.lowBalance)
+            print_field("LowBalance", "yes");
           print_field("Tier",       serviceTierName(info.tier));
           if (!info.manifestName.empty())
             print_field("Manifest", termSafe(info.manifestName) + " " +

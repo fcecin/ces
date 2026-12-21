@@ -380,6 +380,13 @@ uint8_t CesComputeClient::resolve(const std::string& target,
     // An older server ends the reply here.
     if (buf.remaining() >= out.runningCodeSha256.size())
       out.runningCodeSha256 = buf.get<std::array<uint8_t, 32>>();
+    if (buf.remaining() >= 2) {
+      out.canWake    = buf.get<uint8_t>() != 0;
+      out.lowBalance = buf.get<uint8_t>() != 0;
+    } else if (out.exists && out.redirect.empty()) {
+      out.canWake = true;
+      out.lowBalance = false;
+    }
   } catch (const std::out_of_range&) {
     return CES_ERROR_INTERNAL;
   }
