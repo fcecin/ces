@@ -18,7 +18,8 @@ browser ──HTTPS :443──> nginx ──127.0.0.1:8088──> cesweb (Node) 
 ```
 
 - **nginx** (apt): TLS on :443 (Let's Encrypt), :80 → :443; reverse-proxies the
-  loopback gateway; forwards the WebSocket upgrade on `/dev/dial`; per-IP caps.
+  loopback gateway; forwards the WebSocket upgrade on `/dev/dial`, `/service/`
+  and `/i/`; per-IP caps.
 - **cesweb**: the Node gateway, loopback only, behind nginx. systemd unit.
 - **cesh**: a release build (`-q` / `--server-key`) in `/opt/cesweb`, separate
   from any CES install.

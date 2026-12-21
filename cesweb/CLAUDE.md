@@ -311,8 +311,10 @@ release rebuild (use it when only the JS/nginx changed).
 
 - `deploy/cesweb.service` / `deploy/nginx-cesweb.conf` — TEMPLATES; deploy.sh
   renders `@@CESHOST@@` / `@@DOMAIN@@` from env at ship time, so they stay
-  generic. TLS (`:443`, `:80`→301); `location /dev/dial` forwards the WebSocket
-  upgrade and lets sessions stay open (cesweb's own caps bound them). Ubuntu
+  generic. TLS (`:443`, `:80`→301); `location /dev/dial`, `/service/` and `/i/`
+  forward the WebSocket upgrade and let sessions stay open (cesweb's own caps
+  bound them). `/service/` and `/i/` also serve HTTP, so their `Connection`
+  header comes from a `map` (`upgrade` for a handshake, else `close`). Ubuntu
   24.04 nginx 1.24 rejects `http2 on;` — don't add it.
 - `deploy/cache-clear.sh` — `HOST=user@server bash deploy/cache-clear.sh` wipes
   the gateway's `/opt/cesweb/cache` and restarts cesweb, forcing a full refresh.
