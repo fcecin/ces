@@ -14,6 +14,7 @@
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <optional>
 #include <thread>
 
 namespace ces::rpc {
@@ -386,11 +387,18 @@ json::object fileGet(Session& s, Params& p) {
   const std::string path = pathParam(s, p);
   const std::string out = p.str("out_path", "");
   const uint64_t max = p.num("max_bytes", out.empty() ? kMaxInlineFile : UINT64_MAX);
+  std::optional<uint64_t> maxPricePerKb;
+  if (p.has("max_price_per_kb")) maxPricePerKb = p.num("max_price_per_kb");
   p.done();
   if (out.empty() && max > kMaxInlineFile)
     badParams("\"max_bytes\" is at most " + std::to_string(kMaxInlineFile) +
               " without \"out_path\"");
   json::object o = statOf(s, path);
+  const uint64_t pricePerKb = json::value_to<uint64_t>(o.at("pricePerKb"));
+  if (maxPricePerKb && pricePerKb > *maxPricePerKb)
+    throw RpcError("PRICE_TOO_HIGH", true,
+                   path + " has pricePerKb " + std::to_string(pricePerKb) +
+                     ", and the limit is " + std::to_string(*maxPricePerKb));
   const uint64_t size = json::value_to<uint64_t>(o.at("size"));
   if (size > max)
     throw RpcError("TOO_BIG", true, path + " has " + std::to_string(size) +
@@ -404,8 +412,8 @@ json::object fileGet(Session& s, Params& p) {
                                     [&](const ces::Bytes& chunk) {
                                       data.insert(data.end(), chunk.begin(), chunk.end());
                                       return true;
-                                    })
-                      : getDiskFileTo(fc, path, size, out);
+                                    }, maxPricePerKb)
+                      : getDiskFileTo(fc, path, size, out, maxPricePerKb);
     return got.rc;
   }));
   if (!got.ok()) throw RpcError("LOCAL_FILE", true, got.what);

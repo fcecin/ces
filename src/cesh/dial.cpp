@@ -879,6 +879,9 @@ const char* attachErrorName(uint8_t s) {
     case CES_ERROR_COMPUTE_INSTANCE_NOT_FOUND: return "instance not found";
     case CES_ERROR_COMPUTE_SERVICE_OFFLINE:    return "service is offline";
     case CES_ERROR_COMPUTE_CODE_MISMATCH:      return "service code hash mismatch";
+    case CES_ERROR_COMPUTE_FUND_TOO_LOW:       return "service fund too low";
+    case CES_ERROR_COMPUTE_MAX_INSTANCES:      return "compute max instances reached";
+    case CES_ERROR_INSUFFICIENT_BALANCE:       return "insufficient balance";
     case CES_ERROR_NOT_LISTENING:              return "instance not listening";
     case CES_ERROR_PROTO_REJECTED:             return "protocol rejected";
     case CES_ERROR_BAD_NAME:                   return "bad name";

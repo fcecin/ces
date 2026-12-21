@@ -190,12 +190,13 @@ DiskPut putDiskFileFrom(const std::function<CesClient&()>& getMain, CesFileClien
 }
 
 DiskGet getDiskFile(CesFileClient& fc, const std::string& remote, uint64_t size,
-                    const std::function<bool(const ces::Bytes& chunk)>& sink) {
+                    const std::function<bool(const ces::Bytes& chunk)>& sink,
+                    std::optional<uint64_t> maxPricePerKb) {
   for (uint64_t at = 0; at < size;) {
     const auto n = static_cast<uint32_t>(std::min<uint64_t>(kChunkSize, size - at));
     ces::Bytes chunk;
     minx::Hash rangeHash;
-    const uint8_t rc = fc.read(remote, at, n, chunk, rangeHash);
+    const uint8_t rc = fc.read(remote, at, n, chunk, rangeHash, maxPricePerKb);
     if (rc != CES_OK) return {rc, "read at offset " + std::to_string(at) + " failed"};
     if (!sink(chunk)) return {CES_OK, "write failed at offset " + std::to_string(at)};
     if (chunk.empty()) return {CES_ERROR_INTERNAL, "read at offset " + std::to_string(at) + " failed"};
@@ -205,7 +206,8 @@ DiskGet getDiskFile(CesFileClient& fc, const std::string& remote, uint64_t size,
 }
 
 DiskGet getDiskFileTo(CesFileClient& fc, const std::string& remote, uint64_t size,
-                      const std::string& path) {
+                      const std::string& path,
+                      std::optional<uint64_t> maxPricePerKb) {
   const uint64_t seq = gPartSeq.fetch_add(1, std::memory_order_relaxed);
   const std::filesystem::path part(
       path + ".part." + std::to_string(currentPid()) + "." + std::to_string(seq));
@@ -215,7 +217,7 @@ DiskGet getDiskFileTo(CesFileClient& fc, const std::string& remote, uint64_t siz
     out.write(reinterpret_cast<const char*>(chunk.data()),
               static_cast<std::streamsize>(chunk.size()));
     return static_cast<bool>(out);
-  });
+  }, maxPricePerKb);
   out.close();
   std::error_code ec;
   if (got.ok() && !out) got = {CES_OK, "failed to flush " + path};

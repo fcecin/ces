@@ -8,6 +8,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 
 struct DiskPut {
@@ -41,9 +42,11 @@ struct DiskGet {
 // Read `size` bytes of `remote` and give each chunk to `sink`, so the peak
 // memory is one chunk. A sink that returns false ends the download.
 DiskGet getDiskFile(ces::CesFileClient& fc, const std::string& remote, uint64_t size,
-                    const std::function<bool(const ces::Bytes& chunk)>& sink);
+                    const std::function<bool(const ces::Bytes& chunk)>& sink,
+                    std::optional<uint64_t> maxPricePerKb = std::nullopt);
 
 // The same into the local file `path`. It writes `path`.part and renames it over
 // `path` at the end, so a failure leaves the old file as it was.
 DiskGet getDiskFileTo(ces::CesFileClient& fc, const std::string& remote, uint64_t size,
-                      const std::string& path);
+                      const std::string& path,
+                      std::optional<uint64_t> maxPricePerKb = std::nullopt);

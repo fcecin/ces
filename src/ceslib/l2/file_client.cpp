@@ -124,13 +124,18 @@ uint8_t CesFileClient::write(
 uint8_t CesFileClient::read(
     const std::string& name,
     uint64_t offset, uint32_t length,
-    ces::Bytes& outContent, minx::Hash& outRangeHash) {
+    ces::Bytes& outContent, minx::Hash& outRangeHash,
+    std::optional<uint64_t> maxPricePerKb) {
   ces::Bytes pre;
   ces::Buffer::put<uint32_t>(pre, CES_NONCELESS);
   ces::Buffer::put<uint64_t>(pre, offset);
   ces::Buffer::put<uint32_t>(pre, length);
   ces::Buffer::put<uint16_t>(pre, static_cast<uint16_t>(name.size()));
   pre.insert(pre.end(), name.begin(), name.end());
+  if (maxPricePerKb) {
+    ces::Buffer::put<uint8_t>(pre, 1);
+    ces::Buffer::put<uint64_t>(pre, *maxPricePerKb);
+  }
   auto env = impl_->chan->buildEnvelope(kVerbRead, pre);
 
   ces::Bytes resp, body;

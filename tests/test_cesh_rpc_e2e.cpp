@@ -10,6 +10,7 @@
 
 #include <ces/account.h>
 #include <ces/l2/compute_handler.h>
+#include <ces/l2/file_client.h>
 #include <ces/l2/file_handler.h>
 #include <ces/l2/think_backend.h>
 #include <ces/l2/think_handler.h>
@@ -917,6 +918,95 @@ BOOST_AUTO_TEST_CASE(ThinkAndMail) {
   BOOST_REQUIRE(waitUntil([&] { std::lock_guard<std::mutex> lk(mu); return !sent.empty(); }));
   BOOST_CHECK_EQUAL(sent[0].to, "a@example.com");
 #endif
+}
+
+// file_get max_price_per_kb enforces price caps both client-side and atomically
+// on the server before charging any readPrice, and file_stat/file_get expose pricePerKb.
+BOOST_AUTO_TEST_CASE(FileGetMaxPricePerKbAtomicGuard) {
+  const std::string body = "priced file payload bytes";
+  const std::string remote = home() + "priced.txt";
+  rpc->ok("file_put", p({{"path", "priced.txt"}, {"data", body}, {"deposit", 10'000'000}}));
+
+  // Free file: pricePerKb == 0 in file_stat and file_get, max_price_per_kb: 0 succeeds.
+  json::object st = rpc->ok("file_stat", p({{"path", remote}, {"account", "@1"}}));
+  BOOST_CHECK_EQUAL(num(st, "pricePerKb"), 0);
+  json::object got = rpc->ok("file_get", p({{"path", remote}, {"account", "@1"},
+                                            {"max_price_per_kb", 0}}));
+  BOOST_CHECK_EQUAL(num(got, "pricePerKb"), 0);
+  BOOST_CHECK_EQUAL(unb64(str(got, "data_b64")), body);
+
+  // Set non-zero read price as owner.
+  const uint64_t kPrice = 500'000;
+  {
+    CesFileClient ofc;
+    CES_REQUIRE_OK(ofc.connect("127.0.0.1", server->_rpcBoundPort(), owner));
+    uint64_t outPrice = 0;
+    CES_REQUIRE_OK(ofc.setPrice(remote, kPrice, outPrice));
+    BOOST_CHECK_EQUAL(outPrice, kPrice);
+    ofc.disconnect();
+  }
+
+  st = rpc->ok("file_stat", p({{"path", remote}, {"account", "@1"}}));
+  BOOST_CHECK_EQUAL(num(st, "pricePerKb"), static_cast<int64_t>(kPrice));
+
+  // file_get rejects with PRICE_TOO_HIGH (pre_exec: true) when pricePerKb > cap,
+  // crediting 0 readPrice to the file wallet.
+  const int64_t fileBalBefore = num(st, "balance");
+  rpc->err("file_get", p({{"path", remote}, {"account", "@1"}, {"max_price_per_kb", 0}}),
+           "PRICE_TOO_HIGH", true);
+  rpc->err("file_get", p({{"path", remote}, {"account", "@1"},
+                          {"max_price_per_kb", kPrice - 1}}),
+           "PRICE_TOO_HIGH", true);
+  rpc->err("file_get", p({{"path", remote}, {"account", "@1"}, {"max_price_per_kb", -1}}),
+           "BAD_PARAMS", true);
+  const int64_t fileBalAfterReject =
+      num(rpc->ok("file_stat", p({{"path", remote}, {"account", "@1"}})), "balance");
+  BOOST_CHECK_LE(fileBalAfterReject, fileBalBefore);
+
+  // Direct wire READ with maxPricePerKb proves atomic server-side enforcement
+  // (TOCTOU window closed) charging 0 raw credits to caller and 0 to file wallet.
+  {
+    CesFileClient ffc;
+    CES_REQUIRE_OK(ffc.connect("127.0.0.1", server->_rpcBoundPort(), friendKey));
+    server->_drainLogic();
+    const int64_t friendBefore =
+        server->_l2ProgramAccountBalanceSync(friendKey.getPublicKeyAsHash());
+    CesFileClient::StatInfo siBefore;
+    CES_REQUIRE_OK(ffc.stat(remote, siBefore));
+    const int64_t friendAfterStat =
+        server->_l2ProgramAccountBalanceSync(friendKey.getPublicKeyAsHash());
+
+    ces::Bytes out;
+    minx::Hash rangeHash{};
+    CES_CHECK_RC_EQ(ffc.read(remote, 0, static_cast<uint32_t>(body.size()),
+                             out, rangeHash, /*maxPricePerKb=*/uint64_t{0}),
+                    CES_ERROR_PRICE_TOO_HIGH);
+    BOOST_CHECK(out.empty());
+    server->_drainLogic();
+    const int64_t friendAfterReject =
+        server->_l2ProgramAccountBalanceSync(friendKey.getPublicKeyAsHash());
+    BOOST_CHECK_EQUAL(friendAfterReject, friendAfterStat);
+    BOOST_CHECK_LE(friendAfterReject, friendBefore);
+
+    CesFileClient::StatInfo siAfter;
+    CES_REQUIRE_OK(ffc.stat(remote, siAfter));
+    BOOST_CHECK_LE(siAfter.fileBalance, siBefore.fileBalance);
+
+    // Exact cap allows the atomic READ and credits readPrice.
+    CES_REQUIRE_OK(ffc.read(remote, 0, static_cast<uint32_t>(body.size()),
+                            out, rangeHash, /*maxPricePerKb=*/kPrice));
+    BOOST_CHECK_EQUAL(std::string(out.begin(), out.end()), body);
+    ffc.disconnect();
+  }
+
+  // file_get succeeds when cap >= pricePerKb or when max_price_per_kb is null/omitted.
+  got = rpc->ok("file_get", p({{"path", remote}, {"account", "@1"},
+                               {"max_price_per_kb", kPrice}}));
+  BOOST_CHECK_EQUAL(num(got, "pricePerKb"), static_cast<int64_t>(kPrice));
+  BOOST_CHECK_EQUAL(unb64(str(got, "data_b64")), body);
+  got = rpc->ok("file_get", p({{"path", remote}, {"account", "@1"},
+                               {"max_price_per_kb", nullptr}}));
+  BOOST_CHECK_EQUAL(unb64(str(got, "data_b64")), body);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

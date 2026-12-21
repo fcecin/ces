@@ -208,7 +208,9 @@ enum error_code_t : uint8_t {
   // Compute services — target service exists, is not running, and cannot be
   // auto-woken (wake_policy == manual, or wake failed).
   CES_ERROR_COMPUTE_SERVICE_OFFLINE = 0x2d,
-  CES_ERROR_LAST = CES_ERROR_COMPUTE_SERVICE_OFFLINE
+  // File READ - file's price_per_kb exceeds the caller's max_price_per_kb cap.
+  CES_ERROR_PRICE_TOO_HIGH = 0x2e,
+  CES_ERROR_LAST = CES_ERROR_PRICE_TOO_HIGH
 };
 
 /// reqNonce value meaning "server assigns nonce, use time-based dedup."
@@ -401,6 +403,7 @@ inline const char* errorString(uint8_t code) {
   case CES_ERROR_CONNECTION_LOST:                  return "CES_ERROR_CONNECTION_LOST";
   case CES_ERROR_COMPUTE_CODE_MISMATCH:            return "CES_ERROR_COMPUTE_CODE_MISMATCH";
   case CES_ERROR_COMPUTE_SERVICE_OFFLINE:          return "CES_ERROR_COMPUTE_SERVICE_OFFLINE";
+  case CES_ERROR_PRICE_TOO_HIGH:                   return "CES_ERROR_PRICE_TOO_HIGH";
   default:                                         return "UNKNOWN_ERROR";
   }
 }

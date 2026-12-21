@@ -72,7 +72,7 @@ the next request connects again.
 | `keyname_register` | yes | `name` | `name`, `key` |
 | `alias_set` | yes | `id`, and `text` or `offset` with `data` or `data_b64` | `aliasId` |
 | `file_put` | yes | `path`, `deposit`, and one of `data`, `data_b64` and `file_path` | as `file_stat` |
-| `file_get` | yes | `path`, `out_path`, `max_bytes` | as `file_stat`, and `data_b64` or `out_path` |
+| `file_get` | yes | `path`, `out_path`, `max_bytes`, `max_price_per_kb` | as `file_stat`, and `data_b64` or `out_path` |
 | `file_stat` | yes | `path` | as `cesh -q file stat` |
 | `file_deposit` | yes | `path`, `amount` | `remote`, `balance` |
 | `file_delete` | yes | `path` | `remote`, `refunded` |
@@ -95,6 +95,8 @@ the next request connects again.
   `/h/@1/a.txt` is in the home of key 1.
 - `file_put` and `file_get` take local files with `file_path` and `out_path`. A
   line has at most 16 MiB, so use them for a file of more than 12 MiB.
+  `max_price_per_kb` on `file_get` rejects any file whose `pricePerKb` exceeds
+  the cap with `PRICE_TOO_HIGH` (`pre_exec: true`) before charging read price.
 - `service_update` restarts a running service when the code or its pin
   changes, and `restart` overrides this. After an update with no restart,
   `service_resolve` gives the new code in `codeSha256` and the code that runs in

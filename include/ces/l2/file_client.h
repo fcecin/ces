@@ -27,6 +27,7 @@
 #include <array>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -98,11 +99,14 @@ public:
                 uint64_t offset, const ces::Bytes& content,
                 uint64_t& outFileBalance);
 
-  // `length` must be ≤ 1 MB.
+  // `length` must be <= 1 MB. When `maxPricePerKb` is set, the server rejects
+  // files with price_per_kb > *maxPricePerKb with CES_ERROR_PRICE_TOO_HIGH
+  // before charging any read price.
   uint8_t read(const std::string& name,
                uint64_t offset, uint32_t length,
                ces::Bytes& outContent,
-               minx::Hash& outRangeHash);
+               minx::Hash& outRangeHash,
+               std::optional<uint64_t> maxPricePerKb = std::nullopt);
 
   uint8_t deposit(const std::string& name,
                   uint64_t amount, uint64_t& outFileBalance);

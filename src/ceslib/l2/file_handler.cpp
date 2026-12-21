@@ -55,6 +55,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <unordered_map>
@@ -1990,6 +1991,7 @@ void dispatchWrite(std::shared_ptr<ReqCtx> ctx, ces::Bytes pre) {
 // Dispatch: READ
 //   preamble (after reqNonce):
 //     u64 offset, u32 length, u16 name_len, name
+//     optional trailing: u8 has_max_price (0|1), [u64 max_price_per_kb if 1]
 // ---------------------------------------------------------------------------
 
 struct ReadOutcome { uint8_t status; ces::Bytes data; };
@@ -2000,7 +2002,8 @@ struct ReadOutcome { uint8_t status; ces::Bytes data; };
 // unchanged bytes without re-crediting.
 ReadOutcome readCore(CesServer* server, const std::string& name,
                      uint64_t offset, uint32_t length, const minx::Hash& caller,
-                     const L2Billing& bill, bool ownPrivate = false) {
+                     const L2Billing& bill, bool ownPrivate = false,
+                     std::optional<uint64_t> maxPricePerKb = std::nullopt) {
   if (length == 0 || length > kMaxReadLen) return { CES_ERROR_BAD_INPUT, {} };
   uint8_t rc = validateCesFileName(name);
   if (rc != CES_OK) return { rc, {} };
@@ -2021,6 +2024,8 @@ ReadOutcome readCore(CesServer* server, const std::string& name,
   writeSidecar(sPath, sc);
   if (offset > sc.size || offset + uint64_t(length) > sc.size)
     return { CES_ERROR_BAD_INPUT, {} };
+  if (maxPricePerKb && sc.price_per_kb > *maxPricePerKb)
+    return { CES_ERROR_PRICE_TOO_HIGH, {} };
 
   const bool isOwner = (std::memcmp(sc.owner_pubkey.data(), caller.data(), 32) == 0);
   const bool serverZone = isServerZone(name);
@@ -2062,6 +2067,7 @@ void dispatchRead(std::shared_ptr<ReqCtx> ctx, ces::Bytes pre) {
   uint64_t offset = 0;
   uint32_t length = 0;
   std::string name;
+  std::optional<uint64_t> maxPricePerKb;
   try {
     offset = buf.get<uint64_t>();
     length = buf.get<uint32_t>();
@@ -2070,6 +2076,13 @@ void dispatchRead(std::shared_ptr<ReqCtx> ctx, ces::Bytes pre) {
       sendErrorAndLoop(ctx, CES_ERROR_BAD_NAME); return;
     }
     name = buf.getBytes<std::string>(nameLen);
+    if (buf.remaining() > 0) {
+      uint8_t hasMax = buf.get<uint8_t>();
+      if (hasMax != 0 && hasMax != 1) {
+        sendErrorAndLoop(ctx, CES_ERROR_BAD_INPUT); return;
+      }
+      if (hasMax == 1) maxPricePerKb = buf.get<uint64_t>();
+    }
   } catch (const std::out_of_range&) {
     sendErrorAndLoop(ctx, CES_ERROR_BAD_INPUT); return;
   }
@@ -2077,7 +2090,8 @@ void dispatchRead(std::shared_ptr<ReqCtx> ctx, ces::Bytes pre) {
   ReadOutcome out = readCore(
     reqServer(ctx), name, offset, length, ctx->bound.boundPubkey.getHash(),
     signerBilling(ctx->bound.boundPubkey, ctx->reqNonce, ctx->reqSigHash,
-                  static_cast<int64_t>(cfg.getFeeError())));
+                  static_cast<int64_t>(cfg.getFeeError())),
+    /*ownPrivate=*/false, maxPricePerKb);
   if (out.status != CES_OK) { sendErrorAndLoop(ctx, out.status); return; }
   // [u64 length][u8[32] sha256_of_range] + body
   minx::Hash h = ces::sha256(out.data.data(), out.data.size());
