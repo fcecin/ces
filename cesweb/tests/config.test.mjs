@@ -1,0 +1,106 @@
+// tests/config.test.mjs - TOML parser, validation, defaults, and CLI flags.
+
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  DEFAULT_CONFIG,
+  generateConfigToml,
+  loadConfig,
+  parseToml,
+  validateConfig,
+} from '../src/config.js';
+
+test('generateConfigToml round-trips through parseToml and validateConfig', () => {
+  const toml = generateConfigToml();
+  const parsed = parseToml(toml);
+  const cfg = validateConfig(parsed);
+  assert.equal(cfg.listen, DEFAULT_CONFIG.listen);
+  assert.equal(cfg.bind, '127.0.0.1');
+  assert.equal(cfg.port, 8088);
+  assert.equal(cfg.domain, DEFAULT_CONFIG.domain);
+  assert.equal(cfg.title, DEFAULT_CONFIG.title);
+  assert.equal(cfg.tagline, DEFAULT_CONFIG.tagline);
+  assert.equal(cfg.cesh, DEFAULT_CONFIG.cesh);
+  assert.equal(cfg.wallet, DEFAULT_CONFIG.wallet);
+  assert.equal(cfg.cache_dir, DEFAULT_CONFIG.cache_dir);
+  assert.equal(cfg.cache_mb, 256);
+  assert.equal(cfg.mem_cache_mb, 64);
+  assert.equal(cfg.max_body_bytes, 4194304);
+  assert.equal(cfg.max_response_bytes, 8388608);
+  assert.equal(cfg.legacy_pid, true);
+  assert.equal(cfg.service_domain, '');
+  assert.deepEqual(cfg.nodes, ['127.0.0.1:53830']);
+});
+
+test('parseToml handles comments, escapes, literal strings, underscores, and multiline arrays', () => {
+  const raw = `
+# Leading comment
+listen = "127.0.0.1:9000" # inline comment
+title = "Node #1 \\"alpha\\""
+tagline = 'literal # not a comment'
+cache_mb = 1_024
+legacy_pid = false
+service_domain = "SVC.Example.ORG."
+nodes = [
+  "127.0.0.1:53830", # primary
+  '127.0.0.1:53840',
+  "[::1]:53850",
+]
+`;
+  const cfg = validateConfig(parseToml(raw));
+  assert.equal(cfg.bind, '127.0.0.1');
+  assert.equal(cfg.port, 9000);
+  assert.equal(cfg.title, 'Node #1 "alpha"');
+  assert.equal(cfg.tagline, 'literal # not a comment');
+  assert.equal(cfg.cache_mb, 1024);
+  assert.equal(cfg.legacy_pid, false);
+  assert.equal(cfg.service_domain, 'svc.example.org');
+  assert.deepEqual(cfg.nodes, ['127.0.0.1:53830', '127.0.0.1:53840', '[::1]:53850']);
+});
+
+test('validateConfig rejects unknown keys, empty nodes, and invalid bounds', () => {
+  assert.throws(() => validateConfig({ bogus_key: 1 }), /unknown config key/);
+  assert.throws(() => validateConfig({ nodes: [] }), /non-empty array/);
+  assert.throws(() => validateConfig({ nodes: ['127.0.0.1:0'] }), /port out of range/);
+  assert.throws(() => validateConfig({ listen: '127.0.0.1:99999' }), /port out of range/);
+  assert.throws(() => validateConfig({ cache_mb: 0 }), /cache_mb/);
+  assert.throws(() => validateConfig({ max_response_bytes: 32 * 1024 * 1024 }), /max_response_bytes/);
+  assert.throws(() => validateConfig({ legacy_pid: 'yes' }), /boolean/);
+  assert.throws(() => parseToml('a = 1\na = 2'), /duplicate key/);
+});
+
+test('loadConfig merges TOML file with CLI overrides and supports --generate-config', () => {
+  const gen = loadConfig(['--generate-config']);
+  assert.equal(gen.generateConfig, true);
+  assert.equal(gen.config, null);
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cesweb-cfg-'));
+  try {
+    const cfgPath = path.join(dir, 'cesweb.toml');
+    fs.writeFileSync(cfgPath, 'listen = "127.0.0.1:8088"\ncache_mb = 128\nnodes = ["127.0.0.1:53830"]\n');
+    const loaded = loadConfig([
+      '--config', cfgPath,
+      '--listen', '127.0.0.1:0',
+      '--cesh', '/tmp/cesh',
+      '--wallet', '/tmp/w.txt',
+      '--cache-dir', dir,
+      '--nodes', '127.0.0.1:53830,127.0.0.1:53840',
+      '--legacy-pid', 'false',
+    ]);
+    assert.equal(loaded.generateConfig, false);
+    assert.equal(loaded.config.port, 0);
+    assert.equal(loaded.config.cache_mb, 128);
+    assert.equal(loaded.config.cesh, '/tmp/cesh');
+    assert.equal(loaded.config.wallet, '/tmp/w.txt');
+    assert.equal(loaded.config.cache_dir, dir);
+    assert.deepEqual(loaded.config.nodes, ['127.0.0.1:53830', '127.0.0.1:53840']);
+    assert.equal(loaded.config.legacy_pid, false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+
+  assert.throws(() => loadConfig(['--unknown-flag']), /unknown option/);
+});

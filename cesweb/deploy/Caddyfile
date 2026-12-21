@@ -1,0 +1,21 @@
+# Caddyfile for cesweb v2
+# Automatic HTTPS, HTTP/2 + HTTP/3, compression, and native WebSocket proxying.
+
+ces.pubcom.org {
+	encode zstd gzip
+	reverse_proxy 127.0.0.1:8088 {
+		header_up X-Real-IP {remote_host}
+		header_up X-Forwarded-Proto {scheme}
+		header_up X-Forwarded-Host {host}
+	}
+}
+
+# Optional wildcard per-service origin (requires DNS-01 TLS challenge + service_domain in cesweb.toml):
+# *.svc.ces.pubcom.org {
+# 	encode zstd gzip
+# 	reverse_proxy 127.0.0.1:8088 {
+# 		header_up X-Real-IP {remote_host}
+# 		header_up X-Forwarded-Proto {scheme}
+# 		header_up X-Forwarded-Host {host}
+# 	}
+# }

@@ -1,0 +1,400 @@
+// src/config.js - single-file TOML config parser, defaults, validation, and CLI flags.
+
+import fs from 'node:fs';
+
+export const DEFAULT_CONFIG = Object.freeze({
+  listen: '127.0.0.1:8088',
+  domain: 'ces.pubcom.org',
+  title: 'ces.pubcom.org',
+  tagline: 'Public computing node. Zero accounts. 20ms cold wake.',
+  cesh: '/opt/cesweb/cesh',
+  wallet: '/opt/cesweb/wallet.txt',
+  cache_dir: '/opt/cesweb/cache',
+  cache_mb: 256,
+  mem_cache_mb: 64,
+  max_body_bytes: 4194304,
+  max_response_bytes: 8388608,
+  legacy_pid: true,
+  service_domain: '',
+  nodes: ['127.0.0.1:53830'],
+});
+
+const KNOWN_KEYS = new Set(Object.keys(DEFAULT_CONFIG));
+
+// Strip '#' comment outside quoted strings.
+function stripComment(line) {
+  let inDouble = false;
+  let inSingle = false;
+  let esc = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (inDouble) {
+      if (esc) { esc = false; continue; }
+      if (ch === '\\') { esc = true; continue; }
+      if (ch === '"') inDouble = false;
+    } else if (inSingle) {
+      if (ch === "'") inSingle = false;
+    } else {
+      if (ch === '"') inDouble = true;
+      else if (ch === "'") inSingle = true;
+      else if (ch === '#') return line.slice(0, i);
+    }
+  }
+  return line;
+}
+
+function parseQuotedString(raw, lineNo) {
+  const quote = raw[0];
+  if (quote === "'") {
+    if (raw.length < 2 || raw[raw.length - 1] !== "'") {
+      throw new Error(`config line ${lineNo}: unterminated literal string`);
+    }
+    const inner = raw.slice(1, -1);
+    if (inner.includes("'")) {
+      throw new Error(`config line ${lineNo}: unexpected single quote inside literal string`);
+    }
+    return inner;
+  }
+  if (quote !== '"' || raw.length < 2 || raw[raw.length - 1] !== '"') {
+    throw new Error(`config line ${lineNo}: unterminated string`);
+  }
+  let out = '';
+  for (let i = 1; i < raw.length - 1; i++) {
+    const ch = raw[i];
+    if (ch === '"') {
+      throw new Error(`config line ${lineNo}: unescaped quote in string`);
+    }
+    if (ch === '\\') {
+      i++;
+      if (i >= raw.length - 1) throw new Error(`config line ${lineNo}: trailing escape in string`);
+      const next = raw[i];
+      if (next === '"') out += '"';
+      else if (next === '\\') out += '\\';
+      else if (next === 'n') out += '\n';
+      else if (next === 'r') out += '\r';
+      else if (next === 't') out += '\t';
+      else throw new Error(`config line ${lineNo}: unsupported escape \\${next}`);
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
+function parseStringArray(raw, lineNo) {
+  const inner = raw.slice(1, -1).trim();
+  if (inner === '') return [];
+  const items = [];
+  let i = 0;
+  while (i < inner.length) {
+    while (i < inner.length && /[\s,]/.test(inner[i])) i++;
+    if (i >= inner.length) break;
+    const q = inner[i];
+    if (q !== '"' && q !== "'") {
+      throw new Error(`config line ${lineNo}: array elements must be quoted strings`);
+    }
+    let j = i + 1;
+    let esc = false;
+    while (j < inner.length) {
+      const c = inner[j];
+      if (q === '"' && esc) { esc = false; j++; continue; }
+      if (q === '"' && c === '\\') { esc = true; j++; continue; }
+      if (c === q) break;
+      j++;
+    }
+    if (j >= inner.length) {
+      throw new Error(`config line ${lineNo}: unterminated string in array`);
+    }
+    items.push(parseQuotedString(inner.slice(i, j + 1), lineNo));
+    i = j + 1;
+    while (i < inner.length && /\s/.test(inner[i])) i++;
+    if (i < inner.length) {
+      if (inner[i] !== ',') {
+        throw new Error(`config line ${lineNo}: expected ',' between array elements`);
+      }
+      i++;
+    }
+  }
+  return items;
+}
+
+function parseValue(raw, lineNo) {
+  if (raw === 'true') return true;
+  if (raw === 'false') return false;
+  if (raw.startsWith('"') || raw.startsWith("'")) return parseQuotedString(raw, lineNo);
+  if (raw.startsWith('[')) {
+    if (!raw.endsWith(']')) throw new Error(`config line ${lineNo}: unterminated array`);
+    return parseStringArray(raw, lineNo);
+  }
+  if (/^[+-]?\d[\d_]*$/.test(raw)) {
+    const n = Number(raw.replace(/_/g, ''));
+    if (!Number.isSafeInteger(n)) {
+      throw new Error(`config line ${lineNo}: integer out of safe range`);
+    }
+    return n;
+  }
+  throw new Error(`config line ${lineNo}: invalid value '${raw}'`);
+}
+
+function bracketBalance(str) {
+  let depth = 0;
+  let inDouble = false;
+  let inSingle = false;
+  let esc = false;
+  for (let i = 0; i < str.length; i++) {
+    const ch = str[i];
+    if (inDouble) {
+      if (esc) { esc = false; continue; }
+      if (ch === '\\') { esc = true; continue; }
+      if (ch === '"') inDouble = false;
+    } else if (inSingle) {
+      if (ch === "'") inSingle = false;
+    } else {
+      if (ch === '"') inDouble = true;
+      else if (ch === "'") inSingle = true;
+      else if (ch === '[') depth++;
+      else if (ch === ']') depth--;
+    }
+  }
+  return depth;
+}
+
+export function parseToml(text) {
+  const out = {};
+  const lines = String(text).split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const lineNo = i + 1;
+    const cleaned = stripComment(lines[i]).trim();
+    if (!cleaned) continue;
+    if (cleaned.startsWith('[')) {
+      throw new Error(`config line ${lineNo}: TOML sections are not used; place keys at top level`);
+    }
+    const eq = cleaned.indexOf('=');
+    if (eq <= 0) throw new Error(`config line ${lineNo}: expected 'key = value'`);
+    const key = cleaned.slice(0, eq).trim();
+    if (!/^[a-z][a-z0-9_]*$/.test(key)) {
+      throw new Error(`config line ${lineNo}: invalid key '${key}'`);
+    }
+    if (Object.prototype.hasOwnProperty.call(out, key)) {
+      throw new Error(`config line ${lineNo}: duplicate key '${key}'`);
+    }
+    let valRaw = cleaned.slice(eq + 1).trim();
+    if (valRaw.startsWith('[') && bracketBalance(valRaw) > 0) {
+      while (bracketBalance(valRaw) > 0) {
+        i++;
+        if (i >= lines.length) {
+          throw new Error(`config line ${lineNo}: unterminated multiline array for '${key}'`);
+        }
+        const part = stripComment(lines[i]).trim();
+        if (part) valRaw += ' ' + part;
+      }
+    }
+    out[key] = parseValue(valRaw, lineNo);
+  }
+  return out;
+}
+
+export function parseHostPort(spec, { allowZeroPort = false } = {}) {
+  if (typeof spec !== 'string' || !spec.trim()) {
+    throw new Error(`invalid host:port '${spec}'`);
+  }
+  const s = spec.trim();
+  if (/[\s\x00-\x1f\x7f]/.test(s)) {
+    throw new Error(`invalid host:port '${spec}'`);
+  }
+  let host;
+  let portStr;
+  if (s.startsWith('[')) {
+    const close = s.indexOf(']');
+    if (close < 0 || s[close + 1] !== ':') {
+      throw new Error(`invalid IPv6 host:port '${spec}'`);
+    }
+    host = s.slice(1, close);
+    portStr = s.slice(close + 2);
+  } else {
+    const colon = s.lastIndexOf(':');
+    if (colon <= 0) throw new Error(`invalid host:port '${spec}'`);
+    host = s.slice(0, colon);
+    portStr = s.slice(colon + 1);
+  }
+  if (!host || !/^\d{1,5}$/.test(portStr)) {
+    throw new Error(`invalid host:port '${spec}'`);
+  }
+  const port = parseInt(portStr, 10);
+  const minPort = allowZeroPort ? 0 : 1;
+  if (port < minPort || port > 65535) {
+    throw new Error(`port out of range in '${spec}'`);
+  }
+  return { host, port };
+}
+
+export function validateConfig(raw) {
+  for (const key of Object.keys(raw)) {
+    if (!KNOWN_KEYS.has(key)) {
+      throw new Error(`unknown config key '${key}'`);
+    }
+  }
+  const cfg = { ...DEFAULT_CONFIG, ...raw };
+
+  for (const k of ['listen', 'domain', 'title', 'tagline', 'cesh', 'wallet', 'cache_dir', 'service_domain']) {
+    if (typeof cfg[k] !== 'string') {
+      throw new Error(`config '${k}' must be a string`);
+    }
+  }
+  if (typeof cfg.legacy_pid !== 'boolean') {
+    throw new Error(`config 'legacy_pid' must be a boolean`);
+  }
+  for (const [k, min, max] of [
+    ['cache_mb', 1, 1024 * 1024],
+    ['mem_cache_mb', 0, 65536],
+    ['max_body_bytes', 0, 8 * 1024 * 1024],
+    ['max_response_bytes', 1024, 16 * 1024 * 1024],
+  ]) {
+    if (!Number.isInteger(cfg[k]) || cfg[k] < min || cfg[k] > max) {
+      throw new Error(`config '${k}' must be an integer between ${min} and ${max}`);
+    }
+  }
+  if (!Array.isArray(cfg.nodes) || cfg.nodes.length === 0) {
+    throw new Error(`config 'nodes' must be a non-empty array of host:port strings`);
+  }
+  const nodes = [];
+  for (const n of cfg.nodes) {
+    const { host, port } = parseHostPort(n, { allowZeroPort: false });
+    const normalized = host.includes(':') ? `[${host}]:${port}` : `${host}:${port}`;
+    nodes.push(normalized);
+  }
+  cfg.nodes = nodes;
+
+  const listenParsed = parseHostPort(cfg.listen, { allowZeroPort: true });
+  cfg.bind = listenParsed.host;
+  cfg.port = listenParsed.port;
+
+  cfg.service_domain = cfg.service_domain.trim().toLowerCase().replace(/^\.+|\.+$/g, '');
+  if (cfg.service_domain && !/^[a-z0-9.-]+$/.test(cfg.service_domain)) {
+    throw new Error(`config 'service_domain' contains invalid characters`);
+  }
+
+  return cfg;
+}
+
+export function generateConfigToml() {
+  return `# cesweb v2 configuration
+# Start with: cesweb --config /opt/cesweb/cesweb.toml
+
+# Local HTTP listen address (fronted by Caddy on :443).
+listen = "127.0.0.1:8088"
+
+# Public hostname and portal metadata.
+domain = "ces.pubcom.org"
+title = "ces.pubcom.org"
+tagline = "Public computing node. Zero accounts. 20ms cold wake."
+
+# Path to the cesh binary and gateway wallet file.
+cesh = "/opt/cesweb/cesh"
+wallet = "/opt/cesweb/wallet.txt"
+
+# Static file disk cache directory and byte limits.
+cache_dir = "/opt/cesweb/cache"
+cache_mb = 256
+mem_cache_mb = 64
+
+# Request/response payload caps for Compute Services.
+max_body_bytes = 4194304
+max_response_bytes = 8388608
+
+# Keep legacy /i/<pid>/ routes active.
+legacy_pid = true
+
+# Optional wildcard subdomain base for per-service origins (e.g. "svc.ces.pubcom.org").
+# Empty string disables subdomain routing.
+service_domain = ""
+
+# Ordered local CES nodes: primary first, local fleet peers next.
+nodes = [
+  "127.0.0.1:53830",
+]
+`;
+}
+
+export function usageText() {
+  return `Usage: cesweb [options]
+
+Options:
+  --config, -c <path>      Load TOML configuration file
+  --generate-config        Print default cesweb.toml to stdout and exit
+  --listen <host:port>     Override listen address
+  --cesh <path>            Override path to cesh binary
+  --wallet <path>          Override path to wallet file
+  --cache-dir <path>       Override static cache directory
+  --nodes <h:p[,h:p...]>   Override ordered CES node list
+  --domain <host>          Override public domain name
+  --service-domain <host>  Override wildcard service domain
+  --legacy-pid <bool>      Enable or disable /i/<pid>/ routes (true|false)
+  --help, -h               Show this help text
+`;
+}
+
+export function parseCli(argv) {
+  const opts = {
+    configPath: null,
+    generateConfig: false,
+    help: false,
+    overrides: {},
+  };
+  let cliNodes = null;
+
+  const needVal = (flag, i) => {
+    if (i + 1 >= argv.length) throw new Error(`missing value for ${flag}`);
+    return argv[i + 1];
+  };
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--generate-config') {
+      opts.generateConfig = true;
+    } else if (arg === '--help' || arg === '-h') {
+      opts.help = true;
+    } else if (arg === '--config' || arg === '-c') {
+      opts.configPath = needVal(arg, i++);
+    } else if (arg === '--listen') {
+      opts.overrides.listen = needVal(arg, i++);
+    } else if (arg === '--cesh') {
+      opts.overrides.cesh = needVal(arg, i++);
+    } else if (arg === '--wallet') {
+      opts.overrides.wallet = needVal(arg, i++);
+    } else if (arg === '--cache-dir') {
+      opts.overrides.cache_dir = needVal(arg, i++);
+    } else if (arg === '--domain') {
+      opts.overrides.domain = needVal(arg, i++);
+    } else if (arg === '--service-domain') {
+      opts.overrides.service_domain = needVal(arg, i++);
+    } else if (arg === '--legacy-pid') {
+      const v = needVal(arg, i++);
+      if (v === 'true' || v === '1') opts.overrides.legacy_pid = true;
+      else if (v === 'false' || v === '0') opts.overrides.legacy_pid = false;
+      else throw new Error(`invalid boolean for --legacy-pid: '${v}'`);
+    } else if (arg === '--nodes') {
+      const v = needVal(arg, i++);
+      const parts = v.split(',').map((s) => s.trim()).filter(Boolean);
+      cliNodes = cliNodes ? cliNodes.concat(parts) : parts;
+    } else {
+      throw new Error(`unknown option '${arg}'`);
+    }
+  }
+  if (cliNodes !== null) opts.overrides.nodes = cliNodes;
+  return opts;
+}
+
+export function loadConfig(argv = []) {
+  const cli = parseCli(argv);
+  if (cli.generateConfig || cli.help) {
+    return { config: null, generateConfig: cli.generateConfig, help: cli.help };
+  }
+  let fileCfg = {};
+  if (cli.configPath) {
+    const text = fs.readFileSync(cli.configPath, 'utf8');
+    fileCfg = parseToml(text);
+  }
+  const config = validateConfig({ ...fileCfg, ...cli.overrides });
+  return { config, generateConfig: false, help: false };
+}

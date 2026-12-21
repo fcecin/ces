@@ -1,239 +1,281 @@
-// Parse a gateway URL path into a CES target.
+// src/url.js - clean URL grammar for cesweb v2.
 //
-//   /<host>[-<ces-port>]/<ces-zone-path>
-//
-// The URL always anchors on the server's PRIMARY (CES) port — its identity.
-// The gateway later resolves that to the rpc/CesPlex port for free via a MINX
-// GetInfo (cesh ping). The first path segment is the selector; its trailing
-// "-<digits>" (if any) is the CES port (omittable -> default). Everything after
-// is the CES file path, verbatim — the CES zone namespace IS the URL namespace,
-// no translation.
-//
-// Example: /ces.example.org-53830/p/site/index.html
-//          selector="ces.example.org-53830" -> host=ces.example.org port=53830
-//          cesPath="/p/site/index.html"
+// Zero <host>-<port> parsing. All routes target the configured local CES node
+// fleet exclusively.
 
-const HOST_LIKE = /^(localhost|[^@]+\.[^@]+|[^@]+-\d{1,5})$/i;
-const SAFE_HOST = /^[a-z0-9.-]+$/i;
-const CTL_OR_WS = /[\s\x00-\x1f\x7f]/;
-const CTL_ONLY = /[\x00-\x1f\x7f]/;
+const USER_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}$/;
+const APP_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
+const HEX64_RE = /^[0-9a-fA-F]{64}$/;
+const PID_RE = /^[1-9]\d{0,18}$/;
+const SUBDOMAIN_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const RAW_BAD = /[\s\x00-\x1f\x7f\\]/;
+const CTL_OR_NUL = /[\x00-\x1f\x7f]/;
+const CTL_OR_WS_OR_BS = /[\s\x00-\x1f\x7f\\]/;
+const ZONES = new Set(['s', 'p', 'h', 'f']);
 
-function isValidHostPort(host, port) {
-  return typeof host === 'string' && host.length > 0 && host.length <= 253 &&
-    SAFE_HOST.test(host) && Number.isInteger(port) && port >= 1 && port <= 65535;
-}
-
-function isSafeServiceTarget(t) {
-  return typeof t === 'string' && t.length > 0 && t.length <= 512 &&
-    !t.startsWith('-') && !CTL_OR_WS.test(t);
-}
-
-function splitHostPort(selector, defaultCesPort) {
-  let host = selector, cesPort = defaultCesPort;
-  const m = selector.match(/^(.+)-(\d{1,5})$/);
-  if (m) { host = m[1]; cesPort = parseInt(m[2], 10); }
-  try { host = decodeURIComponent(host); } catch { /* keep raw */ }
-  return { host, cesPort };
-}
-
-// Parse the OPTIONAL prefill in a dev-terminal path:
-//   /dev/dial/<host>[-<ces-port>]/<pid-or-target>
-//   or /dev/dial/<pid-or-target>  (default host).
-// Accepts either a numeric pid or a service target (e.g. lobby@alice, coolchat,
-// @alice/lobby). Preserves all legacy numeric /dev/dial/<pid> paths.
-export function parseDialPath(pathname, defaultCesPort, defaultHost) {
-  if (!pathname.startsWith('/dev/dial/')) return null;
-  const rest = pathname.slice('/dev/dial/'.length).replace(/\/+$/, '');
-  const parts = rest.split('/').filter(Boolean);
-  if (parts.length === 0) return null;
-
-  // /dev/dial/<pid-or-target> against the default host.
-  if (parts.length === 1) {
-    if (!defaultHost) return null;
-    let tok = parts[0];
-    try { tok = decodeURIComponent(tok); } catch { /* keep raw */ }
-    if (!isSafeServiceTarget(tok)) return null;
-    return { host: defaultHost, cesPort: defaultCesPort, pid: tok };
+function stripHostPort(hostHeader) {
+  if (!hostHeader || typeof hostHeader !== 'string') return '';
+  const h = hostHeader.trim().toLowerCase();
+  if (!h) return '';
+  if (h.startsWith('[')) {
+    const close = h.indexOf(']');
+    return close > 0 ? h.slice(1, close) : '';
   }
-  // /dev/dial/@<user>/<rel> against the default host.
-  if (parts.length === 2 && parts[0].startsWith('@') && defaultHost) {
-    let u = parts[0], r = parts[1];
-    try { u = decodeURIComponent(u); r = decodeURIComponent(r); } catch { /* keep raw */ }
-    const target = `${u}/${r}`;
-    if (!isSafeServiceTarget(target)) return null;
-    return { host: defaultHost, cesPort: defaultCesPort, pid: target };
-  }
-  // /dev/dial/<selector>/<pid-or-target...>
-  const { host, cesPort } = splitHostPort(parts[0], defaultCesPort);
-  if (!isValidHostPort(host, cesPort)) return null;
-  let target = parts.slice(1).join('/');
-  try { target = decodeURIComponent(target); } catch { /* keep raw */ }
-  if (!isSafeServiceTarget(target)) return null;
-  return { host, cesPort, pid: target };
+  const colon = h.indexOf(':');
+  return colon >= 0 ? h.slice(0, colon) : h;
 }
 
-export function parseRequestPath(pathname, defaultCesPort, defaultHost) {
-  if (pathname === '/favicon.ico') return { kind: 'favicon' };
-
-  // Default-host shortcut (single-box deploys): a path that begins with a CES
-  // zone (/h//f//p//s/) carries no host selector — use the configured default
-  // host. Lets a dedicated gateway serve clean URLs like /p/site/index.html.
-  // The explicit /<host>/... form still works whenever the first segment is
-  // not a bare zone letter.
-  if (defaultHost && /^\/(h|f|p|s)\//.test(pathname)) {
-    let cesPath = pathname;
-    try { cesPath = decodeURIComponent(cesPath); } catch { /* keep raw */ }
-    if (cesPath.endsWith('/')) cesPath += 'index.html';
-    return { kind: 'file', host: defaultHost, cesPort: defaultCesPort, cesPath };
-  }
-
-  const p = pathname.replace(/^\/+/, '');
-  if (p === '') return { kind: 'root' };
-
-  const slash = p.indexOf('/');
-  const selector = slash < 0 ? p : p.slice(0, slash);
-  let cesPath = slash < 0 ? '' : p.slice(slash); // keeps leading '/'
-  try { cesPath = decodeURIComponent(cesPath); } catch { /* keep raw */ }
-
-  // selector -> host[-port]. Host may contain dashes (domain names do), so the
-  // port is only the LAST "-<digits>" group; greedy host eats the rest.
-  let host = selector;
-  let cesPort = defaultCesPort;
-  const m = selector.match(/^(.+)-(\d{1,5})$/);
-  if (m) { host = m[1]; cesPort = parseInt(m[2], 10); }
-  try { host = decodeURIComponent(host); } catch { /* keep raw */ }
-
-  // Directory request -> index.html (a gateway nicety; CES has no directories).
-  if (cesPath === '' || cesPath.endsWith('/')) cesPath += 'index.html';
-
-  return { kind: 'file', host, cesPort, cesPath };
-}
-
-// Parse a program-browse path:
-//   /i/<host>[-<ces-port>]/<pid>[/<subpath...>]   or   /i/<pid>[/<subpath...>]
-// The second (host-less) form needs CESWEB_DEFAULT_HOST and a numeric first
-// segment. The gateway proxies an HTTP request into the running compute instance
-// <pid> on <host> over /ces/lua/1 (the Lua program speaks HTTP itself). The host
-// lives in the path so the route knows which server hosts the pid - this is the
-// gateway-paid scope (like files), not the user-key /dev scope. A numeric first
-// segment reads as the pid because CES hosts are DNS names, never bare numbers.
-// Returns { host, cesPort, pid, subPath } or null if it is not a prog path.
-// `pid` is a digit string; `subPath` keeps its leading '/' (default '/'), query
-// excluded (the caller appends it).
-export function parseProgPath(pathname, defaultCesPort, defaultHost) {
-  if (pathname !== '/i' && !pathname.startsWith('/i/')) return null;
-  const parts = pathname.slice('/i/'.length).split('/');
-
-  let host, cesPort = defaultCesPort, pid, subParts;
-  if (defaultHost && parts.length >= 1 && /^\d+$/.test(parts[0])) {
-    host = defaultHost; pid = parts[0]; subParts = parts.slice(1);
-  } else if (parts.length >= 2 && /^\d+$/.test(parts[1])) {
-    let selector = parts[0];
-    const m = selector.match(/^(.+)-(\d{1,5})$/);
-    if (m) { selector = m[1]; cesPort = parseInt(m[2], 10); }
-    try { host = decodeURIComponent(selector); } catch { host = selector; }
-    pid = parts[1]; subParts = parts.slice(2);
-  } else {
+function decodeStrict(str) {
+  try {
+    return decodeURIComponent(str);
+  } catch {
     return null;
   }
-
-  if (!isValidHostPort(host, cesPort)) return null;
-  const rawSub = '/' + subParts.join('/');
-  if (CTL_OR_WS.test(rawSub)) return null;
-  let decSub = rawSub;
-  try { decSub = decodeURIComponent(rawSub); } catch { return null; }
-  if (CTL_ONLY.test(decSub)) return null;
-  return { host, cesPort, pid, subPath: rawSub };
 }
 
-// Parse a whole-word Compute Service browse path (HTTP + WebSocket):
-//   /service/<target-token>/[<subpath...>]                     (default host)
-//   /service/<host>[-<ces-port>]/<target-token>/[<subpath...>] (explicit host)
-//
-// Principle of least astonishment redirects:
-//   /service/lobby@alice              -> 301 /service/lobby@alice/
-//   /service/@alice/lobby             -> 301 /service/lobby@alice/
-//   /service/@alice/lobby/sub         -> 301 /service/lobby@alice/sub
-//   /service/@coolchat                -> 301 /service/coolchat/
-//   /service/coolchat                 -> 301 /service/coolchat/
-//   /service/<host>[-port]/@alice/app -> 301 /service/<host>[-port]/app@alice/
-//   /service/<host>[-port]/app@alice  -> 301 /service/<host>[-port]/app@alice/
-//
-// Returns:
-//   - { redirect: '/service/...' } when canonicalization / trailing slash is needed
-//   - { host, cesPort, target, subPath } when ready to proxy
-//   - null when malformed (404 usage)
-export function parseServicePath(pathname, defaultCesPort, defaultHost) {
-  if (pathname !== '/service' && !pathname.startsWith('/service/')) return null;
-  if (pathname === '/service' || pathname === '/service/') return null;
-
-  const rawRest = pathname.slice('/service/'.length);
-  const trailingSlash = rawRest.endsWith('/');
-  const segs = rawRest.split('/');
-  // Keep empty trailing element only to distinguish "/service/foo" vs "/service/foo/".
-  const parts = segs.filter((s, idx) => s !== '' || idx === segs.length - 1);
-  if (parts.length === 0 || parts[0] === '') return null;
-
-  const dec = (s) => { try { return decodeURIComponent(s); } catch { return s; } };
-
-  let host = defaultHost;
-  let cesPort = defaultCesPort;
-  let hostPrefix = '';
-  let idx = 0;
-
-  // Detect explicit <host>[-<port>] selector: hostnames never contain '@', and
-  // either contain '.', equal 'localhost', or carry '-<port>' (or no defaultHost).
-  const firstDec = dec(parts[0]);
-  const isHostSeg = !firstDec.includes('@') && (
-    HOST_LIKE.test(firstDec) || !defaultHost
-  );
-  if (isHostSeg) {
-    const hp = splitHostPort(parts[0], defaultCesPort);
-    host = hp.host;
-    cesPort = hp.cesPort;
-    hostPrefix = '/' + parts[0];
-    idx = 1;
+// Validate a percent-encoded HTTP subpath forwarded to a Compute Service.
+// Rejects raw whitespace/control/backslash, malformed percent escapes, decoded
+// control characters (including CRLF/NUL), and dot-traversal segments.
+function validateSubpath(rawSubpath) {
+  if (!rawSubpath.startsWith('/')) return null;
+  if (RAW_BAD.test(rawSubpath)) return null;
+  const segs = rawSubpath.slice(1).split('/');
+  for (const seg of segs) {
+    const dec = decodeStrict(seg);
+    if (dec === null) return null;
+    if (CTL_OR_NUL.test(dec) || dec.includes('\\')) return null;
+    if (dec === '..' || dec === '.') return null;
   }
-  if (!isValidHostPort(host, cesPort) || idx >= parts.length || parts[idx] === '') return null;
+  return rawSubpath;
+}
 
-  const tokRaw = dec(parts[idx]);
-  if (!isSafeServiceTarget(tokRaw)) return null;
+// Validate a static relative path (after zone prefix), decoding percent
+// escapes and rejecting traversal, control characters, backslashes, and empty
+// interior segments. Appends index.html when empty or trailing slash.
+function parseStaticRel(rawRel) {
+  if (RAW_BAD.test(rawRel)) return null;
+  const trailingSlash = rawRel === '' || rawRel.endsWith('/');
+  const trimmed = trailingSlash ? rawRel.slice(0, -1) : rawRel;
+  if (trimmed === '') return 'index.html';
+  const rawSegs = trimmed.split('/');
+  const decSegs = [];
+  for (const seg of rawSegs) {
+    if (seg === '') return null; // rejects '//'
+    const dec = decodeStrict(seg);
+    if (dec === null || dec === '' || dec === '.' || dec === '..') return null;
+    if (CTL_OR_NUL.test(dec) || dec.includes('/') || dec.includes('\\')) return null;
+    decSegs.push(dec);
+  }
+  if (trailingSlash) decSegs.push('index.html');
+  return decSegs.join('/');
+}
 
-  // Canonicalize @user/rel -> rel@user, and @name -> name via 301 redirect so
-  // relative links inside the proxied app always anchor at /service/<token>/.
-  if (tokRaw.startsWith('@')) {
-    const user = tokRaw.slice(1);
-    if (!isSafeServiceTarget(user)) return null;
-    // /service/@user/rel[/sub...] -> /service/rel@user/[sub...]
-    const nextSeg = (idx + 1 < parts.length) ? dec(parts[idx + 1]) : '';
-    if (nextSeg !== '') {
-      if (!isSafeServiceTarget(nextSeg)) return null;
-      const tailParts = parts.slice(idx + 2);
-      const restTail = tailParts.join('/');
-      if (CTL_OR_WS.test(restTail)) return null;
-      try { if (CTL_ONLY.test(decodeURIComponent(restTail))) return null; } catch { return null; }
-      const canonical = `/service${hostPrefix}/${encodeURIComponent(nextSeg)}@${encodeURIComponent(user)}/${restTail}`;
-      return { redirect: canonical };
+function validateServiceTarget(target) {
+  if (typeof target !== 'string' || target.length === 0 || target.length > 512) return false;
+  if (target.startsWith('-')) return false;
+  if (CTL_OR_WS_OR_BS.test(target)) return false;
+  if (target.startsWith('/')) {
+    if (!/^\/(h|f|p|s)\//.test(target)) return false;
+    const parts = target.slice(1).split('/');
+    for (const p of parts) {
+      if (p === '' || p === '.' || p === '..') return false;
     }
-    // /service/@name[/] -> /service/name/
-    const canonical = `/service${hostPrefix}/${encodeURIComponent(user)}/`;
-    return { redirect: canonical };
+    return true;
+  }
+  const parts = target.split('/');
+  for (const p of parts) {
+    if (p === '' || p === '.' || p === '..') return false;
+  }
+  return true;
+}
+
+export function parseUrl(rawUrl, hostHeader = '', config = {}) {
+  if (typeof rawUrl !== 'string' || !rawUrl.startsWith('/') || rawUrl.startsWith('//')) {
+    return { kind: 'bad_request', reason: 'malformed_url' };
+  }
+  const qIdx = rawUrl.indexOf('?');
+  const rawPath = qIdx >= 0 ? rawUrl.slice(0, qIdx) : rawUrl;
+  const search = qIdx >= 0 ? rawUrl.slice(qIdx) : '';
+
+  if (RAW_BAD.test(rawPath) || /[\s\x00-\x1f\x7f]/.test(search)) {
+    return { kind: 'bad_request', reason: 'invalid_chars' };
   }
 
-  // Bare /service/<token> (without trailing slash) -> 301 /service/<token>/
-  if (idx === parts.length - 1 && !trailingSlash) {
-    const safeTok = encodeURIComponent(tokRaw).replace(/%40/g, '@');
-    return { redirect: `/service${hostPrefix}/${safeTok}/` };
+  // Optional wildcard subdomain mode: <alias>.<service_domain>
+  const svcDomain = (config.service_domain || '').toLowerCase();
+  if (svcDomain) {
+    const host = stripHostPort(hostHeader);
+    const suffix = '.' + svcDomain;
+    if (host.endsWith(suffix)) {
+      const alias = host.slice(0, -suffix.length);
+      if (SUBDOMAIN_LABEL_RE.test(alias)) {
+        const sub = validateSubpath(rawPath);
+        if (sub === null) return { kind: 'bad_request', reason: 'invalid_subpath' };
+        return {
+          kind: 'service',
+          target: alias,
+          subpath: sub,
+          search,
+          mountPrefix: '',
+          subdomain: true,
+        };
+      }
+    }
   }
 
-  const target = tokRaw;
-  const subParts = parts.slice(idx + 1);
-  // Keep subPath percent-encoded for HTTP/1.1 request-target safety, and
-  // reject any control chars (raw or percent-encoded, e.g. %0d%0a) or spaces.
-  const subPath = '/' + subParts.join('/');
-  if (CTL_OR_WS.test(subPath)) return null;
-  let decSub = subPath;
-  try { decSub = decodeURIComponent(subPath); } catch { return null; }
-  if (CTL_ONLY.test(decSub)) return null;
-  return { host, cesPort, target, subPath };
+  if (rawPath === '/') return { kind: 'portal' };
+  if (rawPath === '/healthz') return { kind: 'healthz' };
+  if (rawPath === '/favicon.ico') return { kind: 'favicon' };
+  if (rawPath === '/dev' || rawPath.startsWith('/dev/')) return { kind: 'gone' };
+
+  // /@<user>/<app>[/<subpath>] and /@<user>/files/<path>
+  if (rawPath === '/@' || rawPath.startsWith('/@')) {
+    const rest = rawPath.slice(2);
+    const s1 = rest.indexOf('/');
+    const user = s1 < 0 ? rest : rest.slice(0, s1);
+    if (!user) return { kind: 'not_found', reason: 'user_usage' };
+    if (!USER_RE.test(user)) return { kind: 'bad_request', reason: 'invalid_user' };
+    if (s1 < 0) return { kind: 'not_found', reason: 'user_usage' };
+
+    const afterUser = rest.slice(s1 + 1);
+    if (afterUser === '') return { kind: 'not_found', reason: 'user_usage' };
+    const s2 = afterUser.indexOf('/');
+    const seg2 = s2 < 0 ? afterUser : afterUser.slice(0, s2);
+
+    if (seg2 === 'files') {
+      if (s2 < 0) {
+        return { kind: 'redirect', location: `/@${user}/files/${search}` };
+      }
+      const rel = parseStaticRel(afterUser.slice(s2 + 1));
+      if (rel === null) return { kind: 'bad_request', reason: 'invalid_path' };
+      return { kind: 'user_file', user, relPath: rel, trusted: false };
+    }
+
+    if (!APP_RE.test(seg2)) return { kind: 'bad_request', reason: 'invalid_app' };
+    if (s2 < 0) {
+      return { kind: 'redirect', location: `/@${user}/${seg2}/${search}` };
+    }
+    const sub = validateSubpath('/' + afterUser.slice(s2 + 1));
+    if (sub === null) return { kind: 'bad_request', reason: 'invalid_subpath' };
+    return {
+      kind: 'user_service',
+      user,
+      app: seg2,
+      subpath: sub,
+      search,
+      mountPrefix: `/@${user}/${seg2}`,
+      subdomain: false,
+    };
+  }
+
+  // /service/<target>[/<subpath>]
+  if (rawPath === '/service' || rawPath === '/service/') {
+    return { kind: 'not_found', reason: 'service_usage' };
+  }
+  if (rawPath.startsWith('/service/')) {
+    const after = rawPath.slice('/service/'.length);
+    const slash = after.indexOf('/');
+    const rawTarget = slash < 0 ? after : after.slice(0, slash);
+    if (!rawTarget) return { kind: 'not_found', reason: 'service_usage' };
+    const target = decodeStrict(rawTarget);
+    if (target === null || !validateServiceTarget(target)) {
+      return { kind: 'bad_request', reason: 'invalid_target' };
+    }
+    if (slash < 0) {
+      return { kind: 'redirect', location: `/service/${rawTarget}/${search}` };
+    }
+    const sub = validateSubpath('/' + after.slice(slash + 1));
+    if (sub === null) return { kind: 'bad_request', reason: 'invalid_subpath' };
+    return {
+      kind: 'service',
+      target,
+      subpath: sub,
+      search,
+      mountPrefix: `/service/${rawTarget}`,
+      subdomain: false,
+    };
+  }
+
+  // Legacy PID route: /i/<pid>[/<subpath>]
+  if (config.legacy_pid !== false && (rawPath === '/i' || rawPath.startsWith('/i/'))) {
+    if (rawPath === '/i' || rawPath === '/i/') {
+      return { kind: 'not_found', reason: 'pid_usage' };
+    }
+    const after = rawPath.slice('/i/'.length);
+    const slash = after.indexOf('/');
+    const pidStr = slash < 0 ? after : after.slice(0, slash);
+    if (!PID_RE.test(pidStr)) return { kind: 'bad_request', reason: 'invalid_pid' };
+    if (slash < 0) {
+      return { kind: 'redirect', location: `/i/${pidStr}/${search}` };
+    }
+    const sub = validateSubpath('/' + after.slice(slash + 1));
+    if (sub === null) return { kind: 'bad_request', reason: 'invalid_subpath' };
+    return {
+      kind: 'pid',
+      pid: Number(pidStr),
+      pidStr,
+      subpath: sub,
+      search,
+      mountPrefix: `/i/${pidStr}`,
+      subdomain: false,
+    };
+  }
+
+  // Static zones: /s/, /p/, /h/<owner>/, /f/<name>/
+  const firstSlash = rawPath.indexOf('/', 1);
+  const firstSeg = firstSlash < 0 ? rawPath.slice(1) : rawPath.slice(1, firstSlash);
+  if (ZONES.has(firstSeg)) {
+    const zone = firstSeg;
+    if (zone === 's' || zone === 'p') {
+      if (firstSlash < 0) {
+        return { kind: 'redirect', location: `/${zone}/${search}` };
+      }
+      const rel = parseStaticRel(rawPath.slice(firstSlash + 1));
+      if (rel === null) return { kind: 'bad_request', reason: 'invalid_path' };
+      return {
+        kind: 'static',
+        zone,
+        cesPath: `/${zone}/${rel}`,
+        trusted: zone === 's',
+      };
+    }
+
+    // /h/<owner>/<path> or /f/<name>/<path>
+    if (firstSlash < 0) return { kind: 'bad_request', reason: 'invalid_path' };
+    const afterZone = rawPath.slice(firstSlash + 1);
+    if (!afterZone) return { kind: 'bad_request', reason: 'invalid_path' };
+    const secondSlash = afterZone.indexOf('/');
+    const ns = secondSlash < 0 ? afterZone : afterZone.slice(0, secondSlash);
+    if (zone === 'h') {
+      if (!HEX64_RE.test(ns)) return { kind: 'bad_request', reason: 'invalid_owner' };
+      const owner = ns.toLowerCase();
+      if (secondSlash < 0) {
+        return { kind: 'redirect', location: `/h/${owner}/${search}` };
+      }
+      const rel = parseStaticRel(afterZone.slice(secondSlash + 1));
+      if (rel === null) return { kind: 'bad_request', reason: 'invalid_path' };
+      return {
+        kind: 'static',
+        zone: 'h',
+        cesPath: `/h/${owner}/${rel}`,
+        trusted: false,
+      };
+    }
+
+    // zone === 'f'
+    if (!USER_RE.test(ns)) return { kind: 'bad_request', reason: 'invalid_namespace' };
+    if (secondSlash < 0) {
+      return { kind: 'redirect', location: `/f/${ns}/${search}` };
+    }
+    const rel = parseStaticRel(afterZone.slice(secondSlash + 1));
+    if (rel === null) return { kind: 'bad_request', reason: 'invalid_path' };
+    return {
+      kind: 'static',
+      zone: 'f',
+      cesPath: `/f/${ns}/${rel}`,
+      trusted: false,
+    };
+  }
+
+  return { kind: 'not_found' };
 }

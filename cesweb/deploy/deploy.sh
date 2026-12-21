@@ -1,59 +1,68 @@
 #!/usr/bin/env bash
-# Redeploy the cesweb gateway to a box (set HOST=user@server). ADDITIVE and SAFE:
-# it never touches /opt/ces or restarts the CES server — cesweb is just a client.
+# Deploy cesweb v2 to a host (set HOST=user@server).
+# Additive and safe: never touches /opt/ces data, keys, or the running CES nodes.
 #
-# Assumes ONE-TIME SETUP is already done (see README.md):
-#   - node + nginx installed (apt)
-#   - /opt/cesweb/wallet.txt exists (the gateway wallet)
-#   - nginx default site removed, cesweb site enabled
-#   - ufw allows 80,443/tcp
-#
-# Usage:  HOST=user@server bash deploy.sh          # rsync app + cesh + unit + nginx, restart
-#         SKIP_BUILD=1 HOST=user@server bash deploy.sh   # don't rebuild release first
+# Usage:
+#   HOST=root@server bash deploy.sh              # SKIP_BUILD=1 default (ships JS + Caddyfile + unit)
+#   SKIP_BUILD=0 HOST=root@server bash deploy.sh # rebuild release cesh first (pass BUILD_FLAGS="--think --agent")
 
 set -euo pipefail
 
-HOST="${HOST:?set HOST=user@server (the box to deploy to)}"
-DOMAIN="${DOMAIN:?set DOMAIN=your.public.host (nginx server_name + TLS cert)}"
-CESHOST="${CESHOST:-$DOMAIN}"   # the CES server cesweb fronts (default: the same host)
-HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"   # ces/cesweb/deploy
-CESWEB="${CESWEB:-$(cd "$HERE/.." && pwd)}"            # ces/cesweb
-CES="${CES:-$(cd "$HERE/../.." && pwd)}"               # ces repo root
+HOST="${HOST:?set HOST=user@server}"
+DOMAIN="${DOMAIN:-ces.pubcom.org}"
+SKIP_BUILD="${SKIP_BUILD:-1}"
+BUILD_FLAGS="${BUILD_FLAGS:-}"
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CESWEB="$(cd "$HERE/.." && pwd)"
+CES="$(cd "$HERE/../.." && pwd)"
 
-if [ "${SKIP_BUILD:-}" != "1" ]; then
-  echo "==> building release cesh"
-  ( cd "$CES" && ./build.sh release >/tmp/cesweb-deploy-build.log 2>&1 ) \
+if [ "$SKIP_BUILD" != "1" ]; then
+  echo "==> building release cesh ($BUILD_FLAGS)"
+  ( cd "$CES" && ./build.sh release $BUILD_FLAGS >/tmp/cesweb-deploy-build.log 2>&1 ) \
     || { echo "build failed; see /tmp/cesweb-deploy-build.log"; exit 1; }
 fi
 
-echo "==> shipping cesh + libs + app to /opt/cesweb"
-ssh -o BatchMode=yes "$HOST" 'mkdir -p /opt/cesweb'
-rsync -avzL \
-  "$CES/build/release/cesh" \
-  "$CES/build/release/_deps/randomx-build/librandomx.so" \
-  "$CES/build/release/_deps/crc32c-build/libcrc32c.so.1" \
-  "$HOST:/opt/cesweb/"
+echo "==> preparing /opt/cesweb (non-root user cesweb, /opt/ces untouched)"
+ssh -o BatchMode=yes "$HOST" '
+  id -u cesweb >/dev/null 2>&1 || useradd --system --home-dir /opt/cesweb --shell /usr/sbin/nologin cesweb
+  mkdir -p /opt/cesweb/cache
+  chown -R cesweb:cesweb /opt/cesweb/cache
+'
+
+if [ -x "$CES/build/release/cesh" ]; then
+  echo "==> shipping release cesh + shared libs"
+  rsync -avzL \
+    "$CES/build/release/cesh" \
+    "$CES/build/release/_deps/randomx-build/librandomx.so" \
+    "$CES/build/release/_deps/crc32c-build/libcrc32c.so.1" \
+    "$HOST:/opt/cesweb/"
+fi
+
+echo "==> shipping src/, package.json, node_modules"
 rsync -avz --delete "$CESWEB/src" "$CESWEB/package.json" "$HOST:/opt/cesweb/"
-# Ship node_modules (the `ws` dep is pure JS — safe to rsync, no native build).
 rsync -avz --delete "$CESWEB/node_modules" "$HOST:/opt/cesweb/"
 
-echo "==> installing systemd unit + nginx site (rendering DOMAIN=$DOMAIN CESHOST=$CESHOST)"
-TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
-sed "s/@@CESHOST@@/$CESHOST/g" "$HERE/cesweb.service"    > "$TMP/cesweb.service"
-sed "s/@@DOMAIN@@/$DOMAIN/g"   "$HERE/nginx-cesweb.conf" > "$TMP/cesweb"
-rsync -avz "$TMP/cesweb.service" "$HOST:/etc/systemd/system/cesweb.service"
-rsync -avz "$TMP/cesweb"         "$HOST:/etc/nginx/sites-available/cesweb"
+echo "==> installing default cesweb.toml (only if missing), systemd unit, and Caddyfile"
+ssh -o BatchMode=yes "$HOST" '[ -f /opt/cesweb/cesweb.toml ]' \
+  || rsync -avz "$HERE/cesweb.toml" "$HOST:/opt/cesweb/cesweb.toml"
 
-echo "==> restart cesweb + reload nginx (CES server untouched)"
+TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
+sed "s/ces\.pubcom\.org/$DOMAIN/g" "$HERE/Caddyfile" > "$TMP/Caddyfile"
+rsync -avz "$HERE/cesweb.service" "$HOST:/etc/systemd/system/cesweb.service"
+rsync -avz "$TMP/Caddyfile"       "$HOST:/etc/caddy/Caddyfile"
+
+echo "==> fixing permissions, restarting cesweb, reloading caddy"
 ssh -o BatchMode=yes "$HOST" '
+  chown -R cesweb:cesweb /opt/cesweb
+  chmod 0600 /opt/cesweb/wallet.txt 2>/dev/null || true
   systemctl daemon-reload
+  systemctl enable cesweb
   systemctl restart cesweb
-  ln -sf /etc/nginx/sites-available/cesweb /etc/nginx/sites-enabled/cesweb
-  rm -f /etc/nginx/sites-enabled/default
-  nginx -t && systemctl reload nginx
+  caddy validate --config /etc/caddy/Caddyfile
+  systemctl reload caddy
   sleep 1
-  systemctl is-active cesweb nginx
-  curl -s -o /dev/null -w "self-check :80 redirect -> HTTP %{http_code}\n" http://localhost/p/site/index.html || true
+  systemctl is-active cesweb caddy
+  curl -sf http://127.0.0.1:8088/healthz
 '
-[ -n "$DOMAIN" ] && curl -s -o /dev/null -w "self-check https://$DOMAIN -> HTTP %{http_code}\n" "https://$DOMAIN/p/site/index.html" || true
-echo "==> done.${DOMAIN:+ https://$DOMAIN/p/site/index.html}"
+echo
+echo "==> done. https://$DOMAIN/healthz"

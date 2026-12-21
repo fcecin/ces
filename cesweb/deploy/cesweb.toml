@@ -1,0 +1,28 @@
+# cesweb v2 production configuration template for ces.pubcom.org (5-node local fleet)
+
+listen = "127.0.0.1:8088"
+domain = "ces.pubcom.org"
+title = "ces.pubcom.org"
+tagline = "Public computing node. Zero accounts. 20ms cold wake."
+
+cesh = "/opt/cesweb/cesh"
+wallet = "/opt/cesweb/wallet.txt"
+
+cache_dir = "/opt/cesweb/cache"
+cache_mb = 256
+mem_cache_mb = 64
+
+max_body_bytes = 4194304
+max_response_bytes = 8388608
+
+legacy_pid = true
+service_domain = ""
+
+# Primary CES node first, followed by local fleet peers.
+nodes = [
+  "127.0.0.1:53830",
+  "127.0.0.1:53840",
+  "127.0.0.1:53850",
+  "127.0.0.1:53860",
+  "127.0.0.1:53870",
+]
