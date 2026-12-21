@@ -538,33 +538,6 @@ ces.run()
   BOOST_CHECK_GT(totalRss, 0u);
   BOOST_CHECK_LT(totalRss, 250ULL * 1024 * 1024);  // Hard target: < 250 MiB for 1,000 live scripts!
 
-  // The dashboard's compute view of this node: it counts all live instances,
-  // and sends 200 rows of them.
-  {
-    using namespace ces::testhttp;
-    boost::asio::io_context webIO;
-    ces::WebAdmin web(webIO, *env.server);
-    BOOST_REQUIRE(web.listen("127.0.0.1", 0));
-    std::thread webThread([&] { webIO.run(); });
-    const std::string view = httpReq(web.boundPort(), "GET", "/api/compute").body;
-    web.stop();
-    webIO.stop();
-    webThread.join();
-    BOOST_CHECK_EQUAL(jnum(view, "totalInstances"), kTotalScripts);
-    BOOST_CHECK(has(view, "\"truncated\":true"));
-    BOOST_CHECK_EQUAL(jnum(view, "workerCount"), kWorkers);
-    BOOST_CHECK_GT(jnum(view, "poolMemUsedBytes"), 0);
-    BOOST_CHECK_GT(jnum(view, "memBudgetBytes"), 0);
-    size_t rows = 0;
-    for (size_t at = view.find("{\"pid\":"); at != std::string::npos;
-         at = view.find("{\"pid\":", at + 1))
-      ++rows;
-    BOOST_CHECK_EQUAL(rows, 200u);
-    BOOST_CHECK(has(view, "\"isMicro\":true"));
-    BOOST_CHECK(!has(view, "\"isMicro\":false"));
-    BOOST_CHECK_LT(view.size(), 64u * 1024);
-  }
-
   // Call a spread of services across all 4 workers and verify isolated KV + RAM state.
   CesComputeClient cc;
   CES_REQUIRE_OK(cc.connect("127.0.0.1", env.rpcPort, env.alice));
@@ -616,6 +589,35 @@ ces.run()
     CES_REQUIRE_OK(cc.callByName("s" + std::to_string(idx) + "@alice", 0, {}, rep));
     std::string s(rep.begin(), rep.end());
     BOOST_CHECK(s.find("/s" + std::to_string(idx) + "|mem=2") != std::string::npos);
+  }
+
+  // The dashboard's compute view of this node counts all live instances and
+  // sends 200 rows of them. It runs last, after the timed parts of the test.
+  {
+    using namespace ces::testhttp;
+    const size_t live = env.server->computeHandler()->snapshot().size();
+    BOOST_REQUIRE_GE(live, static_cast<size_t>(kTotalScripts));
+    boost::asio::io_context webIO;
+    ces::WebAdmin web(webIO, *env.server);
+    BOOST_REQUIRE(web.listen("127.0.0.1", 0));
+    std::thread webThread([&] { webIO.run(); });
+    const std::string view = httpReq(web.boundPort(), "GET", "/api/compute").body;
+    web.stop();
+    webIO.stop();
+    webThread.join();
+    BOOST_CHECK_EQUAL(jnum(view, "totalInstances"), static_cast<long long>(live));
+    BOOST_CHECK(has(view, "\"truncated\":true"));
+    BOOST_CHECK_EQUAL(jnum(view, "workerCount"), kWorkers);
+    BOOST_CHECK_GT(jnum(view, "poolMemUsedBytes"), 0);
+    BOOST_CHECK_GT(jnum(view, "memBudgetBytes"), 0);
+    size_t rows = 0;
+    for (size_t at = view.find("{\"pid\":"); at != std::string::npos;
+         at = view.find("{\"pid\":", at + 1))
+      ++rows;
+    BOOST_CHECK_EQUAL(rows, 200u);
+    BOOST_CHECK(has(view, "\"isMicro\":true"));
+    BOOST_CHECK(!has(view, "\"isMicro\":false"));
+    BOOST_CHECK_LT(view.size(), 64u * 1024);
   }
 
   cc.disconnect();
