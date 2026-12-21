@@ -270,9 +270,13 @@ public:
   // Idempotently ensure a permanent Compute Service has a live singleton
   // Activation PID. Coalesces concurrent wakeups onto one spawn. If autoWake is
   // true and wake_policy == Manual, returns CES_ERROR_COMPUTE_SERVICE_OFFLINE.
+  // Optional `chargeCaller` runs only after all synchronous pre-spawn checks
+  // succeed; optional `refundCaller` runs if the service's upfront debit fails.
   // Runs on rpcTaskIO_'s strand.
   void ensureServiceRunning(const std::string& servicePath, bool autoWake,
-                            std::function<void(uint8_t rc, uint64_t pid)> done);
+                            std::function<void(uint8_t rc, uint64_t pid)> done,
+                            std::function<uint8_t()> chargeCaller = {},
+                            std::function<void()> refundCaller = {});
 
   // Wait up to `timeoutMs` for `pid` to open its listener gate (TAG_LISTEN_ON).
   // Calls `done(CES_OK)` immediately if already listening, or when TAG_LISTEN_ON
@@ -283,10 +287,6 @@ public:
 
   // True iff `pid` is currently registered in the supervisor.
   bool instanceExists(uint64_t pid);
-  // True iff a wake/start is already in flight for `servicePath` (strand-only).
-  bool isWakeInFlight(const std::string& servicePath) const {
-    return pendingWakes_.find(servicePath) != pendingWakes_.end();
-  }
   // True iff the instance has its accept gate open (ces.conn.set_listener).
   bool instanceAcceptsConnections(uint64_t pid);
   // The instance's declared greeting (empty if none / request-driven).

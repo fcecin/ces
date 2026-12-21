@@ -5389,26 +5389,27 @@ void dispatchCallByName(std::shared_ptr<ReqCtx> ctx, ces::Bytes pre) {
     if (info.state == static_cast<uint8_t>(ServiceRunState::Offline)) {
       sendErrorAndLoop(ctx, CES_ERROR_COMPUTE_SERVICE_OFFLINE); return;
     }
-    if (info.state == static_cast<uint8_t>(ServiceRunState::Hibernated) &&
-        info.isService) {
-      if (info.wakePolicy ==
-          static_cast<uint8_t>(ServiceWakePolicy::Manual)) {
-        sendErrorAndLoop(ctx, CES_ERROR_COMPUTE_SERVICE_OFFLINE); return;
-      }
-      if (!info.canWake && !H->isWakeInFlight(info.path)) {
-        sendErrorAndLoop(ctx, CES_ERROR_COMPUTE_FUND_TOO_LOW); return;
-      }
-    }
 
-    // Charge per-op query fee BEFORE any auto-wake so an attacker cannot wake
-    // hibernated services for free. Opt out of dedup (reqNonce=0) like CALL.
     const auto& cfg = server->_config();
-    auto chg = chargeSignerSync(
-        server, ctx->bound.boundPubkey,
-        static_cast<int64_t>(server->discountFee(FeeKind::Query, cfg.feeQuery)),
-        /*reqNonce=*/0, ctx->reqSigHash,
-        static_cast<int64_t>(cfg.getFeeError()), /*allowMissingOrigin=*/false);
-    if (chg.status != CES_OK) { sendErrorAndLoop(ctx, chg.status); return; }
+    const int64_t queryFee =
+        static_cast<int64_t>(server->discountFee(FeeKind::Query, cfg.feeQuery));
+    const int64_t errFee = static_cast<int64_t>(cfg.getFeeError());
+    auto charged = std::make_shared<bool>(false);
+    auto chargeCallFee = [server, ctx, queryFee, errFee, charged]() -> uint8_t {
+      auto chg = chargeSignerSync(
+          server, ctx->bound.boundPubkey, queryFee,
+          /*reqNonce=*/0, ctx->reqSigHash, errFee, /*allowMissingOrigin=*/false);
+      if (chg.status == CES_OK && !chg.duplicate && queryFee > 0) *charged = true;
+      return chg.status;
+    };
+    auto refundCallFee = [server, ctx, queryFee, charged]() {
+      if (!*charged || queryFee <= 0) return;
+      *charged = false;
+      minx::Hash signerHash = ctx->bound.boundPubkey.getHash();
+      server->_l2Transact([&](ces::LedgerTxn& t) {
+        t.credit(signerHash, queryFee);
+      });
+    };
 
     auto deliverToPid = [ctx, server, H, value, memo](uint64_t pid) {
       minx::Hash signer = ctx->bound.boundPubkey.getHash();
@@ -5421,10 +5422,13 @@ void dispatchCallByName(std::shared_ptr<ReqCtx> ctx, ces::Bytes pre) {
     };
 
     if (info.state == static_cast<uint8_t>(ServiceRunState::Online)) {
+      const uint8_t feeRc = chargeCallFee();
+      if (feeRc != CES_OK) { sendErrorAndLoop(ctx, feeRc); return; }
       deliverToPid(info.pid);
       return;
     }
-    // Hibernated WakeOnCall service: wake singleton Activation and deliver!
+    // Hibernated WakeOnCall service: validate wake eligibility inside
+    // ensureServiceRunning before charging the caller's query fee.
     H->ensureServiceRunning(
         info.path, /*autoWake=*/true,
         [ctx, deliverToPid = std::move(deliverToPid)](uint8_t wrc, uint64_t pid) {
@@ -5433,7 +5437,8 @@ void dispatchCallByName(std::shared_ptr<ReqCtx> ctx, ces::Bytes pre) {
             return;
           }
           deliverToPid(pid);
-        });
+        },
+        std::move(chargeCallFee), std::move(refundCallFee));
   };
   if (memoLen == 0) { finish(); return; }
   boost::asio::async_read(
@@ -6158,30 +6163,53 @@ bool ComputeHandler::resolveTarget(const std::string& rawTarget,
 
 void ComputeHandler::ensureServiceRunning(
     const std::string& servicePath, bool autoWake,
-    std::function<void(uint8_t rc, uint64_t pid)> done) {
+    std::function<void(uint8_t rc, uint64_t pid)> done,
+    std::function<uint8_t()> chargeCaller,
+    std::function<void()> refundCaller) {
   if (!server_ || stopped_.load()) {
     if (done) done(CES_ERROR_COMPUTE_DISABLED, 0);
     return;
   }
   // 1. Already running? Singleton fast path! (If currently draining on_sleep()
-  // hibernation, coalesce onto pendingWakes_ so it restarts cleanly once gone.)
+  // hibernation, validate wake eligibility first, then coalesce onto pendingWakes_.)
+  bool isDraining = false;
   if (auto nit = byName_.find(servicePath);
       nit != byName_.end() && !nit->second.empty()) {
     uint64_t pid = *nit->second.begin();
     if (auto iit = instances_.find(pid); iit != instances_.end()) {
       if (iit->second->hibernating) {
-        if (done) pendingWakes_[servicePath].push_back(std::move(done));
+        if (!iit->second->hibernateAllowRewake) {
+          if (done) done(CES_ERROR_COMPUTE_SERVICE_OFFLINE, 0);
+          return;
+        }
+        isDraining = true;
+      } else {
+        if (chargeCaller) {
+          const uint8_t feeRc = chargeCaller();
+          if (feeRc != CES_OK) {
+            if (done) done(feeRc, 0);
+            return;
+          }
+        }
+        iit->second->lastActiveUs = getMicrosSinceEpoch();
+        if (done) done(CES_OK, pid);
         return;
       }
-      iit->second->lastActiveUs = getMicrosSinceEpoch();
-      if (done) done(CES_OK, pid);
-      return;
     }
   }
   // 2. Wake/start already in flight? Coalesce waiters onto the single spawn!
-  if (auto wit = pendingWakes_.find(servicePath); wit != pendingWakes_.end()) {
-    if (done) wit->second.push_back(std::move(done));
-    return;
+  if (!isDraining) {
+    if (auto wit = pendingWakes_.find(servicePath); wit != pendingWakes_.end()) {
+      if (chargeCaller) {
+        const uint8_t feeRc = chargeCaller();
+        if (feeRc != CES_OK) {
+          if (done) done(feeRc, 0);
+          return;
+        }
+      }
+      if (done) wit->second.push_back(std::move(done));
+      return;
+    }
   }
 
   FileHandler* fh = server_->fileHandler();
@@ -6226,7 +6254,8 @@ void ComputeHandler::ensureServiceRunning(
   const bool serverZone = isServerZone(meta.path);
   const bool privileged = serverZone && isServerZone(meta.codePath);
 
-  if (!privileged && launchSlotsInUse(*this) >= cfg.computeMaxInstances) {
+  if (!isDraining && !privileged &&
+      launchSlotsInUse(*this) >= cfg.computeMaxInstances) {
     if (done) done(CES_ERROR_COMPUTE_MAX_INSTANCES, 0);
     return;
   }
@@ -6236,7 +6265,23 @@ void ComputeHandler::ensureServiceRunning(
     if (done) done(CES_ERROR_COMPUTE_FUND_TOO_LOW, 0);
     return;
   }
+
+  // All synchronous pre-spawn checks passed: charge the caller now.
+  if (chargeCaller) {
+    const uint8_t feeRc = chargeCaller();
+    if (feeRc != CES_OK) {
+      if (done) done(feeRc, 0);
+      return;
+    }
+  }
+
+  if (isDraining) {
+    if (done) pendingWakes_[servicePath].push_back(std::move(done));
+    return;
+  }
+
   if (upfront > 0 && !fhDebitBalance(server_, meta.path, upfront)) {
+    if (refundCaller) refundCaller();
     if (done) done(CES_ERROR_COMPUTE_FUND_TOO_LOW, 0);
     return;
   }

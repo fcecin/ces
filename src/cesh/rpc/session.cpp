@@ -67,9 +67,31 @@ std::shared_ptr<const Signer> Wallets::get(const std::string& path, const std::s
   }
 }
 
+// ---- ServerKeyPins ----
+
+std::string ServerKeyPins::get(const std::string& host, uint16_t port) const {
+  std::lock_guard lk(mutex_);
+  auto it = pins_.find({host, port});
+  return it == pins_.end() ? std::string() : it->second;
+}
+
+std::string ServerKeyPins::verifyOrPin(const std::string& host, uint16_t port,
+                                       const std::string& got) {
+  std::lock_guard lk(mutex_);
+  auto [it, inserted] = pins_.emplace(std::make_pair(host, port), got);
+  if (inserted || it->second == got) return {};
+  return it->second;
+}
+
+void ServerKeyPins::clear() {
+  std::lock_guard lk(mutex_);
+  pins_.clear();
+}
+
 // ---- Session: the queue ----
 
-Session::Session(SessionKey key) : key_(std::move(key)), thread_([this] { run(); }) {}
+Session::Session(SessionKey key, std::shared_ptr<ServerKeyPins> pins)
+  : key_(std::move(key)), pins_(std::move(pins)), thread_([this] { run(); }) {}
 
 Session::~Session() {
   {
@@ -169,12 +191,11 @@ void Session::checkServerKey(const std::string& got) {
                    key_.host + ":" + std::to_string(key_.port) + " has the key " + got +
                      ", not the \"server_key\" of the request");
   }
-  if (sessionServerKey_.empty()) {
-    sessionServerKey_ = got;
-  } else if (sessionServerKey_ != got) {
+  const std::string prev = pins_->verifyOrPin(key_.host, key_.port, got);
+  if (!prev.empty()) {
     throw RpcError("SERVER_KEY_MISMATCH", true,
                    key_.host + ":" + std::to_string(key_.port) + " changed its key from " +
-                     sessionServerKey_ + " to " + got);
+                     prev + " to " + got);
   }
 }
 
@@ -244,13 +265,14 @@ uint8_t Session::open(std::unique_ptr<CesPlexClient>& plex, Clock::time_point us
   const KeyPair& kp = signer();
   uint16_t port = ctx_.rpcPort;
   std::string serverKey = ctx_.serverKey;
-  if (!serverKey.empty() && !sessionServerKey_.empty() && serverKey != sessionServerKey_) {
+  const std::string pinned = pins_->get(key_.host, key_.port);
+  if (!serverKey.empty() && !pinned.empty() && serverKey != pinned) {
     throw RpcError("SERVER_KEY_MISMATCH", true,
                    key_.host + ":" + std::to_string(key_.port) + " has the key " +
-                     sessionServerKey_ + ", not the \"server_key\" of the request");
+                     pinned + ", not the \"server_key\" of the request");
   }
-  if (serverKey.empty() && !sessionServerKey_.empty()) {
-    serverKey = sessionServerKey_;
+  if (serverKey.empty() && !pinned.empty()) {
+    serverKey = pinned;
   }
   bool refreshedMain = false;
   if (port == 0 || serverKey.empty()) {
@@ -316,17 +338,18 @@ LuaHttpResponse Session::luaHttp(const LuaHttpRequest& req) {
 
     uint16_t port = ctx_.rpcPort;
     std::string serverKey = ctx_.serverKey;
-    if (!serverKey.empty() && !sessionServerKey_.empty() &&
-        serverKey != sessionServerKey_) {
+    const std::string pinned = pins_->get(key_.host, key_.port);
+    if (!serverKey.empty() && !pinned.empty() && serverKey != pinned) {
       throw RpcError("SERVER_KEY_MISMATCH", true,
                      key_.host + ":" + std::to_string(key_.port) + " has the key " +
-                       sessionServerKey_ + ", not the \"server_key\" of the request");
+                       pinned + ", not the \"server_key\" of the request");
     }
-    if (serverKey.empty() && !sessionServerKey_.empty()) {
-      serverKey = sessionServerKey_;
+    if (serverKey.empty() && !pinned.empty()) {
+      serverKey = pinned;
     }
 
     const bool reused = lua_.client != nullptr && lua_.actualRpcPort != 0 &&
+                        !lua_.serverKey.empty() &&
                         (port == 0 || port == lua_.actualRpcPort);
     bool refreshedMain = false;
 
@@ -354,9 +377,6 @@ LuaHttpResponse Session::luaHttp(const LuaHttpRequest& req) {
       closeLua();
       throw RpcError("UNREACHABLE", true, startErr);
     }
-    lua_.requestedRpcPort = ctx_.rpcPort;
-    lua_.actualRpcPort = port;
-    lua_.serverKey = serverKey;
 
     minx::Hash expected;
     minx::stringToHash(expected, serverKey);
@@ -365,7 +385,7 @@ LuaHttpResponse Session::luaHttp(const LuaHttpRequest& req) {
     r.deadline = ctx_.deadline;
     const auto now = Clock::now();
     const auto rem = ctx_.deadline > now ? ctx_.deadline - now : Clock::duration::zero();
-    if (first && ctx_.rpcPort == 0 && !refreshedMain) {
+    if (first && reused && ctx_.rpcPort == 0 && !refreshedMain) {
       const auto step = std::min<Clock::duration>(
           std::max<Clock::duration>(rem / 4, std::chrono::milliseconds(500)),
           std::chrono::seconds(10));
@@ -375,25 +395,36 @@ LuaHttpResponse Session::luaHttp(const LuaHttpRequest& req) {
     }
 
     LuaHttpResponse resp = lua_.client->exchange(signer(), expected, r);
-    lua_.used = Clock::now();
 
-    if (resp.bindFailed && resp.bindError == BindError::WrongServer) {
-      closeLua();
-      throw RpcError("SERVER_KEY_MISMATCH", true,
-                     key_.host + ":" + std::to_string(port) +
-                       " has another key than expected");
+    if (resp.bindFailed) {
+      lua_.requestedRpcPort = 0;
+      lua_.actualRpcPort = 0;
+      lua_.serverKey.clear();
+      lua_.used = {};
+      if (resp.bindError == BindError::WrongServer) {
+        closeLua();
+        throw RpcError("SERVER_KEY_MISMATCH", true,
+                       key_.host + ":" + std::to_string(port) +
+                         " has another key than expected");
+      }
+      if (resp.bindError == BindError::Unreachable &&
+          first && ctx_.rpcPort == 0 && !refreshedMain &&
+          left() > Clock::duration::zero()) {
+        closeAll();
+        const uint16_t freshPort = handshake().getServerRpcPort();
+        if (freshPort == 0)
+          throw RpcError("DISABLED", true,
+                         "the server announces no rpc port, so it has no /ces/lua/1");
+        continue;
+      }
+      return resp;
     }
-    if (resp.bindFailed && resp.bindError == BindError::Unreachable &&
-        first && ctx_.rpcPort == 0 && !refreshedMain &&
-        left() > Clock::duration::zero()) {
-      closeAll();
-      const uint16_t freshPort = handshake().getServerRpcPort();
-      if (freshPort == 0)
-        throw RpcError("DISABLED", true,
-                       "the server announces no rpc port, so it has no /ces/lua/1");
-      continue;
-    }
-    if (!resp.bindFailed) checkServerKey(serverKey);
+
+    checkServerKey(serverKey);
+    lua_.requestedRpcPort = ctx_.rpcPort;
+    lua_.actualRpcPort = port;
+    lua_.serverKey = serverKey;
+    lua_.used = Clock::now();
     return resp;
   }
 }
@@ -401,6 +432,23 @@ LuaHttpResponse Session::luaHttp(const LuaHttpRequest& req) {
 // ---- SessionPool ----
 
 Session& SessionPool::get(const SessionKey& key) {
+  auto findIdleLru = [&](bool luaOnly) {
+    auto lru = sessions_.end();
+    for (auto it = sessions_.begin(); it != sessions_.end(); ++it) {
+      if (luaOnly && it->first.lane != SessionLane::LuaHttp) continue;
+      if (!it->second->busy() &&
+          (lru == sessions_.end() || it->second->lastUsed() < lru->second->lastUsed()))
+        lru = it;
+    }
+    return lru;
+  };
+  auto countLuaHttp = [&]() {
+    size_t n = 0;
+    for (const auto& [k, _] : sessions_)
+      if (k.lane == SessionLane::LuaHttp) ++n;
+    return n;
+  };
+
   if (key.lane == SessionLane::LuaHttp) {
     Session* leastLoaded = nullptr;
     size_t leastPending = SIZE_MAX;
@@ -421,50 +469,49 @@ Session& SessionPool::get(const SessionKey& key) {
       }
     }
     if (freeSlot < kMaxLuaHttpSlots) {
-      if (sessions_.size() >= kMaxSessions) {
-        auto lru = sessions_.end();
-        for (auto it = sessions_.begin(); it != sessions_.end(); ++it)
-          if (!it->second->busy() &&
-              (lru == sessions_.end() || it->second->lastUsed() < lru->second->lastUsed()))
-            lru = it;
-        if (lru != sessions_.end()) {
+      if (leastLoaded != nullptr) {
+        // Expanding a secondary LuaHttp slot for parallelism must never evict
+        // Main/Mining sessions or block the stdin reader thread.
+        if (countLuaHttp() >= kMaxLuaHttpSessions || sessions_.size() >= kMaxSessions) {
+          auto lru = findIdleLru(/*luaOnly=*/true);
+          if (lru == sessions_.end()) return *leastLoaded;
           sessions_.erase(lru);
-        } else if (leastLoaded) {
-          return *leastLoaded;
+        }
+      } else {
+        // First LuaHttp slot for this (host, port, signer): cap total LuaHttp
+        // sessions at kMaxLuaHttpSessions so Main/Mining keep reserved slots.
+        while (countLuaHttp() >= kMaxLuaHttpSessions) {
+          auto lru = findIdleLru(/*luaOnly=*/true);
+          if (lru != sessions_.end()) sessions_.erase(lru);
+          else std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        while (sessions_.size() >= kMaxSessions) {
+          auto lru = findIdleLru(/*luaOnly=*/true);
+          if (lru == sessions_.end()) lru = findIdleLru(/*luaOnly=*/false);
+          if (lru != sessions_.end()) sessions_.erase(lru);
+          else std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
       }
       SessionKey created = key;
       created.slot = freeSlot;
-      while (sessions_.size() >= kMaxSessions) {
-        auto lru = sessions_.end();
-        for (auto it = sessions_.begin(); it != sessions_.end(); ++it)
-          if (!it->second->busy() &&
-              (lru == sessions_.end() || it->second->lastUsed() < lru->second->lastUsed()))
-            lru = it;
-        if (lru != sessions_.end()) sessions_.erase(lru);
-        else std::this_thread::sleep_for(std::chrono::milliseconds(10));
-      }
-      return *sessions_.emplace(created, std::make_unique<Session>(created)).first->second;
+      return *sessions_.emplace(created, std::make_unique<Session>(created, pins_)).first->second;
     }
     return *leastLoaded;
   }
   if (auto it = sessions_.find(key); it != sessions_.end()) return *it->second;
   while (sessions_.size() >= kMaxSessions) {
-    auto lru = sessions_.end();
-    for (auto it = sessions_.begin(); it != sessions_.end(); ++it)
-      if (!it->second->busy() &&
-          (lru == sessions_.end() || it->second->lastUsed() < lru->second->lastUsed()))
-        lru = it;
+    auto lru = findIdleLru(/*luaOnly=*/false);
     if (lru != sessions_.end()) sessions_.erase(lru);
     // Each request has a deadline, so a session gets idle.
     else std::this_thread::sleep_for(std::chrono::milliseconds(10));
   }
-  return *sessions_.emplace(key, std::make_unique<Session>(key)).first->second;
+  return *sessions_.emplace(key, std::make_unique<Session>(key, pins_)).first->second;
 }
 
 size_t SessionPool::closeAll() {
   const size_t n = sessions_.size();
   sessions_.clear();
+  pins_->clear();
   return n;
 }
 

@@ -2195,6 +2195,18 @@ ces.run()
   CesComputeClient::ServiceCreateResult mcr;
   CES_REQUIRE_OK(cc.serviceCreate(mp, mcr));
 
+  // 3. Pinned hibernated service whose code hash is tampered with on disk.
+  uploadFile(alice, "/p/pinned_guard.lua", code);
+  CesComputeClient::ServiceCreateParams pp;
+  pp.path = "badpin@alice";
+  pp.codePath = "/p/pinned_guard.lua";
+  pp.initialDeposit = 20'000'000;
+  pp.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::WakeOnCall);
+  pp.pinCode = true;
+  CesComputeClient::ServiceCreateResult pcr;
+  CES_REQUIRE_OK(cc.serviceCreate(pp, pcr));
+  overwriteFile(alice, "/p/pinned_guard.lua", code + "-- mutated\n");
+
   auto visitorBal = [&] {
     server->_drainLogic();
     return server->_l2ProgramAccountBalanceSync(visitor.getPublicKeyAsHash());
@@ -2212,7 +2224,12 @@ ces.run()
                   CES_ERROR_COMPUTE_SERVICE_OFFLINE);
   BOOST_CHECK_EQUAL(visitorBal(), bal0);
 
-  // CALL_BY_NAME from visitor to starved and manual services: 0 credits taken.
+  // ATTACH_BY_NAME to code-mismatched hibernated service: COMPUTE_CODE_MISMATCH, 0 credits taken.
+  CES_CHECK_RC_EQ(attachByNameExchange(visitor, "badpin@alice", "hi", greeting, recv),
+                  CES_ERROR_COMPUTE_CODE_MISMATCH);
+  BOOST_CHECK_EQUAL(visitorBal(), bal0);
+
+  // CALL_BY_NAME from visitor to starved, manual, and code-mismatched services: 0 credits taken.
   CesComputeClient vcc;
   CES_REQUIRE_OK(vcc.connect("127.0.0.1", rpcPort, visitor));
   ces::Bytes rep;
@@ -2221,6 +2238,9 @@ ces.run()
   BOOST_CHECK_EQUAL(visitorBal(), bal0);
   CES_CHECK_RC_EQ(vcc.callByName("manual@alice", 0, bytesOf("hi"), rep),
                   CES_ERROR_COMPUTE_SERVICE_OFFLINE);
+  BOOST_CHECK_EQUAL(visitorBal(), bal0);
+  CES_CHECK_RC_EQ(vcc.callByName("badpin@alice", 0, bytesOf("hi"), rep),
+                  CES_ERROR_COMPUTE_CODE_MISMATCH);
   BOOST_CHECK_EQUAL(visitorBal(), bal0);
 
   // Fund the starved service so it can wake: ATTACH_BY_NAME now wakes and works.

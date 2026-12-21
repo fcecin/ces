@@ -121,7 +121,9 @@ struct ExchangeState : std::enable_shared_from_this<ExchangeState> {
 
   bool done = false;
   bool bindDone = false;
+  bool attachSent = false;
   bool bytesSent = false;
+  uint64_t timerGen = 0;
 
   uint8_t verb = 0;
   ces::Bytes preamble;
@@ -172,15 +174,16 @@ struct ExchangeState : std::enable_shared_from_this<ExchangeState> {
 
   void armTimer(std::chrono::steady_clock::time_point at) {
     if (!timer || done) return;
+    const uint64_t gen = ++timerGen;
     timer->expires_at(at);
     auto self = shared_from_this();
-    timer->async_wait([self](const boost::system::error_code& ec) {
-      if (ec || self->done) return;
+    timer->async_wait([self, gen](const boost::system::error_code& ec) {
+      if (ec || self->done || gen != self->timerGen) return;
       if (!self->bindDone) {
         self->failBind(BindError::Unreachable);
         return;
       }
-      self->fail(CES_ERROR_TIMEOUT, !self->bytesSent, "lua_http: timed out");
+      self->fail(CES_ERROR_TIMEOUT, !self->attachSent, "lua_http: timed out");
     });
   }
 
@@ -320,8 +323,10 @@ public:
       runGuardedThread([this] { taskIO_.run(); }, "luaHttpTaskIO");
     });
 
-    tickTimer_ = std::make_shared<boost::asio::steady_timer>(taskIO_);
-    boost::asio::post(taskIO_, [this]() { scheduleTick(); });
+    boost::asio::post(taskIO_, [this]() {
+      tickTimer_ = std::make_shared<boost::asio::steady_timer>(taskIO_);
+      scheduleTick();
+    });
     return {};
   }
 
@@ -338,7 +343,18 @@ public:
 
   void close() {
     if (!minx_) return;
-    if (tickTimer_) tickTimer_->cancel();
+    if (taskThread_.joinable() && !taskIO_.stopped()) {
+      auto done = std::make_shared<std::promise<void>>();
+      auto fut = done->get_future();
+      boost::asio::post(taskIO_, [this, done]() {
+        if (tickTimer_) {
+          tickTimer_->cancel();
+          tickTimer_.reset();
+        }
+        done->set_value();
+      });
+      fut.wait_for(std::chrono::seconds(1));
+    }
     flushSends();
     minx_->closeSocket(false);
     if (netGuard_) netGuard_->reset();
@@ -448,13 +464,14 @@ public:
                 wire->insert(wire->end(), sig.begin(), sig.end());
 
                 auto strm = state->stream;
+                state->attachSent = true;
                 boost::asio::async_write(
                     *strm, boost::asio::buffer(*wire),
                     [state, strm, wire](const boost::system::error_code& ec,
                                         std::size_t) {
                       if (state->done) return;
                       if (ec) {
-                        state->fail(CES_ERROR_CONNECTION_LOST, true,
+                        state->fail(CES_ERROR_CONNECTION_LOST, false,
                                     "lua_http attach write: " + ec.message());
                         return;
                       }
@@ -466,7 +483,7 @@ public:
                               std::size_t) {
                             if (state->done) return;
                             if (ec2) {
-                              state->fail(CES_ERROR_CONNECTION_LOST, true,
+                              state->fail(CES_ERROR_CONNECTION_LOST, false,
                                           "lua_http attach read: " +
                                             ec2.message());
                               return;
@@ -481,11 +498,21 @@ public:
                                       const boost::system::error_code& ec3,
                                       std::size_t) {
                                     if (state->done) return;
-                                    if (!ec3) {
-                                      (void)verifyAttachTrailer(
-                                          status, state->verb, {},
-                                          state->reqSigHash, state->serverPk,
-                                          tr->data());
+                                    if (ec3) {
+                                      state->fail(
+                                          CES_ERROR_CONNECTION_LOST, false,
+                                          "lua_http attach error trailer: " +
+                                            ec3.message());
+                                      return;
+                                    }
+                                    if (!verifyAttachTrailer(
+                                            status, state->verb, {},
+                                            state->reqSigHash, state->serverPk,
+                                            tr->data())) {
+                                      state->fail(
+                                          CES_ERROR_INTERNAL, false,
+                                          "lua_http: bad server signature");
+                                      return;
                                     }
                                     state->fail(
                                         status, refused(status),
@@ -504,7 +531,7 @@ public:
                                     std::size_t) {
                                   if (state->done) return;
                                   if (ec3) {
-                                    state->fail(CES_ERROR_CONNECTION_LOST, true,
+                                    state->fail(CES_ERROR_CONNECTION_LOST, false,
                                                 "lua_http attach head: " +
                                                   ec3.message());
                                     return;
@@ -515,7 +542,7 @@ public:
                                               head->data(), head->size()),
                                           8);
                                   if (greetingLen > kMaxGreeting) {
-                                    state->fail(CES_ERROR_INTERNAL, true,
+                                    state->fail(CES_ERROR_INTERNAL, false,
                                                 "lua_http: greeting too large");
                                     return;
                                   }
@@ -541,7 +568,7 @@ public:
                                         if (state->done) return;
                                         if (ec4) {
                                           state->fail(
-                                              CES_ERROR_CONNECTION_LOST, true,
+                                              CES_ERROR_CONNECTION_LOST, false,
                                               "lua_http attach trailer: " +
                                                 ec4.message());
                                           return;
@@ -563,7 +590,7 @@ public:
                                                 state->serverPk,
                                                 rest->data() + greetingLen)) {
                                           state->fail(
-                                              CES_ERROR_INTERNAL, true,
+                                              CES_ERROR_INTERNAL, false,
                                               "lua_http: bad server signature");
                                           return;
                                         }
@@ -589,10 +616,11 @@ private:
       boost::asio::executor_work_guard<boost::asio::io_context::executor_type>;
 
   void scheduleTick() {
-    if (!tickTimer_ || !rudp_) return;
-    tickTimer_->expires_after(std::chrono::milliseconds(10));
-    tickTimer_->async_wait([this](const boost::system::error_code& ec) {
-      if (ec || !rudp_) return;
+    auto t = tickTimer_;
+    if (!t || !rudp_) return;
+    t->expires_after(std::chrono::milliseconds(10));
+    t->async_wait([this, t](const boost::system::error_code& ec) {
+      if (ec || !rudp_ || t != tickTimer_) return;
       rudp_->tick(nowMicros());
       scheduleTick();
     });

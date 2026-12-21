@@ -102,9 +102,10 @@ the next request connects again.
 - `lua_http` opens a `/ces/lua/1` channel (reusing the persistent UDP/RUDP
   transport), runs `ATTACH_BY_NAME` (`target`) or `ATTACH` (`pid`), sends the
   request bytes (at most 8 MiB), and reads response bytes until clean stream
-  EOF or `max_response_bytes` (default 8 MiB, cap 16 MiB; exceeding fails with
-  `TOO_BIG`, `pre_exec: false`). Rejection during attach sets `pre_exec: true`;
-  failure after sending request bytes sets `pre_exec: false`.
+  EOF or `max_response_bytes` (default 8 MiB, cap 12 MiB - 4 KiB so the base64
+  JSON line fits within 16 MiB; exceeding fails with `TOO_BIG`,
+  `pre_exec: false`). Signed rejection during attach sets `pre_exec: true`;
+  failure after sending attach/request bytes sets `pre_exec: false`.
 - `service_update` restarts a running service when the code or its pin
   changes, and `restart` overrides this. After an update with no restart,
   `service_resolve` gives the new code in `codeSha256` and the code that runs in

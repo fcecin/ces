@@ -2082,6 +2082,9 @@ void dispatchRead(std::shared_ptr<ReqCtx> ctx, ces::Bytes pre) {
         sendErrorAndLoop(ctx, CES_ERROR_BAD_INPUT); return;
       }
       if (hasMax == 1) maxPricePerKb = buf.get<uint64_t>();
+      if (buf.remaining() != 0) {
+        sendErrorAndLoop(ctx, CES_ERROR_BAD_INPUT); return;
+      }
     }
   } catch (const std::out_of_range&) {
     sendErrorAndLoop(ctx, CES_ERROR_BAD_INPUT); return;

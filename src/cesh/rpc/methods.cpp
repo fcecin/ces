@@ -29,7 +29,8 @@ namespace {
 constexpr uint64_t kMaxInlineFile = 12ull * 1024 * 1024;
 constexpr uint64_t kMaxLuaHttpRequest = 8ull * 1024 * 1024;
 constexpr uint64_t kDefaultLuaHttpMaxResponse = 8ull * 1024 * 1024;
-constexpr uint64_t kMaxLuaHttpMaxResponse = 16ull * 1024 * 1024;
+// Keep base64-encoded response + JSON envelope strictly under the 16 MiB line limit.
+constexpr uint64_t kMaxLuaHttpMaxResponse = kMaxInlineFile - 4096;
 constexpr size_t kMaxLuaAttachTargetLen = 512;
 
 [[noreturn]] void badParams(const std::string& why) {
@@ -410,7 +411,7 @@ json::object fileGet(Session& s, Params& p) {
                      (out.empty() ? " (give \"out_path\" for a large file)" : ""));
   ces::Bytes data;
   DiskGet got;
-  check("file_get", s.file(true, [&](CesFileClient& fc) {
+  const uint8_t rc = s.file(true, [&](CesFileClient& fc) {
     data.clear();
     got = out.empty() ? getDiskFile(fc, path, size,
                                     [&](const ces::Bytes& chunk) {
@@ -418,9 +419,13 @@ json::object fileGet(Session& s, Params& p) {
                                       return true;
                                     }, maxPricePerKb)
                       : getDiskFileTo(fc, path, size, out, maxPricePerKb);
+    // Do not retry from offset 0 after a priced read already billed a chunk.
+    if (got.anyRead && pricePerKb > 0) return uint8_t(CES_OK);
     return got.rc;
-  }));
-  if (!got.ok()) throw RpcError("LOCAL_FILE", true, got.what);
+  });
+  if (got.rc != CES_OK) fail("file_get", got.rc, !got.anyRead && refused(got.rc));
+  if (rc != CES_OK) fail("file_get", rc, !got.anyRead && refused(rc));
+  if (!got.ok()) throw RpcError("LOCAL_FILE", !got.anyRead, got.what);
   if (out.empty()) o["data_b64"] = base64(data);
   else o["out_path"] = out;
   return o;

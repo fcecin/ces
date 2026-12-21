@@ -7,8 +7,11 @@
 #include "test_common.h"
 #include "test_compute_wait.h"
 #include "test_e2e_common.h"
+#include "disk_file.h"
 
 #include <ces/account.h>
+#include <ces/buffer.h>
+#include <ces/cesplex/session.h>
 #include <ces/l2/compute_handler.h>
 #include <ces/l2/file_client.h>
 #include <ces/l2/file_handler.h>
@@ -1008,6 +1011,66 @@ BOOST_AUTO_TEST_CASE(FileGetMaxPricePerKbAtomicGuard) {
   got = rpc->ok("file_get", p({{"path", remote}, {"account", "@1"},
                                {"max_price_per_kb", nullptr}}));
   BOOST_CHECK_EQUAL(unb64(str(got, "data_b64")), body);
+
+  // Raw wire READ trailing-bytes validation: invalid hasMax, truncated u64,
+  // or extra trailing garbage must be rejected with CES_ERROR_BAD_INPUT, while
+  // explicit hasMax=0 with no trailing bytes succeeds.
+  {
+    CesPlexClient plex;
+    CES_REQUIRE_OK(plex.connect("127.0.0.1", server->_rpcBoundPort(),
+                                "/ces/file/1", friendKey));
+    plex.setServerPubkey(server->_serverKeyPair().getPublicKeyAsHash());
+    auto rawRead = [&](const ces::Bytes& tail) -> uint8_t {
+      constexpr uint8_t kVerbRead = 0x03;
+      ces::Bytes pre;
+      ces::Buffer::put<uint32_t>(pre, CES_NONCELESS);
+      ces::Buffer::put<uint64_t>(pre, 0);
+      ces::Buffer::put<uint32_t>(pre, static_cast<uint32_t>(body.size()));
+      ces::Buffer::put<uint16_t>(pre, static_cast<uint16_t>(remote.size()));
+      pre.insert(pre.end(), remote.begin(), remote.end());
+      pre.insert(pre.end(), tail.begin(), tail.end());
+      auto env = plex.buildEnvelope(kVerbRead, pre);
+      ces::Bytes resp, outBody;
+      return plex.driveVerb(
+          kVerbRead, env, sizeof(uint64_t) + sizeof(minx::Hash), nullptr,
+          [&](const ces::Bytes& p) { return ces::Buffer::peek<uint64_t>(p.data()); },
+          {}, resp, outBody);
+    };
+    CES_CHECK_RC_EQ(rawRead({2}), CES_ERROR_BAD_INPUT);
+    CES_CHECK_RC_EQ(rawRead({0, 0xAA}), CES_ERROR_BAD_INPUT);
+    CES_CHECK_RC_EQ(rawRead({1, 0, 0, 0}), CES_ERROR_BAD_INPUT);
+    CES_CHECK_RC_EQ(rawRead({1, 0, 0, 0, 0, 0, 0, 0, 0, 0xBB}), CES_ERROR_BAD_INPUT);
+    CES_CHECK_RC_EQ(rawRead({0}), CES_OK);
+    plex.disconnect();
+  }
+
+  // Mid-download chunk 2 price hike sets DiskGet::anyRead == true and fails
+  // atomically with CES_ERROR_PRICE_TOO_HIGH on chunk 2.
+  {
+    const std::string bigRemote = home() + "big_price_race.bin";
+    std::string bigData(600 * 1024, 'Z');
+    rpc->ok("file_put", p({{"path", "big_price_race.bin"},
+                           {"data_b64", b64(bigData)}, {"deposit", 20'000'000}}));
+    CesFileClient ofc, ffc;
+    CES_REQUIRE_OK(ofc.connect("127.0.0.1", server->_rpcBoundPort(), owner));
+    CES_REQUIRE_OK(ffc.connect("127.0.0.1", server->_rpcBoundPort(), friendKey));
+    bool hiked = false;
+    DiskGet dg = getDiskFile(
+        ffc, bigRemote, bigData.size(),
+        [&](const ces::Bytes&) {
+          if (!hiked) {
+            hiked = true;
+            uint64_t outPrice = 0;
+            CES_REQUIRE_OK(ofc.setPrice(bigRemote, 999'999, outPrice));
+          }
+          return true;
+        },
+        /*maxPricePerKb=*/uint64_t{0});
+    CES_CHECK_RC_EQ(dg.rc, CES_ERROR_PRICE_TOO_HIGH);
+    BOOST_CHECK(dg.anyRead);
+    ffc.disconnect();
+    ofc.disconnect();
+  }
 }
 
 // lua_http proxies HTTP/1.1 over /ces/lua/1 without subprocess forks:
@@ -1093,7 +1156,10 @@ ces.run()
   rpc->err("lua_http", p({{"target", "web@owner"}, {"request", "a"}, {"request_b64", "YQ=="}}),
            "BAD_PARAMS", true);
   rpc->err("lua_http", p({{"target", "web@owner"}, {"request", "GET /"},
-                          {"max_response_bytes", 17ull * 1024 * 1024}}),
+                          {"max_response_bytes", 12ull * 1024 * 1024}}),
+           "BAD_PARAMS", true);
+  rpc->err("lua_http", p({{"target", "web@owner"}, {"request", "GET /"},
+                          {"max_response_bytes", 12ull * 1024 * 1024 - 4095}}),
            "BAD_PARAMS", true);
 
   // 2. Cold wake + HTTP GET (request UTF-8 string).
@@ -1235,6 +1301,118 @@ ces.run()
   rpc->ok("service_destroy", p({{"target", "slowweb@owner"}}));
   rpc->ok("service_destroy", p({{"target", "starved@owner"}}));
   rpc->ok("service_destroy", p({{"target", "manual@owner"}}));
+}
+
+// Regressions for P1 #1 (unverified server_key not cached on failed bind) and
+// P1 #5 (shared TOFU across Main and LuaHttp slots, plus LuaHttp slot expansion
+// never evicting Main sessions).
+BOOST_AUTO_TEST_CASE(LuaHttpSecurityTofuAndPoolIsolation) {
+  const std::string code = R"lua(
+ces.conn.set_listener({
+  on_data = function(conn, data)
+    if data:find("/slow", 1, true) then ces.sleep(600) end
+    conn:write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+    conn:close()
+  end
+})
+ces.run()
+)lua";
+  rpc->ok("file_put", p({{"path", "tweb.lua"}, {"data", code}, {"deposit", 10'000'000}}));
+  rpc->ok("service_create", p({{"path", "tweb@owner"}, {"code_path", home() + "tweb.lua"},
+                               {"deposit", 20'000'000}, {"start", true}}));
+
+  // Second server with a different keypair for TOFU / mismatch checks.
+  fs::path rogueDir = makeUniqueTempDir("cesh_rpc_lua_rogue");
+  minx::Hash roguePriv;
+  roguePriv.fill(0xF3);
+  CesConfig rogueCfg = makeTestConfig(rogueDir, roguePriv, std::numeric_limits<uint64_t>::max());
+  rogueCfg.rpcPort = 0;
+  rogueCfg.rpcAutoPort = true;
+  rogueCfg.cesplexMounts = {{"/ces/file/1", "builtin:file"},
+                            {"/ces/lua/1", "builtin:lua"}};
+  rogueCfg.cesFileStoreMaxBytes = 4ull * 1024 * 1024;
+  auto rogue = std::make_unique<CesServer>(rogueCfg);
+  BOOST_REQUIRE_GT(rogue->start(0), 0);
+  const uint16_t rogueRpc = rogue->_rpcBoundPort();
+  BOOST_REQUIRE_GT(rogueRpc, 0);
+  const std::string rogueKey = minx::hashToString(rogue->_serverKeyPair().getPublicKeyAsHash());
+
+  // 1. P1 #1: Failed bind with an explicit wrong server_key and unreachable rpc_port
+  //    must NOT poison cached lua_ state or shared TOFU pins.
+  rpc->ok("close_sessions", {});
+  rpc->err("lua_http", p({{"target", "tweb@owner"},
+                          {"request", "GET / HTTP/1.1\r\nHost: x\r\n\r\n"},
+                          {"rpc_port", 1}, {"server_key", rogueKey},
+                          {"timeout_ms", 600}}),
+           "UNREACHABLE", true);
+  // Real server call without server_key/rpc_port succeeds cleanly afterward.
+  json::object okResp = rpc->ok(
+      "lua_http", p({{"target", "tweb@owner"},
+                     {"request", "GET / HTTP/1.1\r\nHost: x\r\n\r\n"}}));
+  BOOST_CHECK(unb64(str(okResp, "response_b64")).find("200 OK") != std::string::npos);
+
+  // 2. P1 #5 (shared TOFU): Main pins server key -> LuaHttp on a different signer
+  //    targeting rogueRpc (without server_key) is rejected with SERVER_KEY_MISMATCH.
+  rpc->ok("close_sessions", {});
+  rpc->ok("file_stat", p({{"path", "tweb.lua"}}));
+  rpc->err("lua_http", p({{"target", "tweb@owner"}, {"account", "@1"},
+                          {"request", "GET / HTTP/1.1\r\nHost: x\r\n\r\n"},
+                          {"rpc_port", rogueRpc}}),
+           "SERVER_KEY_MISMATCH", true);
+
+  // Reverse direction: LuaHttp pins server key -> Main on a different signer
+  // targeting rogueRpc (without server_key) is rejected with SERVER_KEY_MISMATCH.
+  rpc->ok("close_sessions", {});
+  rpc->ok("lua_http", p({{"target", "tweb@owner"},
+                         {"request", "GET / HTTP/1.1\r\nHost: x\r\n\r\n"}}));
+  rpc->err("file_stat", p({{"path", home() + "tweb.lua"}, {"account", "@1"},
+                           {"rpc_port", rogueRpc}}),
+           "SERVER_KEY_MISMATCH", true);
+
+  // 3. P1 #5 (pool isolation): Fill 30 Main sessions + 2 LuaHttp sessions (= 32 max),
+  //    then issue a burst of 4 concurrent lua_http requests. Secondary LuaHttp slot
+  //    expansion must NOT evict Main sessions or deadlock stdin.
+  rpc->ok("close_sessions", {});
+  std::vector<std::string> extraWallets;
+  for (int i = 0; i < 30; ++i) {
+    KeyPair k;
+    const std::string wf = (tempDir / ("iso_w" + std::to_string(i))).string();
+    std::ofstream(wf) << "00" << k.getPrivateKeyHexStr() << "\n";
+    extraWallets.push_back(wf);
+    rpc->ok("balance", {{"server", "localhost:" + std::to_string(port)}, {"wallet", wf}});
+  }
+  // Open 1st LuaHttp slot for owner (total = 31) and 1st for friend (total = 32).
+  rpc->ok("lua_http", p({{"target", "tweb@owner"},
+                         {"request", "GET / HTTP/1.1\r\nHost: x\r\n\r\n"}}));
+  rpc->ok("lua_http", p({{"target", "tweb@owner"}, {"account", "@1"},
+                         {"request", "GET / HTTP/1.1\r\nHost: x\r\n\r\n"}}));
+  const size_t socketsBefore = rpc->udpSockets();
+  // Fire 4 concurrent lua_http calls for owner while 30 Main sessions exist.
+  std::vector<int64_t> burstIds;
+  for (int i = 0; i < 4; ++i) {
+    burstIds.push_back(rpc->request(
+        "lua_http", p({{"target", "tweb@owner"},
+                       {"request", "GET /slow HTTP/1.1\r\nHost: x\r\n\r\n"}})));
+  }
+  for (int i = 0; i < 4; ++i) {
+    json::object rep = rpc->next();
+    BOOST_REQUIRE_MESSAGE(rep.at("ok").as_bool(), json::serialize(rep));
+  }
+  // No Main sessions were evicted to expand owner's secondary LuaHttp slots
+  // (at most friend's idle LuaHttp slot was reused, keeping total sessions <= 32).
+  // Prove the oldest LRU Main session (iso_w0) is still alive and opens 0 new sockets.
+  const size_t socketsAfterBurst = rpc->udpSockets();
+  BOOST_CHECK_LE(socketsAfterBurst, socketsBefore + 2u);
+  rpc->ok("balance", {{"server", "localhost:" + std::to_string(port)},
+                      {"wallet", extraWallets[0]}});
+  BOOST_CHECK_EQUAL(rpc->udpSockets(), socketsAfterBurst);
+  BOOST_CHECK_EQUAL(num(rpc->ok("close_sessions", {}), "closed"), 32);
+
+  rogue->stop();
+  rogue.reset();
+  boost::system::error_code ec;
+  fs::remove_all(rogueDir, ec);
+  rpc->ok("service_destroy", p({{"target", "tweb@owner"}}));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

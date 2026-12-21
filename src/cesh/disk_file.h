@@ -36,6 +36,7 @@ DiskPut putDiskFileFrom(const std::function<ces::CesClient&()>& getMain, ces::Ce
 struct DiskGet {
   uint8_t rc = 0;        // the code of a failed read
   std::string what;      // empty = done
+  bool anyRead = false;  // at least one chunk read succeeded on the server
   bool ok() const { return what.empty(); }
 };
 

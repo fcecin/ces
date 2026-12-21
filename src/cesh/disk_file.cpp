@@ -192,17 +192,19 @@ DiskPut putDiskFileFrom(const std::function<CesClient&()>& getMain, CesFileClien
 DiskGet getDiskFile(CesFileClient& fc, const std::string& remote, uint64_t size,
                     const std::function<bool(const ces::Bytes& chunk)>& sink,
                     std::optional<uint64_t> maxPricePerKb) {
+  bool anyRead = false;
   for (uint64_t at = 0; at < size;) {
     const auto n = static_cast<uint32_t>(std::min<uint64_t>(kChunkSize, size - at));
     ces::Bytes chunk;
     minx::Hash rangeHash;
     const uint8_t rc = fc.read(remote, at, n, chunk, rangeHash, maxPricePerKb);
-    if (rc != CES_OK) return {rc, "read at offset " + std::to_string(at) + " failed"};
-    if (!sink(chunk)) return {CES_OK, "write failed at offset " + std::to_string(at)};
-    if (chunk.empty()) return {CES_ERROR_INTERNAL, "read at offset " + std::to_string(at) + " failed"};
+    if (rc != CES_OK) return {rc, "read at offset " + std::to_string(at) + " failed", anyRead};
+    anyRead = true;
+    if (!sink(chunk)) return {CES_OK, "write failed at offset " + std::to_string(at), anyRead};
+    if (chunk.empty()) return {CES_ERROR_INTERNAL, "read at offset " + std::to_string(at) + " failed", anyRead};
     at += chunk.size();
   }
-  return {};
+  return {CES_OK, {}, anyRead};
 }
 
 DiskGet getDiskFileTo(CesFileClient& fc, const std::string& remote, uint64_t size,
@@ -212,7 +214,7 @@ DiskGet getDiskFileTo(CesFileClient& fc, const std::string& remote, uint64_t siz
   const std::filesystem::path part(
       path + ".part." + std::to_string(currentPid()) + "." + std::to_string(seq));
   std::ofstream out(part, std::ios::binary | std::ios::trunc);
-  if (!out) return {CES_OK, "cannot open local destination: " + path};
+  if (!out) return {CES_OK, "cannot open local destination: " + path, false};
   DiskGet got = getDiskFile(fc, remote, size, [&out](const ces::Bytes& chunk) {
     out.write(reinterpret_cast<const char*>(chunk.data()),
               static_cast<std::streamsize>(chunk.size()));
@@ -220,9 +222,9 @@ DiskGet getDiskFileTo(CesFileClient& fc, const std::string& remote, uint64_t siz
   }, maxPricePerKb);
   out.close();
   std::error_code ec;
-  if (got.ok() && !out) got = {CES_OK, "failed to flush " + path};
+  if (got.ok() && !out) got = {CES_OK, "failed to flush " + path, got.anyRead};
   if (got.ok() && !platform::replaceFileAtomic(part, path, ec))
-    got = {CES_OK, "rename to " + path + " failed: " + ec.message()};
+    got = {CES_OK, "rename to " + path + " failed: " + ec.message(), got.anyRead};
   if (!got.ok()) std::filesystem::remove(part, ec);
   return got;
 }

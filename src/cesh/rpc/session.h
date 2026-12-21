@@ -111,11 +111,28 @@ struct Context {
   Clock::time_point deadline{};
 };
 
+// Shared TOFU server-key pins across all sessions (Main, Mining, LuaHttp slots)
+// in one SessionPool. Protected by mutex; cleared only by SessionPool::closeAll().
+class ServerKeyPins {
+public:
+  std::string get(const std::string& host, uint16_t port) const;
+  // Verify `got` against the pinned key for (host, port), or pin it on first
+  // contact. Returns empty string on match/pin, or the previously pinned key
+  // on mismatch.
+  std::string verifyOrPin(const std::string& host, uint16_t port,
+                          const std::string& got);
+  void clear();
+
+private:
+  mutable std::mutex mutex_;
+  std::map<std::pair<std::string, uint16_t>, std::string> pins_;
+};
+
 class Session {
 public:
   using Job = std::function<void(Session&)>;
 
-  explicit Session(SessionKey key);
+  Session(SessionKey key, std::shared_ptr<ServerKeyPins> pins);
   ~Session();   // runs the jobs that wait, then closes the connections
   Session(const Session&) = delete;
   Session& operator=(const Session&) = delete;
@@ -257,9 +274,9 @@ private:
   Clock::time_point mainUsed_{};
   std::unique_ptr<CesClient> miner_;
   bool minerCacheOnly_ = false;
-  // TOFU-pinned server key for the lifetime of this Session (reset only when
-  // SessionPool::closeAll() destroys the Session).
-  std::string sessionServerKey_;
+  // Shared TOFU server-key store owned by SessionPool (reset only by
+  // SessionPool::closeAll()).
+  std::shared_ptr<ServerKeyPins> pins_;
   Link<CesFileClient> file_;
   Link<CesComputeClient> compute_;
   Link<CesThinkClient> think_;
@@ -286,9 +303,11 @@ public:
   size_t closeAll();
 
   static constexpr size_t kMaxSessions = 32;
+  static constexpr size_t kMaxLuaHttpSessions = 16;
   static constexpr uint8_t kMaxLuaHttpSlots = 8;
 
 private:
+  std::shared_ptr<ServerKeyPins> pins_ = std::make_shared<ServerKeyPins>();
   std::map<SessionKey, std::unique_ptr<Session>> sessions_;
 };
 
