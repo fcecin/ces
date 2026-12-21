@@ -18,6 +18,8 @@
 
 #include "dial.h"
 #include "cesh_run.h"
+#include "common.h"
+#include "disk_file.h"
 #include "bootstrap_command.h"
 #include "platform.h"
 #include "chat/command.h"
@@ -137,41 +139,12 @@ void print_field(const std::string& key, uint64_t val) {
   print_field(key, std::to_string(val));
 }
 
-// Minimal JSON string escaper for --quiet structured output. cesh has no
-// JSON dependency and these objects are tiny, so we hand-roll.
-std::string jesc(const std::string& s) {
-  std::string o;
-  o.reserve(s.size() + 2);
-  for (unsigned char c : s) {
-    switch (c) {
-      case '"':  o += "\\\""; break;
-      case '\\': o += "\\\\"; break;
-      case '\n': o += "\\n";  break;
-      case '\r': o += "\\r";  break;
-      case '\t': o += "\\t";  break;
-      default:
-        if (c < 0x20) {
-          char buf[8];
-          std::snprintf(buf, sizeof buf, "\\u%04x", c);
-          o += buf;
-        } else {
-          o += static_cast<char>(c);
-        }
-    }
-  }
-  return o;
-}
-
 // Print the entries of a KV info reply: a JSON object with --quiet, else a
 // header and one field for each entry.
 void print_kv_info(const std::string& title,
                    const std::vector<ServerInfoEntry>& entries) {
   if (g_quiet) {
-    std::cout << "{";
-    for (size_t i = 0; i < entries.size(); ++i)
-      std::cout << (i ? "," : "") << "\"" << jesc(entries[i].key)
-                << "\":\"" << jesc(entries[i].value) << "\"";
-    std::cout << "}\n";
+    std::cout << kvInfoJson(entries) << "\n";
   } else {
     print_header(title);
     for (const auto& e : entries)
@@ -180,162 +153,11 @@ void print_kv_info(const std::string& title,
   }
 }
 
-// One compute instance as a JSON object (shared by compute ps/stat/instances
-// in --quiet mode).
-std::string instanceJson(const ces::CesComputeClient::InstanceInfo& e) {
-  std::string o = "{";
-  o += "\"pid\":"     + std::to_string(e.pid);
-  o += ",\"sourceName\":\""  + jesc(e.sourceName) + "\"";
-  o += ",\"startedAtUs\":"   + std::to_string(e.startedAtUs);
-  o += ",\"fileBalance\":"   + std::to_string(e.fileBalance);
-  o += ",\"cpuBasisPoints\":"+ std::to_string(e.cpuBasisPoints);
-  o += ",\"rssBytes\":"      + std::to_string(e.rssBytes);
-  o += ",\"clientPort\":"    + std::to_string(e.clientPort);
-  o += ",\"rpcPort\":"       + std::to_string(e.rpcPort);
-  o += ",\"programPubkey\":\"" + ces::bytesToHex(e.programPubkey) + "\"";
-  o += "}";
-  return o;
-}
-
-bool parseNumericPid(const std::string& s, uint64_t& outPid) {
-  if (s.empty()) return false;
-  for (unsigned char c : s) {
-    if (c < '0' || c > '9') return false;
-  }
-  try {
-    size_t pos = 0;
-    unsigned long long v = std::stoull(s, &pos, 10);
-    if (pos != s.size()) return false;
-    outPid = static_cast<uint64_t>(v);
-    return true;
-  } catch (...) {
-    return false;
-  }
-}
-
-const char* serviceStateName(uint8_t st) {
-  switch (st) {
-    case 0: return "offline";
-    case 1: return "hibernated";
-    case 2: return "online";
-    default: return "unknown";
-  }
-}
-
-const char* wakePolicyName(uint8_t wp) {
-  switch (wp) {
-    case 0: return "manual";
-    case 1: return "wake_on_call";
-    default: return "unknown";
-  }
-}
-
-bool parseWakePolicy(const std::string& s, uint8_t& out) {
-  if (s == "manual") { out = 0; return true; }
-  if (s == "wake_on_call" || s == "wake-on-call" || s == "ondemand") { out = 1; return true; }
-  return false;
-}
-
-const char* serviceTierName(uint8_t tier) {
-  switch (tier) {
-    case 0: return "micro";
-    case 1: return "dedicated";
-    default: return "unknown";
-  }
-}
-
-bool parseServiceTier(const std::string& s, uint8_t& out) {
-  if (s == "micro") { out = 0; return true; }
-  if (s == "dedicated") { out = 1; return true; }
-  return false;
-}
-
-bool parseHex32(const std::string& hex, std::array<uint8_t, 32>& out) {
-  if (hex.size() != 64) return false;
-  auto b = ces::parseHex(hex);
-  if (b.size() != 32) return false;
-  std::memcpy(out.data(), b.data(), 32);
-  return true;
-}
-
-bool isNonZeroSha(const std::array<uint8_t, 32>& a) {
-  for (auto b : a) if (b != 0) return true;
-  return false;
-}
-
-std::string serviceResolveJson(const ces::CesComputeClient::ServiceResolveInfo& r) {
-  std::string o = "{";
-  o += "\"exists\":" + std::string(r.exists ? "true" : "false");
-  o += ",\"state\":\"" + std::string(serviceStateName(r.state)) + "\"";
-  o += ",\"isService\":" + std::string(r.isService ? "true" : "false");
-  o += ",\"path\":\"" + jesc(r.path) + "\"";
-  o += ",\"codePath\":\"" + jesc(r.codePath) + "\"";
-  o += ",\"codeSha256\":\"" + (isNonZeroSha(r.codeSha256) ? ces::bytesToHex(r.codeSha256) : "") + "\"";
-  o += ",\"ownerPubkey\":\"" + ces::bytesToHex(r.ownerPubkey) + "\"";
-  o += ",\"programPubkey\":\"" + ces::bytesToHex(r.programPubkey) + "\"";
-  o += ",\"pid\":" + std::to_string(r.pid);
-  o += ",\"rpcPort\":" + std::to_string(r.rpcPort);
-  o += ",\"plexPort\":" + std::to_string(r.plexPort);
-  o += ",\"acceptsConn\":" + std::string(r.acceptsConn ? "true" : "false");
-  o += ",\"startedAtUs\":" + std::to_string(r.startedAtUs);
-  o += ",\"wakePolicy\":\"" + std::string(wakePolicyName(r.wakePolicy)) + "\"";
-  o += ",\"idleSleepS\":" + std::to_string(r.idleSleepS);
-  o += ",\"tier\":\"" + std::string(serviceTierName(r.tier)) + "\"";
-  o += ",\"memMax\":" + std::to_string(r.memMax);
-  o += ",\"manifest\":{\"name\":\"" + jesc(r.manifestName) +
-       "\",\"version\":\"" + jesc(r.manifestVersion) +
-       "\",\"description\":\"" + jesc(r.manifestDesc) + "\"}";
-  o += ",\"redirect\":\"" + jesc(r.redirect) + "\"";
-  o += "}";
-  return o;
-}
-
-std::string serviceInfoJson(const ces::CesComputeClient::ServiceInfo& s) {
-  std::string o = "{";
-  o += "\"path\":\"" + jesc(s.path) + "\"";
-  o += ",\"codePath\":\"" + jesc(s.codePath) + "\"";
-  o += ",\"codeSha256\":\"" + (isNonZeroSha(s.codeSha256) ? ces::bytesToHex(s.codeSha256) : "") + "\"";
-  o += ",\"programPubkey\":\"" + ces::bytesToHex(s.programPubkey) + "\"";
-  o += ",\"state\":\"" + std::string(serviceStateName(s.state)) + "\"";
-  o += ",\"pid\":" + std::to_string(s.pid);
-  o += ",\"balance\":" + std::to_string(s.balance);
-  o += ",\"startedAtUs\":" + std::to_string(s.startedAtUs);
-  o += ",\"cpuBasisPoints\":" + std::to_string(s.cpuBasisPoints);
-  o += ",\"rssBytes\":" + std::to_string(s.rssBytes);
-  o += ",\"rpcPort\":" + std::to_string(s.rpcPort);
-  o += ",\"wakePolicy\":\"" + std::string(wakePolicyName(s.wakePolicy)) + "\"";
-  o += ",\"idleSleepS\":" + std::to_string(s.idleSleepS);
-  o += ",\"tier\":\"" + std::string(serviceTierName(s.tier)) + "\"";
-  o += ",\"memMax\":" + std::to_string(s.memMax);
-  o += "}";
-  return o;
-}
-
 // Log level parsing lives in ces/logutil.h (setupLogger).
 // Local wrapper ignores unknown levels (cesh's old behavior) by swallowing
 // the exception — we don't want cesh to exit on a typo in --log.
 static void setup_logger(const std::string& logLevel) {
   try { ces::setupLogger(logLevel); } catch (...) { /* tolerate */ }
-}
-
-// A destination or account argument as a 64-hex public key: a key, @N, or a
-// key name that this server knows (names are first-class on CES: one name,
-// one key). Throws with a message a person can act on.
-static std::string resolveAccountArg(const Wallet& wallet, CesClient& cc,
-                                     const std::string& arg) {
-  std::string r = wallet.resolveKey(arg);
-  auto isHex64 = [](const std::string& h) {
-    return h.size() == 64 &&
-           h.find_first_not_of("0123456789abcdefABCDEF") == std::string::npos;
-  };
-  if (isHex64(r)) return r;
-  minx::Hash key{};
-  bool found = false;
-  ces::Bytes name(arg.begin(), arg.end());
-  if (!arg.empty() && arg[0] != '@' && cc.queryKeyNameByName(name, key, found) == CES_OK && found)
-    return minx::hashToString(key);
-  throw std::runtime_error("\"" + arg + "\" is not a key: give a public key (64 hex), @N, "
-                           "or a key name that this server knows");
 }
 
 // =============================================================================
@@ -1503,11 +1325,7 @@ int ceshRun(int argc, char* argv[]) {
       uint32_t xt = 0;
       if (cc.queryAccount(Account::getMapKey(h), b, n, xd, xa, xt) == CES_OK) {
         if (g_quiet) {
-          std::cout << "{\"key\":\"" << jesc(hex) << "\",\"balance\":" << b
-                    << ",\"nonce\":" << n
-                    << ",\"lastXferDest\":\"" << jesc(hashPrefixToString(xd))
-                    << "\",\"lastXferAmount\":" << xa
-                    << ",\"lastXferTime\":" << xt << "}\n";
+          std::cout << accountJson(hex, b, n, xd, xa, xt) << "\n";
         } else {
           print_header("Account (Unsigned)");
           print_field("Key", hex);
@@ -1540,19 +1358,7 @@ int ceshRun(int argc, char* argv[]) {
       auto sess = makeSession();
       auto& cc = sess->client();
       if (g_quiet) {
-        std::cout << "{\"status\":\"ok\""
-                  << ",\"serverPublicKey\":\""
-                  << minx::hashToString(cc.getServerKey())
-                  << "\",\"serverId\":\"" << hashPrefixToString(cc.getServerId())
-                  << "\",\"minDifficulty\":"
-                  << static_cast<unsigned>(cc.getMinDifficulty())
-                  << ",\"minSecsPoW\":"
-                  << static_cast<unsigned>(cc.getMinSecsPoW())
-                  << ",\"pendingPoWs\":" << cc.getPendingPoWs()
-                  << ",\"tps\":" << cc.getTps()
-                  << ",\"rpcPort\":" << cc.getServerRpcPort()
-                  << ",\"powEngine\":"
-                  << static_cast<int>(cc.getServerPowEngine()) << "}\n";
+        std::cout << pingJson(cc) << "\n";
       } else {
         std::cout << "status=ok\n"
                   << "server_key=" << minx::hashToString(cc.getServerKey())
@@ -1730,10 +1536,7 @@ int ceshRun(int argc, char* argv[]) {
           return 1;
         }
         if (g_quiet) {
-          std::cout << "{\"name\":\"" << jesc(keyname_name_arg)
-                    << "\",\"found\":" << (found ? "true" : "false")
-                    << ",\"key\":\""
-                    << jesc(found ? minx::hashToString(key) : "") << "\"}\n";
+          std::cout << keyNameJson(keyname_name_arg, found, key) << "\n";
         } else if (found) {
           print_header("Keyname");
           print_field("Name", keyname_name_arg);
@@ -2621,15 +2424,8 @@ int ceshRun(int argc, char* argv[]) {
 
     // A remote path for the L2 verbs: a bare name is /h/<signer>/<name>, and
     // /h/@N/... is the home of wallet key @N.
-    auto remotePath = [&](const std::string& raw) -> std::string {
-      if (raw.rfind("/h/@", 0) == 0) {
-        size_t slash = raw.find('/', 3);
-        std::string label = raw.substr(3, slash == std::string::npos ? std::string::npos : slash - 3);
-        std::string rest = slash == std::string::npos ? "" : raw.substr(slash);
-        return "/h/" + wallet.resolveKey(label) + rest;
-      }
-      if (!raw.empty() && raw[0] == '/') return raw;
-      return "/h/" + actorKey.getPublicKeyHexStr() + "/" + raw;
+    auto remotePath = [&](const std::string& raw) {
+      return remoteFilePath(wallet, actorKey.getPublicKeyHexStr(), raw);
     };
 
     // The clients of the L2 commands. The command runs, and then its client
@@ -2679,50 +2475,7 @@ int ceshRun(int argc, char* argv[]) {
         std::cerr << "Warn: no server key; response sig verification disabled.\n";
       }
 
-      // feeFileRent/feeFileWrite are only needed to size the DEFAULT upfront
-      // deposit for `put` when the caller didn't pass --deposit. Fetch them
-      // via the paid builtin-info of "file" ONLY in that case — get/stat, and
-      // any put with an explicit --deposit, never trigger a paid query.
-      uint64_t feeFileRent = 0;
-      uint64_t feeFileWrite = 0;
-      if (cmd_dfp->parsed() && df_deposit_arg == 0) {
-        std::vector<ServerInfoEntry> entries;
-        uint8_t sirc = cc.queryBuiltinInfo("file", entries);
-        if (sirc != CES_OK) {
-          std::cerr << "Error: builtin-info file failed: "
-                    << errorString(sirc) << "\n";
-          return 1;
-        }
-        for (const auto& e : entries) {
-          if (e.key == "feeFileRent")
-            { try { feeFileRent = std::stoull(e.value); } catch (...) {} }
-          else if (e.key == "feeFileWrite")
-            { try { feeFileWrite = std::stoull(e.value); } catch (...) {} }
-        }
-      }
-
       auto normalizePath = remotePath;
-
-      // Helper: compute the 15-min upfront-rent minimum for a new file of
-      // `size` bytes at the server's current feeFileRent.
-      auto upfrontFor = [&](uint64_t size) -> uint64_t {
-        if (feeFileRent == 0 || size == 0) return 0;
-        // 15 min = 900 seconds = 9e8 us; 1 day = 8.64e10 us; 9e8 / 8.64e10 == 1 / 96.
-        // Compute floor((size * feeFileRent) / 96) with saturating 64-bit math
-        // (no __uint128_t, so MSVC and 32-bit targets compile cleanly).
-        constexpr uint64_t kDiv = 96;
-        constexpr uint64_t kMax = std::numeric_limits<uint64_t>::max();
-        const uint64_t q = size / kDiv;
-        const uint64_t r = size % kDiv;
-        if (q > 0 && feeFileRent > kMax / q) return kMax;
-        const uint64_t term1 = q * feeFileRent;
-        const uint64_t p = feeFileRent / kDiv;
-        const uint64_t s = feeFileRent % kDiv;
-        // r < 96, so r*p < kMax and r*s < 9216; neither can overflow.
-        const uint64_t term2 = r * p + (r * s) / kDiv;
-        if (term1 > kMax - term2) return kMax;
-        return term1 + term2;
-      };
 
       uint8_t rc = cfc.connect(host, rpcPort_arg, actorKey);
       if (rc != CES_OK) {
@@ -2731,127 +2484,13 @@ int ceshRun(int argc, char* argv[]) {
       }
       if (hasServerPk) cfc.setServerPubkey(serverPk);
 
-      // Sub-MB chunks: the server caps WRITE/READ at 1 MB, and RUDP's
-      // per-channel reorder buffer is also 1 MB, so a 1 MB chunk leaves
-      // no headroom for retransmits. 512 KB stays within both limits.
-      constexpr size_t kChunkSize = 512 * 1024;
-
       // ---- put ----
       if (cmd_dfp->parsed()) {
-        ces::Bytes bytes = std::move(putBytes);
-
         std::string remote = normalizePath(df_remote_arg);
-
-        // STAT first to decide CREATE vs RESIZE path.
-        CesFileClient::StatInfo info;
-        uint8_t srcRc = cfc.stat(remote, info);
-        bool exists = (srcRc == CES_OK);
-
-        // /s/ is unmetered on the server (see file_handler.cpp:
-        // isServerZone). The client's per-byte top-up math here would
-        // compute nonsense: e.g. 275 MB × 18280 cr/byte ≈ 5 peta-credits.
-        // Detect and skip.
-        const bool remoteIsServerZone =
-          remote.size() >= 3 && remote[0] == '/' &&
-          remote[1] == 's' && remote[2] == '/';
-
-        if (exists) {
-          if (!remoteIsServerZone) {
-            // Auto top-up: make sure the file has enough balance to
-            // complete the re-upload. Need = writeCost for the new
-            // content + upfront rent on any growth delta. Any user-
-            // specified --deposit is added on top as a bonus.
-            uint64_t grow = (bytes.size() > info.size)
-              ? (bytes.size() - info.size) : 0;
-            // feeFileWrite is credits per KB (1024 bytes, ceil).
-            uint64_t writeKb = (bytes.size() + 1023) / 1024;
-            // Upfront on the growth delta is BURNED on APPEND/RESIZE
-            // — we add another 15-min retention float on top so the
-            // new bytes actually live past the APPEND.
-            uint64_t need = writeKb * feeFileWrite + upfrontFor(grow) * 2;
-            uint64_t shortfall = (need > info.fileBalance)
-              ? (need - info.fileBalance) : 0;
-            uint64_t topUp = shortfall + df_deposit_arg;
-            if (topUp > 0) {
-              uint64_t newBal = 0;
-              uint8_t drc = cfc.deposit(remote, topUp, newBal);
-              if (drc != CES_OK) {
-                std::cerr << "Error: deposit failed: " << errorString(drc)
-                          << "\n";
-                return 1;
-              }
-            }
-          }
-          // Resize if size changed.
-          if (info.size != bytes.size()) {
-            uint64_t newSize = 0;
-            uint8_t rrc = cfc.resize(remote, bytes.size(),
-                                      newSize);
-            if (rrc != CES_OK) {
-              std::cerr << "Error: resize failed: " << errorString(rrc)
-                        << "\n";
-              return 1;
-            }
-          }
-        } else if (srcRc == CES_ERROR_FILE_NOT_FOUND) {
-          // CREATE path. Decide deposit.
-          // Minimum = (15-min upfront rent) + (write cost to fill).
-          // The server checks the upfront at CREATE and the write
-          // cost at each WRITE; a naive deposit defaults to their
-          // sum so a small file "just uploads."
-          // /s/ short-circuits — unmetered on the server, the deposit
-          // field is forced to 0 by the server regardless.
-          uint64_t deposit;
-          if (remoteIsServerZone) {
-            deposit = 0;
-          } else {
-            uint64_t upfront = upfrontFor(bytes.size());
-            // feeFileWrite is credits per KB (1024 bytes, ceil).
-            uint64_t writeKb = (bytes.size() + 1023) / 1024;
-            uint64_t writeCost = writeKb * feeFileWrite;
-            // Default deposit = upfront_burn + writeCost + 15-min of
-            // retention. Upfront is burned at CREATE (not refunded),
-            // so we add it twice: once for the burn, once to leave
-            // a 15-min rent float in file_balance after the WRITE.
-            uint64_t minDeposit = upfront * 2 + writeCost;
-            deposit = df_deposit_arg > 0 ? df_deposit_arg : minDeposit;
-            if (deposit < upfront) {
-              std::cerr << "Error: --deposit " << deposit
-                        << " is below the 15-min upfront rent minimum ("
-                        << upfront << "). Raise --deposit or reduce "
-                        << "the file size.\n";
-              return 1;
-            }
-          }
-          uint64_t createdBalance = 0, costDebited = 0;
-          uint8_t crc = cfc.create(remote, bytes.size(),
-                                    /*price_per_kb=*/0, deposit,
-                                    createdBalance, costDebited);
-          if (crc != CES_OK) {
-            std::cerr << "Error: create failed: " << errorString(crc)
-                      << "\n";
-            return 1;
-          }
-        } else {
-          std::cerr << "Error: STAT failed: " << errorString(srcRc) << "\n";
+        const DiskPut put = putDiskFile(cc, cfc, remote, putBytes, df_deposit_arg);
+        if (put.rc != CES_OK) {
+          std::cerr << "Error: " << put.what << " failed: " << errorString(put.rc) << "\n";
           return 1;
-        }
-
-        // Stream the bytes in 1-MB chunks.
-        size_t written = 0;
-        while (written < bytes.size()) {
-          size_t chunkLen = std::min(kChunkSize, bytes.size() - written);
-          ces::Bytes chunk(bytes.begin() + written,
-                                      bytes.begin() + written + chunkLen);
-          uint64_t newBal = 0;
-          uint8_t wrc = cfc.write(remote, written, chunk,
-                                   newBal);
-          if (wrc != CES_OK) {
-            std::cerr << "Error: write at offset " << written << " failed: "
-                      << errorString(wrc) << "\n";
-            return 1;
-          }
-          written += chunkLen;
         }
 
         // Re-STAT for final info.
@@ -2864,7 +2503,7 @@ int ceshRun(int argc, char* argv[]) {
           print_field("Price/KB", fi.pricePerKb);
           std::cout << std::endl;
         } else {
-          std::cout << "File uploaded (" << bytes.size() << " bytes) to "
+          std::cout << "File uploaded (" << putBytes.size() << " bytes) to "
                     << remote << "\n";
         }
         return 0;
@@ -2880,77 +2519,33 @@ int ceshRun(int argc, char* argv[]) {
           return 1;
         }
 
-        // Stream each chunk straight to the sink — never buffer the whole file
-        // in RAM (peak is one chunk). To a real path: write a sibling ".part"
-        // and atomically rename over the destination on success (rename(2)
-        // replaces any existing file, so "already there" needs no handling); a
-        // mid-download failure leaves the original untouched and removes the
-        // .part. To stdout (the data-pipe / cesweb form): write chunks as they
-        // arrive — and because the file now grows incrementally, a watcher can
-        // stat it for live progress. On failure exit nonzero so the caller
-        // discards its own partial.
+        // To stdout (the data-pipe / cesweb form), write chunks as they arrive:
+        // the file grows, so a watcher can stat it for live progress. On failure
+        // exit nonzero so the caller discards its own partial.
         const bool toStdout = df_local_arg.empty() || df_local_arg == "-";
-        std::ofstream fout;
-        std::filesystem::path partPath;
-        if (!toStdout) {
-          partPath = std::filesystem::path(df_local_arg + ".part");
-          fout.open(partPath, std::ios::binary | std::ios::trunc);
-          if (!fout) {
-            std::cerr << "Error: cannot open local destination: "
-                      << df_local_arg << "\n";
-            return 1;
-          }
-        } else {
-          ces::platform::setStdoutBinary();
+        if (toStdout) ces::platform::setStdoutBinary();
+        const DiskGet got = toStdout
+          ? getDiskFile(cfc, remote, info.size,
+                        [](const ces::Bytes& chunk) {
+                          std::cout.write(reinterpret_cast<const char*>(chunk.data()),
+                                          static_cast<std::streamsize>(chunk.size()));
+                          return static_cast<bool>(std::cout);
+                        })
+          : getDiskFileTo(cfc, remote, info.size, df_local_arg);
+        if (!got.ok()) {
+          std::cerr << "Error: " << got.what
+                    << (got.rc != CES_OK ? std::string(": ") + errorString(got.rc) : "") << "\n";
+          return 1;
         }
-        std::ostream& sink = toStdout ? std::cout : fout;
-
-        uint64_t offset = 0;
-        while (offset < info.size) {
-          uint32_t chunkLen = static_cast<uint32_t>(
-            std::min<uint64_t>(kChunkSize, info.size - offset));
-          ces::Bytes chunk;
-          minx::Hash rh;
-          uint8_t rrc = cfc.read(remote, offset, chunkLen, chunk, rh);
-          if (rrc != CES_OK) {
-            std::cerr << "Error: read at offset " << offset << " failed: "
-                      << errorString(rrc) << "\n";
-            if (!toStdout) { fout.close(); std::error_code ec;
-                             std::filesystem::remove(partPath, ec); }
-            return 1;
-          }
-          sink.write(reinterpret_cast<const char*>(chunk.data()), chunk.size());
-          if (!sink) {
-            std::cerr << "Error: write failed at offset " << offset << "\n";
-            if (!toStdout) { fout.close(); std::error_code ec;
-                             std::filesystem::remove(partPath, ec); }
-            return 1;
-          }
-          offset += chunk.size();
-        }
-
         if (toStdout) {
           std::cout.flush();
           return 0;
-        }
-        fout.close();
-        if (!fout) {
-          std::cerr << "Error: failed to flush " << df_local_arg << "\n";
-          std::error_code ec; std::filesystem::remove(partPath, ec);
-          return 1;
-        }
-        std::error_code ec;
-        if (!ces::platform::replaceFileAtomic(partPath, df_local_arg, ec)) {
-          std::cerr << "Error: rename to " << df_local_arg << " failed: "
-                    << ec.message() << "\n";
-          std::filesystem::remove(partPath, ec);
-          return 1;
         }
 
         print_header("File Downloaded");
         print_field("Remote", remote);
         print_field("Local", df_local_arg);
-        print_field("Size", offset);
+        print_field("Size", info.size);
         print_field("Balance", info.fileBalance);
         std::cout << std::endl;
         return 0;
@@ -2966,13 +2561,7 @@ int ceshRun(int argc, char* argv[]) {
           return 1;
         }
         if (g_quiet) {
-          std::cout << "{\"remote\":\"" << jesc(remote)
-                    << "\",\"owner\":\"" << minx::hashToString(info.ownerPubkey)
-                    << "\",\"size\":" << info.size
-                    << ",\"balance\":" << info.fileBalance
-                    << ",\"pricePerKb\":" << info.pricePerKb
-                    << ",\"createdUs\":" << info.createdUs
-                    << ",\"modifiedUs\":" << info.modifiedUs << "}\n";
+          std::cout << fileStatJson(remote, info) << "\n";
           return 0;
         }
         print_header("File Info");
@@ -3277,13 +2866,7 @@ int ceshRun(int argc, char* argv[]) {
             return 1;
           }
           if (g_quiet) {
-            std::cout << "{\"programPubkey\":\"" << ces::bytesToHex(res.programPubkey)
-                      << "\",\"codeSha256\":\""
-                      << (isNonZeroSha(res.codeSha256) ? ces::bytesToHex(res.codeSha256) : "")
-                      << "\",\"balance\":" << res.balance
-                      << ",\"costDebited\":" << res.costDebited
-                      << ",\"pid\":" << res.pid
-                      << ",\"startedAtUs\":" << res.startedAtUs << "}\n";
+            std::cout << serviceCreateJson(res) << "\n";
             return 0;
           }
           print_header("Compute Service Created");

@@ -1,0 +1,39 @@
+// Upload and download of a file of the L2 store (/ces/file/1), for
+// `cesh file put|get` and `cesh rpc`.
+
+#pragma once
+
+#include <ces/client.h>
+#include <ces/l2/file_client.h>
+
+#include <cstdint>
+#include <functional>
+#include <string>
+
+struct DiskPut {
+  uint8_t rc = 0;        // CES_OK, or why the step `what` failed
+  std::string what;
+  bool changed = false;  // a step before the failure changed the file or its balance
+};
+
+// Create `remote` with `bytes`, or give it these bytes. `deposit` is raw credits
+// for the file's balance. With 0, the deposit is the write cost and the rent of
+// a short time, and the prices come from a paid builtin-info on `cc`.
+DiskPut putDiskFile(ces::CesClient& cc, ces::CesFileClient& fc, const std::string& remote,
+                    const ces::Bytes& bytes, uint64_t deposit);
+
+struct DiskGet {
+  uint8_t rc = 0;        // the code of a failed read
+  std::string what;      // empty = done
+  bool ok() const { return what.empty(); }
+};
+
+// Read `size` bytes of `remote` and give each chunk to `sink`, so the peak
+// memory is one chunk. A sink that returns false ends the download.
+DiskGet getDiskFile(ces::CesFileClient& fc, const std::string& remote, uint64_t size,
+                    const std::function<bool(const ces::Bytes& chunk)>& sink);
+
+// The same into the local file `path`. It writes `path`.part and renames it over
+// `path` at the end, so a failure leaves the old file as it was.
+DiskGet getDiskFileTo(ces::CesFileClient& fc, const std::string& remote, uint64_t size,
+                      const std::string& path);
