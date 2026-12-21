@@ -340,7 +340,8 @@ function serveLocal(req, res, file, type, knownSize) {
   }
   base['content-length'] = end - start + 1;
   res.writeHead(status, base);
-  if (req.method === 'HEAD') return res.end();
+  // An empty file has no byte range that createReadStream takes.
+  if (req.method === 'HEAD' || total === 0) return res.end();
   const rs = fs.createReadStream(file, { start, end });
   rs.on('error', () => { try { res.destroy(); } catch {} });
   res.on('close', () => rs.destroy());
@@ -694,7 +695,9 @@ const httpd = http.createServer((req, res) => {
     // resolving / statting / queued / downloading → live sitrep, auto-refresh.
     return sendHtml(res, 200, sitrepPage(snap, target));
   } catch (e) {
-    try { sendHtml(res, 500, page('500', '<h1>500</h1>')); } catch {}
+    // After the headers there is no 500 to send, so end the connection.
+    if (res.headersSent) res.destroy();
+    else try { sendHtml(res, 500, page('500', '<h1>500</h1>')); } catch {}
     console.error('handler error:', e?.stack || e);
   }
 });

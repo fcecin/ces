@@ -18,6 +18,7 @@ before(async () => {
     ping: { rpcPort: 40000, serverKey: 'ab'.repeat(32) },
     files: {
       '/p/a.txt': { bytes: 'hello world', modifiedUs: 100 },
+      '/p/empty.txt': { bytes: '', modifiedUs: 100 },
       '/p/gone.txt': { statError: 'FILE_NOT_FOUND' },
       '/p/poor.bin': { size: 50, getError: 'INSUFFICIENT_BALANCE' },
       '/s/index.html': { bytes: 'catalog', modifiedUs: 1 },
@@ -94,6 +95,22 @@ test('warm file serves a byte range (206)', async () => {
   assert.equal(r.cr, 'bytes 0-4/11');
   assert.equal(r.ar, 'bytes');
   assert.equal(r.body, 'hello');
+});
+
+test('an empty file serves 200 with length 0, and 416 for a byte range', async () => {
+  await poll('/p/empty.txt', (r) => r.ct.includes('text/plain'));
+  for (const method of ['GET', 'HEAD']) {
+    const r = await fetch(base + '/p/empty.txt', { method });
+    assert.equal(r.status, 200, method);
+    assert.equal(r.headers.get('content-length'), '0', method);
+    assert.equal(await r.text(), '', method);
+  }
+  for (const range of ['bytes=0-', 'bytes=0-4', 'bytes=-5']) {
+    const r = await get('/p/empty.txt', { Range: range });
+    assert.equal(r.status, 416, range);
+    assert.equal(r.cr, 'bytes */0', range);
+    assert.equal(r.body, '', range);
+  }
 });
 
 test('status endpoint reports engine state as JSON (at /status)', async () => {
