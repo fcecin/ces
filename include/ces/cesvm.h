@@ -374,8 +374,8 @@ enum CesVMSyscall : uint64_t {
   // The syscall OWNS the burn: a synchronous reject (unmounted discriminator,
   // queue full) returns a code and burns nothing; CES_OK atomically burns
   // `value` and enqueues a persistent call. Settlement is delivery-based and
-  // core-owned: delivered -> mint payee; not-delivered (no-handler / timeout)
-  // -> refund payer. Resolution schedules a followup run (invokeKind =
+  // core-owned: delivered -> mint payee; not-delivered (no-handler / timeout /
+  // busy) -> refund payer. Resolution schedules a followup run (invokeKind =
   // INVOKE_L2_RETURN, input [tag][outcome]) unless followup cell is zero.
   SYS_L2_CALL         = 29,
 };
@@ -812,7 +812,7 @@ public:
 
   // SYS_L2_CALL — route to an in-CES (L2) built-in by 8-byte discriminator,
   // burn `value` from the caller on accept, enqueue a persistent call, and
-  // settle on delivery (delivered -> mint payee; no-handler / timeout ->
+  // settle on delivery (delivered -> mint payee; no-handler / timeout / busy ->
   // refund payer). Zero followupKey = fire-and-forget. Returns the queue
   // result (CES_OK = accepted + burned; reject codes burn nothing).
   virtual uint8_t  l2call         (const uint8_t* /*discriminator8*/,

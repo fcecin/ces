@@ -201,6 +201,9 @@ constexpr uint8_t kIpcTagGossipOut      = 0x14;  // child → server (ces.gossip
 // Paid L2 call routed into a live instance's on_l2call (VM syscall or CALL verb).
 constexpr uint8_t kIpcTagL2CallIn       = 0x1c;  // server → child (paid call)
 constexpr uint8_t kIpcTagL2CallResult   = 0x1d;  // child → server (asks to start / no-handler)
+// Status byte of kIpcTagL2CallResult. Each other value is "no handler".
+constexpr uint8_t kL2CallAccepted       = 0;
+constexpr uint8_t kL2CallBusy           = 2;
 constexpr uint8_t kIpcTagL2CallGo       = 0x21;  // server -> child ([u64 callId][u8 start?])
 constexpr uint8_t kIpcTagL2CallReply    = 0x1f;  // child → server (on_l2call return bytes)
 // ces.think reply text, one frame per piece, under the API call's corr_id.
@@ -1513,13 +1516,12 @@ void handleChildFrame(std::shared_ptr<Instance> inst) {
     return;
   }
   if (tag == kIpcTagL2CallResult) {
-    // Payload: [u64 callId][u8 status]  (0 = delivered, else no-handler). The
+    // Payload: [u64 callId][u8 status] (kL2CallAccepted and the refusals). The
     // child sends this the moment it accepts (or refuses) a paid L2 call.
-    // Delivered marks the pending call; no-handler settles it (refund).
+    // Accepted marks the pending call; a refusal settles it (refund).
     if (body.size() < kIpcHdr + sizeof(uint64_t) + 1) return;
     uint64_t callId = ces::Buffer::peek<uint64_t>(body.data() + kIpcHdr);
-    bool delivered = body[kIpcHdr + sizeof(uint64_t)] == 0;
-    inst->owner->l2Result(inst->pid, callId, delivered);
+    inst->owner->l2Result(inst->pid, callId, body[kIpcHdr + sizeof(uint64_t)]);
     return;
   }
   if (tag == kIpcTagL2CallReply) {
@@ -6559,11 +6561,11 @@ uint8_t ComputeHandler::cesplexL2Call(const L2CallRequest& req,
   return CES_OK;   // accepted; the reply, or one of the ends above settles it
 }
 
-void ComputeHandler::l2Result(uint64_t pid, uint64_t callId, bool delivered) {
+void ComputeHandler::l2Result(uint64_t pid, uint64_t callId, uint8_t status) {
   auto it = pendingL2_.find(callId);
   // Already settled, or a call of another instance.
   const bool live = it != pendingL2_.end() && it->second.pid == pid;
-  if (delivered) {
+  if (status == kL2CallAccepted) {
     // The program starts the call only if the call did not end meanwhile. An ended
     // call gave its credits back, so it must not run.
     if (live) it->second.delivered = true;   // wait for the reply frame to settle
@@ -6576,8 +6578,10 @@ void ComputeHandler::l2Result(uint64_t pid, uint64_t callId, bool delivered) {
     return;
   }
   if (!live) return;
-  // No on_l2call handler: refund now (empty reply), the payee is never touched.
-  it->second.report(callId, L2CallOutcome::NoHandler, minx::Hash{}, ces::Bytes{});
+  // Refund now (empty reply), the payee is never touched.
+  it->second.report(callId,
+                    status == kL2CallBusy ? L2CallOutcome::Busy : L2CallOutcome::NoHandler,
+                    minx::Hash{}, ces::Bytes{});
   pendingL2_.erase(it);
 }
 

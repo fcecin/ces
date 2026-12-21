@@ -161,6 +161,11 @@ constexpr uint16_t METHOD_SERVER_INFO            = 0x0239;
 constexpr uint16_t METHOD_THINK                  = 0x0240;
 constexpr uint16_t METHOD_LOAD                   = 0x0241;
 
+// Status byte of TAG_L2_CALL_RESULT.
+constexpr uint8_t L2_CALL_ACCEPTED   = 0;
+constexpr uint8_t L2_CALL_NO_HANDLER = 1;
+constexpr uint8_t L2_CALL_BUSY       = 2;
+
 constexpr uint8_t STATUS_OK               = 0x00;
 constexpr uint8_t STATUS_NOT_CONNECTED    = 0x01;
 constexpr uint8_t STATUS_INSUFFICIENT_BAL = 0x02;
@@ -190,6 +195,11 @@ constexpr size_t   kMaxConnPendingFrames  = 256;
 constexpr size_t   kMaxConnPendingBytes   = 512u * 1024u;
 constexpr size_t   kMaxGossipQFrames      = 128;
 constexpr size_t   kMaxL2CallQFrames      = 256;
+// Ceiling of the bytes of the calls that an isolate holds, from the arrival of
+// a call to its end. The memo of a call that runs is on the Lua heap, so a
+// small isolate gets a quarter of its heap. The other inbound queues hold
+// datagrams, and their frame limits bound their bytes.
+constexpr size_t   kMaxL2CallBytes        = 512u * 1024u;
 constexpr size_t   kMaxTxBytesPerIsolate  = 2u * 1024u * 1024u;
 constexpr size_t   kMaxPatternSubject     = 256u * 1024u;
 constexpr size_t   kMaxPatternLen         = 256u;
@@ -336,6 +346,12 @@ struct ThinkCall {
   int cb = LUA_NOREF;
 };
 
+// A call whose on_l2call runs. `bytes` is its part of Isolate::l2call_bytes.
+struct L2CallRun {
+  uint64_t call_id = 0;
+  size_t bytes = 0;
+};
+
 struct ConnExec {
   std::deque<Frame> pending;
   bool busy = false;
@@ -437,11 +453,19 @@ struct Isolate {
   std::deque<Frame> l2call_q;
   std::deque<Frame> l2call_go_q;
   std::map<uint64_t, Frame> l2call_wait;
-  std::map<lua_State*, uint64_t> l2call_co;
+  std::map<lua_State*, L2CallRun> l2call_co;
+  size_t l2call_bytes = 0;  // frames of the calls that arrived and did not end
 
   std::vector<LuaTimer> timers;
   std::deque<ReadyCoro> ready;
   std::map<lua_State*, ChanWaiter> chan_waiters;
+
+  // The first call always fits, so no call is refused for ever.
+  bool l2call_fits(size_t n) const {
+    const size_t cap = std::min(kMaxL2CallBytes, budget.max_bytes / 4);
+    return l2call_bytes == 0 || (n <= cap && l2call_bytes <= cap - n);
+  }
+  void l2call_ended(size_t n) { l2call_bytes -= std::min(n, l2call_bytes); }
 
   bool corr_in_use(uint16_t corr) const {
     return io_waiters.count(corr) != 0 || think_calls.count(corr) != 0;
@@ -2823,7 +2847,7 @@ void resume_coro(Isolate* iso, lua_State* co, int nargs, uint64_t budget_ns) {
   auto l2 = iso->l2call_co.find(co);
   if (l2 != iso->l2call_co.end()) {
     std::vector<uint8_t> rb;
-    put_u64(rb, l2->second);
+    put_u64(rb, l2->second.call_id);
     if (r == 0 && lua_gettop(co) > 0) {
       int t = lua_type(co, -1);
       if (t == LUA_TSTRING) {
@@ -2839,6 +2863,7 @@ void resume_coro(Isolate* iso, lua_State* co, int nargs, uint64_t budget_ns) {
       }
     }
     iso->worker->enqueue_frame(iso->inst_id, TAG_L2_CALL_REPLY, 0, rb.data(), rb.size());
+    iso->l2call_ended(l2->second.bytes);
     iso->l2call_co.erase(l2);
   }
 
@@ -3098,11 +3123,12 @@ void start_l2call(Isolate* iso, const Frame& f) {
       std::vector<uint8_t> rb;
       put_u64(rb, callId);
       iso->worker->enqueue_frame(iso->inst_id, TAG_L2_CALL_REPLY, 0, rb.data(), rb.size());
+      iso->l2call_ended(f.body.size());
       return;
     }
     lua_State* co = lua_newthread(mainL);
     iso->coro_refs[co] = luaL_ref(mainL, LUA_REGISTRYINDEX);
-    iso->l2call_co[co] = callId;
+    iso->l2call_co[co] = L2CallRun{callId, f.body.size()};
     lua_xmove(mainL, co, 1);
     lua_pushlstring(co, reinterpret_cast<const char*>(memo), mlen);
     lua_createtable(co, 0, 3);
@@ -3121,9 +3147,11 @@ void drain_l2call(Isolate* iso) {
   while (!iso->l2call_q.empty() && !iso->dead) {
     Frame f = std::move(iso->l2call_q.front());
     iso->l2call_q.pop_front();
-    if (f.body.size() < H) continue;
+    if (f.body.size() < H || f.body.size() < H + get_u32(f.body.data() + 48)) {
+      iso->l2call_ended(f.body.size());
+      continue;
+    }
     uint64_t callId = get_u64(f.body.data());
-    if (f.body.size() < H + get_u32(f.body.data() + 48)) continue;
     bool haveHandler = false;
     if (!protected_run(iso, [&](lua_State* L) {
           rawget_global(L, "on_l2call");
@@ -3134,9 +3162,12 @@ void drain_l2call(Isolate* iso) {
     }
     std::vector<uint8_t> rb;
     put_u64(rb, callId);
-    bool accept = haveHandler && (iso->l2call_wait.size() < kMaxL2CallQFrames);
-    rb.push_back(accept ? 0 : 1);
-    if (accept) iso->l2call_wait[callId] = std::move(f);
+    const uint8_t status = !haveHandler ? L2_CALL_NO_HANDLER
+                           : iso->l2call_wait.size() >= kMaxL2CallQFrames ? L2_CALL_BUSY
+                                                                          : L2_CALL_ACCEPTED;
+    rb.push_back(status);
+    if (status == L2_CALL_ACCEPTED) iso->l2call_wait[callId] = std::move(f);
+    else iso->l2call_ended(f.body.size());
     iso->worker->enqueue_frame(iso->inst_id, TAG_L2_CALL_RESULT, 0, rb.data(), rb.size());
   }
   while (!iso->l2call_go_q.empty() && !iso->dead) {
@@ -3148,6 +3179,7 @@ void drain_l2call(Isolate* iso) {
     Frame f = std::move(it->second);
     iso->l2call_wait.erase(it);
     if (g.body[8] != 0) start_l2call(iso, f);
+    else iso->l2call_ended(f.body.size());
   }
 }
 
@@ -3502,13 +3534,14 @@ void dispatch_isolate_frame(Worker& w, uint64_t inst_id, Frame f) {
   } else if (f.tag == TAG_GOSSIP_IN) {
     if (iso->gossip_q.size() < kMaxGossipQFrames) iso->gossip_q.push_back(std::move(f));
   } else if (f.tag == TAG_L2_CALL_IN) {
-    if (iso->l2call_q.size() < kMaxL2CallQFrames) {
+    if (iso->l2call_q.size() < kMaxL2CallQFrames && iso->l2call_fits(f.body.size())) {
+      iso->l2call_bytes += f.body.size();
       iso->l2call_q.push_back(std::move(f));
     } else if (f.body.size() >= 8) {
-      // Queue full: explicitly reject so caller is never charged for a dropped call.
+      // Full: explicitly reject so caller is never charged for a dropped call.
       std::vector<uint8_t> rb;
       put_u64(rb, get_u64(f.body.data()));
-      rb.push_back(1);
+      rb.push_back(L2_CALL_BUSY);
       w.enqueue_frame(inst_id, TAG_L2_CALL_RESULT, 0, rb.data(), rb.size());
     }
   } else if (f.tag == TAG_L2_CALL_GO) {

@@ -8863,14 +8863,16 @@ void CesServer::completeL2Call(std::shared_ptr<PendingL2Call> pending,
     // Failure mapping for the channel caller, one code per cause: a refund
     // with a reason carries its code (e.g. COMPUTE_INSTANCE_NOT_FOUND when the
     // instance died before the delivery); NoHandler = the program defines no
-    // on_l2call (UNSUPPORTED); a call that is not delivered before the
-    // deadline or before the end of the instance = TIMEOUT.
+    // on_l2call (UNSUPPORTED); Busy = the program holds too many calls
+    // (QUEUE_FULL); a call that is not delivered before the deadline or before
+    // the end of the instance = TIMEOUT.
     uint8_t errRc =
       pending->refuseRc != 0
         ? pending->refuseRc
-        : static_cast<uint8_t>(outcome == L2CallOutcome::Timeout
-                                 ? CES_ERROR_TIMEOUT
-                                 : CES_ERROR_UNSUPPORTED);
+        : static_cast<uint8_t>(
+            outcome == L2CallOutcome::Timeout ? CES_ERROR_TIMEOUT
+            : outcome == L2CallOutcome::Busy  ? CES_ERROR_QUEUE_FULL
+                                              : CES_ERROR_UNSUPPORTED);
     // The reply rides RUDP: capped at the channel ceiling, not packet-bounded.
     ces::Bytes rep(reply);
     if (rep.size() > CES_L2_CALL_MAX_REPLY) rep.resize(CES_L2_CALL_MAX_REPLY);
@@ -8895,7 +8897,7 @@ void CesServer::completeL2Call(std::shared_ptr<PendingL2Call> pending,
 
   // Followup run (INVOKE_L2_RETURN): notify the caller of the resolution. Fires
   // as the payer, next tick, input io[INPUT]=tag, io[INPUT+1]=outcome (0
-  // delivered, 1 no-handler, 2 timeout), io[INPUT+2..]=reply truncated to the
+  // delivered, 1 no-handler, 2 timeout, 3 busy), io[INPUT+2..]=reply truncated to the
   // VM's input window. Skipped when no followup key was set.
   bool fuZero = true;
   for (auto b : pending->followupProgramKey) if (b) { fuZero = false; break; }

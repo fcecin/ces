@@ -237,7 +237,7 @@ public:
   // The child's TAG_L2_CALL_RESULT: the child asks to start the call, and the server
   // answers with TAG_L2_CALL_GO, "start" or "it ended" (then the credits went back).
   // With no handler, it reports the call (refund) at once.
-  void l2Result(uint64_t pid, uint64_t callId, bool delivered);
+  void l2Result(uint64_t pid, uint64_t callId, uint8_t status);
   // The connection of a caller ended, so its calls end. One that has not started is
   // refunded, and never starts. One that started pays its program, which goes on.
   void callerGone(const minx::SockAddr& peer, uint32_t channelId);

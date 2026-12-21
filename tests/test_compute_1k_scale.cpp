@@ -10,6 +10,7 @@
 
 #define BOOST_TEST_DYN_LINK
 #include "test_common.h"
+#include "test_compute_wait.h"
 #include "test_e2e_common.h"
 #include "test_http.h"
 
@@ -22,6 +23,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <memory>
@@ -448,6 +450,118 @@ ces.run()
   BOOST_CHECK_EQUAL(std::string(rep.begin(), rep.end()), "alive:3");
   BOOST_CHECK_LT(canaryMs, 100);
 
+  cc.disconnect();
+}
+
+// More 64 KiB calls at the same time than the heap of an isolate can hold. The
+// worker takes calls up to its ceiling and refuses the others with QUEUE_FULL.
+// A refused call pays nothing, and the isolate and its sibling stay alive.
+BOOST_AUTO_TEST_CASE(ABurstOfLargeCallsGetsBusyAndTheIsolateStays) {
+  constexpr int kCallers = 128;
+  constexpr uint64_t kTip = 1000;
+  ScaleServer env([](CesConfig& cfg) {
+    cfg.computeWorkerCount = 1;   // the burst and the sibling share one worker
+  });
+  // A large call holds its memo until "go", as a call that waits for I/O does.
+  // So the memos are all there at the same time, at any speed of the network.
+  // "held" gives the number of the calls that wait.
+  env.uploadFile(env.alice, "/p/burst.lua", R"lua(
+local go, held = false, 0
+function on_l2call(memo)
+  if memo == "held" then return tostring(held) end
+  if memo == "go" then go = true elseif memo == "wait" then go = false end
+  if #memo > 1000 then
+    held = held + 1
+    while not go do ces.sleep(100) end
+    held = held - 1
+  end
+  return tostring(#memo)
+end
+ces.run()
+)lua");
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", env.rpcPort, env.alice));
+  auto makeSvc = [&](const std::string& name) {
+    CesComputeClient::ServiceCreateParams p;
+    p.path = name;
+    p.codePath = "/p/burst.lua";
+    p.initialDeposit = 20'000'000;
+    p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::Manual);
+    p.autoStart = true;
+    CesComputeClient::ServiceCreateResult r;
+    CES_REQUIRE_OK(cc.serviceCreate(p, r));
+    BOOST_REQUIRE(env.server->computeHandler()->testInstanceOnWorker(r.pid));
+    return r;
+  };
+  const auto target = makeSvc("burst@alice");
+  const auto sibling = makeSvc("sibling@alice");
+  BOOST_REQUIRE_EQUAL(env.server->computeHandler()->workerProcessCount(), 1u);
+
+  minx::Hash prog{};
+  std::memcpy(prog.data(), target.programPubkey.data(), 32);
+  // Lua keeps equal strings one time, so each caller has a memo of its own.
+  auto bigMemo = [](size_t caller) {
+    ces::Bytes m(64 * 1024, 'm');
+    std::memcpy(m.data(), &caller, sizeof caller);
+    return m;
+  };
+  std::vector<std::unique_ptr<CesComputeClient>> callers;
+  for (int i = 0; i < kCallers; ++i) {
+    callers.push_back(std::make_unique<CesComputeClient>());
+    CES_REQUIRE_OK(callers.back()->connect("127.0.0.1", env.rpcPort, env.visitor));
+  }
+
+  // The second round finds the room of the first round free again.
+  for (int round = 0; round < 2; ++round) {
+    BOOST_TEST_CONTEXT("round " << round) {
+      ces::Bytes rep;
+      CES_REQUIRE_OK(cc.callByName("burst@alice", 0, {'w', 'a', 'i', 't'}, rep));
+      const int64_t before = env.server->_l2ProgramAccountBalanceSync(prog);
+      std::atomic<int> served{0}, busy{0}, other{0};
+      std::vector<std::thread> threads;
+      for (size_t i = 0; i < callers.size(); ++i)
+        threads.emplace_back([&, i] {
+          ces::Bytes rep;
+          const uint8_t rc = callers[i]->callByName("burst@alice", kTip, bigMemo(i), rep);
+          if (rc == CES_OK && std::string(rep.begin(), rep.end()) == "65536") ++served;
+          else if (rc == CES_ERROR_QUEUE_FULL) ++busy;
+          else ++other;
+        });
+      // Each call waits with its memo or has its answer. The calls that wait fill
+      // 512 KiB at most.
+      constexpr int kHeld = 512 / 64;
+      BOOST_CHECK(waitUntil([&] {
+        const uint8_t rc = cc.callByName("burst@alice", 0, {'h', 'e', 'l', 'd'}, rep);
+        const int held = rc == CES_OK ? std::atoi(std::string(rep.begin(), rep.end()).c_str()) : 0;
+        BOOST_TEST_MESSAGE("held " << held << ", busy " << busy << ", other " << other);
+        return held + served + busy + other >= kCallers;
+      }, kTestWaitLimit, std::chrono::milliseconds(250)));
+      // The sibling answers during the burst, and a small call still fits.
+      CES_CHECK_OK(cc.callByName("sibling@alice", 0, {'h', 'i'}, rep));
+      BOOST_CHECK_EQUAL(std::string(rep.begin(), rep.end()), "2");
+      CES_CHECK_OK(cc.callByName("burst@alice", 0, {'g', 'o'}, rep));
+      for (auto& t : threads) t.join();
+      BOOST_TEST_MESSAGE("served " << served << ", busy " << busy);
+      BOOST_CHECK_GT(served.load(), 0);
+      BOOST_CHECK_LE(served.load(), kHeld);
+      BOOST_CHECK_EQUAL(served + busy, kCallers);
+      BOOST_CHECK_EQUAL(other.load(), 0);
+      // Only the served calls paid. The supervisor can take its bill meanwhile.
+      const int64_t after = env.server->_l2ProgramAccountBalanceSync(prog);
+      BOOST_CHECK_LE(after - before, int64_t(served.load() * kTip));
+    }
+  }
+
+  // The same runs answer the next calls.
+  ces::Bytes rep;
+  CES_REQUIRE_OK(cc.callByName("burst@alice", 0, bigMemo(0), rep));
+  BOOST_CHECK_EQUAL(std::string(rep.begin(), rep.end()), "65536");
+  CesComputeClient::ServiceResolveInfo ri;
+  CES_REQUIRE_OK(cc.resolve("burst@alice", ri));
+  BOOST_CHECK_EQUAL(ri.pid, target.pid);
+  CES_REQUIRE_OK(cc.resolve("sibling@alice", ri));
+  BOOST_CHECK_EQUAL(ri.pid, sibling.pid);
+  for (auto& c : callers) c->disconnect();
   cc.disconnect();
 }
 

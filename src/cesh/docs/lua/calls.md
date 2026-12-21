@@ -32,6 +32,9 @@ ces.run()
   back, and the program never runs the call. A call that the program has started
   goes on, and the program gets the payment at the hang-up.
 - A program with no `on_l2call` gives every payment back.
+- A service holds at most 512 KB of calls at the same time, from the arrival of
+  a call to its reply. Another call then gets `CES_ERROR_QUEUE_FULL` and its
+  payment back, and it can try again.
 - `on_l2call` runs as a task, so it can wait (`ces.sleep`, file calls) and
   other calls run meanwhile.
 

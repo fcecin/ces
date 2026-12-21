@@ -179,10 +179,12 @@ inline constexpr auto kRudpStreamCloseTimeout = std::chrono::seconds(3);
 // host mints it to the payee, on a failure it refunds the caller. The
 // built-in owns the fine addressing (the opaque `blob`) and the attempt.
 
-// Delivery outcome. Delivered => mint payee; NoHandler / Timeout => refund
-// payer. NoHandler is a permanent, immediate refuse (no registered target);
+// Delivery outcome. Delivered => mint payee; the others => refund payer. The
+// numbers are the outcome that a VM followup reads. NoHandler is a permanent,
+// immediate refuse (no registered target); Busy is an immediate refuse because
+// the target holds too many calls, so the caller can try again;
 // Timeout is give-up after the built-in could not hand off to a live target.
-enum class L2CallOutcome { Delivered, NoHandler, Timeout };
+enum class L2CallOutcome { Delivered, NoHandler, Timeout, Busy };
 
 // The connection that a caller waits on. It names one incarnation of a channel.
 struct L2CallerChannel {
