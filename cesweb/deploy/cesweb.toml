@@ -3,7 +3,7 @@
 listen = "127.0.0.1:8088"
 domain = "ces.pubcom.org"
 title = "ces.pubcom.org"
-tagline = "Public computing node. Zero accounts. 20ms cold wake."
+tagline = "HTTP gateway for CES services and static files."
 
 cesh = "/opt/cesweb/cesh"
 wallet = "/opt/cesweb/wallet.txt"

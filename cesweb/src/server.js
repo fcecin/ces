@@ -70,7 +70,7 @@ function sendStaticError(res, method, err, target, rawUrl) {
     return sendHtml(
       res,
       503,
-      renderError(503, 'Service Unavailable', 'Gateway RPC worker is busy. Retry shortly.', { target }),
+      renderError(503, 'Service Unavailable', 'The gateway RPC worker is busy. Try again in a few seconds.', { target }),
       { 'retry-after': '2', 'cache-control': 'no-store' },
       method,
     );
@@ -82,7 +82,7 @@ function sendStaticError(res, method, err, target, rawUrl) {
       renderError(
         402,
         'Paid File Not Proxied',
-        'This file has a non-zero read price (pricePerKb > 0). This gateway only proxies free static files (0 credits spent).',
+        'This file charges a read fee (pricePerKb > 0). This gateway serves only free static files.',
         { target },
       ),
       { 'cache-control': 'no-store' },
@@ -116,7 +116,7 @@ function sendStaticError(res, method, err, target, rawUrl) {
     return sendHtml(
       res,
       404,
-      renderError(404, 'Not Found', 'The requested file does not exist on the configured CES nodes.', { target }),
+      renderError(404, 'Not Found', 'This file was not found on the configured CES nodes.', { target }),
       { 'cache-control': 'no-store' },
       method,
     );
@@ -134,7 +134,7 @@ function sendStaticError(res, method, err, target, rawUrl) {
     return sendHtml(
       res,
       504,
-      renderError(504, 'Gateway Timeout', 'Timed out while fetching the file from CES.', { target }),
+      renderError(504, 'Gateway Timeout', 'Timed out while reading this file from the CES node.', { target }),
       { 'cache-control': 'no-store' },
       method,
     );
@@ -198,7 +198,7 @@ export function createGateway(config, deps = {}) {
           return sendHtml(
             res,
             429,
-            renderError(429, 'Too Many Requests', 'Cache-miss rate limit exceeded. Retry shortly.', { target: label }),
+            renderError(429, 'Too Many Requests', 'Too many uncached lookups from this address. Try again shortly.', { target: label }),
             { 'retry-after': String(rl.retryAfterSec), 'cache-control': 'no-store' },
             method,
           );
@@ -211,7 +211,7 @@ export function createGateway(config, deps = {}) {
     return sendHtml(
       res,
       503,
-      renderError(503, 'Service Unavailable', 'Cached file changed during read; retry request.', { target: label }),
+      renderError(503, 'Service Unavailable', 'The cached file changed while being read. Try again.', { target: label }),
       { 'retry-after': '1', 'cache-control': 'no-store' },
       method,
     );
@@ -239,7 +239,7 @@ export function createGateway(config, deps = {}) {
           renderError(
             410,
             'Gone',
-            'The /dev browser terminal was retired in cesweb v2. Connect directly from the CLI instead.',
+            'The /dev browser terminal is no longer served here. Connect directly with cesh:',
             { hint: 'cesh dial <service-or-pid>' },
           ),
           { 'cache-control': 'public, max-age=3600' },
@@ -308,7 +308,7 @@ export function createGateway(config, deps = {}) {
             return sendHtml(
               res,
               429,
-              renderError(429, 'Too Many Requests', 'Cache-miss rate limit exceeded. Retry shortly.', { target: label }),
+              renderError(429, 'Too Many Requests', 'Too many uncached lookups from this address. Try again shortly.', { target: label }),
               { 'retry-after': String(rl.retryAfterSec), 'cache-control': 'no-store' },
               method,
             );
@@ -346,7 +346,7 @@ export function createGateway(config, deps = {}) {
       return sendHtml(
         res,
         404,
-        renderError(404, 'Not Found', 'No route matched this URL.', { hint }),
+        renderError(404, 'Not Found', 'This path does not match any gateway route.', { hint }),
         { 'cache-control': 'no-store' },
         method,
       );

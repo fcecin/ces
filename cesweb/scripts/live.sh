@@ -55,7 +55,7 @@ ces.conn.set_listener({
     bufs[id] = acc
     if not acc:find("\r\n\r\n", 1, true) then return end
     bufs[id] = nil
-    local body = "<h1>Hello from a CES Compute Service</h1><p>20ms cold wake via cesh rpc lua_http.</p>"
+    local body = "<h1>Hello from a CES Compute Service</h1><p>Served via cesh rpc lua_http.</p>"
     conn:write(
       "HTTP/1.1 200 OK\r\n" ..
       "Content-Type: text/html; charset=utf-8\r\n" ..

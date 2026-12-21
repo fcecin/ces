@@ -10,7 +10,7 @@ export const DEFAULT_CONFIG = Object.freeze({
   listen: '127.0.0.1:8088',
   domain: 'ces.pubcom.org',
   title: 'ces.pubcom.org',
-  tagline: 'Public computing node. Zero accounts. 20ms cold wake.',
+  tagline: 'HTTP gateway for CES services and static files.',
   cesh: '/opt/cesweb/cesh',
   wallet: '/opt/cesweb/wallet.txt',
   cache_dir: '/opt/cesweb/cache',
@@ -310,7 +310,7 @@ listen = "127.0.0.1:8088"
 # Public hostname and portal metadata.
 domain = "ces.pubcom.org"
 title = "ces.pubcom.org"
-tagline = "Public computing node. Zero accounts. 20ms cold wake."
+tagline = "HTTP gateway for CES services and static files."
 
 # Path to the cesh binary and gateway wallet file.
 cesh = "/opt/cesweb/cesh"

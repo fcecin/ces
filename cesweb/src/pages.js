@@ -46,7 +46,7 @@ body {
   font: 16px/1.6 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
 }
 main {
-  max-width: 46rem;
+  max-width: 40rem;
   margin: 3rem auto;
   padding: 0 1.25rem;
 }
@@ -65,7 +65,8 @@ h2 {
   margin: 2.2rem 0 0.75rem;
 }
 p { margin: 0.6rem 0; }
-.tagline { color: var(--muted); font-size: 1.05rem; margin-top: 0; }
+.tagline { color: var(--muted); font-size: 1.02rem; margin-top: 0; }
+.muted { color: var(--muted); }
 .pulse {
   display: flex;
   flex-wrap: wrap;
@@ -130,7 +131,7 @@ code, pre {
   border: 1px solid var(--border);
   border-radius: 4px;
 }
-code { padding: 0.1rem 0.35rem; }
+code { padding: 0.04em 0.18em; }
 pre { padding: 0.75rem 1rem; overflow-x: auto; line-height: 1.45; }
 .code-num {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
@@ -179,6 +180,11 @@ export function renderPortal(config, pulse) {
   const services = pulse && Array.isArray(pulse.services) ? pulse.services : [];
   const dotCls = nodesUp === nodesTotal && nodesTotal > 0 ? 'ok' : (nodesUp > 0 ? 'warn' : 'off');
 
+  const onlineLabel = onlineCount === 1 ? 'service online' : 'services online';
+  const hibLabel = hibCount === 1 ? 'service hibernated' : 'services hibernated';
+  const taglineText = String(config.tagline || '').trim();
+  const taglineHtml = taglineText ? `\n<p class="tagline">${esc(taglineText)}</p>` : '';
+
   let dirHtml;
   if (services.length > 0) {
     const rows = services.map((s) => {
@@ -189,25 +195,24 @@ export function renderPortal(config, pulse) {
   <span class="svc-meta">${tier}<span class="badge ${stateCls}">${esc(s.state)}</span></span>
 </li>`;
     }).join('\n');
-    dirHtml = `<h2>Compute Services</h2>\n<ul class="list">\n${rows}\n</ul>`;
+    dirHtml = `<h2>Services</h2>\n<ul class="list">\n${rows}\n</ul>`;
   } else {
-    dirHtml = `<h2>Compute Services</h2>
-<p class="tagline">No public services listed on this gateway right now. Reach any service directly by handle or alias below.</p>`;
+    dirHtml = `<h2>Services</h2>
+<p class="muted">No public services are listed on this gateway. Services can still be opened directly by handle or alias.</p>`;
   }
 
-  const body = `<h1>${esc(config.title)}</h1>
-<p class="tagline">${esc(config.tagline)}</p>
+  const body = `<h1>${esc(config.title)}</h1>${taglineHtml}
 <div class="pulse">
   <span><span class="dot ${dotCls}"></span><strong>${nodesUp}/${nodesTotal}</strong> nodes online</span>
-  <span><strong>${onlineCount}</strong> online</span>
-  <span><strong>${hibCount}</strong> hibernated</span>
+  <span><strong>${onlineCount}</strong> ${onlineLabel}</span>
+  <span><strong>${hibCount}</strong> ${hibLabel}</span>
 </div>
 ${dirHtml}
 <h2>Routes</h2>
 <ul class="guide">
-  <li><code>/@&lt;user&gt;/&lt;app&gt;/</code> - user-owned Compute Service</li>
-  <li><code>/@&lt;user&gt;/files/&lt;path&gt;</code> - free static files in a user home</li>
-  <li><code>/service/&lt;name&gt;/</code> - Compute Service by alias or zone path</li>
+  <li><code>/@&lt;user&gt;/&lt;app&gt;/</code> - service owned by a user handle</li>
+  <li><code>/@&lt;user&gt;/files/&lt;path&gt;</code> - static files in a user home directory</li>
+  <li><code>/service/&lt;name&gt;/</code> - service by alias or CES zone path</li>
 </ul>
 <footer>
   <span>${esc(config.domain)}</span> &middot; <a href="/healthz">/healthz</a>
@@ -224,7 +229,7 @@ export function renderError(status, heading, detail, { hint, target } = {}) {
 <p>${esc(detail)}</p>
 ${targetLine}
 ${hintBlock}
-<footer><a href="/">Back to portal</a></footer>`;
+<footer><a href="/">Home</a></footer>`;
   return layout(`${status} ${heading}`, body);
 }
 

@@ -761,7 +761,7 @@ export class ServiceProxy {
       return sendHtml(
         res,
         429,
-        renderError(429, 'Too Many Requests', 'Cache-miss rate limit exceeded. Retry shortly.', { target: label }),
+        renderError(429, 'Too Many Requests', 'Too many uncached lookups from this address. Try again shortly.', { target: label }),
         { 'retry-after': String(errObj.retryAfterSec || 1), 'cache-control': 'no-store' },
         method,
       );
@@ -779,7 +779,7 @@ export class ServiceProxy {
         renderError(
           402,
           'Service Out of Credits',
-          'This Compute Service does not have enough credits to wake. Zero wake fees were spent.',
+          'This service does not have enough credits to start. No wake fee was charged.',
           { target: svcPath, hint },
         ),
         { 'cache-control': 'no-store' },
@@ -790,7 +790,7 @@ export class ServiceProxy {
       return sendHtml(
         res,
         503,
-        renderError(503, 'Service Paused', 'This Compute Service is currently offline.', { target: label }),
+        renderError(503, 'Service Paused', 'This service is stopped.', { target: label }),
         { 'cache-control': 'no-store' },
         method,
       );
@@ -799,7 +799,7 @@ export class ServiceProxy {
       return sendHtml(
         res,
         503,
-        renderError(503, 'Service Unavailable', errObj.detail || 'Service wake is cooling down.', { target: label }),
+        renderError(503, 'Service Unavailable', errObj.detail || 'A recent start attempt for this service failed. Try again shortly.', { target: label }),
         { 'retry-after': String(errObj.retryAfterSec || 5), 'cache-control': 'no-store' },
         method,
       );
@@ -811,7 +811,7 @@ export class ServiceProxy {
         renderError(
           502,
           'Service Does Not Serve HTTP',
-          'The target Compute Service is running, but it is not accepting HTTP connections.',
+          'This service is running, but it does not accept HTTP requests.',
           { target: label },
         ),
         { 'cache-control': 'no-store' },
@@ -822,7 +822,7 @@ export class ServiceProxy {
       return sendHtml(
         res,
         404,
-        renderError(404, 'Service Not Found', errObj.detail || 'No Compute Service matched this target.', { target: label }),
+        renderError(404, 'Service Not Found', errObj.detail || 'No service was found at this target.', { target: label }),
         { 'cache-control': 'no-store' },
         method,
       );
@@ -831,7 +831,7 @@ export class ServiceProxy {
       return sendHtml(
         res,
         503,
-        renderError(503, 'Service Busy', errObj.detail || 'This Compute Service is at concurrency capacity. Retry shortly.', { target: label }),
+        renderError(503, 'Service Busy', errObj.detail || 'This service is at its active request limit. Try again shortly.', { target: label }),
         { 'retry-after': '2', 'cache-control': 'no-store' },
         method,
       );
@@ -840,7 +840,7 @@ export class ServiceProxy {
       return sendHtml(
         res,
         504,
-        renderError(504, 'Gateway Timeout', 'The Compute Service did not finish responding in time.', { target: label }),
+        renderError(504, 'Gateway Timeout', 'This service did not finish responding before the gateway timeout.', { target: label }),
         { 'cache-control': 'no-store' },
         method,
       );
