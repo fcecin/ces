@@ -415,6 +415,8 @@ public:
     hasServerPk_ = true;
   }
 
+  BindError lastBindError() const { return lastBindErr_; }
+
   const KeyPair& signerKey() const { return *signerKey_; }
 
   // Reopen the channel with a fresh channel_id + bind handshake, used after
@@ -656,6 +658,7 @@ public:
     ioRc_ = CES_OK;
 
     auto fail = [&](uint8_t rc) -> uint8_t {
+      if (rc == CES_ERROR_TIMEOUT) close();
       markDirty();
       return rc;
     };
@@ -708,6 +711,7 @@ public:
     if (clean != CES_OK) return clean;
     ioRc_ = CES_OK;
     auto fail = [&](uint8_t rc) -> uint8_t {
+      if (rc == CES_ERROR_TIMEOUT) close();
       markDirty();
       return rc;
     };
@@ -790,6 +794,7 @@ private:
   // What the bind gives back to the calling thread.
   struct SelectResult {
     uint8_t rc = CES_ERROR_UNREACHABLE;
+    BindError bindErr = BindError::Unreachable;
     std::shared_ptr<minx::RudpStream> stream;
     ServerHello hello;
     BindDigest bindDigest{};
@@ -811,6 +816,7 @@ private:
   // after the caller's timeout. Only the calling thread writes the members.
   uint8_t doSelect() {
     stream_.reset();   // the stream of this select, or none if it fails
+    lastBindErr_ = BindError::None;
     auto run = std::make_shared<std::promise<SelectResult>>();
     auto fut = run->get_future();
     std::optional<minx::Hash> expected;
@@ -834,7 +840,7 @@ private:
         if (closeBefore && *closeBefore) (*closeBefore)->close();
         auto stream = std::make_shared<minx::RudpStream>(exec);
         if (!rudp->registerChannel(peer, ch, stream)) {
-          run->set_value({CES_ERROR_INTERNAL, nullptr, {}});
+          run->set_value({CES_ERROR_INTERNAL, BindError::Unreachable, nullptr, {}, {}});
           return;
         }
         *attempt = stream;
@@ -843,7 +849,7 @@ private:
             if (err == BindError::WrongServer || err == BindError::BadReply) {
               LOGERROR << "cesplexclient: bind failed: " << bindErrorText(err);
             }
-            run->set_value({selectCode(err),
+            run->set_value({selectCode(err), err,
                             err == BindError::None ? stream : nullptr, hello,
                             digest});
           });
@@ -858,9 +864,11 @@ private:
       boost::asio::post(taskIO_, [attempt] {
         if (*attempt) (*attempt)->close();
       });
+      lastBindErr_ = BindError::Unreachable;
       return CES_ERROR_UNREACHABLE;
     }
     SelectResult res = fut.get();
+    lastBindErr_ = res.bindErr;
     if (res.rc == CES_OK) {
       stream_ = res.stream;
       // TOFU: the first bind pins the key that the server sent.
@@ -899,6 +907,7 @@ private:
   std::shared_ptr<std::shared_ptr<minx::RudpStream>> attempt_;
   std::shared_ptr<std::shared_ptr<minx::RudpStream>> closeBefore_;
   uint8_t ioRc_ = CES_OK;           // why the last read or write failed
+  BindError lastBindErr_ = BindError::None;
   std::atomic<bool> cancelled_{false};
   std::chrono::milliseconds nopEvery_ = kNopEvery;
   std::chrono::steady_clock::time_point deadline_ =
@@ -925,6 +934,10 @@ void CesPlexChannel::close() { impl_->close(); }
 
 void CesPlexChannel::setServerPubkey(const minx::Hash& pk) {
   impl_->setServerPubkey(pk);
+}
+
+BindError CesPlexChannel::lastBindError() const {
+  return impl_->lastBindError();
 }
 
 minx::Bytes CesPlexChannel::buildEnvelope(
@@ -1224,6 +1237,11 @@ void CesPlexClient::setDeadline(std::chrono::steady_clock::time_point at) {
 }
 
 CesPlexChannel* CesPlexClient::channel() { return impl_->channel(); }
+
+BindError CesPlexClient::lastBindError() const {
+  CesPlexChannel* ch = impl_->channel();
+  return ch ? ch->lastBindError() : BindError::None;
+}
 
 void CesPlexClient::setServerPubkey(const minx::Hash& pk) {
   impl_->setServerPubkey(pk);

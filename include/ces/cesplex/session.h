@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include <ces/cesplex/bind_client.h>
 #include <ces/cesplex/wire.h>
 #include <ces/cesplex/mux.h>   // CesPlexHost, BoundChannelContext
 #include <ces/buffer.h>
@@ -233,6 +234,9 @@ public:
   // response logs one LOGERROR and is treated as unverifiable).
   void setServerPubkey(const minx::Hash& pk);
 
+  // Reason the last bind handshake ended (BindError::None on success).
+  BindError lastBindError() const;
+
   // See CesPlexClient::buildEnvelope.
   minx::Bytes buildEnvelope(uint8_t verb, std::span<const uint8_t> preamble);
 
@@ -344,6 +348,9 @@ public:
   // The bound channel (valid after connect()), so a verb client can ride
   // this client's transport instead of opening its own.
   CesPlexChannel* channel();
+
+  // Reason the last bind handshake ended (BindError::None on success).
+  BindError lastBindError() const;
 
   // Build a signed per-op envelope [u32 len][salt+preamble][65 sig] for
   // this channel. An 8-byte per-op salt is prepended so identical

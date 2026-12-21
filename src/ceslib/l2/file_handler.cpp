@@ -2924,22 +2924,37 @@ KvPutOutcome kvPutCore(CesServer* server, const std::string& name,
   return { CES_OK, cellBalance, live };
 }
 
-// Add `amount` to an existing key's prepaid rent. Any signer; no owner check.
+// The checks of each kv read. Reads the sidecar into `sc`. The KV state of a
+// service is private to its owner, and a plain kv file is public.
+uint8_t kvReadGate(CesServer* server, const std::string& name,
+                   const minx::Hash& caller, Sidecar& sc) {
+  uint8_t rc = validateCesFileName(name);
+  if (rc != CES_OK) return rc;
+  auto sPath = resolveSidecarPath(server->_config().cesFileStoreDir, name);
+  if (!readSidecar(sPath, sc)) return CES_ERROR_FILE_NOT_FOUND;
+  if (sc.quarantined) return CES_ERROR_FILE_NOT_FOUND;
+  if (!isKvBacked(sc.type)) return CES_ERROR_BAD_INPUT;
+  if (sc.type == kFileTypeService &&
+      std::memcmp(sc.owner_pubkey.data(), caller.data(), 32) != 0) {
+    return CES_ERROR_NOT_OWNER;
+  }
+  return CES_OK;
+}
+
+// Add `amount` to an existing key's prepaid rent. For plain kv files any signer
+// may fund a key; for a kFileTypeService only the owner may (matches kvReadGate
+// so non-owners cannot probe private service keys or cell balances).
 // The amount is burned (charged to the signer, credited nowhere) and recorded
 // in the cell header. The key must already exist.
 KvDepositOutcome kvDepositCore(CesServer* server, const std::string& name,
-                               const ces::Bytes& key, uint64_t amount,
-                               const L2Billing& bill) {
+                               const ces::Bytes& key, const minx::Hash& caller,
+                               uint64_t amount, const L2Billing& bill) {
   if (key.empty() || key.size() > kMaxKvKeyLen) return { CES_ERROR_BAD_INPUT, 0 };
   if (amount == 0) return { CES_ERROR_BAD_INPUT, 0 };
-  uint8_t rc = validateCesFileName(name);
-  if (rc != CES_OK) return { rc, 0 };
   const auto& cfg = server->_config();
-  auto sPath = resolveSidecarPath(cfg.cesFileStoreDir, name);
   Sidecar sc{};
-  if (!readSidecar(sPath, sc)) return { CES_ERROR_FILE_NOT_FOUND, 0 };
-  if (sc.quarantined) return { CES_ERROR_FILE_NOT_FOUND, 0 };
-  if (!isKvBacked(sc.type)) return { CES_ERROR_BAD_INPUT, 0 };
+  uint8_t rc = kvReadGate(server, name, caller, sc);
+  if (rc != CES_OK) return { rc, 0 };
   logkv::Bytes k = toLogkvBytes(key);
 
   std::lock_guard<std::mutex> kvLk(server->fileHandler()->kv_->mutex);
@@ -2972,23 +2987,6 @@ KvDepositOutcome kvDepositCore(CesServer* server, const std::string& name,
   // still check compaction, since the rewrite appended to the events log.
   kvOnMutationLocked(server, cfg.cesFileStoreDir, name, st, 0);
   return { CES_OK, funded };
-}
-
-// The checks of each kv read. Reads the sidecar into `sc`. The KV state of a
-// service is private to its owner, and a plain kv file is public.
-uint8_t kvReadGate(CesServer* server, const std::string& name,
-                   const minx::Hash& caller, Sidecar& sc) {
-  uint8_t rc = validateCesFileName(name);
-  if (rc != CES_OK) return rc;
-  auto sPath = resolveSidecarPath(server->_config().cesFileStoreDir, name);
-  if (!readSidecar(sPath, sc)) return CES_ERROR_FILE_NOT_FOUND;
-  if (sc.quarantined) return CES_ERROR_FILE_NOT_FOUND;
-  if (!isKvBacked(sc.type)) return CES_ERROR_BAD_INPUT;
-  if (sc.type == kFileTypeService &&
-      std::memcmp(sc.owner_pubkey.data(), caller.data(), 32) != 0) {
-    return CES_ERROR_NOT_OWNER;
-  }
-  return CES_OK;
 }
 
 // Seconds that the prepaid rent of a cell lasts from now, at the base price
@@ -3182,7 +3180,7 @@ void dispatchKvDeposit(std::shared_ptr<ReqCtx> ctx, ces::Bytes pre) {
   KvDepositOutcome out{};
   try {
     out = kvDepositCore(
-      reqServer(ctx), name, key, amount,
+      reqServer(ctx), name, key, ctx->bound.boundPubkey.getHash(), amount,
       signerBilling(ctx->bound.boundPubkey, ctx->reqNonce, ctx->reqSigHash,
                     static_cast<int64_t>(cfg.getFeeError())));
   } catch (...) {
@@ -3598,13 +3596,34 @@ void execCreate(CesServer* server, FileExecReq req,
   checkZoneOwnership(server, nameCopy, signerKey, cbEx, std::move(finish));
 }
 
+L2Billing serviceAboveReserveBilling(CesServer* server,
+                                     const std::string& sourceName,
+                                     L2Billing bill, minx::Hash srcProg,
+                                     bool metered) {
+  // A service pays only the credits above the reserve for its shell rent.
+  const uint64_t reserve =
+    metered && isServiceFile(server, sourceName)
+      ? server->fileHandler()->serviceComputeReserve() : 0;
+  if (reserve == 0) return bill;
+  return [bill = std::move(bill), srcProg, reserve](
+             ces::LedgerTxn& t, uint64_t cost) -> L2ChargeResult {
+    const int64_t bal = t.balance(srcProg);
+    if (static_cast<__uint128_t>(bal > 0 ? bal : 0) <
+          static_cast<__uint128_t>(cost) + reserve)
+      return { CES_ERROR_INSUFFICIENT_BALANCE, false };
+    return bill(t, cost);
+  };
+}
+
 void execKvPut(CesServer* server, FileExecReq req,
                std::function<void(FileExecResp)> cb,
                boost::asio::any_io_executor cbEx) {
   execWithSource(server, req, cb, cbEx,
-    [&](L2Billing bill, minx::Hash, bool) -> FileExecResp {
+    [&](L2Billing bill, minx::Hash srcProg, bool metered) -> FileExecResp {
+      L2Billing guarded = serviceAboveReserveBilling(
+        server, req.sourceName, std::move(bill), srcProg, metered);
       KvPutOutcome out = kvPutCore(server, req.name, req.key, req.value,
-                                   hashOf(req.ownerPubkey), req.amount, bill);
+                                   hashOf(req.ownerPubkey), req.amount, guarded);
       FileExecResp r; r.status = out.status; r.fileBalance = out.balance;
       r.size = out.size; return r;
     });
@@ -3615,20 +3634,11 @@ void execKvDeposit(CesServer* server, FileExecReq req,
                    boost::asio::any_io_executor cbEx) {
   execWithSource(server, req, cb, cbEx,
     [&](L2Billing bill, minx::Hash srcProg, bool metered) -> FileExecResp {
-      // A service pays only the credits above the reserve for its shell rent.
-      const uint64_t reserve =
-        metered && isServiceFile(server, req.sourceName)
-          ? server->fileHandler()->serviceComputeReserve() : 0;
-      L2Billing aboveReserve = [&](ces::LedgerTxn& t, uint64_t cost) -> L2ChargeResult {
-        const int64_t bal = t.balance(srcProg);
-        if (reserve > 0 &&
-            static_cast<__uint128_t>(bal > 0 ? bal : 0) <
-              static_cast<__uint128_t>(cost) + reserve)
-          return { CES_ERROR_INSUFFICIENT_BALANCE, false };
-        return bill(t, cost);
-      };
+      L2Billing guarded = serviceAboveReserveBilling(
+        server, req.sourceName, std::move(bill), srcProg, metered);
       KvDepositOutcome out = kvDepositCore(server, req.name, req.key,
-                                           req.amount, aboveReserve);
+                                           hashOf(req.ownerPubkey),
+                                           req.amount, guarded);
       FileExecResp r; r.status = out.status; r.fileBalance = out.balance;
       return r;
     });
@@ -3637,15 +3647,16 @@ void execKvDeposit(CesServer* server, FileExecReq req,
 void execKvStat(CesServer* server, FileExecReq req,
                 std::function<void(FileExecResp)> cb,
                 boost::asio::any_io_executor cbEx) {
-  execWithSource(server, req, cb, cbEx,
-    [&](L2Billing, minx::Hash, bool) -> FileExecResp {
-      KvStatOutcome out = kvStatCore(server, req.name, req.key,
-                                     hashOf(req.ownerPubkey));
-      FileExecResp r; r.status = out.status; r.found = out.found;
-      r.size = out.size; r.fileBalance = out.balance; r.ttlSecs = out.ttlSecs;
-      std::memcpy(r.ownerPubkey.data(), out.owner.data(), 32);
-      return r;
-    });
+  // KV_STAT is read-only and free for the in-process caller (no source rent
+  // roll or sidecar rewrite), matching execStat.
+  KvStatOutcome out = kvStatCore(server, req.name, req.key,
+                                 hashOf(req.ownerPubkey));
+  FileExecResp r; r.status = out.status; r.found = out.found;
+  r.size = out.size; r.fileBalance = out.balance; r.ttlSecs = out.ttlSecs;
+  std::memcpy(r.ownerPubkey.data(), out.owner.data(), 32);
+  boost::asio::post(cbEx, [cb = std::move(cb), r = std::move(r)]() mutable {
+    cb(std::move(r));
+  });
 }
 
 void execKvGet(CesServer* server, FileExecReq req,

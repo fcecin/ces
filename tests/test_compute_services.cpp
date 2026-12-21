@@ -1231,17 +1231,41 @@ ces.run()
         BOOST_CHECK_EQUAL(ask(std::string("deposit k ") + bad), "nil,bad args");
       BOOST_CHECK_EQUAL(ask("nan k"), "bad args");
 
-      // A deposit never takes the reserve for the shell rent. No other debit
-      // runs here: the supervisor bills after its tick only.
+      // A deposit or put never takes the reserve for the shell rent. No other
+      // debit runs here: the supervisor bills after its tick only.
       lowerWallet(cr.programPubkey, reserve() + 700);
       BOOST_CHECK_EQUAL(ask("deposit k 701"), lua(CES_ERROR_INSUFFICIENT_BALANCE));
       BOOST_CHECK_EQUAL(wallet(cr.programPubkey), reserve() + 700);
+      BOOST_CHECK_EQUAL(ask("put k2 701"), "nil");
+      BOOST_CHECK_EQUAL(wallet(cr.programPubkey), reserve() + 700);
+      BOOST_CHECK_EQUAL(ask("stat k2"), "missing");
       checkStat(6000);
       BOOST_CHECK_EQUAL(ask("deposit k 700"), "6700");   // the amount, and no write fee
       BOOST_CHECK_EQUAL(wallet(cr.programPubkey), reserve());
       BOOST_CHECK_EQUAL(ask("deposit k 1"), lua(CES_ERROR_INSUFFICIENT_BALANCE));
+      BOOST_CHECK_EQUAL(ask("put k2 1"), "nil");
+      BOOST_CHECK_EQUAL(wallet(cr.programPubkey), reserve());
+      BOOST_CHECK_EQUAL(ask("stat k2"), "missing");
       checkStat(6700);
       BOOST_CHECK_EQUAL(ask("get k"), "12345");
+
+      // Read-only kv:stat never rolls source rent or rewrites the sidecar.
+      // Use call(pid) so resolveTarget does not touch the sidecar first.
+      const std::string svcPath = home(alice) + name;
+      ageRent(svcPath, 3600ull * 1'000'000ull);
+      const int64_t agedLastRent =
+          toml::parse_file(sidecarOf(svcPath).string())["last_rent_us"].value_or<int64_t>(0);
+      const uint64_t balBeforeStat = wallet(cr.programPubkey);
+      {
+        ces::Bytes rep;
+        const std::string q = "stat k";
+        CES_REQUIRE_OK(cc.call(cr.pid, 0, ces::Bytes(q.begin(), q.end()), rep));
+        BOOST_CHECK_NE(std::string(rep.begin(), rep.end()).find("6700"), std::string::npos);
+      }
+      BOOST_CHECK_EQUAL(wallet(cr.programPubkey), balBeforeStat);
+      BOOST_CHECK_EQUAL(
+          toml::parse_file(sidecarOf(svcPath).string())["last_rent_us"].value_or<int64_t>(0),
+          agedLastRent);
     }
   }
   cc.disconnect();
@@ -1840,17 +1864,27 @@ ces.run()
 
   CesFileClient fc;   // an account that does not own the service
   CES_REQUIRE_OK(fc.connect("127.0.0.1", rpcPort, visitor));
+  CesFileClient ownerFc;   // the owner funds service cells directly
+  CES_REQUIRE_OK(ownerFc.connect("127.0.0.1", rpcPort, alice));
 
-  // An outside deposit goes to the cell. The wallet does not move.
-  const uint64_t w0 = walletNow();
-  const uint64_t v0 = static_cast<uint64_t>(
-      server->_l2ProgramAccountBalanceSync(visitor.getPublicKeyAsHash()));
+  // Service KV cells are private to the owner: a non-owner cannot probe or fund
+  // them via wire KV_DEPOSIT (same gate as GET/STAT).
   uint64_t cell = 0;
-  CES_REQUIRE_OK(fc.kvDeposit(svc, bytesOf("gift"), 1'000'000'000, cell));
+  CES_CHECK_RC_EQ(fc.kvDeposit(svc, bytesOf("gift"), 1, cell),
+                  CES_ERROR_NOT_OWNER);
+  CES_CHECK_RC_EQ(fc.kvDeposit(svc, bytesOf("nonexistent"), 1, cell),
+                  CES_ERROR_NOT_OWNER);
+
+  // An owner KV_DEPOSIT goes to the cell from the owner account. The service
+  // wallet does not move.
+  const uint64_t w0 = walletNow();
+  const uint64_t a0 = static_cast<uint64_t>(
+      server->_l2ProgramAccountBalanceSync(alice.getPublicKeyAsHash()));
+  CES_REQUIRE_OK(ownerFc.kvDeposit(svc, bytesOf("gift"), 1'000'000'000, cell));
   BOOST_CHECK_EQUAL(cell, 100u + 1'000'000'000u);
   BOOST_CHECK_EQUAL(walletNow(), w0);
-  BOOST_CHECK_GE(v0 - static_cast<uint64_t>(server->_l2ProgramAccountBalanceSync(
-                          visitor.getPublicKeyAsHash())),
+  BOOST_CHECK_GE(a0 - static_cast<uint64_t>(server->_l2ProgramAccountBalanceSync(
+                          alice.getPublicKeyAsHash())),
                  1'000'000'000u);
 
   // The sweep counts the rent of each cell down in its header. "poor" (21
@@ -1859,15 +1893,16 @@ ces.run()
   std::this_thread::sleep_for(std::chrono::milliseconds(700));
   fh->sweepKvRent();
   BOOST_CHECK_EQUAL(walletNow(), w0);
-  CES_CHECK_RC_EQ(fc.kvDeposit(svc, bytesOf("poor"), 1, cell),
+  CES_CHECK_RC_EQ(ownerFc.kvDeposit(svc, bytesOf("poor"), 1, cell),
                   CES_ERROR_FILE_NOT_FOUND);
-  CES_REQUIRE_OK(fc.kvDeposit(svc, bytesOf("rich"), 1, cell));
+  CES_REQUIRE_OK(ownerFc.kvDeposit(svc, bytesOf("rich"), 1, cell));
   BOOST_CHECK_LT(cell, 2'000'000'000u);
   BOOST_CHECK_GT(cell, 1'900'000'000u);
-  CES_REQUIRE_OK(fc.kvDeposit(svc, bytesOf("gift"), 1, cell));
+  CES_REQUIRE_OK(ownerFc.kvDeposit(svc, bytesOf("gift"), 1, cell));
   BOOST_CHECK_GT(cell, 999'000'000u);
   BOOST_CHECK_LE(cell, 1'000'000'101u);
   BOOST_CHECK_EQUAL(walletNow(), w0);
+  ownerFc.disconnect();
 
   // The store holds 60 KB, and its sidecar size says so.
   CesFileClient::StatInfo info;

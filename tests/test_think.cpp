@@ -8,6 +8,8 @@
 #include "test_compute_wait.h"
 
 #include <ces/account.h>
+#include <ces/cesplex/meter.h>
+#include <ces/cesplex/session.h>
 #include <ces/client.h>
 #include <ces/keys.h>
 #include <ces/server.h>
@@ -850,6 +852,34 @@ BOOST_AUTO_TEST_CASE(Think_StopWithCallInFlight) {
   caller.join();
   BOOST_CHECK_EQUAL(rc, CES_ERROR_INTERNAL);
   BOOST_CHECK(waitBalance(before));
+}
+
+// A timed-out driveStreamVerb closes its channel immediately (HS_CLOSE) so
+// the server stops metering/billing instead of waiting for idle GC.
+BOOST_AUTO_TEST_CASE(Think_TimeoutClosesStream) {
+  backend->block = true;
+  CesPlexClient plex;
+  plex.setServerPubkey(server->_serverKeyPair().getPublicKeyAsHash());
+  CES_REQUIRE_OK(plex.connect("localhost", rpcPort, "/ces/think/1", ownerKey));
+  plex.channel()->setDeadline(
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(300));
+  CesThinkClient tc;
+  tc.attach(*plex.channel());
+  std::string reply;
+  uint64_t charged = 0;
+  const uint8_t rc = tc.think("slow", nullptr, reply, charged);
+  BOOST_CHECK_EQUAL(rc, CES_ERROR_TIMEOUT);
+
+  // Even while plex is still alive (not disconnected yet), the server saw
+  // HS_CLOSE and removed the channel from the meter.
+  BOOST_CHECK(waitUntil([&] {
+    for (const auto& s : server->_channelMeter()->snapshot())
+      if (s.tag.find("/ces/think/1") != std::string::npos) return false;
+    return true;
+  }, std::chrono::seconds(5)));
+
+  backend->release = true;
+  plex.disconnect();
 }
 
 // The backend gets the clean form of a chat request. The text streams, and

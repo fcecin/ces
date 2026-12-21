@@ -565,6 +565,80 @@ ces.run()
   cc.disconnect();
 }
 
+// Regression: tiny/empty yielding calls still charge fixed coroutine overhead
+// and count active l2call_co entries, so a burst of empty calls returns
+// QUEUE_FULL instead of spawning thousands of coroutines and OOM-killing.
+BOOST_AUTO_TEST_CASE(ABurstOfEmptyYieldingCallsGetsBusyAndTheIsolateStays) {
+  constexpr int kCallers = 96;
+  constexpr uint64_t kTip = 500;
+  ScaleServer env([](CesConfig& cfg) {
+    cfg.computeWorkerCount = 1;
+    cfg.computeMicroMemMax = 256u * 1024u;  // quarter cap = 64 KiB -> ~60 calls fit
+  });
+  env.uploadFile(env.alice, "/p/tinyburst.lua", R"lua(
+function on_l2call(memo)
+  if memo == "ping" then return "pong" end
+  ces.sleep(800)
+  return "ok"
+end
+ces.run()
+)lua");
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", env.rpcPort, env.alice));
+  CesComputeClient::ServiceCreateParams p;
+  p.path = "tiny@alice";
+  p.codePath = "/p/tinyburst.lua";
+  p.initialDeposit = 20'000'000;
+  p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::Manual);
+  p.autoStart = true;
+  CesComputeClient::ServiceCreateResult target;
+  CES_REQUIRE_OK(cc.serviceCreate(p, target));
+  BOOST_REQUIRE(env.server->computeHandler()->testInstanceOnWorker(target.pid));
+
+  std::vector<std::unique_ptr<CesComputeClient>> callers;
+  for (int i = 0; i < kCallers; ++i) {
+    callers.push_back(std::make_unique<CesComputeClient>());
+    CES_REQUIRE_OK(callers.back()->connect("127.0.0.1", env.rpcPort, env.visitor));
+  }
+
+  minx::Hash prog{};
+  std::memcpy(prog.data(), target.programPubkey.data(), 32);
+
+  for (int round = 0; round < 2; ++round) {
+    BOOST_TEST_CONTEXT("round " << round) {
+      const int64_t before = env.server->_l2ProgramAccountBalanceSync(prog);
+      std::atomic<int> served{0}, busy{0}, other{0};
+      std::vector<std::thread> threads;
+      for (size_t i = 0; i < callers.size(); ++i)
+        threads.emplace_back([&, i] {
+          ces::Bytes r;
+          const uint8_t rc = callers[i]->callByName("tiny@alice", kTip, {}, r);
+          if (rc == CES_OK && std::string(r.begin(), r.end()) == "ok") ++served;
+          else if (rc == CES_ERROR_QUEUE_FULL) ++busy;
+          else ++other;
+        });
+      for (auto& t : threads) t.join();
+      BOOST_TEST_MESSAGE("served " << served << ", busy " << busy);
+      BOOST_CHECK_GT(served.load(), 0);
+      BOOST_CHECK_GT(busy.load(), 0);
+      BOOST_CHECK_EQUAL(served + busy, kCallers);
+      BOOST_CHECK_EQUAL(other.load(), 0);
+      const int64_t after = env.server->_l2ProgramAccountBalanceSync(prog);
+      BOOST_CHECK_LE(after - before, int64_t(served.load() * kTip));
+    }
+  }
+
+  // Isolate survived without OOM and still answers under the same pid.
+  ces::Bytes rep;
+  CES_REQUIRE_OK(cc.callByName("tiny@alice", 0, {'p', 'i', 'n', 'g'}, rep));
+  BOOST_CHECK_EQUAL(std::string(rep.begin(), rep.end()), "pong");
+  CesComputeClient::ServiceResolveInfo ri;
+  CES_REQUIRE_OK(cc.resolve("tiny@alice", ri));
+  BOOST_CHECK_EQUAL(ri.pid, target.pid);
+  for (auto& c : callers) c->disconnect();
+  cc.disconnect();
+}
+
 BOOST_AUTO_TEST_CASE(OneThousandConcurrentLiveScriptsOnOneNode) {
   constexpr int kTotalScripts = 1000;
   constexpr int kWorkers = 4;
