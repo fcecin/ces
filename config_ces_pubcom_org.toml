@@ -86,12 +86,14 @@ fee_file_read = -1
 
 # Compute on: 1000 live instances at most. A service runs as a Lua isolate in
 # a shared cesluaworkerd process (micro tier) by default. A dedicated instance
-# or an extension is one cesluajitd process of at most 256 MiB, and reaches
-# about 210 MB of address space. compute_mem_budget (default: half of the host
-# RAM) is the memory limit of all compute processes together. The child and
-# worker binaries are auto-discovered next to ces.
+# or an extension is one cesluajitd process of at most 256 MiB of address
+# space. compute_mem_budget (16 GiB) is the memory limit of all compute
+# processes together (cgroup v2 memory.max). The four mesh nodes on the same
+# host have 4 GiB each, so compute uses 32 GiB of the 64 GiB at most. The
+# child and worker binaries are auto-discovered next to ces.
 compute_max_instances = 1000
 compute_process_mem_max = 268435456
+compute_mem_budget = 17179869184
 # A fixed UDP range for instance ports, so a firewall can open exactly these.
 # Each instance and each extension takes two ports (its client and its rpc
 # host).
