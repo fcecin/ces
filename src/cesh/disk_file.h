@@ -22,6 +22,16 @@ struct DiskPut {
 DiskPut putDiskFile(ces::CesClient& cc, ces::CesFileClient& fc, const std::string& remote,
                     const ces::Bytes& bytes, uint64_t deposit);
 
+// Same as above, resolving the main-port client lazily only when `deposit == 0`.
+DiskPut putDiskFile(const std::function<ces::CesClient&()>& getMain, ces::CesFileClient& fc,
+                    const std::string& remote, const ces::Bytes& bytes, uint64_t deposit);
+
+// Stream a local regular file directly to `remote` in fixed-size chunks without
+// loading the whole file into memory. Sets `localErr` on local file/read errors.
+DiskPut putDiskFileFrom(const std::function<ces::CesClient&()>& getMain, ces::CesFileClient& fc,
+                        const std::string& remote, const std::string& localPath,
+                        uint64_t deposit, std::string& localErr);
+
 struct DiskGet {
   uint8_t rc = 0;        // the code of a failed read
   std::string what;      // empty = done

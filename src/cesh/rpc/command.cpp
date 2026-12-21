@@ -91,6 +91,15 @@ private:
   size_t count_ = 0, bytes_ = 0;
 };
 
+struct GateLease {
+  Gate& gate;
+  size_t bytes;
+  GateLease(Gate& g, size_t b) : gate(g), bytes(b) { gate.enter(bytes); }
+  ~GateLease() { gate.leave(bytes); }
+  GateLease(const GateLease&) = delete;
+  GateLease& operator=(const GateLease&) = delete;
+};
+
 std::string lower(std::string s) {
   for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
   return s;
@@ -143,7 +152,9 @@ SessionKey sessionKey(Params& p, const Method& m, Wallets& wallets, Context& ctx
   const std::string wallet = p.str("wallet", ""), account = p.str("account", "");
   if (!wallet.empty()) {
     ctx.signer = wallets.get(wallet, account);
-    k.signer = ctx.signer->key.getPublicKeyHexStr();
+    // Mining sessions are keyed by (host, port) only so signers share one
+    // RandomX dataset per server instead of allocating 2 GiB per key.
+    if (!k.mining) k.signer = ctx.signer->key.getPublicKeyHexStr();
   } else if (m.signs) {
     throw RpcError("NO_WALLET", true, std::string(m.name) + " signs: give \"wallet\"");
   }
@@ -229,8 +240,9 @@ int serve(std::streambuf& in, Replies& replies) {
       const auto timeout = std::chrono::milliseconds(
         std::max<uint64_t>(1, params->num("timeout_ms", m->timeoutMs, kMaxTimeoutMs)));
 
-      gate.enter(bytes);
-      pool.get(key).post([&gate, &replies, bytes, id, m, params, timeout, ctx](Session& s) mutable {
+      Session& session = pool.get(key);
+      auto lease = std::make_shared<GateLease>(gate, bytes);
+      session.post([lease = std::move(lease), &replies, id, m, params, timeout, ctx](Session& s) mutable {
         try {
           ctx.deadline = Clock::now() + timeout;
           s.begin(std::move(ctx));
@@ -242,7 +254,6 @@ int serve(std::streambuf& in, Replies& replies) {
         } catch (...) {
           replies.error(id, RpcError("INTERNAL", false, "unknown exception"));
         }
-        gate.leave(bytes);
       });
     } catch (const RpcError& e) {
       replies.error(id, e);

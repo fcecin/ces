@@ -22,7 +22,7 @@ class Params {
 public:
   explicit Params(boost::json::object o) : o_(std::move(o)) {}
 
-  bool has(const char* name) const { return o_.contains(name); }
+  bool has(const char* name) const { return find(name) != nullptr; }
   std::string str(const char* name);                       // required, not empty
   std::string str(const char* name, const std::string& def);
   uint64_t num(const char* name);                          // required
@@ -33,9 +33,9 @@ public:
   void done() const;
 
 private:
-  const boost::json::value* find(const char* name);
+  const boost::json::value* find(const char* name) const;
   boost::json::object o_;
-  std::set<std::string> used_;
+  mutable std::set<std::string> used_;
 };
 
 struct Method {

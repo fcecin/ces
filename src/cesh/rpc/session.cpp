@@ -127,24 +127,17 @@ void Session::run() {
 // ---- Session: the connections ----
 
 void Session::closeAll() {
-  auto close = [](auto& link) {
-    if (link.plex) link.plex->disconnect();
-    link.client.reset();
-    link.plex.reset();
-  };
-  close(file_);
-  close(compute_);
-  close(think_);
-  close(mail_);
-  linkPort_ = 0;
+  closeLink(file_);
+  closeLink(compute_);
+  closeLink(think_);
+  closeLink(mail_);
+  sessionServerKey_.clear();
   main_.reset();
   miner_.reset();
 }
 
 void Session::begin(Context ctx) {
   ctx_ = std::move(ctx);
-  // The links go to one rpc port. The request can name another one.
-  if (linkPort_ != 0 && ctx_.rpcPort != 0 && ctx_.rpcPort != linkPort_) closeAll();
 }
 
 const Wallet& Session::wallet() const {
@@ -157,11 +150,19 @@ const KeyPair& Session::signer() const {
   return ctx_.signer->key;
 }
 
-void Session::checkServerKey(const std::string& got) const {
-  if (ctx_.serverKey.empty() || ctx_.serverKey == got) return;
-  throw RpcError("SERVER_KEY_MISMATCH", true,
-                 key_.host + ":" + std::to_string(key_.port) + " has the key " + got +
-                   ", not the \"server_key\" of the request");
+void Session::checkServerKey(const std::string& got) {
+  if (!ctx_.serverKey.empty() && ctx_.serverKey != got) {
+    throw RpcError("SERVER_KEY_MISMATCH", true,
+                   key_.host + ":" + std::to_string(key_.port) + " has the key " + got +
+                     ", not the \"server_key\" of the request");
+  }
+  if (sessionServerKey_.empty()) {
+    sessionServerKey_ = got;
+  } else if (sessionServerKey_ != got) {
+    throw RpcError("SERVER_KEY_MISMATCH", true,
+                   key_.host + ":" + std::to_string(key_.port) + " changed its key from " +
+                     sessionServerKey_ + " to " + got);
+  }
 }
 
 std::unique_ptr<CesClient> Session::dial(bool useDataset) {
@@ -185,7 +186,12 @@ void Session::reconnect(std::unique_ptr<CesClient>& cc, bool useDataset) {
     if (!cc->connect()) cc.reset();
   }
   if (!cc) cc = dial(useDataset);
-  checkServerKey(minx::hashToString(cc->getServerKey()));
+  try {
+    checkServerKey(minx::hashToString(cc->getServerKey()));
+  } catch (...) {
+    cc.reset();
+    throw;
+  }
 }
 
 CesClient& Session::main() {
@@ -203,48 +209,91 @@ CesClient& Session::handshake() {
 }
 
 CesClient& Session::miner(bool cacheOnly) {
-  signer();
+  const KeyPair& kp = signer();
   if (minerCacheOnly_ != cacheOnly) miner_.reset();
   minerCacheOnly_ = cacheOnly;
+  if (miner_) miner_->setKey(kp);
   reconnect(miner_, !cacheOnly);   // a solution can take longer than kQuiet
   return *miner_;
 }
 
 uint8_t Session::open(std::unique_ptr<CesPlexClient>& plex, Clock::time_point used,
-                      const char* protocol) {
+                      uint16_t& requestedPort, uint16_t& actualPort,
+                      std::string& linkKey, const char* protocol, bool& reused) {
   if (plex) {
-    checkServerKey(linkServerKey_);
+    checkServerKey(linkKey);
     plex->channel()->setDeadline(ctx_.deadline);
     if (Clock::now() - used >= kQuiet) plex->channel()->markDirty();
+    reused = true;
     return CES_OK;
   }
+  reused = false;
   const KeyPair& kp = signer();
   uint16_t port = ctx_.rpcPort;
   std::string serverKey = ctx_.serverKey;
+  if (!serverKey.empty() && !sessionServerKey_.empty() && serverKey != sessionServerKey_) {
+    throw RpcError("SERVER_KEY_MISMATCH", true,
+                   key_.host + ":" + std::to_string(key_.port) + " has the key " +
+                     sessionServerKey_ + ", not the \"server_key\" of the request");
+  }
+  if (serverKey.empty() && !sessionServerKey_.empty()) {
+    serverKey = sessionServerKey_;
+  }
+  bool refreshedMain = false;
   if (port == 0 || serverKey.empty()) {
     if (port == 0) port = main().getServerRpcPort();
     // A server that was starting at the last handshake can have one now.
-    if (port == 0) port = handshake().getServerRpcPort();
-    serverKey = minx::hashToString(main().getServerKey());
+    if (port == 0) {
+      port = handshake().getServerRpcPort();
+      refreshedMain = true;
+    }
+    if (serverKey.empty()) serverKey = minx::hashToString(main().getServerKey());
   }
   if (port == 0)
     throw RpcError("DISABLED", true, "the server announces no rpc port, so it has no " +
                                        std::string(protocol));
-  minx::Hash expected;
-  minx::stringToHash(expected, serverKey);
-  auto fresh = std::make_unique<CesPlexClient>();
-  fresh->setServerPubkey(expected);
-  fresh->setDeadline(ctx_.deadline);
-  const uint8_t rc = fresh->connect(key_.host, port, protocol, kp);
+  auto tryConnect = [&](uint16_t targetPort, std::unique_ptr<CesPlexClient>& outFresh) -> uint8_t {
+    minx::Hash expected;
+    minx::stringToHash(expected, serverKey);
+    auto fresh = std::make_unique<CesPlexClient>();
+    fresh->setServerPubkey(expected);
+    fresh->setDeadline(ctx_.deadline);
+    const uint8_t rc = fresh->connect(key_.host, targetPort, protocol, kp);
+    if (rc != CES_OK) {
+      const BindError bindErr = fresh->lastBindError();
+      fresh->disconnect();
+      if (bindErr == BindError::WrongServer) {
+        throw RpcError("SERVER_KEY_MISMATCH", true,
+                       key_.host + ":" + std::to_string(targetPort) +
+                         " has another key than expected");
+      }
+      return rc;
+    }
+    outFresh = std::move(fresh);
+    return CES_OK;
+  };
+  std::unique_ptr<CesPlexClient> fresh;
+  uint8_t rc = tryConnect(port, fresh);
+  // If an announced rpc port came from a cached main handshake and the server
+  // restarted on a new rpc port within kQuiet, re-handshake once to get it.
+  if (rc == CES_ERROR_UNREACHABLE && ctx_.rpcPort == 0 && !refreshedMain &&
+      left() > Clock::duration::zero()) {
+    const uint16_t freshPort = handshake().getServerRpcPort();
+    if (freshPort != 0 && freshPort != port) {
+      port = freshPort;
+      rc = tryConnect(port, fresh);
+    }
+  }
   if (rc != CES_OK) {
-    fresh->disconnect();
     // Nothing was sent, so this is never an unknown outcome.
     if (rc == CES_ERROR_UNREACHABLE) return rc;
     fail(std::string("cannot open ") + protocol, rc, true);
   }
+  checkServerKey(serverKey);
   plex = std::move(fresh);
-  linkPort_ = port;
-  linkServerKey_ = serverKey;
+  requestedPort = ctx_.rpcPort;
+  actualPort = port;
+  linkKey = serverKey;
   return CES_OK;
 }
 

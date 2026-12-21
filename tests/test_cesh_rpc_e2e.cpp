@@ -671,6 +671,165 @@ BOOST_AUTO_TEST_CASE(ASessionOutlivesARestartOfTheServer) {
   BOOST_CHECK_EQUAL(str(rpc->ok("file_stat", p({{"path", "keep.txt"}, {"timeout_ms", 12000}})), "remote"),
                     home() + "keep.txt");
   rpc->ok("file_deposit", p({{"path", "keep.txt"}, {"amount", 7}}));
+
+  // Regression (P0): file_put with default deposit (queries builtin-info via
+  // s.main()) after restart + quiet time forces a retry through closeAll()
+  // without dangling the main-port client reference.
+  server->stop();
+  server.reset();
+  start(port);
+  std::this_thread::sleep_for(std::chrono::milliseconds(2100));
+  json::object r = rpc->ok("file_put", p({{"path", "after_restart.txt"}, {"data", "safe"}}));
+  BOOST_CHECK_EQUAL(num(r, "size"), 4);
+}
+
+// Regression: per-link server_key verification, TOFU pinning across links,
+// WrongServer -> SERVER_KEY_MISMATCH, and explicit rpc_port reset when omitted.
+BOOST_AUTO_TEST_CASE(ServerKeyPinningTofuAndRpcPortReset) {
+  rpc->ok("file_put", p({{"path", "pin.txt"}, {"data", "pinned"}, {"deposit", 10000000}}));
+
+  // Start a second server with a different keypair.
+  fs::path rogueDir = makeUniqueTempDir("cesh_rpc_rogue");
+  minx::Hash roguePriv;
+  roguePriv.fill(0xE9);
+  CesConfig rogueCfg = makeTestConfig(rogueDir, roguePriv, std::numeric_limits<uint64_t>::max());
+  rogueCfg.rpcPort = 0;
+  rogueCfg.rpcAutoPort = true;
+  rogueCfg.cesplexMounts = {{"/ces/file/1", "builtin:file"}};
+  rogueCfg.cesFileStoreMaxBytes = 4ull * 1024 * 1024;
+  auto rogue = std::make_unique<CesServer>(rogueCfg);
+  BOOST_REQUIRE_GT(rogue->start(0), 0);
+  const uint16_t rogueRpc = rogue->_rpcBoundPort();
+  BOOST_REQUIRE_GT(rogueRpc, 0);
+  const std::string rogueKey = minx::hashToString(rogue->_serverKeyPair().getPublicKeyAsHash());
+
+  // 1. Fresh session + explicit rpc_port + wrong server_key -> SERVER_KEY_MISMATCH
+  //    (not INTERNAL).
+  rpc->ok("close_sessions", {});
+  rpc->err("file_stat", p({{"path", "pin.txt"}, {"rpc_port", server->_rpcBoundPort()},
+                           {"server_key", rogueKey}}),
+           "SERVER_KEY_MISMATCH", true);
+
+  // 2. TOFU pins server 1's key on first contact; a later request on the same
+  //    session pointing rpc_port at the rogue server without server_key is rejected.
+  rpc->ok("close_sessions", {});
+  rpc->ok("file_stat", p({{"path", "pin.txt"}}));
+  rpc->err("file_stat", p({{"path", "pin.txt"}, {"rpc_port", rogueRpc}}),
+           "SERVER_KEY_MISMATCH", true);
+  rpc->err("file_stat", p({{"path", "pin.txt"}, {"server_key", rogueKey}}),
+           "SERVER_KEY_MISMATCH", true);
+
+  // 3. Explicit rpc_port followed by omitting rpc_port reopens on the server's
+  //    newly announced rpc port after a restart (does not stay stuck on old port).
+  const uint16_t oldRpc = server->_rpcBoundPort();
+  rpc->ok("file_stat", p({{"path", "pin.txt"}, {"rpc_port", oldRpc}}));
+  server->stop();
+  server.reset();
+  start(port);
+  // Ensure the restarted server got a distinct rpc port (or still resolves fresh).
+  BOOST_CHECK_EQUAL(str(rpc->ok("file_stat", p({{"path", "pin.txt"}, {"timeout_ms", 12000}})), "remote"),
+                    home() + "pin.txt");
+
+  rogue->stop();
+  rogue.reset();
+  boost::system::error_code ec;
+  fs::remove_all(rogueDir, ec);
+}
+
+// Regressions: JSON null optional params, file_path streaming & regular-file
+// check, concurrent file_get unique .part files, service_update restart pre_exec,
+// and shared multi-signer mining session.
+BOOST_AUTO_TEST_CASE(AuditHardeningRegressions) {
+  // 1. JSON null for optional/exclusive params behaves as omitted.
+  rpc->ok("file_put", p({{"path", "nulltest.txt"}, {"data", "hello"},
+                         {"data_b64", nullptr}, {"file_path", nullptr},
+                         {"deposit", 1000000}}));
+
+  // 2. Non-regular file_path (directory) fails cleanly with LOCAL_FILE.
+  rpc->err("file_put", p({{"path", "dir.bin"}, {"file_path", tempDir.string()},
+                          {"deposit", 1000000}}),
+           "LOCAL_FILE", true);
+
+  // 3. Multi-chunk (>512 KiB) file_path upload streams cleanly and concurrent
+  //    file_get to the same out_path succeeds without racing on .part.
+  const fs::path bigIn = tempDir / "big_in.bin";
+  const fs::path bigOut = tempDir / "big_out.bin";
+  std::string payload(600 * 1024, '\0');
+  for (size_t i = 0; i < payload.size(); ++i)
+    payload[i] = static_cast<char>((i * 31 + 7) & 0xFF);
+  {
+    std::ofstream f(bigIn, std::ios::binary | std::ios::trunc);
+    f.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+    BOOST_REQUIRE(f.good());
+  }
+  json::object up = rpc->ok("file_put", p({{"path", "big.bin"},
+                                           {"file_path", bigIn.string()},
+                                           {"deposit", 20000000}}));
+  BOOST_CHECK_EQUAL(num(up, "size"), static_cast<int64_t>(payload.size()));
+
+  const int64_t id1 = rpc->request("file_get", p({{"path", home() + "big.bin"},
+                                                  {"out_path", bigOut.string()},
+                                                  {"account", "@0"}}));
+  const int64_t id2 = rpc->request("file_get", p({{"path", home() + "big.bin"},
+                                                  {"out_path", bigOut.string()},
+                                                  {"account", "@1"}}));
+  json::object g1 = rpc->next();
+  json::object g2 = rpc->next();
+  BOOST_CHECK((g1.at("id").as_int64() == id1 && g2.at("id").as_int64() == id2) ||
+              (g1.at("id").as_int64() == id2 && g2.at("id").as_int64() == id1));
+  BOOST_CHECK_MESSAGE(g1.at("ok").as_bool(), json::serialize(g1));
+  BOOST_CHECK_MESSAGE(g2.at("ok").as_bool(), json::serialize(g2));
+  {
+    std::ifstream f(bigOut, std::ios::binary);
+    std::string got((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    BOOST_CHECK_EQUAL(got.size(), payload.size());
+    BOOST_CHECK(got == payload);
+  }
+
+  // 4. service_update with restart:true on a running service whose wallet cannot
+  //    cover restart reports pre_exec == false (step 1 already updated sidecar
+  //    on disk and stopped the old activation).
+  const std::string v1 = "function on_l2call(m) return 'v1:' .. m end\nces.run()\n";
+  const std::string v2 = "function on_l2call(m) return 'v2:' .. m end\nces.run()\n";
+  rpc->ok("file_put", p({{"path", "u1.lua"}, {"data", v1}, {"deposit", 5000000}}));
+  rpc->ok("file_put", p({{"path", "u2.lua"}, {"data", v2}, {"deposit", 5000000}}));
+  json::object ucre = rpc->ok("service_create",
+                              p({{"path", "upd@owner"}, {"code_path", home() + "u1.lua"},
+                                 {"deposit", 20000000}, {"start", true}}));
+  minx::Hash updProg{};
+  minx::stringToHash(updProg, str(ucre, "programPubkey"));
+  const int64_t updBal = server->_l2ProgramAccountBalanceSync(updProg);
+  const int64_t res = static_cast<int64_t>(server->fileHandler()->serviceComputeReserve());
+  BOOST_REQUIRE_GT(updBal, res);
+  BOOST_REQUIRE(server->_l2DebitProgramAccountSync(updProg, updBal - res).ok);
+  rpc->err("service_update", p({{"target", "upd@owner"}, {"code_path", home() + "u2.lua"},
+                                {"restart", true}}),
+           "COMPUTE_FUND_TOO_LOW", false);
+  // JSON null for optional fields in compute_call and service_update.
+  rpc->ok("file_deposit", p({{"path", "upd"}, {"amount", 20000000}}));
+  rpc->ok("service_update", p({{"target", "upd@owner"}, {"code_path", nullptr},
+                               {"idle_sleep_s", nullptr}, {"restart", false}}));
+  json::object cr = rpc->ok("compute_call", p({{"target", "upd@owner"}, {"pid", nullptr},
+                                               {"memo", "ok"}, {"memo_b64", nullptr}}));
+  BOOST_CHECK_EQUAL(str(cr, "reply"), "v2:ok");
+  rpc->ok("service_destroy", p({{"target", "upd@owner"}}));
+
+  // 5. Multi-signer mine shares one mining Session per (host, port) and credits
+  //    each signer's own account.
+  server->createPoWEngine(false);  // cache-only PoW for fast deterministic test
+  BOOST_REQUIRE(waitUntil([&] { return server->isPoWEngineReady(); },
+                          std::chrono::seconds(30)));
+  rpc->ok("close_sessions", {});
+  const int64_t bal0Before = server->_l2ProgramAccountBalanceSync(owner.getPublicKeyAsHash());
+  const int64_t bal1Before = server->_l2ProgramAccountBalanceSync(friendKey.getPublicKeyAsHash());
+  json::object m0 = rpc->ok("mine", p({{"account", "@0"}, {"count", 1}, {"cache_only", true}}));
+  json::object m1 = rpc->ok("mine", p({{"account", "@1"}, {"count", 1}, {"cache_only", true}}));
+  BOOST_CHECK_EQUAL(num(m0, "shares"), 1);
+  BOOST_CHECK_EQUAL(num(m1, "shares"), 1);
+  BOOST_CHECK_GT(server->_l2ProgramAccountBalanceSync(owner.getPublicKeyAsHash()), bal0Before);
+  BOOST_CHECK_GT(server->_l2ProgramAccountBalanceSync(friendKey.getPublicKeyAsHash()), bal1Before);
+  // Both mining calls reused a single mining session.
+  BOOST_CHECK_EQUAL(num(rpc->ok("close_sessions", {}), "closed"), 1);
 }
 
 // A server with no rpc port has no files. When it gets the port, the next request

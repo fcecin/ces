@@ -192,15 +192,23 @@ json::object mine(Session& s, Params& p) {
   const uint64_t window = (cacheOnly ? 32ull : 256ull) * static_cast<uint64_t>(threads);
   struct Stopped {};   // the search has no other way to end early
   uint64_t shares = 0, credit = 0;
+  bool submitted = false;
   std::string stopped;
   while (shares < count && stopped.empty()) {
     MineResult r;
     try {
-      r = mineOnce(cc, 1, {}, threads, nullptr,
-                   [&](uint64_t) {
-                     if (stopMining || s.left() <= Clock::duration::zero()) throw Stopped{};
-                   },
-                   window);
+      r = mineOnce(
+          cc, 1, {}, threads,
+          [&](int status) {
+            submitted = true;
+            if (status != minx::MINX_SOLUTION_SPENT &&
+                (stopMining || s.left() <= Clock::duration::zero()))
+              throw Stopped{};
+          },
+          [&](uint64_t) {
+            if (stopMining || s.left() <= Clock::duration::zero()) throw Stopped{};
+          },
+          window);
     } catch (const Stopped&) {
       stopped = stopMining ? "SHUTDOWN" : "TIMEOUT";
       break;
@@ -214,7 +222,7 @@ json::object mine(Session& s, Params& p) {
     }
   }
   if (shares == 0 && stopped != "SHUTDOWN")
-    throw RpcError(stopped, stopped != "NOT_VERIFIED", "no share was mined");
+    throw RpcError(stopped, !submitted && stopped != "NOT_VERIFIED", "no share was mined");
   json::object o{{"shares", shares}, {"credit", credit}};
   if (!stopped.empty()) o["stopped"] = stopped;
   return o;
@@ -340,21 +348,38 @@ json::object filePut(Session& s, Params& p) {
   ces::Bytes bytes = p.bytes("data", "data_b64");
   p.done();
   if (!local.empty()) {
-    std::ifstream in(local, std::ios::binary);
-    if (!in) throw RpcError("LOCAL_FILE", true, "cannot read " + local);
-    bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::file_status st = fs::status(local, ec);
+    if (ec || !fs::is_regular_file(st))
+      throw RpcError("LOCAL_FILE", true, "cannot read " + local + ": not a regular file");
+    const uint64_t sz = fs::file_size(local, ec);
+    if (ec) throw RpcError("LOCAL_FILE", true, "cannot stat " + local + ": " + ec.message());
+    if (sz == 0) badParams("a file has at least 1 byte");
+    std::ifstream probe(local, std::ios::binary);
+    if (!probe) throw RpcError("LOCAL_FILE", true, "cannot read " + local);
+  } else if (bytes.empty()) {
+    badParams("a file has at least 1 byte");
   }
-  if (bytes.empty()) badParams("a file has at least 1 byte");
-  CesClient& cc = s.main();
+  auto getMain = [&s]() -> CesClient& { return s.main(); };
   DiskPut put;
+  std::string localErr;
   const uint8_t rc = s.file(false, [&](CesFileClient& fc) {
-    put = putDiskFile(cc, fc, path, bytes, deposit);
+    put = local.empty()
+        ? putDiskFile(getMain, fc, path, bytes, deposit)
+        : putDiskFileFrom(getMain, fc, path, local, deposit, localErr);
     // After a change the upload must not run again: it can pay a deposit twice.
+    if (!localErr.empty()) return uint8_t(CES_OK);
     return put.changed ? uint8_t(CES_OK) : put.rc;
   });
+  if (!localErr.empty()) throw RpcError("LOCAL_FILE", !put.changed, localErr);
   if (put.what.empty()) check("file_put", rc);   // the connection failed
   if (put.rc != CES_OK) fail("file_put: " + put.what, put.rc, !put.changed && refused(put.rc));
-  return statOf(s, path);
+  try {
+    return statOf(s, path);
+  } catch (const RpcError& e) {
+    throw RpcError(e.code, false, e.message);
+  }
 }
 
 json::object fileGet(Session& s, Params& p) {
@@ -427,28 +452,41 @@ json::object serviceResolve(Session& s, Params& p) {
 }
 
 // A create or an update that also starts the service gives one status for both
-// steps. When the status can come from the start, the first step is done if the
-// service exists, and then the request changed something.
+// steps. When the status can come from ensureServiceRunning (including
+// readCodeBytesAndSha256), step 1 may already have mutated the service.
 void checkServiceStep(Session& s, const char* what, uint8_t rc, bool starts,
-                      const std::string& target) {
+                      bool creating, const std::string& target) {
   if (rc == CES_OK) return;
   bool pre = refused(rc);
-  switch (rc) {
-    case CES_ERROR_FILE_NOT_FOUND:
-    case CES_ERROR_COMPUTE_DISABLED:
-    case CES_ERROR_COMPUTE_NO_FILE_HANDLER:
-    case CES_ERROR_COMPUTE_FUND_TOO_LOW:
-    case CES_ERROR_COMPUTE_MAX_INSTANCES:
-    case CES_ERROR_COMPUTE_CODE_MISMATCH:
-      if (starts) {
-        CesComputeClient::ServiceResolveInfo info;
-        const uint8_t look = s.compute(true, [&](CesComputeClient& cc) {
-          return cc.resolve(target, info);
-        });
-        pre = look == CES_OK && !(info.exists && info.isService);
-      }
-      break;
-    default: break;
+  if (starts) {
+    switch (rc) {
+      case CES_ERROR_FILE_NOT_FOUND:
+      case CES_ERROR_BAD_NAME:
+      case CES_ERROR_NOT_OWNER:
+      case CES_ERROR_BAD_INPUT:
+      case CES_ERROR_DISABLED:
+      case CES_ERROR_COMPUTE_DISABLED:
+      case CES_ERROR_COMPUTE_NO_FILE_HANDLER:
+      case CES_ERROR_COMPUTE_FUND_TOO_LOW:
+      case CES_ERROR_COMPUTE_MAX_INSTANCES:
+      case CES_ERROR_COMPUTE_CODE_MISMATCH:
+      case CES_ERROR_COMPUTE_SERVICE_OFFLINE:
+        if (!creating && rc != CES_ERROR_FILE_NOT_FOUND) {
+          pre = false;
+        } else {
+          try {
+            CesComputeClient::ServiceResolveInfo info;
+            const uint8_t look = s.compute(true, [&](CesComputeClient& cc) {
+              return cc.resolve(target, info);
+            });
+            pre = look == CES_OK && !(info.exists && info.isService);
+          } catch (const RpcError&) {
+            pre = false;
+          }
+        }
+        break;
+      default: break;
+    }
   }
   fail(what, rc, pre);
 }
@@ -472,7 +510,7 @@ json::object serviceCreate(Session& s, Params& p) {
   p.done();
   CesComputeClient::ServiceCreateResult r;
   const uint8_t rc = s.compute(false, [&](CesComputeClient& cc) { return cc.serviceCreate(c, r); });
-  checkServiceStep(s, "service_create", rc, c.autoStart, c.path);
+  checkServiceStep(s, "service_create", rc, c.autoStart, /*creating=*/true, c.path);
   return cliJson(serviceCreateJson(r));
 }
 
@@ -507,7 +545,7 @@ json::object serviceUpdate(Session& s, Params& p) {
   p.done();
   CesComputeClient::ServiceUpdateResult r;
   const uint8_t rc = s.compute(false, [&](CesComputeClient& cc) { return cc.serviceUpdate(u, r); });
-  checkServiceStep(s, "service_update", rc, u.restart, u.target);
+  checkServiceStep(s, "service_update", rc, u.restart, /*creating=*/false, u.target);
   return {{"codeSha256", isNonZeroSha(r.codeSha256) ? bytesToHex(r.codeSha256) : ""},
           {"pid", r.pid}, {"startedAtUs", r.startedAtUs},
           {"wakePolicy", wakePolicyName(r.wakePolicy)}, {"idleSleepS", r.idleSleepS},
@@ -687,7 +725,7 @@ json::object mailSend(Session& s, Params& p) {
 
 // ---- Params ----
 
-const json::value* Params::find(const char* name) {
+const json::value* Params::find(const char* name) const {
   used_.insert(name);
   const json::value* v = o_.if_contains(name);
   return v && !v->is_null() ? v : nullptr;

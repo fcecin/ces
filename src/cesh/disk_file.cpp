@@ -5,10 +5,17 @@
 #include <ces/types.h>
 
 #include <algorithm>
+#include <atomic>
 #include <filesystem>
 #include <fstream>
 #include <limits>
 #include <vector>
+
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 
 using namespace ces;
 
@@ -18,6 +25,16 @@ namespace {
 // per-channel reorder buffer is also 1 MB, so a 1 MB chunk leaves
 // no headroom for retransmits. 512 KB stays within both limits.
 constexpr size_t kChunkSize = 512 * 1024;
+
+uint64_t currentPid() {
+#ifdef _WIN32
+  return static_cast<uint64_t>(_getpid());
+#else
+  return static_cast<uint64_t>(::getpid());
+#endif
+}
+
+std::atomic<uint64_t> gPartSeq{0};
 
 // The 15-min upfront rent of `size` bytes at `feeFileRent` a byte-day, saturating.
 // 15 min is 1/96 of a day. 64-bit math only, so MSVC and 32-bit targets compile it.
@@ -37,10 +54,10 @@ uint64_t upfrontRent(uint64_t size, uint64_t feeFileRent) {
   return term1 + term2;
 }
 
-}  // namespace
-
-DiskPut putDiskFile(CesClient& cc, CesFileClient& fc, const std::string& remote,
-                    const ces::Bytes& bytes, uint64_t deposit) {
+DiskPut putDiskFileChunks(const std::function<CesClient&()>& getMain, CesFileClient& fc,
+                          const std::string& remote, uint64_t totalSize, uint64_t deposit,
+                          const std::function<bool(uint64_t offset, size_t len, ces::Bytes& out)>&
+                              readChunk) {
   DiskPut out;
   auto step = [&](const char* what, uint8_t rc) {
     out.rc = rc;
@@ -52,14 +69,14 @@ DiskPut putDiskFile(CesClient& cc, CesFileClient& fc, const std::string& remote,
   uint64_t feeFileRent = 0, feeFileWrite = 0;
   if (deposit == 0) {
     std::vector<ServerInfoEntry> entries;
-    if (!step("builtin-info file", cc.queryBuiltinInfo("file", entries))) return out;
+    if (!step("builtin-info file", getMain().queryBuiltinInfo("file", entries))) return out;
     for (const auto& e : entries) {
       uint64_t* fee = e.key == "feeFileRent" ? &feeFileRent
                     : e.key == "feeFileWrite" ? &feeFileWrite : nullptr;
       if (fee) { try { *fee = std::stoull(e.value); } catch (...) {} }
     }
   }
-  const uint64_t writeCost = (bytes.size() + 1023) / 1024 * feeFileWrite;   // per KB, ceil
+  const uint64_t writeCost = (totalSize + 1023) / 1024 * feeFileWrite;   // per KB, ceil
   // The server does not meter /s/.
   const bool serverZone = remote.rfind("/s/", 0) == 0;
 
@@ -71,7 +88,7 @@ DiskPut putDiskFile(CesClient& cc, CesFileClient& fc, const std::string& remote,
       // Top up for the write cost of the new content and the upfront rent on any
       // growth. The upfront is burned, so it counts two times: the burn, and a
       // 15-min float that the new bytes live on. An explicit deposit comes on top.
-      const uint64_t grow = bytes.size() > info.size ? bytes.size() - info.size : 0;
+      const uint64_t grow = totalSize > info.size ? totalSize - info.size : 0;
       const uint64_t need = writeCost + upfrontRent(grow, feeFileRent) * 2;
       const uint64_t topUp = (need > info.fileBalance ? need - info.fileBalance : 0) + deposit;
       uint64_t newBal = 0;
@@ -80,18 +97,18 @@ DiskPut putDiskFile(CesClient& cc, CesFileClient& fc, const std::string& remote,
         out.changed = true;
       }
     }
-    if (info.size != bytes.size()) {
+    if (info.size != totalSize) {
       uint64_t newSize = 0;
-      if (!step("resize", fc.resize(remote, bytes.size(), newSize))) return out;
+      if (!step("resize", fc.resize(remote, totalSize, newSize))) return out;
       out.changed = true;
     }
   } else if (src == CES_ERROR_FILE_NOT_FOUND) {
     // The default deposit: the burned upfront rent, the write cost, and a 15-min
     // rent float that stays after the WRITE.
     const uint64_t first = serverZone ? 0
-      : deposit > 0 ? deposit : upfrontRent(bytes.size(), feeFileRent) * 2 + writeCost;
+      : deposit > 0 ? deposit : upfrontRent(totalSize, feeFileRent) * 2 + writeCost;
     uint64_t bal = 0, cost = 0;
-    if (!step("create", fc.create(remote, bytes.size(), /*pricePerKb=*/0, first, bal, cost)))
+    if (!step("create", fc.create(remote, totalSize, /*pricePerKb=*/0, first, bal, cost)))
       return out;
     out.changed = true;
   } else {
@@ -99,11 +116,16 @@ DiskPut putDiskFile(CesClient& cc, CesFileClient& fc, const std::string& remote,
     return out;
   }
 
-  for (size_t at = 0; at < bytes.size();) {
-    const size_t n = std::min(kChunkSize, bytes.size() - at);
+  ces::Bytes chunk;
+  for (uint64_t at = 0; at < totalSize;) {
+    const size_t n = static_cast<size_t>(std::min<uint64_t>(kChunkSize, totalSize - at));
+    if (!readChunk(at, n, chunk)) {
+      out.rc = CES_OK;
+      out.what = "local read at offset " + std::to_string(at);
+      return out;
+    }
     uint64_t newBal = 0;
-    const uint8_t rc = fc.write(remote, at, ces::Bytes(bytes.begin() + at, bytes.begin() + at + n),
-                                newBal);
+    const uint8_t rc = fc.write(remote, at, chunk, newBal);
     if (rc != CES_OK) {
       out.rc = rc;
       out.what = "write at offset " + std::to_string(at);
@@ -113,6 +135,58 @@ DiskPut putDiskFile(CesClient& cc, CesFileClient& fc, const std::string& remote,
     at += n;
   }
   return out;
+}
+
+}  // namespace
+
+DiskPut putDiskFile(CesClient& cc, CesFileClient& fc, const std::string& remote,
+                    const ces::Bytes& bytes, uint64_t deposit) {
+  return putDiskFile([&cc]() -> CesClient& { return cc; }, fc, remote, bytes, deposit);
+}
+
+DiskPut putDiskFile(const std::function<CesClient&()>& getMain, CesFileClient& fc,
+                    const std::string& remote, const ces::Bytes& bytes, uint64_t deposit) {
+  return putDiskFileChunks(getMain, fc, remote, bytes.size(), deposit,
+                           [&bytes](uint64_t at, size_t n, ces::Bytes& chunk) {
+                             chunk.assign(bytes.begin() + static_cast<ptrdiff_t>(at),
+                                          bytes.begin() + static_cast<ptrdiff_t>(at + n));
+                             return true;
+                           });
+}
+
+DiskPut putDiskFileFrom(const std::function<CesClient&()>& getMain, CesFileClient& fc,
+                        const std::string& remote, const std::string& localPath,
+                        uint64_t deposit, std::string& localErr) {
+  localErr.clear();
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  const fs::file_status st = fs::status(localPath, ec);
+  if (ec || !fs::is_regular_file(st)) {
+    localErr = "cannot read " + localPath + ": not a regular file";
+    return {};
+  }
+  const uint64_t totalSize = fs::file_size(localPath, ec);
+  if (ec) {
+    localErr = "cannot stat " + localPath + ": " + ec.message();
+    return {};
+  }
+  std::ifstream in(localPath, std::ios::binary);
+  if (!in) {
+    localErr = "cannot read " + localPath;
+    return {};
+  }
+  return putDiskFileChunks(
+      getMain, fc, remote, totalSize, deposit,
+      [&in, &localPath, &localErr](uint64_t at, size_t n, ces::Bytes& chunk) {
+        in.seekg(static_cast<std::streamoff>(at), std::ios::beg);
+        chunk.resize(n);
+        in.read(reinterpret_cast<char*>(chunk.data()), static_cast<std::streamsize>(n));
+        if (in.bad() || static_cast<size_t>(in.gcount()) != n) {
+          localErr = "truncated read from " + localPath + " at offset " + std::to_string(at);
+          return false;
+        }
+        return true;
+      });
 }
 
 DiskGet getDiskFile(CesFileClient& fc, const std::string& remote, uint64_t size,
@@ -132,7 +206,9 @@ DiskGet getDiskFile(CesFileClient& fc, const std::string& remote, uint64_t size,
 
 DiskGet getDiskFileTo(CesFileClient& fc, const std::string& remote, uint64_t size,
                       const std::string& path) {
-  const std::filesystem::path part(path + ".part");
+  const uint64_t seq = gPartSeq.fetch_add(1, std::memory_order_relaxed);
+  const std::filesystem::path part(
+      path + ".part." + std::to_string(currentPid()) + "." + std::to_string(seq));
   std::ofstream out(part, std::ios::binary | std::ios::trunc);
   if (!out) return {CES_OK, "cannot open local destination: " + path};
   DiskGet got = getDiskFile(fc, remote, size, [&out](const ces::Bytes& chunk) {

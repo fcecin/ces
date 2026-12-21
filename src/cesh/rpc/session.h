@@ -159,26 +159,43 @@ private:
     std::unique_ptr<CesPlexClient> plex;   // the socket and the channel
     std::unique_ptr<Client> client;        // the verbs on that channel
     Clock::time_point used{};
+    uint16_t requestedRpcPort = 0;         // ctx_.rpcPort at open (0 = announced)
+    uint16_t actualRpcPort = 0;            // bound port used by this link
+    std::string serverKey;                 // verified server key of this link
   };
+
+  template <class Client>
+  void closeLink(Link<Client>& link) {
+    if (link.plex) link.plex->disconnect();
+    link.client.reset();
+    link.plex.reset();
+    link.requestedRpcPort = 0;
+    link.actualRpcPort = 0;
+    link.serverKey.clear();
+  }
 
   // Connect, or make sure that a connection that was quiet is still good.
   uint8_t open(std::unique_ptr<CesPlexClient>& plex, Clock::time_point used,
-               const char* protocol);
+               uint16_t& requestedPort, uint16_t& actualPort,
+               std::string& linkKey, const char* protocol, bool& reused);
   // A new client of the main port, connected. Throws UNREACHABLE.
   std::unique_ptr<CesClient> dial(bool useDataset);
   void reconnect(std::unique_ptr<CesClient>& cc, bool useDataset);
-  // Throws SERVER_KEY_MISMATCH when the request wants another key.
-  void checkServerKey(const std::string& got) const;
+  // Throws SERVER_KEY_MISMATCH when the key differs from ctx_.serverKey or
+  // the session's TOFU-pinned key; pins the key on first contact.
+  void checkServerKey(const std::string& got);
   void closeAll();
   void run();
 
   template <class Client, class Fn>
   uint8_t verbs(Link<Client>& link, const char* protocol, bool readOnly, Fn&& fn) {
     for (bool first = true;; first = false) {
-      const bool reused = link.plex != nullptr;
-      uint8_t rc = open(link.plex, link.used, protocol);
+      if (link.plex && link.requestedRpcPort != ctx_.rpcPort) closeLink(link);
+      bool reused = false;
+      uint8_t rc = open(link.plex, link.used, link.requestedRpcPort,
+                        link.actualRpcPort, link.serverKey, protocol, reused);
       if (rc == CES_OK) {
-        if (!reused) {
+        if (!link.client) {
           link.client = std::make_unique<Client>();
           link.client->attach(*link.plex->channel());
         }
@@ -187,6 +204,14 @@ private:
         else link.plex->channel()->setDeadline(ctx_.deadline);
         rc = fn(*link.client);
         link.used = Clock::now();
+        if (rc == CES_ERROR_INTERNAL && link.plex &&
+            link.plex->lastBindError() == BindError::WrongServer) {
+          const uint16_t port = link.actualRpcPort;
+          closeLink(link);
+          throw RpcError("SERVER_KEY_MISMATCH", true,
+                         key_.host + ":" + std::to_string(port) +
+                           " has another key than expected");
+        }
       }
       const bool dead = rc == CES_ERROR_UNREACHABLE ||
                         (readOnly && (rc == CES_ERROR_CONNECTION_LOST || rc == CES_ERROR_TIMEOUT));
@@ -202,9 +227,8 @@ private:
   Clock::time_point mainUsed_{};
   std::unique_ptr<CesClient> miner_;
   bool minerCacheOnly_ = false;
-  // The rpc port and the server key of the links.
-  uint16_t linkPort_ = 0;
-  std::string linkServerKey_;
+  // TOFU-pinned server key for this session, cleared on closeAll().
+  std::string sessionServerKey_;
   Link<CesFileClient> file_;
   Link<CesComputeClient> compute_;
   Link<CesThinkClient> think_;
