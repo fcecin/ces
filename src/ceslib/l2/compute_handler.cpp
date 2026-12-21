@@ -366,10 +366,10 @@ inline FileHandler* fileHOf(CesServer* sv) {
   return sv ? sv->fileHandler() : nullptr;
 }
 inline bool fhDebitBalance(CesServer* sv, const std::string& name, uint64_t amount,
-                           bool* deferred = nullptr) {
+                           bool* deferred = nullptr, bool collectPartial = false) {
   FileHandler* fh = fileHOf(sv);
   if (deferred) *deferred = false;
-  return fh && fh->debitBalance(name, amount, deferred);
+  return fh && fh->debitBalance(name, amount, deferred, collectPartial);
 }
 inline bool fhCreditBalance(CesServer* sv, const std::string& name, uint64_t amount) {
   FileHandler* fh = fileHOf(sv);  return fh && fh->creditBalance(name, amount);
@@ -986,7 +986,8 @@ void killByPid(ComputeHandler& H, uint64_t pid) {
     uint64_t pd = inst->pendingDebit;
     inst->pendingDebit = 0;
     if (!isServerZone(inst->sourceName))
-      fhDebitBalance(H.server_, inst->sourceName, pd);
+      fhDebitBalance(H.server_, inst->sourceName, pd, nullptr,
+                     /*collectPartial=*/true);
   }
   // Tear down any /ces/lua/1 connections routed to this instance
   // before we drop the registry entry, so the lua handler can
@@ -1702,7 +1703,8 @@ void handleChildFrame(std::shared_ptr<Instance> inst) {
     // this channel, so it is good here only. This uses `inst` itself, so the
     // last report of an instance that is gone pays too.
     if (payer == self) {
-      fhDebitBalance(inst->owner->server_, inst->sourceName, amount);  // outbound: instance pays
+      fhDebitBalance(inst->owner->server_, inst->sourceName, amount, nullptr,
+                     /*collectPartial=*/true);                         // outbound: instance pays
     } else {
       const ces::HashPrefix payee =
         isServerZone(inst->sourceName) ? ces::HashPrefix{} : self;
@@ -4418,7 +4420,8 @@ bool flushInstanceDebit(ComputeHandler& H, Instance& inst, uint64_t now,
   }
   bool deferred = false;
   const uint64_t owed = inst.pendingDebit;
-  if (fhDebitBalance(H.server_, inst.sourceName, owed, &deferred)) {
+  if (fhDebitBalance(H.server_, inst.sourceName, owed, &deferred,
+                     /*collectPartial=*/true)) {
     if (inst.lastKnownBalance > owed)
       inst.lastKnownBalance -= owed;
     else

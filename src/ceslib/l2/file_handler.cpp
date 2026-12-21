@@ -1138,12 +1138,13 @@ void creditProgramAccount(CesServer* server, const Sidecar& sc, uint64_t amount)
 enum class ServiceDebit { Paid, Deferred, Short };
 
 // Debit `amount` from the wallet of a service in one ledger transaction, and
-// leave `reserve` there. A debit that cannot leave it takes the credits above
-// the reserve. The transaction reads the holds with the balance. A call lists
-// its hold before the burn and removes it after the refund, so the sum is
-// never too low.
+// leave `reserve` there. A debit that cannot leave it takes nothing, or the
+// credits above the reserve with `collectPartial`. The transaction reads the
+// holds with the balance. A call lists its hold before the burn and removes it
+// after the refund, so the sum is never too low.
 ServiceDebit debitServiceWallet(CesServer* server, const Sidecar& sc,
-                                uint64_t amount, uint64_t reserve) {
+                                uint64_t amount, uint64_t reserve,
+                                bool collectPartial) {
   if (!sidecarHasProgramAccount(sc)) return ServiceDebit::Short;
   minx::Hash prog{};
   std::memcpy(prog.data(), sc.program_pubkey.data(), 32);
@@ -1160,7 +1161,7 @@ ServiceDebit debitServiceWallet(CesServer* server, const Sidecar& sc,
       out = ServiceDebit::Deferred;
       return;
     }
-    if (bal > reserve) t.debitAccount(prog, bal - reserve);
+    if (collectPartial && bal > reserve) t.debitAccount(prog, bal - reserve);
   });
   return out;
 }
@@ -4056,7 +4057,7 @@ uint64_t FileHandler::serviceComputeReserve() const {
 }
 
 bool FileHandler::debitBalance(const std::string& name, uint64_t amount,
-                               bool* deferred) {
+                               bool* deferred, bool collectPartial) {
   if (deferred) *deferred = false;
   CesServer* server = server_;
   if (!server) return false;
@@ -4080,8 +4081,8 @@ bool FileHandler::debitBalance(const std::string& name, uint64_t amount,
   // A service stays, and the compute supervisor ends its Activation only.
   // Its shell rent removes it later (chargeRentOrDelete, gcReclaim).
   if (sc.type == kFileTypeService) {
-    const ServiceDebit d =
-        debitServiceWallet(server, sc, amount, serviceComputeReserve());
+    const ServiceDebit d = debitServiceWallet(
+        server, sc, amount, serviceComputeReserve(), collectPartial);
     if (d == ServiceDebit::Paid) {
       sc.modified_us = std::max(sc.modified_us, getMicrosSinceEpoch());
       return writeSidecar(sPath, sc);

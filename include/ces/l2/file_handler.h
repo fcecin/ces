@@ -290,9 +290,10 @@ public:
   // debited, the result is false and `*deferred` (when given) is true.
   // A service stays (only its rent removes it). Its debit must leave
   // serviceComputeReserve() in the wallet. A debit that cannot do so takes
-  // the credits above the reserve and returns false.
+  // nothing and returns false. `collectPartial` is for a fee that is already
+  // due. That debit takes the credits above the reserve before it fails.
   bool debitBalance(const std::string& name, uint64_t amount,
-                    bool* deferred = nullptr);
+                    bool* deferred = nullptr, bool collectPartial = false);
   // The credits that a debit leaves in the wallet of a service. They are 24
   // hours of rent on its 4 KiB shell at the base price, or 0 with no file rent.
   uint64_t serviceComputeReserve() const;

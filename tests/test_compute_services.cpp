@@ -171,7 +171,8 @@ struct ServiceFixture {
                const std::array<uint8_t, 32>& programPubkey) {
     BOOST_REQUIRE_GT(wallet(programPubkey), reserve());
     BOOST_REQUIRE(!server->fileHandler()->debitBalance(
-        path, std::numeric_limits<uint64_t>::max()));
+        path, std::numeric_limits<uint64_t>::max(), nullptr,
+        /*collectPartial=*/true));
     BOOST_REQUIRE_EQUAL(wallet(programPubkey), reserve());
   }
   // Move the last rent charge of `path` back by `ageUs`, as if that time had
@@ -705,7 +706,8 @@ ces.run()
   // Force an oversized debit on the service via FileHandler::debitBalance —
   // must return false WITHOUT deleting the permanent service or its KV!
   std::string svcPath = "/h/" + hex32(alice.getPublicKeyAsHash()) + "/vault";
-  BOOST_CHECK(!server->fileHandler()->debitBalance(svcPath, 999'999'999'999ULL));
+  BOOST_CHECK(!server->fileHandler()->debitBalance(
+      svcPath, 999'999'999'999ULL, nullptr, /*collectPartial=*/true));
   BOOST_CHECK_EQUAL(wallet(cr.programPubkey), reserve());
 
   // Service STILL exists on disk and its KV data is untouched!
@@ -1251,11 +1253,11 @@ ces.run()
   cc.disconnect();
 }
 
-// A debit of a service wallet has three results. When the wallet covers the
-// amount and the reserve, the debit takes the amount. When a hold of a call
-// in flight covers the shortfall, the debit waits and takes nothing. In each
-// other case the debit takes the credits above the reserve and fails. The
-// service stays each time.
+// A debit of a service wallet for a fee that is already due (`collectPartial`)
+// has three results. When the wallet covers the amount and the reserve, the
+// debit takes the amount. When a hold of a call in flight covers the
+// shortfall, the debit waits and takes nothing. In each other case the debit
+// takes the credits above the reserve and fails. The service stays each time.
 BOOST_AUTO_TEST_CASE(AServiceDebitLeavesTheReserve) {
   uploadFile(alice, "/p/noop.lua",
              "function on_l2call() return 'ok' end\nces.run()\n");
@@ -1276,6 +1278,86 @@ BOOST_AUTO_TEST_CASE(AServiceDebitLeavesTheReserve) {
   minx::Hash prog{};
   std::memcpy(prog.data(), cr.programPubkey.data(), 32);
   bool deferred = true;
+  auto bill = [&](uint64_t amount) {
+    return fh->debitBalance(svc, amount, &deferred, /*collectPartial=*/true);
+  };
+
+  // The wallet covers the amount and the reserve.
+  lowerWallet(cr.programPubkey, r + 1000);
+  BOOST_CHECK(bill(1000));
+  BOOST_CHECK(!deferred);
+  BOOST_CHECK_EQUAL(walletNow(), r);
+
+  // One credit short. The debit takes the 999 above the reserve and fails.
+  BOOST_REQUIRE(fh->creditBalance(svc, 999));
+  BOOST_CHECK(!bill(1000));
+  BOOST_CHECK(!deferred);
+  BOOST_CHECK_EQUAL(walletNow(), r);
+
+  // At the reserve, and below it, a debit takes nothing.
+  BOOST_CHECK(!bill(1));
+  BOOST_CHECK(!deferred);
+  BOOST_CHECK_EQUAL(walletNow(), r);
+  lowerWallet(cr.programPubkey, r - 10);
+  BOOST_CHECK(!bill(1));
+  BOOST_CHECK(!deferred);
+  BOOST_CHECK_EQUAL(walletNow(), r - 10);
+
+  // A hold covers the shortfall. The debit waits and takes nothing.
+  BOOST_REQUIRE(fh->creditBalance(svc, 510));
+  server->accountHolds().add(prog, 500);
+  BOOST_CHECK(!bill(1000));
+  BOOST_CHECK(deferred);
+  BOOST_CHECK_EQUAL(walletNow(), r + 500);
+
+  // The hold is one credit short. The debit does not wait.
+  server->accountHolds().remove(prog, 1);
+  BOOST_CHECK(!bill(1000));
+  BOOST_CHECK(!deferred);
+  BOOST_CHECK_EQUAL(walletNow(), r);
+
+  // The largest amount does not wrap, with the hold there or not.
+  BOOST_REQUIRE(fh->creditBalance(svc, 500));
+  BOOST_CHECK(!bill(std::numeric_limits<uint64_t>::max()));
+  BOOST_CHECK(!deferred);
+  BOOST_CHECK_EQUAL(walletNow(), r);
+  server->accountHolds().remove(prog, 499);
+  BOOST_REQUIRE(fh->creditBalance(svc, 500));
+  BOOST_CHECK(!bill(std::numeric_limits<uint64_t>::max()));
+  BOOST_CHECK(!deferred);
+  BOOST_CHECK_EQUAL(walletNow(), r);
+
+  CesComputeClient::ServiceResolveInfo ri;
+  CES_REQUIRE_OK(cc.resolve("floor@alice", ri));
+  BOOST_CHECK(ri.exists);
+  BOOST_CHECK(ri.isService);
+  cc.disconnect();
+}
+
+// A debit of a service wallet for a purchase (the default) takes the full
+// amount or nothing. It takes the amount when the wallet covers the amount and
+// the reserve. In each other case it takes nothing, so a refused purchase
+// costs the service no credits. The service stays each time.
+BOOST_AUTO_TEST_CASE(AServicePurchaseTakesAllOrNothing) {
+  uploadFile(alice, "/p/noop.lua",
+             "function on_l2call() return 'ok' end\nces.run()\n");
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", rpcPort, alice));
+  CesComputeClient::ServiceCreateParams p;
+  p.path = "shop@alice";
+  p.codePath = "/p/noop.lua";
+  p.initialDeposit = 10'000'000;
+  p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::Manual);
+  CesComputeClient::ServiceCreateResult cr;
+  CES_REQUIRE_OK(cc.serviceCreate(p, cr));
+  const std::string svc = home(alice) + "shop";
+  FileHandler* fh = server->fileHandler();
+  const uint64_t r = reserve();
+  BOOST_REQUIRE_EQUAL(r, 4096u);
+  auto walletNow = [&] { return wallet(cr.programPubkey); };
+  minx::Hash prog{};
+  std::memcpy(prog.data(), cr.programPubkey.data(), 32);
+  bool deferred = true;
 
   // The wallet covers the amount and the reserve.
   lowerWallet(cr.programPubkey, r + 1000);
@@ -1283,9 +1365,17 @@ BOOST_AUTO_TEST_CASE(AServiceDebitLeavesTheReserve) {
   BOOST_CHECK(!deferred);
   BOOST_CHECK_EQUAL(walletNow(), r);
 
-  // One credit short. The debit takes the 999 above the reserve and fails.
+  // One credit short. The debit takes nothing and fails. The amount that the
+  // wallet has above the reserve is a purchase that it can pay.
   BOOST_REQUIRE(fh->creditBalance(svc, 999));
   BOOST_CHECK(!fh->debitBalance(svc, 1000, &deferred));
+  BOOST_CHECK(!deferred);
+  BOOST_CHECK_EQUAL(walletNow(), r + 999);
+  BOOST_CHECK(!fh->debitBalance(svc, 1000));
+  BOOST_CHECK_EQUAL(walletNow(), r + 999);
+  BOOST_CHECK(!fh->debitBalance(svc, 1000, &deferred, /*collectPartial=*/false));
+  BOOST_CHECK_EQUAL(walletNow(), r + 999);
+  BOOST_CHECK(fh->debitBalance(svc, 999, &deferred));
   BOOST_CHECK(!deferred);
   BOOST_CHECK_EQUAL(walletNow(), r);
 
@@ -1305,29 +1395,76 @@ BOOST_AUTO_TEST_CASE(AServiceDebitLeavesTheReserve) {
   BOOST_CHECK(deferred);
   BOOST_CHECK_EQUAL(walletNow(), r + 500);
 
-  // The hold is one credit short. The debit does not wait.
+  // The hold is one credit short. The debit does not wait, and takes nothing.
   server->accountHolds().remove(prog, 1);
   BOOST_CHECK(!fh->debitBalance(svc, 1000, &deferred));
   BOOST_CHECK(!deferred);
-  BOOST_CHECK_EQUAL(walletNow(), r);
+  BOOST_CHECK_EQUAL(walletNow(), r + 500);
 
   // The largest amount does not wrap, with the hold there or not.
-  BOOST_REQUIRE(fh->creditBalance(svc, 500));
   BOOST_CHECK(!fh->debitBalance(svc, std::numeric_limits<uint64_t>::max(),
                                 &deferred));
   BOOST_CHECK(!deferred);
-  BOOST_CHECK_EQUAL(walletNow(), r);
+  BOOST_CHECK_EQUAL(walletNow(), r + 500);
   server->accountHolds().remove(prog, 499);
-  BOOST_REQUIRE(fh->creditBalance(svc, 500));
   BOOST_CHECK(!fh->debitBalance(svc, std::numeric_limits<uint64_t>::max(),
                                 &deferred));
   BOOST_CHECK(!deferred);
-  BOOST_CHECK_EQUAL(walletNow(), r);
+  BOOST_CHECK_EQUAL(walletNow(), r + 500);
 
   CesComputeClient::ServiceResolveInfo ri;
-  CES_REQUIRE_OK(cc.resolve("floor@alice", ri));
+  CES_REQUIRE_OK(cc.resolve("shop@alice", ri));
   BOOST_CHECK(ri.exists);
   BOOST_CHECK(ri.isService);
+  cc.disconnect();
+}
+
+// The budget of `ces.gossip.send` is a purchase. A service whose wallet cannot
+// pay the budget and leave the reserve sends no gossip and keeps its credits.
+// A budget that the wallet can pay goes out. This server has no peer, so the
+// full budget comes back.
+BOOST_AUTO_TEST_CASE(AGossipBudgetThatAServiceCannotPayTakesNothing) {
+  const std::string code = R"lua(
+local seen = {}
+function on_gossip(msg) seen[#seen + 1] = msg end
+function on_l2call(memo)
+  if memo == "big" then ces.gossip.send("big", 1000000) return "sent" end
+  if memo == "small" then ces.gossip.send("small", 10000) return "sent" end
+  return table.concat(seen, ",")
+end
+ces.run()
+)lua";
+  uploadFile(alice, "/p/crier.lua", code);
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", rpcPort, alice));
+  CesComputeClient::ServiceCreateParams p;
+  p.path = "crier@alice";
+  p.codePath = "/p/crier.lua";
+  p.initialDeposit = 10'000'000;
+  p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::WakeOnCall);
+  p.autoStart = true;
+  CesComputeClient::ServiceCreateResult cr;
+  CES_REQUIRE_OK(cc.serviceCreate(p, cr));
+  BOOST_REQUIRE_GT(cr.pid, 0u);
+  auto walletNow = [&] { return wallet(cr.programPubkey); };
+
+  // The wallet has 50'000 above the reserve. The budget of 1'000'000 is more
+  // than that, and the budget of 10'000 is less.
+  const uint64_t start = reserve() + 50'000;
+  lowerWallet(cr.programPubkey, start);
+  ces::Bytes rep;
+  CES_REQUIRE_OK(cc.callByName("crier@alice", 0, bytesOf("big"), rep));
+  BOOST_REQUIRE_EQUAL(strOf(rep), "sent");
+  CES_REQUIRE_OK(cc.callByName("crier@alice", 0, bytesOf("small"), rep));
+  BOOST_REQUIRE_EQUAL(strOf(rep), "sent");
+
+  // The server handles the two sends in order, so the first one is done when
+  // the program has the second gossip.
+  BOOST_REQUIRE(waitUntil([&] {
+    return cc.callByName("crier@alice", 0, {}, rep) == CES_OK && !rep.empty();
+  }, kTestWaitLimit, std::chrono::milliseconds(50)));
+  BOOST_CHECK_EQUAL(strOf(rep), "small");
+  BOOST_CHECK_EQUAL(walletNow(), start);
   cc.disconnect();
 }
 
@@ -1578,6 +1715,9 @@ ces.run()
     BOOST_CHECK(deferred);
     server->accountHolds().remove(prog, 999'999'999'999'999ull);
   });
+  oneHourThrough("refused purchase", [&] {
+    BOOST_CHECK(!fh->debitBalance(svc, 999'999'999'999'999ull));
+  });
   oneHourThrough("program hash", [&] {
     std::array<uint8_t, 32> h{};
     BOOST_CHECK(fh->getProgramHash(svc, h));
@@ -1595,13 +1735,15 @@ ces.run()
   BOOST_CHECK_GE(w + 1 - walletNow(), hour);
   BOOST_CHECK_LE(w + 1 - walletNow(), hour + slack);
 
-  // A debit that the wallet cannot pay rolls the hour, then takes the credits
-  // above the reserve. It records the rent charge also.
+  // A debit for a fee that is already due, which the wallet cannot pay, rolls
+  // the hour and then takes the credits above the reserve. It records the rent
+  // charge also.
   touch();
   BOOST_REQUIRE_EQUAL(reserve(), shellRent(kDayUs));
   BOOST_REQUIRE_GT(walletNow(), reserve() + hour + slack);
   ageRent(svc, kHourUs);
-  BOOST_CHECK(!fh->debitBalance(svc, 999'999'999'999'999ull));
+  BOOST_CHECK(!fh->debitBalance(svc, 999'999'999'999'999ull, nullptr,
+                                /*collectPartial=*/true));
   BOOST_CHECK_EQUAL(walletNow(), reserve());
   touch();
   BOOST_CHECK_LE(reserve() - walletNow(), slack);
