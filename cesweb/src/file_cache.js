@@ -1,15 +1,20 @@
 // src/file_cache.js - instant zero-price static file engine over cesh rpc.
 //
 // Enforces hard pricePerKb === 0 gating (both on STAT and atomic
-// max_price_per_kb: 0 on file_get), inline singleflight cold fetches with zero
-// HTML sitrep delays, bounded in-RAM LRU disk cache, conditional 304/Range
-// serving, and static XSS sandbox headers.
+// max_price_per_kb: 0 on file_get), inline singleflight cold fetches, bounded
+// RAM+disk LRU with immutable versioned blobs and synchronous fd open/fstat
+// before writeHead, untrusted single-file size caps, disk budget reservation,
+// concurrent bulk fetch limiting, conditional 304/Range serving, and static
+// XSS + clickjacking defense headers.
 
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { contentTypeFor } from './mime.js';
 import { etagMatches } from './service_proxy.js';
+
+const TMP_SWEEP_INTERVAL_MS = 10 * 60 * 1000;
+const TMP_STALE_AGE_MS = 10 * 60 * 1000;
 
 function hashKey(cesPath) {
   return crypto.createHash('sha256').update(cesPath).digest('hex');
@@ -32,11 +37,42 @@ function withTimeout(promise, ms, label) {
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 
+class Semaphore {
+  constructor(limit) {
+    this.limit = Math.max(1, limit);
+    this.active = 0;
+    this.queue = [];
+  }
+
+  acquire() {
+    if (this.active < this.limit) {
+      this.active++;
+      return Promise.resolve(() => this._release());
+    }
+    return new Promise((resolve) => {
+      this.queue.push(() => {
+        this.active++;
+        resolve(() => this._release());
+      });
+    });
+  }
+
+  _release() {
+    this.active = Math.max(0, this.active - 1);
+    if (this.active < this.limit && this.queue.length > 0) {
+      const next = this.queue.shift();
+      next();
+    }
+  }
+}
+
 export class FileCache {
   constructor(opts = {}) {
     this.cacheDir = opts.cacheDir;
     this.blobsDir = path.join(this.cacheDir, 'blobs');
     this.maxBytes = (opts.cacheMb ?? 256) * 1024 * 1024;
+    this.untrustedMaxFileBytes = opts.untrustedMaxFileBytes ??
+      Math.min(32 * 1024 * 1024, Math.floor(this.maxBytes / 4));
     this.mesh = opts.mesh;
     this.rpc = opts.rpc;
     this.now = opts.now || (() => Date.now());
@@ -44,22 +80,62 @@ export class FileCache {
     this.revalidateTtlMs = opts.revalidateTtlMs ?? 60000;
     this.revalidateTimeoutMs = opts.revalidateTimeoutMs ?? 10000;
     this.fetchTimeoutMs = opts.fetchTimeoutMs ?? 60000;
+    this.fetchSem = new Semaphore(opts.maxConcurrentFetches ?? 4);
 
     this.entries = new Map(); // cesPath -> entry (insertion order = LRU)
     this.totalBytes = 0;
+    this.reservedBytes = 0;
+    this.blobGen = 1;
     this.inflight = new Map();
     this.revalidating = new Set();
 
     fs.mkdirSync(this.blobsDir, { recursive: true });
     this._loadExisting();
+
+    this.sweepTimer = setInterval(() => this.sweepStaleTmp(), TMP_SWEEP_INTERVAL_MS);
+    if (this.sweepTimer.unref) this.sweepTimer.unref();
   }
 
-  _blobPaths(cesPath) {
-    const id = hashKey(cesPath);
+  close() {
+    if (this.sweepTimer) {
+      clearInterval(this.sweepTimer);
+      this.sweepTimer = null;
+    }
+  }
+
+  hasCached(cesPath) {
+    return this.entries.has(cesPath);
+  }
+
+  _metaPath(cesPath) {
+    return path.join(this.blobsDir, `${hashKey(cesPath)}.meta.json`);
+  }
+
+  _nextBlobPath(cesPath) {
+    const gen = this.blobGen++;
+    const blobFile = `${hashKey(cesPath)}-${gen}`;
     return {
-      diskPath: path.join(this.blobsDir, id),
-      metaPath: path.join(this.blobsDir, `${id}.meta.json`),
+      blobFile,
+      diskPath: path.join(this.blobsDir, blobFile),
     };
+  }
+
+  sweepStaleTmp(maxAgeMs = TMP_STALE_AGE_MS) {
+    let names;
+    try {
+      names = fs.readdirSync(this.blobsDir);
+    } catch {
+      return;
+    }
+    const nowMs = Date.now();
+    for (const name of names) {
+      if (!name.includes('.tmp.')) continue;
+      const p = path.join(this.blobsDir, name);
+      try {
+        const st = fs.statSync(p);
+        if (nowMs - st.mtimeMs >= maxAgeMs) fs.unlinkSync(p);
+      } catch {}
+    }
   }
 
   _loadExisting() {
@@ -69,7 +145,9 @@ export class FileCache {
     } catch {
       return;
     }
+    const referencedBlobs = new Set();
     const loaded = [];
+
     for (const name of names) {
       if (name.includes('.tmp.')) {
         try { fs.unlinkSync(path.join(this.blobsDir, name)); } catch {}
@@ -77,15 +155,25 @@ export class FileCache {
       }
       if (!name.endsWith('.meta.json')) continue;
       const metaPath = path.join(this.blobsDir, name);
-      const diskPath = metaPath.slice(0, -'.meta.json'.length);
+      const baseId = name.slice(0, -'.meta.json'.length);
       try {
         const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+        const blobFile = (meta && typeof meta.blobFile === 'string' && meta.blobFile && !meta.blobFile.includes('/'))
+          ? meta.blobFile
+          : baseId;
+        const diskPath = path.join(this.blobsDir, blobFile);
         const st = fs.statSync(diskPath);
         if (!meta || typeof meta.path !== 'string' || !st.isFile() || st.size !== meta.size) {
           try { fs.unlinkSync(metaPath); } catch {}
           try { fs.unlinkSync(diskPath); } catch {}
           continue;
         }
+        const mGen = blobFile.match(/-(\d+)$/);
+        if (mGen) {
+          const g = parseInt(mGen[1], 10);
+          if (g >= this.blobGen) this.blobGen = g + 1;
+        }
+        referencedBlobs.add(blobFile);
         loaded.push({
           path: meta.path,
           node: meta.node || '',
@@ -93,6 +181,7 @@ export class FileCache {
           modifiedUs: meta.modifiedUs || 0,
           fetchedMs: meta.fetchedMs || 0,
           lastUsedMs: meta.lastUsedMs || meta.fetchedMs || 0,
+          blobFile,
           diskPath,
           metaPath,
         });
@@ -100,6 +189,15 @@ export class FileCache {
         try { fs.unlinkSync(metaPath); } catch {}
       }
     }
+
+    // Clean any unreferenced orphan blobs left over from crashes.
+    for (const name of names) {
+      if (name.endsWith('.meta.json') || name.includes('.tmp.')) continue;
+      if (!referencedBlobs.has(name)) {
+        try { fs.unlinkSync(path.join(this.blobsDir, name)); } catch {}
+      }
+    }
+
     loaded.sort((a, b) => a.lastUsedMs - b.lastUsedMs);
     for (const e of loaded) {
       this.entries.set(e.path, e);
@@ -124,9 +222,9 @@ export class FileCache {
   }
 
   _evictIfNeeded(protectedPath) {
-    if (this.totalBytes <= this.maxBytes) return;
+    if (this.totalBytes + this.reservedBytes <= this.maxBytes) return;
     for (const key of [...this.entries.keys()]) {
-      if (this.totalBytes <= this.maxBytes) break;
+      if (this.totalBytes + this.reservedBytes <= this.maxBytes) break;
       if (key === protectedPath) continue;
       this._removeEntry(key);
     }
@@ -140,23 +238,36 @@ export class FileCache {
     }
     this.entries.set(entry.path, entry);
     this.totalBytes += entry.size;
+    // Safe on POSIX: unlinking old versioned blob leaves any open read stream fd intact.
+    if (prev && prev.diskPath !== entry.diskPath) {
+      try { fs.unlinkSync(prev.diskPath); } catch {}
+    }
     this._evictIfNeeded(entry.path);
   }
 
-  async _fetchIntoCache(cesPath, node, stat, timeoutMs) {
+  async _fetchIntoCache(cesPath, node, stat, timeoutMs, { trusted = false } = {}) {
     const size = Number(stat.size) || 0;
     const pricePerKb = Number(stat.pricePerKb) || 0;
     const modifiedUs = Number(stat.modifiedUs) || 0;
+    const effectiveMaxBytes = trusted ? this.maxBytes : Math.min(this.maxBytes, this.untrustedMaxFileBytes);
 
     if (pricePerKb > 0) {
       return { ok: false, status: 402, kind: 'paid_file', pricePerKb };
     }
-    if (size > this.maxBytes) {
+    if (size > effectiveMaxBytes) {
       return { ok: false, status: 413, kind: 'too_large', size };
     }
 
-    const { diskPath, metaPath } = this._blobPaths(cesPath);
+    const releaseSem = await this.fetchSem.acquire();
+    const { blobFile, diskPath } = this._nextBlobPath(cesPath);
+    const metaPath = this._metaPath(cesPath);
     const tmpPath = `${diskPath}.tmp.${process.pid}.${Math.random().toString(16).slice(2)}`;
+    const metaTmp = `${metaPath}.tmp.${process.pid}.${Math.random().toString(16).slice(2)}`;
+
+    // Reserve disk budget before downloading so concurrent bulk fetches cannot overshoot cache_mb.
+    let reserved = size;
+    this.reservedBytes += reserved;
+    this._evictIfNeeded(cesPath);
 
     try {
       const got = await this.rpc.fileGet(
@@ -164,7 +275,7 @@ export class FileCache {
         {
           path: cesPath,
           out_path: tmpPath,
-          max_bytes: this.maxBytes,
+          max_bytes: effectiveMaxBytes,
           max_price_per_kb: 0,
         },
         { timeoutMs },
@@ -178,7 +289,7 @@ export class FileCache {
       const finalSize = st.size;
       const finalModUs = Number(got && got.modifiedUs != null ? got.modifiedUs : modifiedUs) || 0;
 
-      if (finalSize > this.maxBytes) {
+      if (finalSize > effectiveMaxBytes) {
         try { fs.unlinkSync(tmpPath); } catch {}
         return { ok: false, status: 413, kind: 'too_large', size: finalSize };
       }
@@ -192,10 +303,10 @@ export class FileCache {
         modifiedUs: finalModUs,
         fetchedMs: nowMs,
         lastUsedMs: nowMs,
+        blobFile,
         diskPath,
         metaPath,
       };
-      const metaTmp = `${metaPath}.tmp.${process.pid}.${Math.random().toString(16).slice(2)}`;
       fs.writeFileSync(metaTmp, JSON.stringify({
         path: entry.path,
         node: entry.node,
@@ -203,14 +314,22 @@ export class FileCache {
         modifiedUs: entry.modifiedUs,
         fetchedMs: entry.fetchedMs,
         lastUsedMs: entry.lastUsedMs,
+        blobFile: entry.blobFile,
       }));
       fs.renameSync(metaTmp, metaPath);
 
+      // Release this fetch's reservation before committing into totalBytes so it is never double-counted.
+      this.reservedBytes = Math.max(0, this.reservedBytes - reserved);
+      reserved = 0;
       this._putEntry(entry);
       return { ok: true, entry };
     } catch (err) {
       try { fs.unlinkSync(tmpPath); } catch {}
+      try { fs.unlinkSync(metaTmp); } catch {}
       const code = err && err.code ? err.code : 'RPC_ERROR';
+      if (code === 'RPC_BUSY') {
+        return { ok: false, status: 503, kind: 'busy' };
+      }
       if (code === 'PRICE_TOO_HIGH') {
         return { ok: false, status: 402, kind: 'paid_file' };
       }
@@ -227,17 +346,20 @@ export class FileCache {
         return { ok: false, status: 504, kind: 'timeout', detail: err.message };
       }
       return { ok: false, status: 502, kind: 'upstream_error', detail: err.message || code };
+    } finally {
+      if (reserved > 0) this.reservedBytes = Math.max(0, this.reservedBytes - reserved);
+      releaseSem();
     }
   }
 
-  _scheduleRevalidate(entry) {
+  _scheduleRevalidate(entry, trusted) {
     const cesPath = entry.path;
     if (this.revalidating.has(cesPath)) return;
     this.revalidating.add(cesPath);
 
     const run = async () => {
-      const probe = await this.mesh.resolveFile(cesPath);
-      if (probe.allNodesDown) return;
+      const probe = await this.mesh.resolveFile(cesPath, { bypassNegCache: true });
+      if (probe.allNodesDown || probe.busy) return;
       if (!probe.found) {
         if (probe.code === 'FILE_NOT_FOUND') this._removeEntry(cesPath);
         return;
@@ -253,7 +375,7 @@ export class FileCache {
         cur.fetchedMs = this.now();
         return;
       }
-      await this._fetchIntoCache(cesPath, probe.node, stat, this.revalidateTimeoutMs);
+      await this._fetchIntoCache(cesPath, probe.node, stat, this.revalidateTimeoutMs, { trusted });
     };
 
     withTimeout(run(), this.revalidateTimeoutMs, `revalidate ${cesPath}`)
@@ -265,12 +387,12 @@ export class FileCache {
       });
   }
 
-  async get(cesPath) {
+  async get(cesPath, { trusted = false } = {}) {
     const existing = this.entries.get(cesPath);
     if (existing && fs.existsSync(existing.diskPath)) {
       this._touch(existing);
       if (this.now() - existing.fetchedMs >= this.revalidateTtlMs) {
-        this._scheduleRevalidate(existing);
+        this._scheduleRevalidate(existing, trusted);
       }
       return { ok: true, entry: existing, cacheHit: true };
     }
@@ -283,6 +405,9 @@ export class FileCache {
 
     const p = (async () => {
       const probe = await this.mesh.resolveFile(cesPath);
+      if (probe.busy) {
+        return { ok: false, status: 503, kind: 'busy' };
+      }
       if (probe.allNodesDown) {
         return { ok: false, status: 502, kind: 'unreachable' };
       }
@@ -303,7 +428,7 @@ export class FileCache {
         }
         return { ok: false, status: 404, kind: 'not_found' };
       }
-      return this._fetchIntoCache(cesPath, probe.node, probe.stat, this.fetchTimeoutMs);
+      return this._fetchIntoCache(cesPath, probe.node, probe.stat, this.fetchTimeoutMs, { trusted });
     })().finally(() => {
       if (this.inflight.get(cesPath) === p) this.inflight.delete(cesPath);
     });
@@ -312,8 +437,38 @@ export class FileCache {
     return p;
   }
 
+  // Returns true if response was sent, or false if the blob vanished/changed
+  // before writeHead (allowing caller to re-fetch cleanly before sending headers).
   serveEntry(req, res, entry, { trusted = false } = {}) {
     const method = (req.method || 'GET').toUpperCase();
+
+    // Open and fstat synchronously BEFORE writeHead so revalidation or eviction
+    // can never corrupt Content-Length/ETag or cause post-header ENOENT.
+    let fd;
+    let st;
+    try {
+      fd = fs.openSync(entry.diskPath, 'r');
+      st = fs.fstatSync(fd);
+    } catch {
+      if (fd !== undefined) { try { fs.closeSync(fd); } catch {} }
+      if (this.entries.get(entry.path) === entry) this._removeEntry(entry.path);
+      return false;
+    }
+
+    if (!st.isFile() || st.size !== entry.size) {
+      try { fs.closeSync(fd); } catch {}
+      if (this.entries.get(entry.path) === entry) this._removeEntry(entry.path);
+      return false;
+    }
+
+    const closeFd = () => {
+      if (fd !== undefined) {
+        const toClose = fd;
+        fd = undefined;
+        try { fs.closeSync(toClose); } catch {}
+      }
+    };
+
     const contentType = contentTypeFor(entry.path);
     const etag = makeEtag(entry.size, entry.modifiedUs);
     const mtimeMs = entry.modifiedUs > 0 ? Math.floor(entry.modifiedUs / 1000) : 0;
@@ -326,6 +481,7 @@ export class FileCache {
       'accept-ranges': 'bytes',
       'x-content-type-options': 'nosniff',
       'referrer-policy': 'no-referrer',
+      'x-frame-options': 'SAMEORIGIN',
     };
     if (lastModified) headers['last-modified'] = lastModified;
 
@@ -343,24 +499,28 @@ export class FileCache {
     const inm = req.headers['if-none-match'];
     if (inm) {
       if (etagMatches(inm, etag)) {
+        closeFd();
         const h304 = { ...headers };
         delete h304['content-type'];
         delete h304['accept-ranges'];
         res.writeHead(304, h304);
-        return res.end();
+        res.end();
+        return true;
       }
     } else if (req.headers['if-modified-since'] && mtimeMs > 0) {
       const imsMs = Date.parse(req.headers['if-modified-since']);
       if (Number.isFinite(imsMs) && Math.floor(mtimeMs / 1000) <= Math.floor(imsMs / 1000)) {
+        closeFd();
         const h304 = { ...headers };
         delete h304['content-type'];
         delete h304['accept-ranges'];
         res.writeHead(304, h304);
-        return res.end();
+        res.end();
+        return true;
       }
     }
 
-    const total = entry.size;
+    const total = st.size;
     let start = 0;
     let end = total - 1;
     let status = 200;
@@ -385,17 +545,22 @@ export class FileCache {
       const m = /^bytes=(\d*)-(\d*)$/.exec(String(rangeHeader).trim());
       if (m && (m[1] !== '' || m[2] !== '')) {
         if (total === 0) {
+          closeFd();
           res.writeHead(416, {
             'content-range': 'bytes */0',
             'x-content-type-options': 'nosniff',
+            'x-frame-options': 'SAMEORIGIN',
           });
-          return res.end();
+          res.end();
+          return true;
         }
         if (m[1] === '') {
           const suffix = parseInt(m[2], 10);
           if (!Number.isFinite(suffix) || suffix <= 0) {
+            closeFd();
             res.writeHead(416, { 'content-range': `bytes */${total}`, 'x-content-type-options': 'nosniff' });
-            return res.end();
+            res.end();
+            return true;
           }
           start = Math.max(0, total - suffix);
           end = total - 1;
@@ -404,8 +569,10 @@ export class FileCache {
           end = m[2] === '' ? total - 1 : Math.min(parseInt(m[2], 10), total - 1);
         }
         if (!Number.isFinite(start) || !Number.isFinite(end) || start > end || start >= total) {
+          closeFd();
           res.writeHead(416, { 'content-range': `bytes */${total}`, 'x-content-type-options': 'nosniff' });
-          return res.end();
+          res.end();
+          return true;
         }
         status = 206;
         headers['content-range'] = `bytes ${start}-${end}/${total}`;
@@ -414,11 +581,18 @@ export class FileCache {
 
     headers['content-length'] = String(total === 0 ? 0 : (end - start + 1));
     res.writeHead(status, headers);
-    if (method === 'HEAD' || total === 0) return res.end();
+    if (method === 'HEAD' || total === 0) {
+      closeFd();
+      res.end();
+      return true;
+    }
 
-    const rs = fs.createReadStream(entry.diskPath, { start, end });
+    const streamFd = fd;
+    fd = undefined; // ownership handed to ReadStream (autoClose: true)
+    const rs = fs.createReadStream(null, { fd: streamFd, start, end, autoClose: true });
     rs.on('error', () => { try { res.destroy(); } catch {} });
     res.on('close', () => rs.destroy());
     rs.pipe(res);
+    return true;
   }
 }

@@ -9,23 +9,17 @@ import { FileCache } from './file_cache.js';
 import { MeshResolver } from './mesh.js';
 import { renderError, renderPortal, sendHtml, sendJson } from './pages.js';
 import { buildWsHandshake, ProgWsManager } from './progws.js';
+import { TokenBucketPool } from './ratelimit.js';
 import { RpcPool } from './rpc.js';
-import { ServiceProxy } from './service_proxy.js';
+import { isLoopback, ServiceProxy } from './service_proxy.js';
 import { parseUrl } from './url.js';
 
-function isLoopback(addr) {
-  if (!addr) return false;
-  return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
-}
-
+// Trust rightmost non-loopback X-Forwarded-For hop (Caddy native) before
+// falling back to X-Real-IP, and only when the direct TCP peer is loopback.
 export function extractClientIp(req) {
   const remote = req.socket?.remoteAddress || 'unknown';
   if (!isLoopback(remote)) return remote;
 
-  const realIp = req.headers['x-real-ip'];
-  if (realIp && typeof realIp === 'string' && realIp.trim()) {
-    return realIp.trim();
-  }
   const xff = req.headers['x-forwarded-for'];
   if (xff && typeof xff === 'string') {
     const hops = xff.split(',').map((s) => s.trim()).filter(Boolean);
@@ -34,10 +28,15 @@ export function extractClientIp(req) {
     }
     if (hops.length) return hops[hops.length - 1];
   }
+  const realIp = req.headers['x-real-ip'];
+  if (realIp && typeof realIp === 'string' && realIp.trim()) {
+    return realIp.trim();
+  }
   return remote;
 }
 
 function rejectUpgrade(socket, status, text) {
+  if (socket.destroyed) return;
   const reason = {
     400: 'Bad Request',
     402: 'Payment Required',
@@ -66,6 +65,15 @@ function sendStaticError(res, method, err, target, rawUrl) {
     const loc = (p.endsWith('/') ? p : p + '/') + s;
     res.writeHead(301, { location: loc, 'content-length': '0' });
     return res.end();
+  }
+  if (err.kind === 'busy') {
+    return sendHtml(
+      res,
+      503,
+      renderError(503, 'Service Unavailable', 'Gateway RPC worker is busy. Retry shortly.', { target }),
+      { 'retry-after': '2', 'cache-control': 'no-store' },
+      method,
+    );
   }
   if (err.kind === 'paid_file') {
     return sendHtml(
@@ -152,6 +160,9 @@ export function createGateway(config, deps = {}) {
     nodes: config.nodes,
     rpc,
   });
+  const missLimiter = deps.missLimiter !== undefined
+    ? deps.missLimiter
+    : new TokenBucketPool();
   const fileCache = deps.fileCache || new FileCache({
     cacheDir: config.cache_dir,
     cacheMb: config.cache_mb,
@@ -163,6 +174,7 @@ export function createGateway(config, deps = {}) {
     config,
     mesh,
     rpc,
+    missLimiter,
     log,
   });
   const progWs = deps.progWs || new ProgWsManager({
@@ -173,10 +185,41 @@ export function createGateway(config, deps = {}) {
     log,
   });
 
-  const wss = new WebSocketServer({ noServer: true });
+  const wss = new WebSocketServer({
+    noServer: true,
+    maxPayload: progWs.maxMsg,
+  });
+
+  const serveStaticPath = async (req, res, method, cesPath, trusted, label, clientIp) => {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (!fileCache.hasCached(cesPath) && !mesh.hasCachedFileMiss(cesPath) && missLimiter) {
+        const rl = missLimiter.take(clientIp);
+        if (!rl.allowed) {
+          return sendHtml(
+            res,
+            429,
+            renderError(429, 'Too Many Requests', 'Cache-miss rate limit exceeded. Retry shortly.', { target: label }),
+            { 'retry-after': String(rl.retryAfterSec), 'cache-control': 'no-store' },
+            method,
+          );
+        }
+      }
+      const got = await fileCache.get(cesPath, { trusted });
+      if (!got.ok) return sendStaticError(res, method, got, label, req.url);
+      if (fileCache.serveEntry(req, res, got.entry, { trusted })) return;
+    }
+    return sendHtml(
+      res,
+      503,
+      renderError(503, 'Service Unavailable', 'Cached file changed during read; retry request.', { target: label }),
+      { 'retry-after': '1', 'cache-control': 'no-store' },
+      method,
+    );
+  };
 
   const server = http.createServer(async (req, res) => {
     const method = (req.method || 'GET').toUpperCase();
+    const clientIp = extractClientIp(req);
     try {
       const route = parseUrl(req.url || '/', req.headers.host || '', config);
 
@@ -213,7 +256,7 @@ export function createGateway(config, deps = {}) {
       }
 
       if (route.kind === 'service' || route.kind === 'user_service' || route.kind === 'pid') {
-        await serviceProxy.handle(req, res, route);
+        await serviceProxy.handle(req, res, route, { clientIp });
         return;
       }
 
@@ -258,8 +301,23 @@ export function createGateway(config, deps = {}) {
       }
 
       if (route.kind === 'user_file') {
-        const handle = await mesh.resolveHandle(route.user);
         const label = `/@${route.user}/files/${route.relPath}`;
+        if (!mesh.hasCachedHandle(route.user) && missLimiter) {
+          const rl = missLimiter.take(clientIp);
+          if (!rl.allowed) {
+            return sendHtml(
+              res,
+              429,
+              renderError(429, 'Too Many Requests', 'Cache-miss rate limit exceeded. Retry shortly.', { target: label }),
+              { 'retry-after': String(rl.retryAfterSec), 'cache-control': 'no-store' },
+              method,
+            );
+          }
+        }
+        const handle = await mesh.resolveHandle(route.user);
+        if (handle.busy) {
+          return sendStaticError(res, method, { status: 503, kind: 'busy' }, label, req.url);
+        }
         if (handle.allNodesDown) {
           return sendStaticError(res, method, { status: 502, kind: 'unreachable' }, label, req.url);
         }
@@ -273,15 +331,11 @@ export function createGateway(config, deps = {}) {
           );
         }
         const cesPath = `/h/${handle.pubkey}/${route.relPath}`;
-        const got = await fileCache.get(cesPath);
-        if (!got.ok) return sendStaticError(res, method, got, label, req.url);
-        return fileCache.serveEntry(req, res, got.entry, { trusted: false });
+        return serveStaticPath(req, res, method, cesPath, false, label, clientIp);
       }
 
       if (route.kind === 'static') {
-        const got = await fileCache.get(route.cesPath);
-        if (!got.ok) return sendStaticError(res, method, got, route.cesPath, req.url);
-        return fileCache.serveEntry(req, res, got.entry, { trusted: route.trusted });
+        return serveStaticPath(req, res, method, route.cesPath, route.trusted, route.cesPath, clientIp);
       }
 
       // Not Found (including usage pages for bare /service/, /@user/, /i/).
@@ -314,7 +368,17 @@ export function createGateway(config, deps = {}) {
     }
   });
 
+  // Slowloris and idle header protection.
+  server.headersTimeout = deps.headersTimeout ?? 10_000;
+  server.requestTimeout = deps.requestTimeout ?? 30_000;
+
   server.on('upgrade', async (req, socket, head) => {
+    // Always attach an error listener first so mid-upgrade ECONNRESET never crashes Node.
+    socket.on('error', () => { try { socket.destroy(); } catch {} });
+
+    let reservation = null;
+    let prep = null;
+    let handedOff = false;
     try {
       const route = parseUrl(req.url || '/', req.headers.host || '', config);
       if (route.kind === 'gone') return rejectUpgrade(socket, 410, 'Gone');
@@ -324,20 +388,42 @@ export function createGateway(config, deps = {}) {
       }
 
       const ip = extractClientIp(req);
-      const cap = progWs.checkCapacity(ip);
-      if (!cap.ok) return rejectUpgrade(socket, cap.status, cap.reason);
+      // Rate-limit uncached WS lookup misses.
+      const needsLookup =
+        (route.kind === 'user_service' && !mesh.hasCachedHandle(route.user)) ||
+        (route.kind === 'service' && !mesh.hasCachedService(route.target)) ||
+        (route.kind === 'pid' && !mesh.hasCachedPid(route.pidStr));
+      if (needsLookup && missLimiter) {
+        const rl = missLimiter.take(ip);
+        if (!rl.allowed) return rejectUpgrade(socket, 429, 'Too Many Requests');
+      }
 
-      const prep = await progWs.prepareTarget(route);
+      // Atomically reserve (total, perIp) slot BEFORE any async pre-resolve/wake awaits.
+      const resv = progWs.reserveSlot(ip);
+      if (!resv.ok) {
+        return rejectUpgrade(socket, resv.status || 503, resv.reason || 'Too Many Connections');
+      }
+      reservation = resv;
+
+      prep = await progWs.prepareTarget(route);
       if (socket.destroyed) return;
       if (!prep.ok) return rejectUpgrade(socket, prep.status || 502, prep.reason || 'Bad Gateway');
 
       const handshake = buildWsHandshake(req, route, config.domain);
+      handedOff = true;
       wss.handleUpgrade(req, socket, head, (ws) => {
-        progWs.handle(ws, { ...prep, handshake }, { ip });
+        progWs.handle(ws, { ...prep, handshake }, { ip }, reservation);
       });
     } catch (err) {
       log('upgrade error:', err?.stack || err);
       rejectUpgrade(socket, 502, 'Bad Gateway');
+    } finally {
+      if (!handedOff) {
+        if (prep && typeof prep.finishWake === 'function') {
+          prep.finishWake(false, 'upgrade aborted before handoff');
+        }
+        if (reservation) reservation.release();
+      }
     }
   });
 
@@ -347,6 +433,7 @@ export function createGateway(config, deps = {}) {
     server,
     rpc,
     mesh,
+    missLimiter,
     fileCache,
     serviceProxy,
     progWs,
@@ -369,6 +456,7 @@ export function createGateway(config, deps = {}) {
       if (closed) return;
       closed = true;
       progWs.stop();
+      fileCache.close();
       wss.close();
       await new Promise((resolve) => {
         if (!server.listening) return resolve();

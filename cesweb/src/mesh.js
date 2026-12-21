@@ -1,7 +1,9 @@
 // src/mesh.js - operator fleet resolver over configured local CES nodes.
 //
 // Zero remote arbitrary-host proxying and zero port leakage. Operates strictly
-// across config.nodes (primary first, local fleet peers next).
+// across config.nodes (primary first, local fleet peers next). Positive and
+// negative LRU caches are strictly split so random-miss floods cannot evict
+// legitimate cached services or handles.
 
 const INTERNAL_SERVICE_PREFIX = '/p/shimu/svc/';
 
@@ -79,16 +81,25 @@ export class MeshResolver {
     this.handleTtlMs = opts.handleTtlMs ?? 30000;
     this.pulseTtlMs = opts.pulseTtlMs ?? 15000;
     this.rpcInfoTtlMs = opts.rpcInfoTtlMs ?? 60000;
-    this.maxCacheEntries = opts.maxCacheEntries ?? 4096;
+    this.maxPosEntries = opts.maxPosEntries ?? opts.maxCacheEntries ?? 4096;
+    this.maxNegEntries = opts.maxNegEntries ?? opts.maxCacheEntries ?? 4096;
 
-    this.serviceCache = new TtlLru(this.maxCacheEntries);
-    this.serviceEpoch = new Map();
+    // Split positive and negative caches so random miss storms never evict live entries.
+    this.servicePosCache = new TtlLru(this.maxPosEntries);
+    this.serviceNegCache = new TtlLru(this.maxNegEntries);
+    this.serviceGen = 0; // bounded monotonic invalidation generation
     this.serviceInflight = new Map();
 
-    this.handleCache = new TtlLru(this.maxCacheEntries);
+    this.handlePosCache = new TtlLru(this.maxPosEntries);
+    this.handleNegCache = new TtlLru(this.maxNegEntries);
     this.handleInflight = new Map();
 
+    this.fileNegCache = new TtlLru(this.maxNegEntries);
     this.fileInflight = new Map();
+
+    this.pidPosCache = new TtlLru(1024);
+    this.pidNegCache = new TtlLru(this.maxNegEntries);
+    this.pidInflight = new Map();
 
     this.rpcInfoCache = new TtlLru(64);
     this.rpcInfoInflight = new Map();
@@ -108,35 +119,75 @@ export class MeshResolver {
     return p;
   }
 
+  hasCachedService(target) {
+    const nowMs = this.now();
+    return this.servicePosCache.get(target, nowMs) !== undefined ||
+      this.serviceNegCache.get(target, nowMs) !== undefined;
+  }
+
+  hasCachedHandle(user) {
+    const nowMs = this.now();
+    return this.handlePosCache.get(user, nowMs) !== undefined ||
+      this.handleNegCache.get(user, nowMs) !== undefined;
+  }
+
+  hasCachedFileMiss(cesPath) {
+    return this.fileNegCache.get(cesPath, this.now()) !== undefined;
+  }
+
+  hasCachedPid(pidStr) {
+    const nowMs = this.now();
+    return this.pidPosCache.get(pidStr, nowMs) !== undefined ||
+      this.pidNegCache.get(pidStr, nowMs) !== undefined;
+  }
+
   invalidateService(target) {
     if (!target) return;
-    this.serviceCache.delete(target);
-    this.serviceEpoch.set(target, (this.serviceEpoch.get(target) || 0) + 1);
+    this.serviceGen++;
+    this.servicePosCache.delete(target);
+    this.serviceNegCache.delete(target);
   }
 
   invalidateAllServices() {
-    this.serviceCache.clear();
-    for (const k of this.serviceEpoch.keys()) {
-      this.serviceEpoch.set(k, (this.serviceEpoch.get(k) || 0) + 1);
-    }
+    this.serviceGen++;
+    this.servicePosCache.clear();
+    this.serviceNegCache.clear();
+  }
+
+  invalidateFile(cesPath) {
+    if (!cesPath) return;
+    this.fileNegCache.delete(cesPath);
+  }
+
+  markPidNotFound(pidStr) {
+    if (!pidStr) return;
+    this.pidPosCache.delete(pidStr);
+    this.pidNegCache.set(pidStr, { found: false, node: null, allNodesDown: false }, this.negTtlMs, this.now());
   }
 
   resolveService(target) {
-    const cached = this.serviceCache.get(target, this.now());
-    if (cached) return Promise.resolve(cached);
+    const nowMs = this.now();
+    const pos = this.servicePosCache.get(target, nowMs);
+    if (pos) return Promise.resolve(pos);
+    const neg = this.serviceNegCache.get(target, nowMs);
+    if (neg) return Promise.resolve(neg);
 
-    const startEpoch = this.serviceEpoch.get(target) || 0;
+    const startGen = this.serviceGen;
     return this._singleflight(this.serviceInflight, target, async () => {
       const settled = await Promise.allSettled(
         this.nodes.map((node) => this.rpc.serviceResolve(node, target)),
       );
       let anyOk = false;
+      let anyBusy = false;
       let best = null;
       let bestRank = -1;
 
       for (let i = 0; i < settled.length; i++) {
         const s = settled[i];
-        if (s.status !== 'fulfilled') continue;
+        if (s.status !== 'fulfilled') {
+          if (s.reason && s.reason.code === 'RPC_BUSY') anyBusy = true;
+          continue;
+        }
         anyOk = true;
         const info = s.value;
         const rank = serviceReplicaRank(info);
@@ -147,72 +198,134 @@ export class MeshResolver {
       }
 
       let result;
-      let ttl;
       if (best && bestRank >= 0) {
-        result = { found: true, node: best.node, info: best.info, allNodesDown: false };
-        ttl = bestRank >= 3 ? this.serviceTtlMs : this.negTtlMs;
+        result = { found: true, node: best.node, info: best.info, allNodesDown: false, busy: false };
+        if (this.serviceGen === startGen) {
+          if (bestRank >= 3) {
+            this.servicePosCache.set(target, result, this.serviceTtlMs, this.now());
+          } else {
+            this.serviceNegCache.set(target, result, this.negTtlMs, this.now());
+          }
+        }
       } else {
-        result = { found: false, node: this.nodes[0], info: null, allNodesDown: !anyOk };
-        ttl = this.negTtlMs;
-      }
-
-      if ((this.serviceEpoch.get(target) || 0) === startEpoch) {
-        this.serviceCache.set(target, result, ttl, this.now());
+        result = { found: false, node: this.nodes[0], info: null, allNodesDown: !anyOk, busy: !anyOk && anyBusy };
+        if (this.serviceGen === startGen && !result.busy) {
+          this.serviceNegCache.set(target, result, this.negTtlMs, this.now());
+        }
       }
       return result;
     });
   }
 
   resolveHandle(user) {
-    const cached = this.handleCache.get(user, this.now());
-    if (cached) return Promise.resolve(cached);
+    const nowMs = this.now();
+    const pos = this.handlePosCache.get(user, nowMs);
+    if (pos) return Promise.resolve(pos);
+    const neg = this.handleNegCache.get(user, nowMs);
+    if (neg) return Promise.resolve(neg);
 
     return this._singleflight(this.handleInflight, user, async () => {
       let anyOk = false;
+      let anyBusy = false;
       for (const node of this.nodes) {
         try {
           const res = await this.rpc.keynameResolve(node, user);
           anyOk = true;
           if (res && res.found && res.key) {
-            const out = { found: true, pubkey: String(res.key).toLowerCase(), node, allNodesDown: false };
-            this.handleCache.set(user, out, this.handleTtlMs, this.now());
+            const out = { found: true, pubkey: String(res.key).toLowerCase(), node, allNodesDown: false, busy: false };
+            this.handlePosCache.set(user, out, this.handleTtlMs, this.now());
             return out;
           }
-        } catch {
-          // Try next fleet peer.
+        } catch (err) {
+          if (err && err.code === 'RPC_BUSY') anyBusy = true;
         }
       }
-      const out = { found: false, pubkey: '', node: null, allNodesDown: !anyOk };
-      this.handleCache.set(user, out, this.negTtlMs, this.now());
+      const out = { found: false, pubkey: '', node: null, allNodesDown: !anyOk, busy: !anyOk && anyBusy };
+      if (!out.busy) {
+        this.handleNegCache.set(user, out, this.negTtlMs, this.now());
+      }
       return out;
     });
   }
 
-  resolveFile(cesPath) {
+  resolveFile(cesPath, { bypassNegCache = false } = {}) {
+    if (!bypassNegCache) {
+      const neg = this.fileNegCache.get(cesPath, this.now());
+      if (neg) return Promise.resolve(neg);
+    }
+
     return this._singleflight(this.fileInflight, cesPath, async () => {
       let anyOk = false;
+      let anyBusy = false;
       for (const node of this.nodes) {
         try {
           const stat = await this.rpc.fileStat(node, cesPath);
-          return { found: true, node, stat, allNodesDown: false };
+          this.fileNegCache.delete(cesPath);
+          return { found: true, node, stat, allNodesDown: false, busy: false };
         } catch (err) {
           const code = err && err.code ? err.code : 'RPC_ERROR';
+          if (code === 'RPC_BUSY') {
+            anyBusy = true;
+            continue;
+          }
           if (code === 'FILE_NOT_FOUND') {
             anyOk = true;
             continue;
           }
           if (code === 'BAD_NAME' || code === 'NOT_OWNER' || code === 'INSUFFICIENT_BALANCE') {
-            return { found: false, code, node, allNodesDown: false };
+            const out = { found: false, code, node, allNodesDown: false, busy: false };
+            if (code === 'BAD_NAME') this.fileNegCache.set(cesPath, out, this.negTtlMs, this.now());
+            return out;
           }
           // Network/unreachable error: try next local fleet peer.
         }
       }
-      return {
+      const out = {
         found: false,
-        code: anyOk ? 'FILE_NOT_FOUND' : 'UNREACHABLE',
+        code: anyOk ? 'FILE_NOT_FOUND' : (anyBusy ? 'RPC_BUSY' : 'UNREACHABLE'),
         node: this.nodes[0],
         allNodesDown: !anyOk,
+        busy: !anyOk && anyBusy,
       };
+      if (!out.busy) {
+        this.fileNegCache.set(cesPath, out, this.negTtlMs, this.now());
+      }
+      return out;
+    });
+  }
+
+  // Verify PID existence across configured fleet nodes (used by legacy /i/<pid>/).
+  resolvePid(pidStr) {
+    const nowMs = this.now();
+    const pos = this.pidPosCache.get(pidStr, nowMs);
+    if (pos) return Promise.resolve(pos);
+    const neg = this.pidNegCache.get(pidStr, nowMs);
+    if (neg) return Promise.resolve(neg);
+
+    return this._singleflight(this.pidInflight, pidStr, async () => {
+      if (typeof this.rpc.computePs !== 'function') {
+        return { found: true, node: this.nodes[0], allNodesDown: false, unverified: true };
+      }
+      const targetPid = Number(pidStr);
+      let anyOk = false;
+      for (const node of this.nodes) {
+        try {
+          const res = await this.rpc.computePs(node, { timeoutMs: 5000 });
+          anyOk = true;
+          const list = res && Array.isArray(res.instances) ? res.instances : [];
+          const hit = list.find((inst) => Number(inst.pid) === targetPid);
+          if (hit) {
+            const out = { found: true, node, instance: hit, allNodesDown: false };
+            this.pidPosCache.set(pidStr, out, 15000, this.now());
+            return out;
+          }
+        } catch {
+          // Try next node.
+        }
+      }
+      const out = { found: false, node: null, allNodesDown: !anyOk };
+      this.pidNegCache.set(pidStr, out, this.negTtlMs, this.now());
+      return out;
     });
   }
 

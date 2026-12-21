@@ -62,7 +62,6 @@ test('/@<user>/<app> and /@<user>/files/<path> clean user routes', () => {
     trusted: false,
   });
 
-  // Bare /@alice -> usage 404; invalid user/app -> 400
   assert.equal(parseUrl('/@alice', 'ces.pubcom.org', CFG).kind, 'not_found');
   assert.equal(parseUrl('/@alice/', 'ces.pubcom.org', CFG).kind, 'not_found');
   assert.equal(parseUrl('/@-bad/blog/', 'ces.pubcom.org', CFG).kind, 'bad_request');
@@ -73,7 +72,6 @@ test('/service/<target> kills <host>-<port> ambiguity (blog-2026, app-1, encoded
   assert.equal(parseUrl('/service', 'ces.pubcom.org', CFG).kind, 'not_found');
   assert.equal(parseUrl('/service/', 'ces.pubcom.org', CFG).kind, 'not_found');
 
-  // blog-2026 and app-1 stay intact as service targets (never parsed as host + port!)
   assert.deepEqual(parseUrl('/service/blog-2026', 'ces.pubcom.org', CFG), {
     kind: 'redirect',
     location: '/service/blog-2026/',
@@ -103,7 +101,6 @@ test('/service/<target> kills <host>-<port> ambiguity (blog-2026, app-1, encoded
     subdomain: false,
   });
 
-  // Encoded CES paths (/h/..., /p/...)
   const encHome = encodeURIComponent(`/h/${HEX64}/blog`);
   assert.deepEqual(parseUrl(`/service/${encHome}/about`, 'ces.pubcom.org', CFG), {
     kind: 'service',
@@ -166,7 +163,7 @@ test('static zones (/s/, /p/, /h/, /f/) and trailing-slash / index.html rules', 
   });
 });
 
-test('legacy /i/<pid>/ honors legacy_pid toggle', () => {
+test('legacy /i/<pid>/ honors legacy_pid toggle and rejects PIDs > MAX_SAFE_INTEGER', () => {
   assert.deepEqual(parseUrl('/i/42', 'ces.pubcom.org', CFG), {
     kind: 'redirect',
     location: '/i/42/',
@@ -180,11 +177,13 @@ test('legacy /i/<pid>/ honors legacy_pid toggle', () => {
     mountPrefix: '/i/42',
     subdomain: false,
   });
+  assert.equal(parseUrl('/i/42/', 'ces.pubcom.org', {}).kind, 'not_found', 'disabled by default');
   assert.equal(parseUrl('/i/42/', 'ces.pubcom.org', { legacy_pid: false }).kind, 'not_found');
   assert.equal(parseUrl('/i/abc/', 'ces.pubcom.org', CFG).kind, 'bad_request');
+  assert.equal(parseUrl('/i/9007199254740992/', 'ces.pubcom.org', CFG).kind, 'bad_request');
 });
 
-test('subdomain mode routes <alias>.<service_domain> directly with empty mountPrefix', () => {
+test('subdomain mode handles trailing DNS dot and rejects invalid/multi-label hosts instead of falling through to portal', () => {
   const subCfg = { legacy_pid: true, service_domain: 'svc.ces.pubcom.org' };
   assert.deepEqual(parseUrl('/posts/1?p=2', 'blog-2026.svc.ces.pubcom.org:443', subCfg), {
     kind: 'service',
@@ -194,7 +193,8 @@ test('subdomain mode routes <alias>.<service_domain> directly with empty mountPr
     mountPrefix: '',
     subdomain: true,
   });
-  assert.deepEqual(parseUrl('/', 'blog.svc.ces.pubcom.org', subCfg), {
+  // Trailing DNS root dot normalized cleanly.
+  assert.deepEqual(parseUrl('/', 'blog.svc.ces.pubcom.org.:443', subCfg), {
     kind: 'service',
     target: 'blog',
     subpath: '/',
@@ -204,11 +204,13 @@ test('subdomain mode routes <alias>.<service_domain> directly with empty mountPr
   });
   // Primary domain is unaffected.
   assert.deepEqual(parseUrl('/', 'ces.pubcom.org', subCfg), { kind: 'portal' });
-  // Multi-level subdomain is not matched.
-  assert.deepEqual(parseUrl('/', 'a.b.svc.ces.pubcom.org', subCfg), { kind: 'portal' });
+  // Multi-label or invalid labels under service_domain NEVER fall through to portal.
+  assert.equal(parseUrl('/', 'a.b.svc.ces.pubcom.org', subCfg).kind, 'bad_request');
+  assert.equal(parseUrl('/', '-bad.svc.ces.pubcom.org', subCfg).kind, 'bad_request');
+  assert.equal(parseUrl('/', 'svc.ces.pubcom.org', subCfg).kind, 'not_found');
 });
 
-test('rejects traversal, NUL, CRLF injection, backslashes, and malformed percent escapes', () => {
+test('rejects traversal, encoded %2F/.., //, NUL, CRLF injection, backslashes, and malformed percent escapes', () => {
   const badUrls = [
     '//evil.example/foo',
     '/s/../etc/passwd',
@@ -224,6 +226,8 @@ test('rejects traversal, NUL, CRLF injection, backslashes, and malformed percent
     '/service/blog/a%00b',
     '/service/blog/%zz',
     '/service/blog/../other',
+    '/service/blog/%2e%2e/other',
+    '/service/blog/a%2Fb',
     '/h/not-64-hex/a.txt',
     '/f/bad!name/a.txt',
   ];

@@ -55,6 +55,7 @@ export class ProgWsManager {
     this.killGraceMs = opts.killGraceMs ?? 2000;
 
     this.sessions = new Set();
+    this.reservedTotal = 0;
     this.perIp = new Map();
   }
 
@@ -63,7 +64,7 @@ export class ProgWsManager {
   }
 
   checkCapacity(ip) {
-    if (this.sessions.size >= this.maxTotal) {
+    if (this.sessions.size + this.reservedTotal >= this.maxTotal) {
       return { ok: false, status: 503, reason: 'gateway socket pool is full' };
     }
     const ipN = this.perIp.get(ip) || 0;
@@ -73,10 +74,44 @@ export class ProgWsManager {
     return { ok: true };
   }
 
+  // Atomically reserve a (total, perIp) slot synchronously BEFORE any async
+  // pre-resolve/wake awaits so concurrent upgrades cannot race past limits.
+  reserveSlot(ip) {
+    const cap = this.checkCapacity(ip);
+    if (!cap.ok) return cap;
+
+    const key = String(ip || 'unknown');
+    this.reservedTotal++;
+    this.perIp.set(key, (this.perIp.get(key) || 0) + 1);
+
+    let active = true;
+    return {
+      ok: true,
+      ip: key,
+      consume: () => {
+        if (!active) return false;
+        active = false;
+        this.reservedTotal = Math.max(0, this.reservedTotal - 1);
+        return true;
+      },
+      release: () => {
+        if (!active) return;
+        active = false;
+        this.reservedTotal = Math.max(0, this.reservedTotal - 1);
+        const n = (this.perIp.get(key) || 1) - 1;
+        if (n <= 0) this.perIp.delete(key);
+        else this.perIp.set(key, n);
+      },
+    };
+  }
+
   // Pre-resolve and wake-coalesce a service target BEFORE spawning `cesh dial`.
   async prepareTarget(route) {
     if (route.kind === 'pid') {
-      const node = this.mesh.nodes[0];
+      const pidRes = await this.mesh.resolvePid(route.pidStr);
+      if (pidRes.allNodesDown) return { ok: false, status: 502, reason: 'backend node unreachable' };
+      if (!pidRes.found) return { ok: false, status: 404, reason: 'instance not found' };
+      const node = pidRes.node;
       let rpcInfo;
       try {
         rpcInfo = await this.mesh.resolveNodeRpc(node);
@@ -92,12 +127,14 @@ export class ProgWsManager {
         rpcPort: rpcInfo.rpcPort,
         serverKey: rpcInfo.serverKey,
         dialTarget: route.pidStr,
+        finishWake: null,
       };
     }
 
     let target;
     if (route.kind === 'user_service') {
       const handle = await this.mesh.resolveHandle(route.user);
+      if (handle.busy) return { ok: false, status: 503, reason: 'gateway rpc busy' };
       if (handle.allNodesDown) return { ok: false, status: 502, reason: 'backend unreachable' };
       if (!handle.found) return { ok: false, status: 404, reason: 'user handle not found' };
       target = `/h/${handle.pubkey}/${route.app}`;
@@ -106,11 +143,15 @@ export class ProgWsManager {
     }
 
     const resolved = await this.mesh.resolveService(target);
+    if (resolved.busy) return { ok: false, status: 503, reason: 'gateway rpc busy' };
     if (resolved.allNodesDown) return { ok: false, status: 502, reason: 'backend unreachable' };
     if (!resolved.found || !resolved.info || !resolved.info.exists) {
       return { ok: false, status: 404, reason: 'service not found' };
     }
     const info = resolved.info;
+    if (info.redirect) {
+      return { ok: false, status: 502, reason: 'external service alias redirects are not proxied' };
+    }
     if (info.state === 'offline') return { ok: false, status: 503, reason: 'service paused' };
     if (info.state === 'hibernated' && !info.canWake) {
       return { ok: false, status: 402, reason: 'service out of credits' };
@@ -119,10 +160,14 @@ export class ProgWsManager {
       return { ok: false, status: 502, reason: 'service does not accept connections' };
     }
 
+    let finishWake = null;
     if (info.state === 'hibernated' && this.serviceProxy) {
-      const wake = await this.serviceProxy.ensureAwake(resolved.node, target, info);
+      const wake = await this.serviceProxy.ensureAwake(resolved.node, target, info, 'deferred');
       if (!wake.ok) {
         return { ok: false, status: wake.status || 502, reason: wake.detail || wake.kind || 'wake failed' };
+      }
+      if (wake.isWakeLeader && typeof wake.finishWake === 'function') {
+        finishWake = wake.finishWake;
       }
     }
 
@@ -130,9 +175,11 @@ export class ProgWsManager {
     try {
       rpcInfo = await this.mesh.resolveNodeRpc(resolved.node);
     } catch {
+      if (finishWake) finishWake(false, 'node rpc unreachable');
       return { ok: false, status: 502, reason: 'node rpc unreachable' };
     }
     if (!rpcInfo || !rpcInfo.rpcPort) {
+      if (finishWake) finishWake(false, 'node has no rpc port');
       return { ok: false, status: 502, reason: 'node has no rpc port' };
     }
     return {
@@ -141,21 +188,35 @@ export class ProgWsManager {
       rpcPort: rpcInfo.rpcPort,
       serverKey: rpcInfo.serverKey,
       dialTarget: info.path || target,
+      finishWake,
     };
   }
 
   // Handle an accepted WebSocket. target may be an already-prepared object
-  // ({ node, rpcPort, serverKey, dialTarget, handshake }) OR a raw route with
-  // handshake (in which case prepareTarget runs before spawning cesh dial).
-  handle(ws, target, meta) {
-    const cap = this.checkCapacity(meta.ip);
-    if (!cap.ok) return this._reject(ws, cap.reason);
+  // ({ node, rpcPort, serverKey, dialTarget, handshake, finishWake }) OR a raw
+  // route with handshake (in which case prepareTarget runs before spawning dial).
+  handle(ws, target, meta, reservation = null) {
+    const ip = String(meta?.ip || 'unknown');
+    if (reservation) {
+      if (!reservation.consume()) {
+        if (target?.finishWake) target.finishWake(false, 'slot reservation already released');
+        return this._reject(ws, 'slot reservation expired');
+      }
+    } else {
+      const cap = this.checkCapacity(ip);
+      if (!cap.ok) {
+        if (target?.finishWake) target.finishWake(false, cap.reason);
+        return this._reject(ws, cap.reason);
+      }
+      this.perIp.set(ip, (this.perIp.get(ip) || 0) + 1);
+    }
 
-    const ipN = this.perIp.get(meta.ip) || 0;
     const s = {
       ws,
-      meta,
+      meta: { ...meta, ip },
       target,
+      finishWake: target?.finishWake || null,
+      attached: false,
       child: null,
       down: false,
       rxBuf: Buffer.alloc(0),
@@ -172,36 +233,52 @@ export class ProgWsManager {
       timer: null,
     };
     this.sessions.add(s);
-    this.perIp.set(meta.ip, ipN + 1);
     this.log(`ws open (${this.sessions.size}/${this.maxTotal}) ${target.dialTarget || target.target || target.app || '?'}`);
 
     ws.on('message', (data, isBinary) => this._onWsMessage(s, data, isBinary));
-    ws.on('close', () => this._teardown(s, 'client closed'));
-    ws.on('error', () => this._teardown(s, 'client error'));
+    ws.on('close', () => this._teardown(s, 'client closed', false));
+    ws.on('error', () => this._teardown(s, 'client error', true));
     s.timer = setInterval(() => {
       const now = Date.now();
-      if (now - s.lastActive > this.idleMs) this._teardown(s, 'idle timeout');
-      else if (now - s.started > this.maxMs) this._teardown(s, 'session lifetime reached');
+      if (now - s.lastActive > this.idleMs) this._teardown(s, 'idle timeout', false);
+      else if (now - s.started > this.maxMs) this._teardown(s, 'session lifetime reached', false);
     }, 5000);
     if (s.timer.unref) s.timer.unref();
 
-    this._spawn(s);
+    this._spawn(s).catch((err) => {
+      this._teardown(s, err?.message || 'spawn error', true);
+    });
+  }
+
+  _markAttached(s) {
+    if (s.attached) return;
+    s.attached = true;
+    if (s.finishWake) {
+      const fn = s.finishWake;
+      s.finishWake = null;
+      fn(true);
+    }
   }
 
   async _spawn(s) {
     let dial = s.target;
     if (!dial.rpcPort || !dial.node || !dial.dialTarget) {
       const prep = await this.prepareTarget(s.target.route || s.target);
-      if (s.down) return;
-      if (!prep.ok) return this._teardown(s, prep.reason);
+      if (s.down) {
+        if (prep.finishWake) prep.finishWake(false, 'client closed before dial');
+        return;
+      }
+      if (!prep.ok) return this._teardown(s, prep.reason, true);
       dial = { ...prep, handshake: s.target.handshake || '' };
       s.target = dial;
+      s.finishWake = dial.finishWake || null;
     }
 
     const args = [];
     if (this.wallet) args.push('--wallet', this.wallet);
     args.push(
       'dial',
+      '-v',
       '--server', dial.node,
       '--rpc-port', String(dial.rpcPort),
     );
@@ -212,8 +289,10 @@ export class ProgWsManager {
     try {
       child = this.spawnFn(this.cesh, args, { stdio: ['pipe', 'pipe', 'pipe'] });
     } catch {
-      return this._teardown(s, 'failed to start cesh');
+      return this._teardown(s, 'failed to start cesh', true);
     }
+    // Register 'error' immediately after spawn so async ENOENT can never crash Node.
+    child.on('error', () => this._teardown(s, 'cesh error', true));
     if (s.down) {
       this._killChild(child);
       return;
@@ -221,10 +300,19 @@ export class ProgWsManager {
 
     s.child = child;
     child.stdin.on('error', () => {});
-    child.stdout.on('data', (d) => this._fromProgram(s, d));
+    child.stdout.on('data', (d) => {
+      this._markAttached(s);
+      this._fromProgram(s, d);
+    });
     child.stderr.on('data', (d) => this._onChildStderr(s, d));
-    child.on('close', () => this._teardown(s, 'session ended'));
-    child.on('error', () => this._teardown(s, 'cesh error'));
+    child.on('close', (code) => {
+      if (!s.attached && s.finishWake) {
+        const fn = s.finishWake;
+        s.finishWake = null;
+        fn(false, `cesh dial exited before attach (code=${code})`);
+      }
+      this._teardown(s, 'session ended', code !== 0 && code !== null);
+    });
 
     try {
       child.stdin.write(frame(dial.handshake || ''));
@@ -237,16 +325,19 @@ export class ProgWsManager {
   }
 
   _onChildStderr(s, d) {
-    if (s.stderrLines >= 32) return;
     s.stderrBuf += d.toString('utf8');
     const lines = s.stderrBuf.split(/\r?\n/);
     s.stderrBuf = lines.pop() || '';
     for (const line of lines) {
       const trimmed = line.trim();
       if (!trimmed) continue;
-      s.stderrLines++;
-      this.log(`ws dial stderr (${s.target.dialTarget || '?'}): ${trimmed.slice(0, 256)}`);
-      if (s.stderrLines >= 32) break;
+      if (!s.attached && /^ATTACH ok\b/.test(trimmed)) {
+        this._markAttached(s);
+      }
+      if (s.stderrLines < 32) {
+        s.stderrLines++;
+        this.log(`ws dial stderr (${s.target.dialTarget || '?'}): ${trimmed.slice(0, 256)}`);
+      }
     }
     if (s.stderrBuf.length > 1024) s.stderrBuf = '';
   }
@@ -255,7 +346,7 @@ export class ProgWsManager {
     if (s.down) return;
     s.lastActive = Date.now();
     const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
-    if (buf.length > this.maxMsg) return this._teardown(s, 'message too large');
+    if (buf.length > this.maxMsg) return this._teardown(s, 'message too large', true);
 
     const now = Date.now();
     if (now - s.winStart >= 1000) {
@@ -263,41 +354,50 @@ export class ProgWsManager {
       s.winBytes = 0;
     }
     s.winBytes += buf.length;
-    if (s.winBytes > this.inputBps) return this._teardown(s, 'input rate exceeded');
+    if (s.winBytes > this.inputBps) return this._teardown(s, 'input rate exceeded', true);
     s.totalIn += buf.length;
-    if (s.totalIn > this.maxBytes) return this._teardown(s, 'input limit reached');
+    if (s.totalIn > this.maxBytes) return this._teardown(s, 'input limit reached', true);
 
     const f = frame(buf);
     if (s.child) {
       try { s.child.stdin.write(f); } catch {}
     } else {
       if (s.pending.length >= this.maxPendingFrames || s.pendingBytes + f.length > this.maxPendingBytes) {
-        return this._teardown(s, 'pending queue overflow');
+        return this._teardown(s, 'pending queue overflow', true);
       }
       s.pending.push(f);
       s.pendingBytes += f.length;
     }
   }
 
+  // O(N) cursor-based de-framing of [u32 BE len][payload] frames from the program.
   _fromProgram(s, d) {
     if (s.down) return;
     s.lastActive = Date.now();
     s.totalOut += d.length;
-    if (s.totalOut > this.maxBytes) return this._teardown(s, 'output limit reached');
-    s.rxBuf = s.rxBuf.length ? Buffer.concat([s.rxBuf, d]) : d;
-    for (;;) {
-      if (s.rxBuf.length < 4) return;
-      const len = s.rxBuf.readUInt32BE(0);
-      if (len > this.maxMsg) return this._teardown(s, 'program message too large');
-      if (s.rxBuf.length < 4 + len) return;
-      const payload = Buffer.from(s.rxBuf.subarray(4, 4 + len));
-      s.rxBuf = Buffer.from(s.rxBuf.subarray(4 + len));
-      if (s.ws.bufferedAmount > this.outBufCap) return this._teardown(s, 'client too slow');
+    if (s.totalOut > this.maxBytes) return this._teardown(s, 'output limit reached', true);
+
+    const buf = s.rxBuf.length ? Buffer.concat([s.rxBuf, d]) : d;
+    let offset = 0;
+    while (offset + 4 <= buf.length) {
+      const len = buf.readUInt32BE(offset);
+      if (len > this.maxMsg) {
+        s.rxBuf = Buffer.alloc(0);
+        return this._teardown(s, 'program message too large', true);
+      }
+      if (offset + 4 + len > buf.length) break;
+      const payload = Buffer.from(buf.subarray(offset + 4, offset + 4 + len));
+      offset += 4 + len;
+      if (s.ws.bufferedAmount > this.outBufCap) {
+        s.rxBuf = Buffer.alloc(0);
+        return this._teardown(s, 'client too slow', true);
+      }
       const isBinary = !isUtf8(payload) || payload.includes(0);
       try {
         s.ws.send(isBinary ? payload : payload.toString('utf8'), { binary: isBinary });
       } catch {}
     }
+    s.rxBuf = offset < buf.length ? Buffer.from(buf.subarray(offset)) : Buffer.alloc(0);
   }
 
   _killChild(child) {
@@ -316,16 +416,24 @@ export class ProgWsManager {
     try { ws.close(1013, String(text || 'rejected').slice(0, 120)); } catch {}
   }
 
-  _teardown(s, reason) {
+  _teardown(s, reason, abrupt = false) {
     if (s.down) return;
     s.down = true;
+    if (s.finishWake) {
+      const fn = s.finishWake;
+      s.finishWake = null;
+      fn(false, reason);
+    }
     if (s.timer) clearInterval(s.timer);
     if (s.child) {
       const child = s.child;
       s.child = null;
       this._killChild(child);
     }
-    try { s.ws.close(); } catch {}
+    try {
+      if (abrupt && typeof s.ws.terminate === 'function') s.ws.terminate();
+      else s.ws.close();
+    } catch {}
     this.sessions.delete(s);
     const n = (this.perIp.get(s.meta.ip) || 1) - 1;
     if (n <= 0) this.perIp.delete(s.meta.ip);
@@ -335,7 +443,7 @@ export class ProgWsManager {
 
   stop() {
     for (const s of [...this.sessions]) {
-      this._teardown(s, 'gateway shutting down');
+      this._teardown(s, 'gateway shutting down', false);
     }
   }
 }

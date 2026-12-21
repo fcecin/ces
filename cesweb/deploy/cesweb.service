@@ -12,6 +12,9 @@ Environment=LD_LIBRARY_PATH=/opt/cesweb
 ExecStart=/usr/bin/node /opt/cesweb/src/server.js --config /opt/cesweb/cesweb.toml
 Restart=on-failure
 RestartSec=2
+LimitNOFILE=8192
+TasksMax=512
+MemoryMax=1G
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict

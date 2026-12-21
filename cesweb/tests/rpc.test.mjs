@@ -1,5 +1,5 @@
-// tests/rpc.test.mjs - persistent RpcWorker framing, crash recovery with backoff,
-// per-request deadlines, and clean shutdown teardown.
+// tests/rpc.test.mjs - persistent RpcWorker framing, maxPending cap, oversize line
+// abort, crash recovery with backoff, and clean shutdown teardown.
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -23,8 +23,21 @@ rl.on('line', (line) => {
   if (req.method === 'crash') {
     process.exit(2);
   }
-  if (req.method === 'hang') {
-    return; // intentionally never replies
+  if (req.method === 'slow') {
+    setTimeout(() => {
+      process.stdout.write(JSON.stringify({ id: req.id, ok: true, result: { slow: true } }) + '\\n');
+    }, 120);
+    return;
+  }
+  if (req.method === 'oversize') {
+    process.stdout.write('x'.repeat(2048) + '\\n');
+    return;
+  }
+  if (req.method === 'chunked') {
+    const out = JSON.stringify({ id: req.id, ok: true, result: { msg: 'split-ok' } }) + '\\n';
+    process.stdout.write(out.slice(0, 10));
+    setTimeout(() => process.stdout.write(out.slice(10)), 15);
+    return;
   }
   if (req.method === 'fail') {
     process.stdout.write(JSON.stringify({
@@ -44,38 +57,57 @@ rl.on('line', (line) => {
   return p;
 }
 
-test('RpcWorker reuses one child, propagates RpcError, recovers after crash, and shuts down cleanly', async () => {
+test('RpcWorker reuses child, handles split chunks, enforces maxPending RPC_BUSY, aborts oversize lines, and restarts', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cesweb-rpc-'));
   const script = createFakeRpcScript(dir);
   const worker = new RpcWorker({
     name: 'test-rpc',
     cesh: script,
     args: [],
-    backoffBaseMs: 30,
+    backoffBaseMs: 25,
     backoffMaxMs: 100,
+    maxPending: 2,
+    maxLineBytes: 512,
     log: () => {},
   });
 
   try {
     const r1 = await worker.call('echo', { msg: 'one' });
-    const r2 = await worker.call('echo', { msg: 'two' });
+    const r2 = await worker.call('chunked', {});
     assert.equal(r1.echo, 'one');
-    assert.equal(r2.echo, 'two');
-    assert.equal(r1.pid, r2.pid, 'persistent worker must reuse the same child process');
+    assert.equal(r2.msg, 'split-ok');
+
+    // maxPending = 2: 3rd concurrent call fails fast with RPC_BUSY instead of deadlocking stdin.
+    const s1 = worker.call('slow', {});
+    const s2 = worker.call('slow', {});
+    await assert.rejects(
+      () => worker.call('echo', { msg: 'overflow' }),
+      (err) => err.code === 'RPC_BUSY' && err.preExec === true,
+    );
+    await Promise.all([s1, s2]);
 
     await assert.rejects(
       () => worker.call('fail', {}),
       (err) => err.code === 'FILE_NOT_FOUND' && err.preExec === true,
     );
 
-    // Crash child and confirm pending call rejects with RPC_CRASHED and next call spawns a fresh child.
+    // Oversize stdout line (> maxLineBytes) aborts and restarts worker cleanly.
+    await assert.rejects(
+      () => worker.call('oversize', {}),
+      (err) => err.code === 'RPC_CRASHED',
+    );
+    const rAfterBig = await worker.call('echo', { msg: 'recovered' });
+    assert.equal(rAfterBig.echo, 'recovered');
+    assert.notEqual(rAfterBig.pid, r1.pid);
+
+    // Unexpected crash recovers automatically too.
     await assert.rejects(
       () => worker.call('crash', {}),
       (err) => err.code === 'RPC_CRASHED',
     );
     const r3 = await worker.call('echo', { msg: 'after-crash' });
     assert.equal(r3.echo, 'after-crash');
-    assert.notEqual(r3.pid, r1.pid, 'crashed worker must automatically restart');
+    assert.notEqual(r3.pid, rAfterBig.pid);
 
     await worker.close();
     await assert.rejects(

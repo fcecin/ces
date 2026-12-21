@@ -10,8 +10,11 @@ long-lived WebSockets. Runs behind Caddy on loopback.
 ```
 src/config.js         Zero-dep TOML parser, defaults, validation, CLI flags
                       (--config, --generate-config, local dev overrides).
-src/rpc.js            Persistent 2-worker `cesh rpc` pool: main+lua_http worker
-                      (8 parallel LuaHttp lanes) + dedicated bulk file_get worker.
+src/rpc.js            Persistent 3-worker `cesh rpc` pool (lookup/control,
+                      parallel lua_http, dedicated bulk file_get), each capped
+                      strictly below cesh rpc's kMaxOpenRequests (256).
+src/ratelimit.js      Bounded global and per-IP token-bucket rate limiter for
+                      cache-miss RPC paths and cold untrusted fetches.
 src/mesh.js           Operator fleet resolver over configured config.nodes
                       (primary first). Singleflight service/handle/file resolution
                       and 15s cached fleetPulse() for / and /healthz.
@@ -45,7 +48,7 @@ No remote arbitrary-host proxying and no `<host>-<port>` parsing:
 - `/service/<target>[/<subpath>]` - Compute Service by alias (`blog-2026`, `app@user`) or encoded zone path (`%2Fh%2F...`, `%2Fp%2F...`) (HTTP + WS)
 - `<alias>.<service_domain>/...` - optional wildcard subdomain mode when `service_domain` is set
 - `/s/<path>`, `/p/<path>`, `/h/<pubkey>/<path>`, `/f/<name>/<path>` - static file zones
-- `/i/<pid>[/<subpath>]` - legacy PID route when `legacy_pid = true`
+- `/i/<pid>[/<subpath>]` - legacy PID route when `legacy_pid = true` (default `false`)
 
 ## Configuration
 

@@ -11,6 +11,8 @@ export function esc(s) {
   }[c]));
 }
 
+const PORTAL_CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'";
+
 const CSS = `
 :root {
   --bg: #fafaf8;
@@ -233,7 +235,8 @@ export function sendHtml(res, status, html, extraHeaders = {}, method = 'GET') {
     'content-length': String(buf.length),
     'x-content-type-options': 'nosniff',
     'referrer-policy': 'no-referrer',
-    'x-frame-options': 'SAMEORIGIN',
+    'x-frame-options': 'DENY',
+    'content-security-policy': PORTAL_CSP,
     ...extraHeaders,
   };
   res.writeHead(status, headers);
@@ -247,6 +250,7 @@ export function sendJson(res, status, obj, extraHeaders = {}, method = 'GET') {
     'content-type': 'application/json; charset=utf-8',
     'content-length': String(buf.length),
     'x-content-type-options': 'nosniff',
+    'x-frame-options': 'DENY',
     'cache-control': 'no-store',
     ...extraHeaders,
   };

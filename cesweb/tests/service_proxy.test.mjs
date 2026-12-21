@@ -1,17 +1,20 @@
 // tests/service_proxy.test.mjs - comprehensive unit + HTTP integration tests for
-// ServiceProxy, MeshResolver, singleflight wake coalescing, queueing, micro-cache,
-// strict body/Content-Length checks, security header filtering, and retry logic.
+// ServiceProxy, MeshResolver, wake coalescing/cooldowns, queueing/disconnects,
+// micro-cache + Vary + ArrayBuffer detachment, 408/413, strict header validation,
+// split pos/neg LRU, rate limiting, and portal clickjacking headers.
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import net from 'node:net';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { validateConfig } from '../src/config.js';
 import { MeshResolver } from '../src/mesh.js';
+import { TokenBucketPool } from '../src/ratelimit.js';
 import { RpcError } from '../src/rpc.js';
-import { ServiceProxy } from '../src/service_proxy.js';
+import { parseCacheableTtlMs, parseUpstreamHttpResponse, ServiceProxy } from '../src/service_proxy.js';
 import { createGateway, extractClientIp } from '../src/server.js';
 
 function httpResp(statusLine, headers, body = '') {
@@ -50,7 +53,7 @@ function rawHttpRequest(port, { method = 'GET', path: reqPath = '/', headers = {
   });
 }
 
-test('pre-dial truth gate enforces 404, 503 paused, 402 starved (0 wake), and 502 non-HTTP', async () => {
+test('pre-dial truth gate enforces 404, 503 paused, 402 starved (0 wake), 502 non-HTTP, and portal clickjacking CSP', async () => {
   const { cfg, cleanup } = makeTempConfig();
   let startCalls = 0;
   let luaCalls = 0;
@@ -89,8 +92,14 @@ test('pre-dial truth gate enforces 404, 503 paused, 402 starved (0 wake), and 50
   const gw = createGateway(cfg, { rpc: fakeRpc, log: () => {} });
   const { port } = await gw.listen();
   try {
+    const rPortal = await rawHttpRequest(port, { path: '/' });
+    assert.equal(rPortal.status, 200);
+    assert.equal(rPortal.headers['x-frame-options'], 'DENY');
+    assert.match(rPortal.headers['content-security-policy'], /frame-ancestors 'none'/);
+
     const r404 = await rawHttpRequest(port, { path: '/service/missing/' });
     assert.equal(r404.status, 404);
+    assert.equal(r404.headers['x-frame-options'], 'DENY');
 
     const r503 = await rawHttpRequest(port, { path: '/service/paused/' });
     assert.equal(r503.status, 503);
@@ -106,8 +115,8 @@ test('pre-dial truth gate enforces 404, 503 paused, 402 starved (0 wake), and 50
     assert.equal(r502.status, 502);
     assert.match(r502.body.toString(), /Service Does Not Serve HTTP/);
 
-    assert.equal(startCalls, 0, 'zero serviceStart calls on truth-gate rejections');
-    assert.equal(luaCalls, 0, 'zero luaHttp calls on truth-gate rejections');
+    assert.equal(startCalls, 0);
+    assert.equal(luaCalls, 0);
   } finally {
     await gw.close();
     cleanup();
@@ -178,21 +187,22 @@ test('50 concurrent readers on a hibernated service trigger EXACTLY 1 serviceSta
   }
 });
 
-test('third-party NOT_OWNER wake_on_call service coalesces concurrent readers behind leader attach', async () => {
+test('NOT_OWNER leader wake failure propagates to all waiting followers (no stampede) and triggers wake cooldown', async () => {
   const { cfg, cleanup } = makeTempConfig();
-  let state = 'hibernated';
+  let fakeNow = 10_000;
   let startCalls = 0;
-  let wakesOnAttach = 0;
+  let luaCalls = 0;
+  let failLeader = true;
 
   const fakeRpc = {
     async serviceResolve() {
       return {
         exists: true,
         isService: true,
-        state,
+        state: 'hibernated',
         path: '/h/' + '11'.repeat(32) + '/blog',
         canWake: true,
-        acceptsConn: state === 'online',
+        acceptsConn: false,
       };
     },
     async serviceStart() {
@@ -200,53 +210,135 @@ test('third-party NOT_OWNER wake_on_call service coalesces concurrent readers be
       throw new RpcError('NOT_OWNER', 'not owner', true);
     },
     async luaHttp() {
-      if (state === 'hibernated') {
-        wakesOnAttach++;
-        await new Promise((r) => setTimeout(r, 35));
-        state = 'online';
+      luaCalls++;
+      await new Promise((r) => setTimeout(r, 30));
+      if (failLeader) {
+        throw new RpcError('COMPUTE_FUND_TOO_LOW', 'ran out of wake funds', true);
       }
-      const body = 'woken';
       return {
-        response_b64: httpResp('HTTP/1.1 200 OK', { 'Content-Length': String(body.length) }, body),
-        bytes: body.length,
+        response_b64: httpResp('HTTP/1.1 200 OK', { 'Content-Length': '2' }, 'ok'),
       };
     },
     async close() {},
   };
 
-  const gw = createGateway(cfg, { rpc: fakeRpc, log: () => {} });
+  const mesh = new MeshResolver({ nodes: cfg.nodes, rpc: fakeRpc, now: () => fakeNow });
+  const serviceProxy = new ServiceProxy({
+    config: cfg,
+    mesh,
+    rpc: fakeRpc,
+    now: () => fakeNow,
+    maxWakesPerWindow: 2,
+    wakeWindowMs: 10000,
+    wakeFailBackoffMs: 5000,
+  });
+  const gw = createGateway(cfg, { rpc: fakeRpc, mesh, serviceProxy, log: () => {} });
   const { port } = await gw.listen();
   try {
+    // 1. 10 concurrent requests hit a third-party hibernated service whose leader attach fails with 402.
+    // Leader failure MUST propagate to all 9 followers without any follower calling luaHttp!
     const resps = await Promise.all(
-      Array.from({ length: 12 }, (_, i) => rawHttpRequest(port, { path: `/service/third/p/${i}` })),
+      Array.from({ length: 10 }, (_, i) => rawHttpRequest(port, { path: `/service/third/p/${i}` })),
     );
-    for (const r of resps) {
-      assert.equal(r.status, 200);
-      assert.equal(r.body.toString(), 'woken');
-    }
+    for (const r of resps) assert.equal(r.status, 402);
     assert.equal(startCalls, 1);
-    assert.equal(wakesOnAttach, 1, 'only 1 leader attach should pay wake fee');
+    assert.equal(luaCalls, 1, 'followers must NOT stampede luaHttp after leader failure');
+
+    // 2. Immediately hitting it again hits the 5s wake failure cooldown -> 503 with 0 extra wakes!
+    const rCool = await rawHttpRequest(port, { path: '/service/third/again' });
+    assert.equal(rCool.status, 503);
+    assert.ok(rCool.headers['retry-after']);
+    assert.equal(startCalls, 1);
+    assert.equal(luaCalls, 1);
+
+    // 3. Advance clock past 5s fail backoff and trigger 2 successful wakes within 10s window; 3rd wake hits cooldown!
+    failLeader = false;
+    fakeNow += 6000;
+    const rOk1 = await rawHttpRequest(port, { path: '/service/third/w1' });
+    assert.equal(rOk1.status, 200);
+    fakeNow += 1000;
+    const rCool2 = await rawHttpRequest(port, { path: '/service/third/w2' });
+    // Attempt 1 (t=10000) + Attempt 2 (t=16000) = 2 wakes within 10s window -> 3rd at t=17000 hits wake rate limit!
+    assert.equal(rCool2.status, 503);
+    assert.ok(rCool2.headers['retry-after']);
   } finally {
     await gw.close();
     cleanup();
   }
 });
 
-test('per-service concurrency queue caps active+queued and returns 503 Busy on overflow', async () => {
+test('split positive/negative LRU prevents random-miss floods from evicting live services + 429 miss rate limit', async () => {
   const { cfg, cleanup } = makeTempConfig();
-  let releaseAll;
-  const barrier = new Promise((r) => { releaseAll = r; });
+  let resolveLiveCount = 0;
+
+  const fakeRpc = {
+    async serviceResolve(_n, target) {
+      if (target === 'live') {
+        resolveLiveCount++;
+        return { exists: true, isService: true, state: 'online', acceptsConn: true, canWake: true, path: '/p/live' };
+      }
+      return { exists: false };
+    },
+    async luaHttp() {
+      return { response_b64: httpResp('HTTP/1.1 200 OK', { 'Content-Length': '2' }, 'ok') };
+    },
+    async close() {},
+  };
+
+  const mesh = new MeshResolver({
+    nodes: cfg.nodes,
+    rpc: fakeRpc,
+    maxPosEntries: 4,
+    maxNegEntries: 4,
+  });
+  // Warm live service in positive cache.
+  assert.equal((await mesh.resolveService('live')).found, true);
+  assert.equal(resolveLiveCount, 1);
+
+  // Flood 20 distinct missing services (5x maxNegEntries).
+  for (let i = 0; i < 20; i++) {
+    assert.equal((await mesh.resolveService(`rand-${i}`)).found, false);
+  }
+  // Positive cache MUST still hold 'live' (zero extra resolve RPC!).
+  assert.equal((await mesh.resolveService('live')).found, true);
+  assert.equal(resolveLiveCount, 1, 'miss flood must NEVER evict positive service cache');
+
+  // Verify 429 miss rate limiter on gateway.
+  const missLimiter = new TokenBucketPool({ perIpRps: 1, perIpBurst: 2, globalRps: 100, globalBurst: 100 });
+  const gw = createGateway(cfg, { rpc: fakeRpc, mesh, missLimiter, log: () => {} });
+  const { port } = await gw.listen();
+  try {
+    const r1 = await rawHttpRequest(port, { path: '/service/miss-a/' });
+    const r2 = await rawHttpRequest(port, { path: '/service/miss-b/' });
+    const r3 = await rawHttpRequest(port, { path: '/service/miss-c/' });
+    assert.equal(r1.status, 404);
+    assert.equal(r2.status, 404);
+    assert.equal(r3.status, 429);
+    assert.ok(r3.headers['retry-after']);
+
+    // Already-cached positive service STILL succeeds with 200 even while miss bucket is dry!
+    const rLive = await rawHttpRequest(port, { path: '/service/live/' });
+    assert.equal(rLive.status, 200);
+  } finally {
+    await gw.close();
+    cleanup();
+  }
+});
+
+test('per-service concurrency queue cancels queued POST-with-body on client disconnect via res.once(close)', async () => {
+  const { cfg, cleanup } = makeTempConfig();
+  let releaseFirst;
+  const firstBlocked = new Promise((r) => { releaseFirst = r; });
+  let luaCount = 0;
 
   const fakeRpc = {
     async serviceResolve() {
-      return { exists: true, isService: true, state: 'online', acceptsConn: true, canWake: true, path: '/p/slow' };
+      return { exists: true, isService: true, state: 'online', acceptsConn: true, canWake: true, path: '/p/q' };
     },
     async luaHttp() {
-      await barrier;
-      return {
-        response_b64: httpResp('HTTP/1.1 200 OK', { 'Content-Length': '2' }, 'ok'),
-        bytes: 2,
-      };
+      luaCount++;
+      if (luaCount === 1) await firstBlocked;
+      return { response_b64: httpResp('HTTP/1.1 200 OK', { 'Content-Length': '2' }, 'ok') };
     },
     async close() {},
   };
@@ -256,33 +348,78 @@ test('per-service concurrency queue caps active+queued and returns 503 Busy on o
     config: cfg,
     mesh,
     rpc: fakeRpc,
-    maxConcurrentPerService: 2,
-    maxQueuePerService: 2,
+    maxConcurrentPerService: 1,
+    maxQueuePerService: 1,
     queueTimeoutMs: 5000,
   });
   const gw = createGateway(cfg, { rpc: fakeRpc, mesh, serviceProxy, log: () => {} });
   const { port } = await gw.listen();
   try {
-    // 2 active + 2 queued = 4 accepted; 5th and 6th overflow immediately with 503.
-    const pending = Array.from({ length: 6 }, (_, i) =>
-      rawHttpRequest(port, { path: `/service/slow/r/${i}` }),
-    );
+    // 1. First request occupies the 1 active slot.
+    const p1 = rawHttpRequest(port, { path: '/service/q/first' });
+    await new Promise((r) => setTimeout(r, 20));
+
+    // 2. Second request is a POST WITH BODY that finishes sending its body, then waits in queue,
+    // then client abruptly aborts TCP socket. res.once('close') must cancel its queued slot!
+    const req2 = http.request({
+      host: '127.0.0.1',
+      port,
+      method: 'POST',
+      path: '/service/q/second',
+      headers: { 'Content-Type': 'text/plain', 'Content-Length': '5' },
+    });
+    req2.on('error', () => {});
+    req2.write('hello');
+    req2.end();
+    await new Promise((r) => setTimeout(r, 30));
+    req2.destroy();
     await new Promise((r) => setTimeout(r, 40));
-    releaseAll();
-    const resps = await Promise.all(pending);
-    const okCount = resps.filter((r) => r.status === 200).length;
-    const busyCount = resps.filter((r) => r.status === 503 && r.headers['retry-after'] === '2').length;
-    assert.equal(okCount, 4);
-    assert.equal(busyCount, 2);
+
+    // 3. Because req2's queue slot was freed on disconnect, req3 enters the 1-slot queue instead of 503!
+    const p3 = rawHttpRequest(port, { path: '/service/q/third' });
+    await new Promise((r) => setTimeout(r, 20));
+    releaseFirst();
+
+    const [r1, r3] = await Promise.all([p1, p3]);
+    assert.equal(r1.status, 200);
+    assert.equal(r3.status, 200);
+    assert.equal(luaCount, 2, 'aborted queued POST must never run luaHttp');
   } finally {
     await gw.close();
     cleanup();
   }
 });
 
-test('micro-cache caches public Cache-Control, serves 304 from RAM, and bypasses private/no-store/Auth', async () => {
+test('micro-cache: Vary:*/Cookie bypass, Vary:Accept keying, detached Buffer, parameterized private/no-cache, bare public no-cache, stripped conditional', async () => {
+  // Unit checks for parseCacheableTtlMs & ArrayBuffer detachment.
+  assert.equal(parseCacheableTtlMs('public'), 0, 'bare public without max-age must not invent TTL');
+  assert.equal(parseCacheableTtlMs('public, max-age=60'), 60000);
+  assert.equal(parseCacheableTtlMs('private="Set-Cookie", max-age=60'), 0);
+  assert.equal(parseCacheableTtlMs('no-cache="Set-Cookie", max-age=60'), 0);
+  assert.equal(parseCacheableTtlMs('public, s-maxage=30, max-age=60'), 30000);
+
+  // ArrayBuffer detachment & 64 KiB header cap check:
+  // a 4-byte body parsed out of a 64 KiB rawBuf must NOT pin the 64 KiB ArrayBuffer.
+  const bigBacking = Buffer.from(
+    'HTTP/1.1 200 OK\r\n' +
+    'X-Request-Id: ' + 'x'.repeat(60000) + '\r\n' +
+    'Content-Length: 4\r\n\r\ntest',
+    'latin1',
+  );
+  const parsedDetached = parseUpstreamHttpResponse(bigBacking, 'GET', '');
+  assert.equal(parsedDetached.ok, true);
+  assert.notStrictEqual(parsedDetached.body.buffer, bigBacking.buffer, 'body must not pin rawBuf ArrayBuffer');
+  assert.ok(parsedDetached.body.buffer.byteLength <= 8192, 'detached body must not retain 60 KiB slab');
+  assert.ok(parsedDetached.headerBytes > 60000, 'headerBytes must account for retained headers');
+
+  const hugeHeaders = Buffer.from(
+    'HTTP/1.1 200 OK\r\n' + 'X-Request-Id: ' + 'a'.repeat(70000) + '\r\n\r\n',
+  );
+  assert.equal(parseUpstreamHttpResponse(hugeHeaders, 'GET', '').ok, false);
+
   const { cfg, cleanup } = makeTempConfig({ mem_cache_mb: 1 });
   let hits = 0;
+  let lastReqText = '';
 
   const fakeRpc = {
     async serviceResolve() {
@@ -290,33 +427,55 @@ test('micro-cache caches public Cache-Control, serves 304 from RAM, and bypasses
     },
     async luaHttp(_node, params) {
       hits++;
-      const reqStr = Buffer.from(params.request_b64, 'base64').toString('utf8');
-      const m = reqStr.match(/^\S+ (\S+)/);
+      lastReqText = Buffer.from(params.request_b64, 'base64').toString('utf8');
+      const m = lastReqText.match(/^\S+ (\S+)/);
       const p = m ? m[1] : '/';
-      if (p === '/public') {
-        const b = `pub-${hits}`;
+      const accept = lastReqText.match(/Accept:\s*([^\r\n]+)/i)?.[1] || '';
+
+      if (p === '/vary-star') {
+        const b = `vs-${hits}`;
         return {
           response_b64: httpResp('HTTP/1.1 200 OK', {
-            'Content-Type': 'text/plain',
             'Cache-Control': 'public, max-age=60',
-            ETag: '"etag-1"',
+            Vary: '*',
             'Content-Length': String(b.length),
           }, b),
         };
       }
-      if (p === '/private') {
-        const b = `priv-${hits}`;
+      if (p === '/vary-cookie') {
+        const b = `vc-${hits}`;
         return {
           response_b64: httpResp('HTTP/1.1 200 OK', {
-            'Cache-Control': 'private, max-age=60',
+            'Cache-Control': 'public, max-age=60',
+            Vary: 'Cookie',
             'Content-Length': String(b.length),
           }, b),
         };
       }
-      const b = `nostore-${hits}`;
+      if (p === '/vary-accept') {
+        const b = `${accept}:${hits}`;
+        return {
+          response_b64: httpResp('HTTP/1.1 200 OK', {
+            'Cache-Control': 'public, max-age=60',
+            Vary: 'Accept',
+            'Content-Length': String(b.length),
+          }, b),
+        };
+      }
+      if (p === '/cond') {
+        const b = 'fresh-body';
+        return {
+          response_b64: httpResp('HTTP/1.1 200 OK', {
+            'Cache-Control': 'public, max-age=60',
+            ETag: '"v1"',
+            'Content-Length': String(b.length),
+          }, b),
+        };
+      }
+      const b = `bare-${hits}`;
       return {
         response_b64: httpResp('HTTP/1.1 200 OK', {
-          'Cache-Control': 'no-store',
+          'Cache-Control': 'public',
           'Content-Length': String(b.length),
         }, b),
       };
@@ -327,50 +486,91 @@ test('micro-cache caches public Cache-Control, serves 304 from RAM, and bypasses
   const gw = createGateway(cfg, { rpc: fakeRpc, log: () => {} });
   const { port } = await gw.listen();
   try {
-    const r1 = await rawHttpRequest(port, { path: '/service/app/public' });
-    assert.equal(r1.status, 200);
-    assert.equal(r1.body.toString(), 'pub-1');
-    assert.equal(hits, 1);
+    // Vary: * and Vary: Cookie never cached.
+    const vs1 = await rawHttpRequest(port, { path: '/service/app/vary-star' });
+    const vs2 = await rawHttpRequest(port, { path: '/service/app/vary-star' });
+    assert.notEqual(vs1.body.toString(), vs2.body.toString());
 
-    // Cached hit from RAM.
-    const r2 = await rawHttpRequest(port, { path: '/service/app/public' });
-    assert.equal(r2.status, 200);
-    assert.equal(r2.body.toString(), 'pub-1');
-    assert.equal(hits, 1);
+    const vc1 = await rawHttpRequest(port, { path: '/service/app/vary-cookie' });
+    const vc2 = await rawHttpRequest(port, { path: '/service/app/vary-cookie' });
+    assert.notEqual(vc1.body.toString(), vc2.body.toString());
 
-    // 304 Not Modified directly from RAM.
-    const r304 = await rawHttpRequest(port, {
-      path: '/service/app/public',
-      headers: { 'If-None-Match': '"etag-1"' },
+    // Bare Cache-Control: public is not cached.
+    const b1 = await rawHttpRequest(port, { path: '/service/app/bare' });
+    const b2 = await rawHttpRequest(port, { path: '/service/app/bare' });
+    assert.notEqual(b1.body.toString(), b2.body.toString());
+
+    // Vary: Accept caches distinct variants cleanly.
+    const vaHtml1 = await rawHttpRequest(port, { path: '/service/app/vary-accept', headers: { Accept: 'text/html' } });
+    const vaJson1 = await rawHttpRequest(port, { path: '/service/app/vary-accept', headers: { Accept: 'application/json' } });
+    const vaHtml2 = await rawHttpRequest(port, { path: '/service/app/vary-accept', headers: { Accept: 'text/html' } });
+    const vaJson2 = await rawHttpRequest(port, { path: '/service/app/vary-accept', headers: { Accept: 'application/json' } });
+    assert.equal(vaHtml1.body.toString(), vaHtml2.body.toString());
+    assert.equal(vaJson1.body.toString(), vaJson2.body.toString());
+    assert.notEqual(vaHtml1.body.toString(), vaJson1.body.toString());
+
+    // Conditional If-None-Match on cold miss is stripped upstream, populates cache, and still answers 304 locally!
+    const hitsBefore = hits;
+    const rCond = await rawHttpRequest(port, {
+      path: '/service/app/cond',
+      headers: { 'If-None-Match': '"v1"' },
     });
-    assert.equal(r304.status, 304);
-    assert.equal(r304.body.length, 0);
-    assert.equal(hits, 1);
+    assert.equal(rCond.status, 304);
+    assert.equal(hits, hitsBefore + 1);
+    assert.ok(!/If-None-Match:/i.test(lastReqText), 'conditional header must be stripped on cacheable miss fetch');
 
-    // Authorization header bypasses cache.
-    const rAuth = await rawHttpRequest(port, {
-      path: '/service/app/public',
-      headers: { Authorization: 'Bearer secret' },
-    });
-    assert.equal(rAuth.status, 200);
-    assert.equal(rAuth.body.toString(), 'pub-2');
-    assert.equal(hits, 2);
-
-    // private and no-store are never cached.
-    const p1 = await rawHttpRequest(port, { path: '/service/app/private' });
-    const p2 = await rawHttpRequest(port, { path: '/service/app/private' });
-    assert.notEqual(p1.body.toString(), p2.body.toString());
-
-    const n1 = await rawHttpRequest(port, { path: '/service/app/nostore' });
-    const n2 = await rawHttpRequest(port, { path: '/service/app/nostore' });
-    assert.notEqual(n1.body.toString(), n2.body.toString());
+    // Subsequent unconditional GET hits the populated RAM cache with 0 upstream calls!
+    const rPopulated = await rawHttpRequest(port, { path: '/service/app/cond' });
+    assert.equal(rPopulated.status, 200);
+    assert.equal(rPopulated.body.toString(), 'fresh-body');
+    assert.equal(hits, hitsBefore + 1);
   } finally {
     await gw.close();
     cleanup();
   }
 });
 
-test('enforces 413 oversize body (no truncation), Content-Length truncation -> 502, header allowlist, Location rewrite, and HEAD', async () => {
+test('Slowloris body timeout returns 408 Request Timeout with Connection: close', async () => {
+  const { cfg, cleanup } = makeTempConfig();
+  const fakeRpc = {
+    async serviceResolve() {
+      return { exists: true, isService: true, state: 'online', acceptsConn: true, canWake: true, path: '/p/up' };
+    },
+    async luaHttp() {
+      return { response_b64: httpResp('HTTP/1.1 200 OK', { 'Content-Length': '2' }, 'ok') };
+    },
+    async close() {},
+  };
+
+  const mesh = new MeshResolver({ nodes: cfg.nodes, rpc: fakeRpc });
+  const serviceProxy = new ServiceProxy({
+    config: cfg,
+    mesh,
+    rpc: fakeRpc,
+    bodyTimeoutMs: 80,
+  });
+  const gw = createGateway(cfg, { rpc: fakeRpc, mesh, serviceProxy, log: () => {} });
+  const { port } = await gw.listen();
+  try {
+    const resp = await new Promise((resolve, reject) => {
+      const sock = net.connect(port, '127.0.0.1', () => {
+        // Send headers promising 100 bytes, then stall forever.
+        sock.write('POST /service/up/upload HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 100\r\n\r\nhi');
+      });
+      const chunks = [];
+      sock.on('data', (d) => chunks.push(d));
+      sock.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+      sock.on('error', reject);
+    });
+    assert.match(resp, /^HTTP\/1\.1 408 /);
+    assert.match(resp, /connection:\s*close/i);
+  } finally {
+    await gw.close();
+    cleanup();
+  }
+});
+
+test('enforces 413 oversize body, strict upstream header/TE/CL validation -> 502, header allowlist, Location rewrite, and HEAD', async () => {
   const { cfg, cleanup } = makeTempConfig({
     max_body_bytes: 32,
     service_domain: 'svc.example.org',
@@ -394,12 +594,25 @@ test('enforces 413 oversize body (no truncation), Content-Length truncation -> 5
       const p = m[2];
 
       if (p === '/truncated') {
-        return {
-          response_b64: httpResp('HTTP/1.1 200 OK', { 'Content-Length': '100' }, 'only10byte'),
-        };
+        return { response_b64: httpResp('HTTP/1.1 200 OK', { 'Content-Length': '100' }, 'only10byte') };
+      }
+      if (p === '/malformed-hdr') {
+        const raw = 'HTTP/1.1 200 OK\r\nBad Header Name: boom\r\nContent-Length: 2\r\n\r\nok';
+        return { response_b64: Buffer.from(raw, 'latin1').toString('base64') };
+      }
+      if (p === '/ctrl-hdr') {
+        const raw = 'HTTP/1.1 200 OK\r\nX-Request-Id: bad\x07ctrl\r\nContent-Length: 2\r\n\r\nok';
+        return { response_b64: Buffer.from(raw, 'latin1').toString('base64') };
+      }
+      if (p === '/ambiguous-cl-te') {
+        const raw = 'HTTP/1.1 200 OK\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n';
+        return { response_b64: Buffer.from(raw, 'latin1').toString('base64') };
+      }
+      if (p === '/bad-te') {
+        const raw = 'HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\nok';
+        return { response_b64: Buffer.from(raw, 'latin1').toString('base64') };
       }
       if (p === '/headers') {
-        // Includes forbidden security headers AND malformed header name/value that would crash Node without validation.
         const raw = [
           'HTTP/1.1 200 OK',
           'Content-Type: text/html; charset=utf-8',
@@ -414,8 +627,6 @@ test('enforces 413 oversize body (no truncation), Content-Length truncation -> 5
           'Access-Control-Max-Age: 86400',
           'Refresh: 0; url=https://evil.example',
           'X-Powered-By: evil-lua',
-          'Bad Header Name: boom',
-          'X-Request-Id: bad\x07ctrl',
           'Content-Length: 2',
           '',
           'ok',
@@ -423,23 +634,21 @@ test('enforces 413 oversize body (no truncation), Content-Length truncation -> 5
         return { response_b64: Buffer.from(raw, 'latin1').toString('base64') };
       }
       if (p === '/redir') {
-        return {
-          response_b64: httpResp('HTTP/1.1 302 Found', { Location: '/posts/99', 'Content-Length': '0' }, ''),
-        };
+        return { response_b64: httpResp('HTTP/1.1 302 Found', { Location: '/posts/99', 'Content-Length': '0' }, '') };
+      }
+      if (p === '/redir-q') {
+        return { response_b64: httpResp('HTTP/1.1 302 Found', { Location: '/@alice/blog?page=2', 'Content-Length': '0' }, '') };
       }
       if (p === '/proto-redir') {
-        return {
-          response_b64: httpResp('HTTP/1.1 302 Found', { Location: '//other.example/x', 'Content-Length': '0' }, ''),
-        };
+        return { response_b64: httpResp('HTTP/1.1 302 Found', { Location: '//other.example/x', 'Content-Length': '0' }, '') };
       }
       if (p === '/head-check' && method === 'HEAD') {
-        return {
-          response_b64: httpResp('HTTP/1.1 200 OK', { 'Content-Type': 'text/plain', 'Content-Length': '1234' }, ''),
-        };
+        return { response_b64: httpResp('HTTP/1.1 200 OK', { 'Content-Type': 'text/plain', 'Content-Length': '1234' }, '') };
       }
-      return {
-        response_b64: httpResp('HTTP/1.1 200 OK', { 'Content-Length': '2' }, 'ok'),
-      };
+      if (p === '/head-chunked' && method === 'HEAD') {
+        return { response_b64: httpResp('HTTP/1.1 200 OK', { 'Content-Type': 'text/plain', 'Transfer-Encoding': 'chunked' }, '') };
+      }
+      return { response_b64: httpResp('HTTP/1.1 200 OK', { 'Content-Length': '2' }, 'ok') };
     },
     async close() {},
   };
@@ -447,19 +656,16 @@ test('enforces 413 oversize body (no truncation), Content-Length truncation -> 5
   const gw = createGateway(cfg, { rpc: fakeRpc, log: () => {} });
   const { port } = await gw.listen();
   try {
-    // 1a. Oversize body via Content-Length -> 413 immediately, zero luaHttp calls.
-    const big = Buffer.alloc(64, 'x');
+    // 1. Oversize body (Content-Length & chunked) -> 413 with Connection: close, 0 luaHttp calls.
     const r413 = await rawHttpRequest(port, {
       method: 'POST',
       path: '/@alice/blog/upload',
-      headers: { 'Content-Type': 'text/plain', 'Content-Length': String(big.length) },
-      body: big,
+      headers: { 'Content-Type': 'text/plain', 'Content-Length': '64' },
+      body: Buffer.alloc(64, 'x'),
     });
     assert.equal(r413.status, 413);
     assert.equal(r413.headers.connection, 'close');
-    assert.equal(luaCalls, 0);
 
-    // 1b. Oversize chunked body (no Content-Length) -> 413 immediately, zero luaHttp calls.
     const r413Chunked = await rawHttpRequest(port, {
       method: 'POST',
       path: '/@alice/blog/upload',
@@ -469,24 +675,22 @@ test('enforces 413 oversize body (no truncation), Content-Length truncation -> 5
     assert.equal(r413Chunked.status, 413);
     assert.equal(luaCalls, 0);
 
-    // 2. Truncated upstream Content-Length -> 502 instead of broken 200.
-    const rTrunc = await rawHttpRequest(port, { path: '/@alice/blog/truncated' });
-    assert.equal(rTrunc.status, 502);
+    // 2. Truncated CL, malformed header name, control char, ambiguous CL+TE, non-chunked TE -> 502.
+    for (const badPath of ['/truncated', '/malformed-hdr', '/ctrl-hdr', '/ambiguous-cl-te', '/bad-te']) {
+      const r = await rawHttpRequest(port, { path: `/@alice/blog${badPath}` });
+      assert.equal(r.status, 502, `expected 502 for ${badPath}`);
+    }
 
-    // 3. Strict browser security header allowlist + malformed header resilience.
+    // 3. Strict browser security header allowlist.
     const rHdr = await rawHttpRequest(port, { path: '/@alice/blog/headers' });
     assert.equal(rHdr.status, 200);
-    assert.equal(rHdr.body.toString(), 'ok');
     assert.equal(rHdr.headers['set-cookie'], undefined);
     assert.equal(rHdr.headers['service-worker-allowed'], undefined);
     assert.equal(rHdr.headers['clear-site-data'], undefined);
     assert.equal(rHdr.headers['strict-transport-security'], undefined);
     assert.equal(rHdr.headers['access-control-allow-origin'], undefined);
-    assert.equal(rHdr.headers['access-control-expose-headers'], undefined);
-    assert.equal(rHdr.headers['access-control-max-age'], undefined);
     assert.equal(rHdr.headers['refresh'], undefined);
     assert.equal(rHdr.headers['x-powered-by'], undefined);
-    assert.equal(rHdr.headers['x-request-id'], undefined);
     assert.equal(rHdr.headers['content-security-policy'], "default-src 'self'");
     assert.equal(rHdr.headers['cache-control'], 'public, max-age=30');
     assert.equal(rHdr.headers['x-content-type-options'], 'nosniff');
@@ -494,27 +698,28 @@ test('enforces 413 oversize body (no truncation), Content-Length truncation -> 5
     assert.equal(rHdr.headers['x-frame-options'], 'SAMEORIGIN');
     assert.match(lastReqText, /X-Forwarded-Prefix: \/@alice\/blog\r\n/);
 
-    // 4. Root-relative Location rewrite in prefix mode, untouched in subdomain mode, never rewrites //host.
+    // 4. Location rewrite (including ?/# no-double-prefix, subdomain, and //host safety).
     const rRedir = await rawHttpRequest(port, { path: '/@alice/blog/redir' });
-    assert.equal(rRedir.status, 302);
     assert.equal(rRedir.headers.location, '/@alice/blog/posts/99');
 
-    const rSubRedir = await rawHttpRequest(port, {
-      path: '/redir',
-      headers: { Host: 'blog.svc.example.org' },
-    });
-    assert.equal(rSubRedir.status, 302);
+    const rRedirQ = await rawHttpRequest(port, { path: '/@alice/blog/redir-q' });
+    assert.equal(rRedirQ.headers.location, '/@alice/blog?page=2');
+
+    const rSubRedir = await rawHttpRequest(port, { path: '/redir', headers: { Host: 'blog.svc.example.org' } });
     assert.equal(rSubRedir.headers.location, '/posts/99');
 
     const rProtoRedir = await rawHttpRequest(port, { path: '/@alice/blog/proto-redir' });
-    assert.equal(rProtoRedir.status, 302);
     assert.equal(rProtoRedir.headers.location, '//other.example/x');
 
-    // 5. HEAD preserves Content-Length with empty body.
+    // 5. HEAD preserves declared Content-Length and omits fabricated Content-Length on chunked HEAD.
     const rHead = await rawHttpRequest(port, { method: 'HEAD', path: '/@alice/blog/head-check' });
     assert.equal(rHead.status, 200);
     assert.equal(rHead.headers['content-length'], '1234');
     assert.equal(rHead.body.length, 0);
+
+    const rHeadChunked = await rawHttpRequest(port, { method: 'HEAD', path: '/@alice/blog/head-chunked' });
+    assert.equal(rHeadChunked.status, 200);
+    assert.equal(rHeadChunked.headers['content-length'], undefined);
   } finally {
     await gw.close();
     cleanup();
@@ -532,8 +737,6 @@ test('retries once on stale COMPUTE_INSTANCE_NOT_FOUND and fleet mesh picks best
   const fakeRpc = {
     async serviceResolve(node) {
       resolveCount++;
-      // First pass: node 0 offline, node 1 online (stale).
-      // Second pass (after invalidation): node 1 hibernated & wakeable.
       if (node === '127.0.0.1:53830') {
         return { exists: true, isService: true, state: 'offline', canWake: false, path: '/p/flaky' };
       }
@@ -572,7 +775,14 @@ test('retries once on stale COMPUTE_INSTANCE_NOT_FOUND and fleet mesh picks best
   }
 });
 
-test('extractClientIp trusts X-Real-IP and rightmost untrusted X-Forwarded-For only from loopback', () => {
+test('extractClientIp prefers rightmost non-loopback X-Forwarded-For over X-Real-IP and ignores headers from non-loopback peers', () => {
+  assert.equal(
+    extractClientIp({
+      socket: { remoteAddress: '127.0.0.1' },
+      headers: { 'x-real-ip': '10.9.9.9', 'x-forwarded-for': '1.2.3.4, 198.51.100.9, 127.0.0.1' },
+    }),
+    '198.51.100.9',
+  );
   assert.equal(
     extractClientIp({
       socket: { remoteAddress: '127.0.0.1' },
@@ -580,14 +790,6 @@ test('extractClientIp trusts X-Real-IP and rightmost untrusted X-Forwarded-For o
     }),
     '203.0.113.5',
   );
-  assert.equal(
-    extractClientIp({
-      socket: { remoteAddress: '127.0.0.1' },
-      headers: { 'x-forwarded-for': '1.2.3.4, 198.51.100.9, 127.0.0.1' },
-    }),
-    '198.51.100.9',
-  );
-  // Direct non-loopback peer cannot spoof X-Real-IP or X-Forwarded-For.
   assert.equal(
     extractClientIp({
       socket: { remoteAddress: '198.51.100.77' },

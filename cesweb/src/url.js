@@ -7,6 +7,7 @@ const USER_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}$/;
 const APP_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
 const HEX64_RE = /^[0-9a-fA-F]{64}$/;
 const PID_RE = /^[1-9]\d{0,18}$/;
+const MAX_SAFE_PID_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
 const SUBDOMAIN_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const RAW_BAD = /[\s\x00-\x1f\x7f\\]/;
 const CTL_OR_NUL = /[\x00-\x1f\x7f]/;
@@ -17,12 +18,15 @@ function stripHostPort(hostHeader) {
   if (!hostHeader || typeof hostHeader !== 'string') return '';
   const h = hostHeader.trim().toLowerCase();
   if (!h) return '';
+  let host;
   if (h.startsWith('[')) {
     const close = h.indexOf(']');
-    return close > 0 ? h.slice(1, close) : '';
+    host = close > 0 ? h.slice(1, close) : '';
+  } else {
+    const colon = h.indexOf(':');
+    host = colon >= 0 ? h.slice(0, colon) : h;
   }
-  const colon = h.indexOf(':');
-  return colon >= 0 ? h.slice(0, colon) : h;
+  return host.replace(/\.+$/, '');
 }
 
 function decodeStrict(str) {
@@ -34,8 +38,8 @@ function decodeStrict(str) {
 }
 
 // Validate a percent-encoded HTTP subpath forwarded to a Compute Service.
-// Rejects raw whitespace/control/backslash, malformed percent escapes, decoded
-// control characters (including CRLF/NUL), and dot-traversal segments.
+// Rejects raw whitespace/control/backslash, malformed percent escapes, encoded
+// slashes/backslashes (%2F/%5C), decoded control chars, and dot-traversal segments.
 function validateSubpath(rawSubpath) {
   if (!rawSubpath.startsWith('/')) return null;
   if (RAW_BAD.test(rawSubpath)) return null;
@@ -43,7 +47,7 @@ function validateSubpath(rawSubpath) {
   for (const seg of segs) {
     const dec = decodeStrict(seg);
     if (dec === null) return null;
-    if (CTL_OR_NUL.test(dec) || dec.includes('\\')) return null;
+    if (CTL_OR_NUL.test(dec) || dec.includes('/') || dec.includes('\\')) return null;
     if (dec === '..' || dec === '.') return null;
   }
   return rawSubpath;
@@ -102,24 +106,28 @@ export function parseUrl(rawUrl, hostHeader = '', config = {}) {
   }
 
   // Optional wildcard subdomain mode: <alias>.<service_domain>
-  const svcDomain = (config.service_domain || '').toLowerCase();
+  const svcDomain = (config.service_domain || '').toLowerCase().replace(/^\.+|\.+$/g, '');
   if (svcDomain) {
     const host = stripHostPort(hostHeader);
     const suffix = '.' + svcDomain;
+    if (host === svcDomain) {
+      return { kind: 'not_found', reason: 'invalid_subdomain' };
+    }
     if (host.endsWith(suffix)) {
       const alias = host.slice(0, -suffix.length);
-      if (SUBDOMAIN_LABEL_RE.test(alias)) {
-        const sub = validateSubpath(rawPath);
-        if (sub === null) return { kind: 'bad_request', reason: 'invalid_subpath' };
-        return {
-          kind: 'service',
-          target: alias,
-          subpath: sub,
-          search,
-          mountPrefix: '',
-          subdomain: true,
-        };
+      if (!SUBDOMAIN_LABEL_RE.test(alias)) {
+        return { kind: 'bad_request', reason: 'invalid_subdomain' };
       }
+      const sub = validateSubpath(rawPath);
+      if (sub === null) return { kind: 'bad_request', reason: 'invalid_subpath' };
+      return {
+        kind: 'service',
+        target: alias,
+        subpath: sub,
+        search,
+        mountPrefix: '',
+        subdomain: true,
+      };
     }
   }
 
@@ -196,15 +204,17 @@ export function parseUrl(rawUrl, hostHeader = '', config = {}) {
     };
   }
 
-  // Legacy PID route: /i/<pid>[/<subpath>]
-  if (config.legacy_pid !== false && (rawPath === '/i' || rawPath.startsWith('/i/'))) {
+  // Legacy PID route: /i/<pid>[/<subpath>] (opt-in via legacy_pid = true).
+  if (config.legacy_pid === true && (rawPath === '/i' || rawPath.startsWith('/i/'))) {
     if (rawPath === '/i' || rawPath === '/i/') {
       return { kind: 'not_found', reason: 'pid_usage' };
     }
     const after = rawPath.slice('/i/'.length);
     const slash = after.indexOf('/');
     const pidStr = slash < 0 ? after : after.slice(0, slash);
-    if (!PID_RE.test(pidStr)) return { kind: 'bad_request', reason: 'invalid_pid' };
+    if (!PID_RE.test(pidStr) || BigInt(pidStr) > MAX_SAFE_PID_BIGINT) {
+      return { kind: 'bad_request', reason: 'invalid_pid' };
+    }
     if (slash < 0) {
       return { kind: 'redirect', location: `/i/${pidStr}/${search}` };
     }

@@ -15,7 +15,12 @@ mem_cache_mb = 64
 max_body_bytes = 4194304
 max_response_bytes = 8388608
 
-legacy_pid = true
+# Disabled by default; set to true only if legacy /i/<pid>/ routes are required.
+legacy_pid = false
+
+# Recommended for multi-tenant deployments: assign a wildcard subdomain base
+# (e.g. "svc.ces.pubcom.org") so each Compute Service runs in its own browser
+# origin instead of sharing the gateway origin under /service/ and /@user/app/.
 service_domain = ""
 
 # Primary CES node first, followed by local fleet peers.

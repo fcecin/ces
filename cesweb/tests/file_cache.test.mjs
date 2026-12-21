@@ -68,13 +68,11 @@ test('rejects paid files (pricePerKb > 0 on STAT and PRICE_TOO_HIGH on file_get)
   const gw = createGateway(cfg, { rpc: fakeRpc, log: () => {} });
   const { port } = await gw.listen();
   try {
-    // 1. pricePerKb > 0 rejected on STAT without even calling file_get.
     const r1 = await reqHttp(port, { path: '/p/paid-stat.txt' });
     assert.equal(r1.status, 402);
     assert.match(r1.body.toString(), /Paid File Not Proxied/);
     assert.equal(getCalls, 0);
 
-    // 2. Price raised between STAT and GET: file_get passes max_price_per_kb: 0 and maps PRICE_TOO_HIGH -> 402.
     const r2 = await reqHttp(port, { path: '/p/paid-race.txt' });
     assert.equal(r2.status, 402);
     assert.equal(getCalls, 1);
@@ -85,7 +83,61 @@ test('rejects paid files (pricePerKb > 0 on STAT and PRICE_TOO_HIGH on file_get)
   }
 });
 
-test('inline singleflight cold miss serves real bytes immediately (no sitrep) + ETag/304 + Range/If-Range/206/416 + 0-byte', async () => {
+test('resolveFile 5s negative cache stops repeated 404 storms + untrusted single-file cap returns 413 before file_get', async () => {
+  const { cfg, dir, cleanup } = makeTemp({ cache_mb: 1 });
+  let statCalls = 0;
+  let getCalls = 0;
+
+  const fakeRpc = {
+    async fileStat(_node, p) {
+      statCalls++;
+      if (p === '/p/huge.bin') {
+        return { remote: p, size: 600 * 1024, pricePerKb: 0, modifiedUs: 1000 };
+      }
+      if (p === '/s/huge.bin') {
+        return { remote: p, size: 600 * 1024, pricePerKb: 0, modifiedUs: 1000 };
+      }
+      throw new RpcError('FILE_NOT_FOUND', 'missing', true);
+    },
+    async fileGet(_node, params) {
+      getCalls++;
+      fs.writeFileSync(params.out_path, Buffer.alloc(600 * 1024, 7));
+      return { remote: params.path, size: 600 * 1024, pricePerKb: 0, modifiedUs: 1000 };
+    },
+    async close() {},
+  };
+
+  const mesh = new MeshResolver({ nodes: cfg.nodes, rpc: fakeRpc });
+  const fileCache = new FileCache({ cacheDir: dir, cacheMb: 1, mesh, rpc: fakeRpc, log: () => {} });
+  const gw = createGateway(cfg, { rpc: fakeRpc, mesh, fileCache, log: () => {} });
+  const { port } = await gw.listen();
+  try {
+    // 1. Repeated 404 on missing file hits negative cache after first miss.
+    const r404a = await reqHttp(port, { path: '/p/missing.txt' });
+    const r404b = await reqHttp(port, { path: '/p/missing.txt' });
+    const r404c = await reqHttp(port, { path: '/p/missing.txt' });
+    assert.equal(r404a.status, 404);
+    assert.equal(r404b.status, 404);
+    assert.equal(r404c.status, 404);
+    assert.equal(statCalls, 1, 'repeated 404s must hit 5s negative cache');
+
+    // 2. Untrusted /p/huge.bin (600 KiB > 256 KiB untrusted cap = 1 MiB / 4) -> 413 with 0 file_get!
+    const rHugeUntrusted = await reqHttp(port, { path: '/p/huge.bin' });
+    assert.equal(rHugeUntrusted.status, 413);
+    assert.equal(getCalls, 0);
+
+    // 3. Trusted /s/huge.bin (600 KiB <= 1 MiB cache_mb) succeeds!
+    const rHugeTrusted = await reqHttp(port, { path: '/s/huge.bin' });
+    assert.equal(rHugeTrusted.status, 200);
+    assert.equal(rHugeTrusted.body.length, 600 * 1024);
+    assert.equal(getCalls, 1);
+  } finally {
+    await gw.close();
+    cleanup();
+  }
+});
+
+test('inline singleflight cold miss serves real bytes + ETag/304 + Range/If-Range/206/416 + 0-byte + X-Frame-Options', async () => {
   const { cfg, cleanup } = makeTemp();
   let statCalls = 0;
   let getCalls = 0;
@@ -117,7 +169,6 @@ test('inline singleflight cold miss serves real bytes immediately (no sitrep) + 
   const gw = createGateway(cfg, { rpc: fakeRpc, log: () => {} });
   const { port } = await gw.listen();
   try {
-    // 10 concurrent cold misses -> 1 STAT + 1 GET, all return real bytes immediately.
     const burst = await Promise.all(
       Array.from({ length: 10 }, () => reqHttp(port, { path: '/p/hello.txt' })),
     );
@@ -125,6 +176,7 @@ test('inline singleflight cold miss serves real bytes immediately (no sitrep) + 
       assert.equal(r.status, 200);
       assert.equal(r.body.toString(), '0123456789abcdefghij');
       assert.equal(r.headers['content-type'], 'text/plain; charset=utf-8');
+      assert.equal(r.headers['x-frame-options'], 'SAMEORIGIN');
     }
     assert.equal(statCalls, 1);
     assert.equal(getCalls, 1);
@@ -134,16 +186,13 @@ test('inline singleflight cold miss serves real bytes immediately (no sitrep) + 
     assert.equal(etag, `W/"20-${modUs}"`);
     assert.ok(lastMod);
 
-    // 304 via If-None-Match
     const r304 = await reqHttp(port, { path: '/p/hello.txt', headers: { 'If-None-Match': etag } });
     assert.equal(r304.status, 304);
     assert.equal(r304.body.length, 0);
 
-    // 304 via If-Modified-Since
     const r304ims = await reqHttp(port, { path: '/p/hello.txt', headers: { 'If-Modified-Since': lastMod } });
     assert.equal(r304ims.status, 304);
 
-    // Range 206 + suffix range + 416
     const r206 = await reqHttp(port, { path: '/p/hello.txt', headers: { Range: 'bytes=5-9' } });
     assert.equal(r206.status, 206);
     assert.equal(r206.headers['content-range'], 'bytes 5-9/20');
@@ -153,7 +202,6 @@ test('inline singleflight cold miss serves real bytes immediately (no sitrep) + 
     assert.equal(rSuffix.status, 206);
     assert.equal(rSuffix.body.toString(), 'ghij');
 
-    // If-Range with matching Last-Modified -> 206; with mismatched date or weak ETag -> full 200
     const rIfRangeOk = await reqHttp(port, {
       path: '/p/hello.txt',
       headers: { Range: 'bytes=0-3', 'If-Range': lastMod },
@@ -172,7 +220,6 @@ test('inline singleflight cold miss serves real bytes immediately (no sitrep) + 
     assert.equal(r416.status, 416);
     assert.equal(r416.headers['content-range'], 'bytes */20');
 
-    // 0-byte empty file -> 200 (0 bytes), Range on 0-byte -> 416
     const rEmpty = await reqHttp(port, { path: '/p/empty.bin' });
     assert.equal(rEmpty.status, 200);
     assert.equal(rEmpty.headers['content-length'], '0');
@@ -181,6 +228,68 @@ test('inline singleflight cold miss serves real bytes immediately (no sitrep) + 
     const rEmptyRange = await reqHttp(port, { path: '/p/empty.bin', headers: { Range: 'bytes=0-0' } });
     assert.equal(rEmptyRange.status, 416);
     assert.equal(rEmptyRange.headers['content-range'], 'bytes */0');
+  } finally {
+    await gw.close();
+    cleanup();
+  }
+});
+
+test('immutable versioned blobs keep serveEntry safe across concurrent background revalidation swaps', async () => {
+  const { cfg, dir, cleanup } = makeTemp();
+  let fakeNow = 1000;
+  let version = 1;
+  const v1 = Buffer.from('V1-ORIGINAL-CONTENT');
+  const v2 = Buffer.from('V2-UPDATED-LONGER-CONTENT-HERE');
+
+  const fakeRpc = {
+    async fileStat(_node, p) {
+      if (p !== '/p/doc.txt') throw new RpcError('FILE_NOT_FOUND', 'missing', true);
+      const buf = version === 1 ? v1 : v2;
+      return { remote: p, size: buf.length, pricePerKb: 0, modifiedUs: version * 1000000 };
+    },
+    async fileGet(_node, params) {
+      const buf = version === 1 ? v1 : v2;
+      fs.writeFileSync(params.out_path, buf);
+      return { remote: params.path, size: buf.length, pricePerKb: 0, modifiedUs: version * 1000000 };
+    },
+    async close() {},
+  };
+
+  const mesh = new MeshResolver({ nodes: cfg.nodes, rpc: fakeRpc, now: () => fakeNow });
+  const fileCache = new FileCache({
+    cacheDir: dir,
+    cacheMb: 1,
+    mesh,
+    rpc: fakeRpc,
+    now: () => fakeNow,
+    revalidateTtlMs: 100,
+    log: () => {},
+  });
+  const gw = createGateway(cfg, { rpc: fakeRpc, mesh, fileCache, log: () => {} });
+  const { port } = await gw.listen();
+  try {
+    const r1 = await reqHttp(port, { path: '/p/doc.txt' });
+    assert.equal(r1.status, 200);
+    assert.equal(r1.body.toString(), v1.toString());
+    const blob1 = fileCache.entries.get('/p/doc.txt').diskPath;
+
+    // Advance past revalidateTtlMs and flip upstream to v2.
+    version = 2;
+    fakeNow += 500;
+    const rStale = await reqHttp(port, { path: '/p/doc.txt' });
+    // Stale-while-revalidate serves exact immutable v1 cleanly while v2 swaps into a NEW blob filename!
+    assert.equal(rStale.status, 200);
+    assert.equal(rStale.body.toString(), v1.toString());
+    assert.equal(rStale.headers.etag, `W/"${v1.length}-1000000"`);
+
+    await new Promise((r) => setTimeout(r, 60));
+    const blob2 = fileCache.entries.get('/p/doc.txt').diskPath;
+    assert.notEqual(blob2, blob1, 'revalidation must write to a new immutable versioned blob');
+
+    const rFresh = await reqHttp(port, { path: '/p/doc.txt' });
+    assert.equal(rFresh.status, 200);
+    assert.equal(rFresh.body.toString(), v2.toString());
+    assert.equal(rFresh.headers.etag, `W/"${v2.length}-2000000"`);
   } finally {
     await gw.close();
     cleanup();
@@ -220,6 +329,7 @@ test('static XSS neutralization: CSP sandbox on untrusted zones & SVG everywhere
     assert.equal(rUser.status, 200);
     assert.equal(rUser.headers['content-security-policy'], 'sandbox');
     assert.equal(rUser.headers['x-content-type-options'], 'nosniff');
+    assert.equal(rUser.headers['x-frame-options'], 'SAMEORIGIN');
 
     const rPub = await reqHttp(port, { path: '/p/site/page.html' });
     assert.equal(rPub.status, 200);
@@ -236,6 +346,7 @@ test('static XSS neutralization: CSP sandbox on untrusted zones & SVG everywhere
     assert.equal(rOp.status, 200);
     assert.equal(rOp.headers['content-security-policy'], undefined);
     assert.equal(rOp.headers['x-content-type-options'], 'nosniff');
+    assert.equal(rOp.headers['x-frame-options'], 'SAMEORIGIN');
   } finally {
     await gw.close();
     cleanup();
@@ -254,9 +365,7 @@ test('bounded disk LRU evicts oldest unused entries and background revalidation 
 
   const fakeRpc = {
     async fileStat(_node, p) {
-      if (hangRevalidate) {
-        return new Promise(() => {}); // hangs forever to prove timeout guard!
-      }
+      if (hangRevalidate) return new Promise(() => {});
       const b = blobs[p];
       if (!b) throw new RpcError('FILE_NOT_FOUND', 'missing', true);
       return { remote: p, size: b.length, pricePerKb: 0, modifiedUs: 1000 };
@@ -271,6 +380,7 @@ test('bounded disk LRU evicts oldest unused entries and background revalidation 
   const cache = new FileCache({
     cacheDir: dir,
     cacheMb: 1,
+    untrustedMaxFileBytes: 1000,
     mesh,
     rpc: fakeRpc,
     now: () => fakeNow,
@@ -278,32 +388,31 @@ test('bounded disk LRU evicts oldest unused entries and background revalidation 
     revalidateTimeoutMs: 60,
     log: () => {},
   });
-  cache.maxBytes = 1300; // fits 2 x 600B files, forces eviction on 3rd!
+  cache.maxBytes = 1300;
 
   try {
     assert.equal((await cache.get('/p/a.bin')).ok, true);
     fakeNow += 10;
     assert.equal((await cache.get('/p/b.bin')).ok, true);
     fakeNow += 10;
-    // Touch a.bin so b.bin becomes the oldest LRU entry.
     assert.equal((await cache.get('/p/a.bin')).cacheHit, true);
     fakeNow += 10;
     assert.equal((await cache.get('/p/c.bin')).ok, true);
 
-    assert.equal(cache.entries.has('/p/a.bin'), true, 'recently used a.bin kept');
-    assert.equal(cache.entries.has('/p/c.bin'), true, 'new c.bin kept');
-    assert.equal(cache.entries.has('/p/b.bin'), false, 'oldest b.bin evicted');
+    assert.equal(cache.entries.has('/p/a.bin'), true);
+    assert.equal(cache.entries.has('/p/c.bin'), true);
+    assert.equal(cache.entries.has('/p/b.bin'), false);
     assert.equal(cache.totalBytes, 1200);
 
-    // Trigger hanging background revalidation and verify lock clears after revalidateTimeoutMs.
     fakeNow += 1000;
     hangRevalidate = true;
     const hit = await cache.get('/p/a.bin');
     assert.equal(hit.ok, true);
     assert.equal(cache.revalidating.has('/p/a.bin'), true);
     await new Promise((r) => setTimeout(r, 120));
-    assert.equal(cache.revalidating.has('/p/a.bin'), false, 'revalidation lock cleared on timeout');
+    assert.equal(cache.revalidating.has('/p/a.bin'), false);
   } finally {
+    cache.close();
     cleanup();
   }
 });

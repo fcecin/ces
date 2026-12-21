@@ -26,7 +26,6 @@ echo "==> preparing /opt/cesweb (non-root user cesweb, /opt/ces untouched)"
 ssh -o BatchMode=yes "$HOST" '
   id -u cesweb >/dev/null 2>&1 || useradd --system --home-dir /opt/cesweb --shell /usr/sbin/nologin cesweb
   mkdir -p /opt/cesweb/cache
-  chown -R cesweb:cesweb /opt/cesweb/cache
 '
 
 if [ -x "$CES/build/release/cesh" ]; then
@@ -42,23 +41,42 @@ echo "==> shipping src/, package.json, node_modules"
 rsync -avz --delete "$CESWEB/src" "$CESWEB/package.json" "$HOST:/opt/cesweb/"
 rsync -avz --delete "$CESWEB/node_modules" "$HOST:/opt/cesweb/"
 
-echo "==> installing default cesweb.toml (only if missing), systemd unit, and Caddyfile"
-ssh -o BatchMode=yes "$HOST" '[ -f /opt/cesweb/cesweb.toml ]' \
-  || rsync -avz "$HERE/cesweb.toml" "$HOST:/opt/cesweb/cesweb.toml"
-
+echo "==> rendering config templates (DOMAIN=$DOMAIN), validating Caddyfile before install"
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
-sed "s/ces\.pubcom\.org/$DOMAIN/g" "$HERE/Caddyfile" > "$TMP/Caddyfile"
-rsync -avz "$HERE/cesweb.service" "$HOST:/etc/systemd/system/cesweb.service"
-rsync -avz "$TMP/Caddyfile"       "$HOST:/etc/caddy/Caddyfile"
+sed "s/ces\.pubcom\.org/$DOMAIN/g" "$HERE/Caddyfile"   > "$TMP/Caddyfile"
+sed "s/ces\.pubcom\.org/$DOMAIN/g" "$HERE/cesweb.toml" > "$TMP/cesweb.toml"
 
-echo "==> fixing permissions, restarting cesweb, reloading caddy"
+ssh -o BatchMode=yes "$HOST" '[ -f /opt/cesweb/cesweb.toml ]' \
+  || rsync -avz "$TMP/cesweb.toml" "$HOST:/opt/cesweb/cesweb.toml"
+
+rsync -avz "$HERE/cesweb.service" "$HOST:/etc/systemd/system/cesweb.service"
+rsync -avz "$TMP/Caddyfile" "$HOST:/etc/caddy/Caddyfile.cesweb.tmp"
+
+echo "==> hardening permissions, validating Caddyfile, restarting services"
 ssh -o BatchMode=yes "$HOST" '
-  chown -R cesweb:cesweb /opt/cesweb
-  chmod 0600 /opt/cesweb/wallet.txt 2>/dev/null || true
+  set -e
+  caddy validate --config /etc/caddy/Caddyfile.cesweb.tmp
+  mv -f /etc/caddy/Caddyfile.cesweb.tmp /etc/caddy/Caddyfile
+
+  chown -R root:root /opt/cesweb
+  chmod 0755 /opt/cesweb
+  find /opt/cesweb/src /opt/cesweb/node_modules -type d -exec chmod 0755 {} +
+  find /opt/cesweb/src /opt/cesweb/node_modules -type f -exec chmod 0644 {} +
+  chmod 0644 /opt/cesweb/package.json /opt/cesweb/cesweb.toml
+  if [ -f /opt/cesweb/cesh ]; then chmod 0755 /opt/cesweb/cesh; fi
+  if [ -f /opt/cesweb/src/server.js ]; then chmod 0755 /opt/cesweb/src/server.js; fi
+
+  if [ -f /opt/cesweb/wallet.txt ]; then
+    chown root:cesweb /opt/cesweb/wallet.txt
+    chmod 0640 /opt/cesweb/wallet.txt
+  fi
+
+  chown -R cesweb:cesweb /opt/cesweb/cache
+  chmod 0750 /opt/cesweb/cache
+
   systemctl daemon-reload
   systemctl enable cesweb
   systemctl restart cesweb
-  caddy validate --config /etc/caddy/Caddyfile
   systemctl reload caddy
   sleep 1
   systemctl is-active cesweb caddy

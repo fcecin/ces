@@ -1,14 +1,19 @@
 // src/service_proxy.js - zero-fork HTTP proxy for CES Compute Services.
 //
-// Enforces pre-dial truth gating, singleflight wake coalescing, per-service
-// concurrency queueing, bounded Cache-Control micro-caching + in-flight GET
-// coalescing, strict request body limits, Content-Length verification, and
-// browser security header filtering.
+// Enforces pre-dial truth gating, singleflight wake coalescing with cooldowns,
+// per-service concurrency queueing, bounded Cache-Control/Vary micro-caching +
+// in-flight GET coalescing, strict 408/413 request body limits, Content-Length
+// and header verification, and browser security header filtering.
 
 import { renderError, sendHtml } from './pages.js';
 
+const HTTP_METHOD_RE = /^[A-Z]{2,16}$/;
 const HTTP_TOKEN_RE = /^[!#$%&'*+\-.^_`|~0-9a-zA-Z]+$/;
 const HTTP_VAL_BAD_RE = /[\r\n\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/;
+const MAX_UPSTREAM_HEADER_BYTES = 65536;
+const MAX_LUA_HTTP_REQUEST_BYTES = 8 * 1024 * 1024;
+const MAX_WAKE_STATE_ENTRIES = 4096;
+const MAX_VARY_ACCEPT_KEYS = 4096;
 
 const STRIP_HEADERS = new Set([
   'set-cookie',
@@ -53,10 +58,43 @@ const ALLOWED_HEADERS = new Set([
   'x-ratelimit-reset',
 ]);
 
+const MULTI_VALUE_HEADERS = new Set(['cache-control', 'vary', 'link']);
+
+export function isLoopback(addr) {
+  if (!addr) return false;
+  return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
+}
+
 function sanitizeReqHeader(val) {
   if (val == null) return '';
   const s = Array.isArray(val) ? val.join(', ') : String(val);
   return s.replace(/[\r\n\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '').trim();
+}
+
+function splitHttpList(raw) {
+  const parts = [];
+  let cur = '';
+  let inQuotes = false;
+  let esc = false;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (inQuotes) {
+      cur += ch;
+      if (esc) { esc = false; continue; }
+      if (ch === '\\') { esc = true; continue; }
+      if (ch === '"') inQuotes = false;
+    } else if (ch === '"') {
+      inQuotes = true;
+      cur += ch;
+    } else if (ch === ',') {
+      if (cur.trim()) parts.push(cur.trim());
+      cur = '';
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur.trim()) parts.push(cur.trim());
+  return parts;
 }
 
 export function etagMatches(ifNoneMatch, etag) {
@@ -71,32 +109,48 @@ export function etagMatches(ifNoneMatch, etag) {
   return false;
 }
 
+// RFC 9111 Cache-Control check:
+// - Rejects private / private=... / no-cache / no-cache=... / no-store.
+// - Requires explicit s-maxage > 0 or max-age > 0 (never invents TTL on bare public).
 export function parseCacheableTtlMs(cacheControl) {
   if (!cacheControl || typeof cacheControl !== 'string') return 0;
-  const directives = cacheControl.toLowerCase().split(',').map((s) => s.trim()).filter(Boolean);
-  let hasPublic = false;
+  const directives = splitHttpList(cacheControl.toLowerCase());
   let maxAge = null;
   let sMaxAge = null;
 
   for (const d of directives) {
-    if (d === 'private' || d === 'no-store' || d === 'no-cache') return 0;
-    if (d === 'public') { hasPublic = true; continue; }
     const eq = d.indexOf('=');
-    if (eq > 0) {
-      const k = d.slice(0, eq).trim();
+    const name = (eq > 0 ? d.slice(0, eq) : d).trim();
+    if (name === 'private' || name === 'no-store' || name === 'no-cache') return 0;
+    if (name === 'max-age' || name === 's-maxage') {
+      if (eq < 0) return 0;
       const v = d.slice(eq + 1).trim().replace(/^"|"$/g, '');
-      if (k === 'max-age' || k === 's-maxage') {
-        if (!/^\d+$/.test(v)) return 0;
-        const n = parseInt(v, 10);
-        if (n <= 0) return 0;
-        if (k === 's-maxage') sMaxAge = n;
-        else maxAge = n;
-      }
+      if (!/^\d+$/.test(v)) return 0;
+      const n = parseInt(v, 10);
+      if (n <= 0) return 0;
+      if (name === 's-maxage') sMaxAge = n;
+      else maxAge = n;
     }
   }
-  const sec = sMaxAge !== null ? sMaxAge : (maxAge !== null ? maxAge : (hasPublic ? 60 : 0));
+  const sec = sMaxAge !== null ? sMaxAge : (maxAge !== null ? maxAge : 0);
   if (sec <= 0) return 0;
   return Math.min(sec, 3600) * 1000;
+}
+
+export function parseVaryHeader(vary) {
+  if (!vary || typeof vary !== 'string') return { cacheable: true, varyAccept: false };
+  const fields = vary.toLowerCase().split(',').map((s) => s.trim()).filter(Boolean);
+  let varyAccept = false;
+  for (const f of fields) {
+    if (f === '*') return { cacheable: false, varyAccept: false };
+    if (f === 'accept') {
+      varyAccept = true;
+    } else {
+      // Unkeyed header (e.g. Cookie, Authorization, User-Agent, Origin): do not cache.
+      return { cacheable: false, varyAccept: false };
+    }
+  }
+  return { cacheable: true, varyAccept };
 }
 
 function decodeChunkedBody(raw) {
@@ -110,7 +164,6 @@ function decodeChunkedBody(raw) {
     const chunkSize = parseInt(sizeLine, 16);
     pos = crlf + 2;
     if (chunkSize === 0) {
-      // Must end with CRLF (optional trailers allowed before final CRLF).
       if (pos + 2 <= raw.length && raw[pos] === 0x0d && raw[pos + 1] === 0x0a) {
         return Buffer.concat(parts);
       }
@@ -126,30 +179,39 @@ function decodeChunkedBody(raw) {
   return null;
 }
 
-export function buildUpstreamHttpRequest(req, route, body, config) {
-  const safeMethod = /^[A-Z]+$/.test(req.method || '') ? req.method : 'GET';
+export function getTrustedProto(req) {
+  if (isLoopback(req.socket?.remoteAddress)) {
+    const rawProto = sanitizeReqHeader(req.headers['x-forwarded-proto']).toLowerCase();
+    if (rawProto === 'https' || rawProto === 'http') return rawProto;
+  }
+  return 'http';
+}
+
+export function buildUpstreamHttpRequest(req, route, body, config, { stripConditional = false } = {}) {
+  const method = String(req.method || '').toUpperCase();
   const reqTarget = (route.subpath || '/') + (route.search || '');
   const host = sanitizeReqHeader(req.headers.host) || config.domain || 'localhost';
-  const rawProto = sanitizeReqHeader(req.headers['x-forwarded-proto']).toLowerCase();
-  const proto = (rawProto === 'https' || rawProto === 'http') ? rawProto : 'http';
+  const proto = getTrustedProto(req);
 
   const lines = [
-    `${safeMethod} ${reqTarget} HTTP/1.1`,
+    `${method} ${reqTarget} HTTP/1.1`,
     `Host: ${host}`,
     `Accept: ${sanitizeReqHeader(req.headers.accept) || '*/*'}`,
   ];
 
   const ct = sanitizeReqHeader(req.headers['content-type']);
   if (ct) lines.push(`Content-Type: ${ct}`);
-  if (body.length > 0 || (safeMethod !== 'GET' && safeMethod !== 'HEAD')) {
+  if (body.length > 0 || (method !== 'GET' && method !== 'HEAD')) {
     if (body.length > 0 && !ct) lines.push('Content-Type: application/octet-stream');
     lines.push(`Content-Length: ${body.length}`);
   }
 
-  const inm = sanitizeReqHeader(req.headers['if-none-match']);
-  if (inm) lines.push(`If-None-Match: ${inm}`);
-  const ims = sanitizeReqHeader(req.headers['if-modified-since']);
-  if (ims) lines.push(`If-Modified-Since: ${ims}`);
+  if (!stripConditional) {
+    const inm = sanitizeReqHeader(req.headers['if-none-match']);
+    if (inm) lines.push(`If-None-Match: ${inm}`);
+    const ims = sanitizeReqHeader(req.headers['if-modified-since']);
+    if (ims) lines.push(`If-Modified-Since: ${ims}`);
+  }
   const range = sanitizeReqHeader(req.headers.range);
   if (range) lines.push(`Range: ${range}`);
 
@@ -167,6 +229,9 @@ export function buildUpstreamHttpRequest(req, route, body, config) {
 export function parseUpstreamHttpResponse(rawBuf, reqMethod, mountPrefix) {
   const sep = rawBuf.indexOf('\r\n\r\n');
   if (sep < 0) return { ok: false, reason: 'missing header terminator' };
+  if (sep > MAX_UPSTREAM_HEADER_BYTES) {
+    return { ok: false, reason: 'header block exceeds 64 KiB' };
+  }
 
   const headStr = rawBuf.subarray(0, sep).toString('latin1');
   const lines = headStr.split('\r\n');
@@ -182,13 +247,17 @@ export function parseUpstreamHttpResponse(rawBuf, reqMethod, mountPrefix) {
   let isChunked = false;
 
   for (const line of lines) {
-    if (!line) continue;
+    if (!line) return { ok: false, reason: 'empty header line' };
     const colon = line.indexOf(':');
-    if (colon <= 0) continue;
-    const rawName = line.slice(0, colon).trim();
+    if (colon <= 0) return { ok: false, reason: 'malformed header line' };
+    const rawName = line.slice(0, colon);
+    if (!HTTP_TOKEN_RE.test(rawName)) {
+      return { ok: false, reason: 'malformed header name' };
+    }
     const rawVal = line.slice(colon + 1).trim();
-    if (!HTTP_TOKEN_RE.test(rawName)) continue;
-    if (HTTP_VAL_BAD_RE.test(rawVal)) continue;
+    if (HTTP_VAL_BAD_RE.test(rawVal)) {
+      return { ok: false, reason: 'control character in header value' };
+    }
 
     const name = rawName.toLowerCase();
     if (name === 'connection') {
@@ -199,7 +268,11 @@ export function parseUpstreamHttpResponse(rawBuf, reqMethod, mountPrefix) {
       continue;
     }
     if (name === 'transfer-encoding') {
-      if (rawVal.toLowerCase().includes('chunked')) isChunked = true;
+      const teNorm = rawVal.toLowerCase().trim();
+      if (teNorm !== 'chunked') {
+        return { ok: false, reason: `unsupported Transfer-Encoding '${teNorm}'` };
+      }
+      isChunked = true;
       continue;
     }
     if (name === 'content-length') {
@@ -215,39 +288,49 @@ export function parseUpstreamHttpResponse(rawBuf, reqMethod, mountPrefix) {
     rawHeaders.push([name, rawVal]);
   }
 
-  let body = rawBuf.subarray(sep + 4);
+  if (isChunked && declaredContentLength !== null) {
+    return { ok: false, reason: 'conflicting Content-Length and Transfer-Encoding' };
+  }
+
+  let bodyView = rawBuf.subarray(sep + 4);
   if (isChunked && reqMethod !== 'HEAD' && status !== 204 && status !== 304) {
-    const decoded = decodeChunkedBody(body);
+    const decoded = decodeChunkedBody(bodyView);
     if (decoded === null) return { ok: false, reason: 'truncated or invalid chunked body' };
-    body = decoded;
+    bodyView = decoded;
   } else if (
     reqMethod !== 'HEAD' &&
     status !== 204 &&
     status !== 304 &&
     declaredContentLength !== null &&
-    body.length !== declaredContentLength
+    bodyView.length !== declaredContentLength
   ) {
-    return { ok: false, reason: `truncated body (${body.length} of ${declaredContentLength} bytes)` };
+    return { ok: false, reason: `truncated body (${bodyView.length} of ${declaredContentLength} bytes)` };
   }
 
-  const MULTI_VALUE = new Set(['cache-control', 'vary', 'link']);
+  // Always detach body from rawBuf so BoundedMemCache never pins oversized ArrayBuffers.
+  const body = Buffer.from(bodyView);
+
   const headers = {};
   for (const [name, val] of rawHeaders) {
     if (STRIP_HEADERS.has(name) || connHop.has(name)) continue;
     if (name.startsWith('access-control-') || name.startsWith('proxy-')) continue;
     if (!ALLOWED_HEADERS.has(name)) continue;
-    if (MULTI_VALUE.has(name) && headers[name]) {
+    if (MULTI_VALUE_HEADERS.has(name) && headers[name]) {
       headers[name] = `${headers[name]}, ${val}`;
     } else if (!Object.prototype.hasOwnProperty.call(headers, name)) {
       headers[name] = val;
     }
   }
 
-  // Rewrite root-relative Location: /... to <mountPrefix>/... (never //host).
+  // Rewrite root-relative Location: /... to <mountPrefix>/... (never //host or double-prefix).
   if (mountPrefix && headers.location) {
     const loc = headers.location;
     if (loc.startsWith('/') && !loc.startsWith('//')) {
-      if (loc !== mountPrefix && !loc.startsWith(mountPrefix + '/')) {
+      const alreadyPrefixed = loc === mountPrefix ||
+        loc.startsWith(mountPrefix + '/') ||
+        loc.startsWith(mountPrefix + '?') ||
+        loc.startsWith(mountPrefix + '#');
+      if (!alreadyPrefixed) {
         headers.location = mountPrefix + loc;
       }
     }
@@ -258,14 +341,29 @@ export function parseUpstreamHttpResponse(rawBuf, reqMethod, mountPrefix) {
   headers['referrer-policy'] = 'no-referrer';
   headers['x-frame-options'] = 'SAMEORIGIN';
 
-  const contentLength = (reqMethod === 'HEAD' && declaredContentLength !== null)
-    ? declaredContentLength
-    : body.length;
+  let contentLength = null;
   if (status !== 204 && status !== 304) {
-    headers['content-length'] = String(contentLength);
+    if (reqMethod === 'HEAD') {
+      if (declaredContentLength !== null) {
+        contentLength = declaredContentLength;
+        headers['content-length'] = String(contentLength);
+      } else if (!isChunked) {
+        contentLength = body.length;
+        headers['content-length'] = String(contentLength);
+      }
+      // For chunked HEAD with no Content-Length, omit fabricated Content-Length: 0.
+    } else {
+      contentLength = body.length;
+      headers['content-length'] = String(contentLength);
+    }
   }
 
-  return { ok: true, status, headers, body, contentLength };
+  let headerBytes = 0;
+  for (const [k, v] of Object.entries(headers)) {
+    headerBytes += Buffer.byteLength(k) + Buffer.byteLength(String(v)) + 4;
+  }
+
+  return { ok: true, status, headers, body, contentLength, headerBytes };
 }
 
 class BoundedMemCache {
@@ -322,7 +420,7 @@ class ServiceConcurrencyGate {
     this.lanes = new Map();
   }
 
-  acquire(key, req) {
+  acquire(key, res) {
     let lane = this.lanes.get(key);
     if (!lane) {
       lane = { active: 0, queue: [] };
@@ -345,7 +443,7 @@ class ServiceConcurrencyGate {
           if (waiter.settled) return false;
           waiter.settled = true;
           clearTimeout(waiter.timer);
-          if (req && waiter.onClose) req.off('close', waiter.onClose);
+          if (res && waiter.onClose) res.off('close', waiter.onClose);
           lane.active++;
           resolve(() => this._release(key, lane));
           return true;
@@ -354,7 +452,7 @@ class ServiceConcurrencyGate {
           if (waiter.settled) return;
           waiter.settled = true;
           clearTimeout(waiter.timer);
-          if (req && waiter.onClose) req.off('close', waiter.onClose);
+          if (res && waiter.onClose) res.off('close', waiter.onClose);
           const idx = lane.queue.indexOf(waiter);
           if (idx >= 0) lane.queue.splice(idx, 1);
           this._cleanupLane(key, lane);
@@ -363,9 +461,11 @@ class ServiceConcurrencyGate {
       };
       waiter.timer = setTimeout(() => waiter.cancel(), this.queueTimeoutMs);
       if (waiter.timer.unref) waiter.timer.unref();
-      if (req) {
-        waiter.onClose = () => waiter.cancel();
-        req.once('close', waiter.onClose);
+      if (res) {
+        waiter.onClose = () => {
+          if (!res.writableEnded) waiter.cancel();
+        };
+        res.once('close', waiter.onClose);
       }
       lane.queue.push(waiter);
     });
@@ -387,7 +487,7 @@ class ServiceConcurrencyGate {
   }
 }
 
-function readRequestBody(req, maxBytes) {
+function readRequestBody(req, maxBytes, timeoutMs = 15000) {
   return new Promise((resolve) => {
     const method = (req.method || 'GET').toUpperCase();
     const rawCl = req.headers['content-length'];
@@ -404,9 +504,15 @@ function readRequestBody(req, maxBytes) {
     const chunks = [];
     let len = 0;
     let done = false;
+    const timer = setTimeout(() => {
+      finish({ ok: false, timedOut: true });
+    }, timeoutMs);
+    if (timer.unref) timer.unref();
+
     const finish = (res) => {
       if (done) return;
       done = true;
+      clearTimeout(timer);
       resolve(res);
     };
 
@@ -430,12 +536,20 @@ export class ServiceProxy {
     this.config = opts.config;
     this.mesh = opts.mesh;
     this.rpc = opts.rpc;
+    this.missLimiter = opts.missLimiter || null;
     this.now = opts.now || (() => Date.now());
     this.log = opts.log || (() => {});
     this.upstreamTimeoutMs = opts.upstreamTimeoutMs || 15000;
+    this.bodyTimeoutMs = opts.bodyTimeoutMs ?? 15000;
+    this.maxWakesPerWindow = opts.maxWakesPerWindow ?? 2;
+    this.wakeWindowMs = opts.wakeWindowMs ?? 10000;
+    this.wakeFailBackoffMs = opts.wakeFailBackoffMs ?? 5000;
+    this.deferredWakeTimeoutMs = opts.deferredWakeTimeoutMs ?? 5000;
 
     this.waking = new Map();
+    this.wakeState = new Map(); // key -> { times: number[], failUntil: number }
     this.inflightGet = new Map();
+    this.varyAcceptKeys = new Set();
     this.memCache = new BoundedMemCache(
       (this.config.mem_cache_mb ?? 64) * 1024 * 1024,
       this.now,
@@ -447,9 +561,70 @@ export class ServiceProxy {
     });
   }
 
+  _getWakeState(key) {
+    let st = this.wakeState.get(key);
+    if (!st) {
+      while (this.wakeState.size >= MAX_WAKE_STATE_ENTRIES) {
+        const oldest = this.wakeState.keys().next().value;
+        this.wakeState.delete(oldest);
+      }
+      st = { times: [], failUntil: 0 };
+      this.wakeState.set(key, st);
+    } else {
+      this.wakeState.delete(key);
+      this.wakeState.set(key, st);
+    }
+    return st;
+  }
+
+  _checkWakeCooldown(key) {
+    const st = this.wakeState.get(key);
+    if (!st) return { ok: true };
+    const nowMs = this.now();
+    if (st.failUntil > nowMs) {
+      const waitSec = Math.max(1, Math.ceil((st.failUntil - nowMs) / 1000));
+      return {
+        ok: false,
+        status: 503,
+        kind: 'wake_cooldown',
+        retryAfterSec: waitSec,
+        detail: 'Recent service wake failed; cooling down before retrying.',
+      };
+    }
+    const cutoff = nowMs - this.wakeWindowMs;
+    st.times = st.times.filter((t) => t > cutoff);
+    if (st.times.length >= this.maxWakesPerWindow) {
+      const oldest = st.times[0];
+      const waitSec = Math.max(1, Math.ceil((oldest + this.wakeWindowMs - nowMs) / 1000));
+      return {
+        ok: false,
+        status: 503,
+        kind: 'wake_cooldown',
+        retryAfterSec: waitSec,
+        detail: 'Service wake rate limit exceeded. Retry shortly.',
+      };
+    }
+    return { ok: true };
+  }
+
+  _recordWakeAttempt(key) {
+    const st = this._getWakeState(key);
+    const nowMs = this.now();
+    const cutoff = nowMs - this.wakeWindowMs;
+    st.times = st.times.filter((t) => t > cutoff);
+    st.times.push(nowMs);
+  }
+
+  _recordWakeFailure(key) {
+    const st = this._getWakeState(key);
+    st.failUntil = this.now() + this.wakeFailBackoffMs;
+  }
+
   // Singleflight wake coalescer shared with ProgWsManager.
-  // For hibernated wake_on_call services, ensures only ONE wake executes while
-  // all concurrent callers await the same Promise.
+  // - onNotOwnerWake = function: runs leader ATTACH_BY_NAME inside the singleflight
+  //   lock and propagates leader failures cleanly to all waiting followers.
+  // - onNotOwnerWake = 'deferred': returns { ok: true, isWakeLeader: true, finishWake }
+  //   to the leader WebSocket while all followers await the deferred wake gate.
   ensureAwake(node, target, info, onNotOwnerWake = null) {
     if (!info || info.state !== 'hibernated') {
       return Promise.resolve({ ok: true, alreadyOnline: true });
@@ -460,46 +635,137 @@ export class ServiceProxy {
     const canon = info.path || target;
     const key = `${node}\0${canon}`;
     const existing = this.waking.get(key);
-    if (existing) return existing.then((r) => ({ ...r, leaderResult: null }));
+    if (existing) return existing.then((r) => ({ ...r, leaderResult: null, isWakeLeader: false, finishWake: null }));
 
-    const p = (async () => {
+    const cooldown = this._checkWakeCooldown(key);
+    if (!cooldown.ok) return Promise.resolve(cooldown);
+    this._recordWakeAttempt(key);
+
+    const invalidate = () => {
+      this.mesh.invalidateService(target);
+      if (canon !== target) this.mesh.invalidateService(canon);
+    };
+
+    let resolveWake;
+    const sharedPromise = new Promise((r) => { resolveWake = r; });
+    this.waking.set(key, sharedPromise);
+
+    const finishShared = (result) => {
+      if (this.waking.get(key) === sharedPromise) this.waking.delete(key);
+      resolveWake(result);
+    };
+
+    return (async () => {
       try {
         const res = await this.rpc.serviceStart(node, canon, { timeoutMs: this.upstreamTimeoutMs });
-        this.mesh.invalidateService(target);
-        if (canon !== target) this.mesh.invalidateService(canon);
-        return { ok: true, pid: res.pid, wokeByStart: true, leaderResult: null };
+        invalidate();
+        const out = { ok: true, pid: res.pid, wokeByStart: true, leaderResult: null };
+        finishShared(out);
+        return out;
       } catch (err) {
         const code = err && err.code ? err.code : 'WAKE_FAILED';
         if (code === 'NOT_OWNER') {
-          // Third-party wake_on_call service: wake once via leader ATTACH_BY_NAME.
+          invalidate();
           if (typeof onNotOwnerWake === 'function') {
-            const leaderResult = await onNotOwnerWake();
-            this.mesh.invalidateService(target);
-            if (canon !== target) this.mesh.invalidateService(canon);
-            return { ok: true, wokeByAttach: true, leaderResult };
+            try {
+              const leaderResult = await onNotOwnerWake();
+              invalidate();
+              if (!leaderResult || !leaderResult.ok) {
+                this._recordWakeFailure(key);
+                const failOut = {
+                  ok: false,
+                  status: leaderResult?.status || 503,
+                  kind: leaderResult?.kind || 'upstream_error',
+                  heading: leaderResult?.heading,
+                  detail: leaderResult?.detail || 'Service wake failed.',
+                  info,
+                };
+                finishShared(failOut);
+                return failOut;
+              }
+              const okOut = { ok: true, wokeByAttach: true, leaderResult };
+              finishShared({ ok: true, wokeByAttach: true, leaderResult: null });
+              return okOut;
+            } catch (leaderErr) {
+              invalidate();
+              this._recordWakeFailure(key);
+              const failOut = {
+                ok: false,
+                status: 502,
+                kind: 'upstream_error',
+                detail: leaderErr?.message || 'Service wake failed.',
+                info,
+              };
+              finishShared(failOut);
+              return failOut;
+            }
           }
-          return { ok: true, wokeByAttach: true, leaderResult: null };
-        }
-        this.mesh.invalidateService(target);
-        if (canon !== target) this.mesh.invalidateService(canon);
-        if (code === 'COMPUTE_FUND_TOO_LOW') {
-          return { ok: false, status: 402, kind: 'service_poor', info };
-        }
-        if (code === 'COMPUTE_SERVICE_OFFLINE') {
-          return { ok: false, status: 503, kind: 'service_paused', info };
-        }
-        return { ok: false, status: 502, kind: 'upstream_error', detail: err.message || code };
-      }
-    })().finally(() => {
-      if (this.waking.get(key) === p) this.waking.delete(key);
-    });
 
-    this.waking.set(key, p);
-    return p;
+          if (onNotOwnerWake === 'deferred') {
+            let settled = false;
+            const timer = setTimeout(() => {
+              if (settled) return;
+              settled = true;
+              invalidate();
+              finishShared({ ok: true, wokeByAttach: true, leaderResult: null });
+            }, this.deferredWakeTimeoutMs);
+            if (timer.unref) timer.unref();
+
+            const finishWake = (ok, reason) => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(timer);
+              invalidate();
+              if (ok) {
+                finishShared({ ok: true, wokeByAttach: true, leaderResult: null });
+              } else {
+                this._recordWakeFailure(key);
+                finishShared({
+                  ok: false,
+                  status: 503,
+                  kind: 'upstream_error',
+                  detail: reason || 'Leader WebSocket wake failed.',
+                  info,
+                });
+              }
+            };
+            return { ok: true, wokeByAttach: true, isWakeLeader: true, finishWake, leaderResult: null };
+          }
+
+          const out = { ok: true, wokeByAttach: true, leaderResult: null };
+          finishShared(out);
+          return out;
+        }
+
+        invalidate();
+        this._recordWakeFailure(key);
+        let failOut;
+        if (code === 'COMPUTE_FUND_TOO_LOW') {
+          failOut = { ok: false, status: 402, kind: 'service_poor', info };
+        } else if (code === 'COMPUTE_SERVICE_OFFLINE') {
+          failOut = { ok: false, status: 503, kind: 'service_paused', info };
+        } else if (code === 'RPC_BUSY') {
+          failOut = { ok: false, status: 503, kind: 'busy', detail: 'Gateway RPC queue is busy.' };
+        } else {
+          failOut = { ok: false, status: 502, kind: 'upstream_error', detail: err.message || code };
+        }
+        finishShared(failOut);
+        return failOut;
+      }
+    })();
   }
 
   _sendServiceError(res, method, errObj, label) {
     if (res.headersSent) return;
+    if (errObj.kind === 'rate_limited') {
+      return sendHtml(
+        res,
+        429,
+        renderError(429, 'Too Many Requests', 'Cache-miss rate limit exceeded. Retry shortly.', { target: label }),
+        { 'retry-after': String(errObj.retryAfterSec || 1), 'cache-control': 'no-store' },
+        method,
+      );
+    }
     if (errObj.kind === 'service_poor') {
       const info = errObj.info || {};
       const prog = info.programPubkey || '';
@@ -526,6 +792,15 @@ export class ServiceProxy {
         503,
         renderError(503, 'Service Paused', 'This Compute Service is currently offline.', { target: label }),
         { 'cache-control': 'no-store' },
+        method,
+      );
+    }
+    if (errObj.kind === 'wake_cooldown') {
+      return sendHtml(
+        res,
+        503,
+        renderError(503, 'Service Unavailable', errObj.detail || 'Service wake is cooling down.', { target: label }),
+        { 'retry-after': String(errObj.retryAfterSec || 5), 'cache-control': 'no-store' },
         method,
       );
     }
@@ -556,7 +831,7 @@ export class ServiceProxy {
       return sendHtml(
         res,
         503,
-        renderError(503, 'Service Busy', 'This Compute Service is at concurrency capacity. Retry shortly.', { target: label }),
+        renderError(503, 'Service Busy', errObj.detail || 'This Compute Service is at concurrency capacity. Retry shortly.', { target: label }),
         { 'retry-after': '2', 'cache-control': 'no-store' },
         method,
       );
@@ -601,6 +876,9 @@ export class ServiceProxy {
   }
 
   _truthGate(resolved, label) {
+    if (resolved.busy) {
+      return { ok: false, status: 503, kind: 'busy', detail: 'Gateway RPC worker is at capacity.' };
+    }
     if (resolved.allNodesDown) {
       return { ok: false, status: 502, heading: 'Backend Unreachable', detail: 'No configured CES nodes responded.' };
     }
@@ -623,8 +901,17 @@ export class ServiceProxy {
     return { ok: true, node: resolved.node, info };
   }
 
-  async _callLuaHttpParsed(node, dialParams, req, route, body) {
-    const reqBuf = buildUpstreamHttpRequest(req, route, body, this.config);
+  async _callLuaHttpParsed(node, dialParams, req, route, body, { stripConditional = false } = {}) {
+    const reqBuf = buildUpstreamHttpRequest(req, route, body, this.config, { stripConditional });
+    if (reqBuf.length > MAX_LUA_HTTP_REQUEST_BYTES) {
+      return {
+        ok: false,
+        status: 413,
+        kind: 'too_large',
+        heading: 'Payload Too Large',
+        detail: 'Serialized upstream HTTP request exceeded 8 MiB limit.',
+      };
+    }
     const rpcRes = await this.rpc.luaHttp(
       node,
       {
@@ -644,6 +931,9 @@ export class ServiceProxy {
 
   _mapRpcError(err, info) {
     const code = err && err.code ? err.code : 'RPC_ERROR';
+    if (code === 'RPC_BUSY') {
+      return { ok: false, status: 503, kind: 'busy', detail: 'Gateway RPC worker is at capacity.' };
+    }
     if (code === 'COMPUTE_FUND_TOO_LOW') {
       return { ok: false, status: 402, kind: 'service_poor', info };
     }
@@ -665,12 +955,53 @@ export class ServiceProxy {
     return { ok: false, status: 502, heading: 'Bad Gateway', detail: err.message || code };
   }
 
-  async handle(req, res, route) {
-    const method = (req.method || 'GET').toUpperCase();
+  _consumeMissQuota(clientIp) {
+    if (!this.missLimiter) return { allowed: true };
+    return this.missLimiter.take(clientIp);
+  }
+
+  _sendBodyReadError(res, method, bodyRes, label) {
+    if (bodyRes.tooLarge) {
+      return sendHtml(
+        res,
+        413,
+        renderError(
+          413,
+          'Payload Too Large',
+          `Request body exceeded the gateway limit of ${this.config.max_body_bytes} bytes.`,
+          { target: label },
+        ),
+        { 'cache-control': 'no-store', connection: 'close' },
+        method,
+      );
+    }
+    if (bodyRes.timedOut) {
+      return sendHtml(
+        res,
+        408,
+        renderError(408, 'Request Timeout', 'Timed out while reading the request body.', { target: label }),
+        { 'cache-control': 'no-store', connection: 'close' },
+        method,
+      );
+    }
+    if (!res.headersSent) res.destroy();
+  }
+
+  async handle(req, res, route, { clientIp = 'unknown' } = {}) {
+    const method = String(req.method || '').toUpperCase();
+    if (!HTTP_METHOD_RE.test(method)) {
+      return sendHtml(
+        res,
+        405,
+        renderError(405, 'Method Not Allowed', 'Invalid HTTP request method.'),
+        { 'cache-control': 'no-store' },
+        'GET',
+      );
+    }
 
     // Legacy /i/<pid>/ route.
     if (route.kind === 'pid') {
-      return this._handlePid(req, res, route);
+      return this._handlePid(req, res, route, clientIp);
     }
 
     // Resolve @user/<app> -> /h/<pubkey>/<app> first.
@@ -678,7 +1009,16 @@ export class ServiceProxy {
     let label;
     if (route.kind === 'user_service') {
       label = `/@${route.user}/${route.app}`;
+      if (!this.mesh.hasCachedHandle(route.user)) {
+        const rl = this._consumeMissQuota(clientIp);
+        if (!rl.allowed) {
+          return this._sendServiceError(res, method, { kind: 'rate_limited', retryAfterSec: rl.retryAfterSec }, label);
+        }
+      }
       const handle = await this.mesh.resolveHandle(route.user);
+      if (handle.busy) {
+        return this._sendServiceError(res, method, { status: 503, kind: 'busy' }, label);
+      }
       if (handle.allNodesDown) {
         return this._sendServiceError(res, method, { status: 502, heading: 'Backend Unreachable', detail: 'No configured CES nodes responded.' }, label);
       }
@@ -691,27 +1031,20 @@ export class ServiceProxy {
       label = route.target;
     }
 
-    // Read body strictly bounded before dialing upstream.
-    const bodyRes = await readRequestBody(req, this.config.max_body_bytes);
+    // Read body strictly bounded + timed before dialing upstream.
+    const bodyRes = await readRequestBody(req, this.config.max_body_bytes, this.bodyTimeoutMs);
     if (!bodyRes.ok) {
-      if (bodyRes.tooLarge) {
-        return sendHtml(
-          res,
-          413,
-          renderError(
-            413,
-            'Payload Too Large',
-            `Request body exceeded the gateway limit of ${this.config.max_body_bytes} bytes.`,
-            { target: label },
-          ),
-          { 'cache-control': 'no-store', connection: 'close' },
-          method,
-        );
-      }
-      if (!res.headersSent) res.destroy();
-      return;
+      return this._sendBodyReadError(res, method, bodyRes, label);
     }
     const body = bodyRes.body;
+
+    // Rate limit uncached service lookup misses.
+    if (!this.mesh.hasCachedService(target)) {
+      const rl = this._consumeMissQuota(clientIp);
+      if (!rl.allowed) {
+        return this._sendServiceError(res, method, { kind: 'rate_limited', retryAfterSec: rl.retryAfterSec }, label);
+      }
+    }
 
     // Pre-dial truth gate.
     let resolved = await this.mesh.resolveService(target);
@@ -728,25 +1061,31 @@ export class ServiceProxy {
       (method === 'GET' || method === 'HEAD') &&
       !req.headers.authorization &&
       !req.headers.range;
-    const originScope = route.subdomain
-      ? sanitizeReqHeader(req.headers.host).toLowerCase()
-      : (route.mountPrefix || '');
-    const cacheKey = `${node}\0${canonTarget}\0${originScope}\0${route.subpath}${route.search || ''}\0GET`;
+    const normHost = (sanitizeReqHeader(req.headers.host) || this.config.domain || 'localhost').toLowerCase();
+    const proto = getTrustedProto(req);
+    const reqAccept = sanitizeReqHeader(req.headers.accept) || '*/*';
+    const baseCacheKey = `${node}\0${canonTarget}\0${normHost}\0${proto}\0${route.mountPrefix || ''}\0${route.subpath}${route.search || ''}\0GET`;
+    const lookupKey = this.varyAcceptKeys.has(baseCacheKey)
+      ? `${baseCacheKey}\0accept:${reqAccept}`
+      : baseCacheKey;
 
     if (canUseCache) {
-      const hit = this.memCache.get(cacheKey);
-      if (hit) {
+      const hit = this.memCache.get(lookupKey) || (lookupKey !== baseCacheKey ? this.memCache.get(baseCacheKey) : null);
+      if (hit && (!hit.varyAccept || hit.accept === reqAccept)) {
         return this._emitParsedResponse(req, res, hit.parsed);
       }
     }
 
     // Coalesce concurrent cacheable GET misses on the exact same URL.
-    if (canUseCache && method === 'GET' && this.inflightGet.has(cacheKey)) {
-      const shared = await this.inflightGet.get(cacheKey);
-      if (shared && shared.cacheable && shared.parsed) {
+    const inflightKey = lookupKey;
+    if (canUseCache && method === 'GET' && this.inflightGet.has(inflightKey)) {
+      const shared = await this.inflightGet.get(inflightKey);
+      if (shared && shared.cacheable && shared.parsed && (!shared.varyAccept || shared.accept === reqAccept)) {
         return this._emitParsedResponse(req, res, shared.parsed);
       }
     }
+
+    const stripConditional = canUseCache && method === 'GET';
 
     const executeUpstream = async () => {
       for (let attempt = 0; attempt < 2; attempt++) {
@@ -765,10 +1104,10 @@ export class ServiceProxy {
         let leaderHttpRes = null;
         if (info.state === 'hibernated') {
           const wake = await this.ensureAwake(node, target, info, async () => {
-            const release = await this.gate.acquire(serviceKey, req);
+            const release = await this.gate.acquire(serviceKey, res);
             if (!release) return { ok: false, status: 503, kind: 'busy' };
             try {
-              return await this._callLuaHttpParsed(node, { target: dialTarget }, req, route, body);
+              return await this._callLuaHttpParsed(node, { target: dialTarget }, req, route, body, { stripConditional });
             } catch (err) {
               return this._mapRpcError(err, info);
             } finally {
@@ -782,12 +1121,12 @@ export class ServiceProxy {
         if (leaderHttpRes) return leaderHttpRes;
 
         // Per-service concurrency queue.
-        const release = await this.gate.acquire(serviceKey, req);
+        const release = await this.gate.acquire(serviceKey, res);
         if (!release) {
           return { ok: false, status: 503, kind: 'busy' };
         }
         try {
-          return await this._callLuaHttpParsed(node, { target: dialTarget }, req, route, body);
+          return await this._callLuaHttpParsed(node, { target: dialTarget }, req, route, body, { stripConditional });
         } catch (err) {
           const code = err && err.code ? err.code : '';
           if (attempt === 0 && code === 'COMPUTE_INSTANCE_NOT_FOUND' && err.preExec !== false) {
@@ -804,34 +1143,47 @@ export class ServiceProxy {
     };
 
     let outcome;
-    if (canUseCache && method === 'GET' && !this.inflightGet.has(cacheKey)) {
+    if (canUseCache && method === 'GET' && !this.inflightGet.has(inflightKey)) {
       let resolveShared;
       const sharedPromise = new Promise((r) => { resolveShared = r; });
-      this.inflightGet.set(cacheKey, sharedPromise);
+      this.inflightGet.set(inflightKey, sharedPromise);
       try {
         outcome = await executeUpstream();
         let cacheable = false;
+        let varyAccept = false;
         if (outcome.ok) {
           const parsed = outcome.parsed;
           const ttlMs = (parsed.status === 200 || parsed.status === 204 || parsed.status === 301)
             ? parseCacheableTtlMs(parsed.headers['cache-control'])
             : 0;
-          if (ttlMs > 0) {
+          const varyInfo = parseVaryHeader(parsed.headers.vary);
+          if (ttlMs > 0 && varyInfo.cacheable) {
             cacheable = true;
-            this.memCache.set(cacheKey, {
+            varyAccept = varyInfo.varyAccept;
+            let storeKey = baseCacheKey;
+            if (varyAccept) {
+              if (this.varyAcceptKeys.size >= MAX_VARY_ACCEPT_KEYS) {
+                this.varyAcceptKeys.delete(this.varyAcceptKeys.values().next().value);
+              }
+              this.varyAcceptKeys.add(baseCacheKey);
+              storeKey = `${baseCacheKey}\0accept:${reqAccept}`;
+            }
+            this.memCache.set(storeKey, {
               parsed,
-              size: parsed.body.length + 512,
+              varyAccept,
+              accept: reqAccept,
+              size: parsed.body.length + parsed.headerBytes + 128,
               expiresAt: this.now() + ttlMs,
             });
           }
         }
-        resolveShared({ cacheable, parsed: outcome.ok ? outcome.parsed : null });
+        resolveShared({ cacheable, varyAccept, accept: reqAccept, parsed: outcome.ok ? outcome.parsed : null });
       } catch (err) {
-        resolveShared({ cacheable: false, parsed: null });
+        resolveShared({ cacheable: false, varyAccept: false, accept: reqAccept, parsed: null });
         throw err;
       } finally {
-        if (this.inflightGet.get(cacheKey) === sharedPromise) {
-          this.inflightGet.delete(cacheKey);
+        if (this.inflightGet.get(inflightKey) === sharedPromise) {
+          this.inflightGet.delete(inflightKey);
         }
       }
     } else {
@@ -839,56 +1191,80 @@ export class ServiceProxy {
     }
 
     if (!outcome.ok) {
+      if (outcome.kind === 'too_large') {
+        return sendHtml(
+          res,
+          413,
+          renderError(413, 'Payload Too Large', outcome.detail, { target: label }),
+          { 'cache-control': 'no-store', connection: 'close' },
+          method,
+        );
+      }
       return this._sendServiceError(res, method, outcome, label);
     }
     return this._emitParsedResponse(req, res, outcome.parsed);
   }
 
-  async _handlePid(req, res, route) {
-    const method = (req.method || 'GET').toUpperCase();
+  async _handlePid(req, res, route, clientIp) {
+    const method = String(req.method || 'GET').toUpperCase();
     const label = `/i/${route.pidStr}`;
-    const bodyRes = await readRequestBody(req, this.config.max_body_bytes);
-    if (!bodyRes.ok) {
-      if (bodyRes.tooLarge) {
-        return sendHtml(
-          res,
-          413,
-          renderError(
-            413,
-            'Payload Too Large',
-            `Request body exceeded the gateway limit of ${this.config.max_body_bytes} bytes.`,
-            { target: label },
-          ),
-          { 'cache-control': 'no-store', connection: 'close' },
-          method,
-        );
+
+    // Check negative PID cache before touching rate limiter or RPC.
+    const cachedNeg = this.mesh.pidNegCache?.get(route.pidStr, this.now());
+    if (cachedNeg && !cachedNeg.found) {
+      return this._sendServiceError(res, method, { ok: false, status: 404, kind: 'not_found', detail: `Instance ${route.pidStr} was not found.` }, label);
+    }
+
+    if (!this.mesh.hasCachedPid(route.pidStr)) {
+      const rl = this._consumeMissQuota(clientIp);
+      if (!rl.allowed) {
+        return this._sendServiceError(res, method, { kind: 'rate_limited', retryAfterSec: rl.retryAfterSec }, label);
       }
-      if (!res.headersSent) res.destroy();
-      return;
+    }
+
+    const bodyRes = await readRequestBody(req, this.config.max_body_bytes, this.bodyTimeoutMs);
+    if (!bodyRes.ok) {
+      return this._sendBodyReadError(res, method, bodyRes, label);
     }
 
     const body = bodyRes.body;
     let lastErr = { ok: false, status: 404, kind: 'not_found', detail: `Instance ${route.pidStr} was not found.` };
+    let allNotFound = true;
 
     for (const node of this.mesh.nodes) {
       const serviceKey = `${node}\0pid:${route.pidStr}`;
-      const release = await this.gate.acquire(serviceKey, req);
+      const release = await this.gate.acquire(serviceKey, res);
       if (!release) {
         return this._sendServiceError(res, method, { ok: false, status: 503, kind: 'busy' }, label);
       }
       try {
         const out = await this._callLuaHttpParsed(node, { pid: route.pid }, req, route, body);
-        if (!out.ok) return this._sendServiceError(res, method, out, label);
+        if (!out.ok) {
+          if (out.kind === 'too_large') {
+            return sendHtml(
+              res,
+              413,
+              renderError(413, 'Payload Too Large', out.detail, { target: label }),
+              { 'cache-control': 'no-store', connection: 'close' },
+              method,
+            );
+          }
+          return this._sendServiceError(res, method, out, label);
+        }
         return this._emitParsedResponse(req, res, out.parsed);
       } catch (err) {
         if (err && err.code === 'COMPUTE_INSTANCE_NOT_FOUND') {
           lastErr = this._mapRpcError(err, null);
           continue;
         }
+        allNotFound = false;
         return this._sendServiceError(res, method, this._mapRpcError(err, null), label);
       } finally {
         release();
       }
+    }
+    if (allNotFound && typeof this.mesh.markPidNotFound === 'function') {
+      this.mesh.markPidNotFound(route.pidStr);
     }
     return this._sendServiceError(res, method, lastErr, label);
   }

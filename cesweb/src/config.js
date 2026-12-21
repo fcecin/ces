@@ -2,6 +2,10 @@
 
 import fs from 'node:fs';
 
+// Aligned with cesh rpc limits (kMaxLuaHttpRequest = 8 MiB, kMaxLuaHttpMaxResponse = 12 MiB - 4 KiB).
+export const MAX_BODY_BYTES_CAP = 8 * 1024 * 1024 - 65536;
+export const MAX_RESPONSE_BYTES_CAP = 12 * 1024 * 1024 - 4096;
+
 export const DEFAULT_CONFIG = Object.freeze({
   listen: '127.0.0.1:8088',
   domain: 'ces.pubcom.org',
@@ -14,12 +18,14 @@ export const DEFAULT_CONFIG = Object.freeze({
   mem_cache_mb: 64,
   max_body_bytes: 4194304,
   max_response_bytes: 8388608,
-  legacy_pid: true,
+  legacy_pid: false,
   service_domain: '',
   nodes: ['127.0.0.1:53830'],
 });
 
 const KNOWN_KEYS = new Set(Object.keys(DEFAULT_CONFIG));
+const CTL_RE = /[\x00-\x1f\x7f]/;
+const CTL_OR_WS_RE = /[\s\x00-\x1f\x7f]/;
 
 // Strip '#' comment outside quoted strings.
 function stripComment(line) {
@@ -86,9 +92,21 @@ function parseStringArray(raw, lineNo) {
   if (inner === '') return [];
   const items = [];
   let i = 0;
+  let expectValue = true;
+
   while (i < inner.length) {
-    while (i < inner.length && /[\s,]/.test(inner[i])) i++;
+    while (i < inner.length && /\s/.test(inner[i])) i++;
     if (i >= inner.length) break;
+
+    if (!expectValue) {
+      if (inner[i] !== ',') {
+        throw new Error(`config line ${lineNo}: expected ',' between array elements`);
+      }
+      i++;
+      expectValue = true;
+      continue;
+    }
+
     const q = inner[i];
     if (q !== '"' && q !== "'") {
       throw new Error(`config line ${lineNo}: array elements must be quoted strings`);
@@ -107,13 +125,7 @@ function parseStringArray(raw, lineNo) {
     }
     items.push(parseQuotedString(inner.slice(i, j + 1), lineNo));
     i = j + 1;
-    while (i < inner.length && /\s/.test(inner[i])) i++;
-    if (i < inner.length) {
-      if (inner[i] !== ',') {
-        throw new Error(`config line ${lineNo}: expected ',' between array elements`);
-      }
-      i++;
-    }
+    expectValue = false;
   }
   return items;
 }
@@ -199,7 +211,7 @@ export function parseHostPort(spec, { allowZeroPort = false } = {}) {
     throw new Error(`invalid host:port '${spec}'`);
   }
   const s = spec.trim();
-  if (/[\s\x00-\x1f\x7f]/.test(s)) {
+  if (CTL_OR_WS_RE.test(s)) {
     throw new Error(`invalid host:port '${spec}'`);
   }
   let host;
@@ -240,6 +252,17 @@ export function validateConfig(raw) {
     if (typeof cfg[k] !== 'string') {
       throw new Error(`config '${k}' must be a string`);
     }
+    if (CTL_RE.test(cfg[k])) {
+      throw new Error(`config '${k}' contains invalid control characters`);
+    }
+  }
+  for (const k of ['cesh', 'wallet', 'cache_dir']) {
+    if (!cfg[k].trim()) {
+      throw new Error(`config '${k}' must be a non-empty path`);
+    }
+  }
+  if (!cfg.domain.trim() || CTL_OR_WS_RE.test(cfg.domain)) {
+    throw new Error(`config 'domain' must be a non-empty hostname without whitespace`);
   }
   if (typeof cfg.legacy_pid !== 'boolean') {
     throw new Error(`config 'legacy_pid' must be a boolean`);
@@ -247,8 +270,8 @@ export function validateConfig(raw) {
   for (const [k, min, max] of [
     ['cache_mb', 1, 1024 * 1024],
     ['mem_cache_mb', 0, 65536],
-    ['max_body_bytes', 0, 8 * 1024 * 1024],
-    ['max_response_bytes', 1024, 16 * 1024 * 1024],
+    ['max_body_bytes', 0, MAX_BODY_BYTES_CAP],
+    ['max_response_bytes', 1024, MAX_RESPONSE_BYTES_CAP],
   ]) {
     if (!Number.isInteger(cfg[k]) || cfg[k] < min || cfg[k] > max) {
       throw new Error(`config '${k}' must be an integer between ${min} and ${max}`);
@@ -299,14 +322,15 @@ cache_mb = 256
 mem_cache_mb = 64
 
 # Request/response payload caps for Compute Services.
+# Hard ceilings: max_body_bytes <= 8323072, max_response_bytes <= 12578816.
 max_body_bytes = 4194304
 max_response_bytes = 8388608
 
-# Keep legacy /i/<pid>/ routes active.
-legacy_pid = true
+# Legacy /i/<pid>/ routes are disabled by default; enable only if required.
+legacy_pid = false
 
-# Optional wildcard subdomain base for per-service origins (e.g. "svc.ces.pubcom.org").
-# Empty string disables subdomain routing.
+# Recommended for multi-tenant browser origin isolation: wildcard subdomain base
+# for per-service origins (e.g. "svc.ces.pubcom.org"). Empty disables subdomain mode.
 service_domain = ""
 
 # Ordered local CES nodes: primary first, local fleet peers next.

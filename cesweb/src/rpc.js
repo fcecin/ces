@@ -1,12 +1,15 @@
 // src/rpc.js - persistent cesh rpc process pool.
 //
-// Maintains two persistent `cesh rpc` child processes:
-//   1. mainWorker: control RPCs (ping, service_resolve, service_start,
-//      service_list, keyname_resolve, file_stat) + parallel lua_http lanes.
-//   2. bulkWorker: dedicated file_get transfers to out_path so large downloads
-//      never block control or lua_http traffic.
+// Maintains three isolated persistent `cesh rpc` workers, each capped strictly
+// below cesh rpc's kMaxOpenRequests (256) so stdin can never deadlock:
+//   1. lookupWorker: fast control RPCs (ping, service_resolve, service_start,
+//      service_list, keyname_resolve, file_stat, compute_ps)
+//   2. httpWorker:   parallel lua_http lanes
+//   3. bulkWorker:   dedicated file_get transfers to out_path
 
 import { spawn } from 'node:child_process';
+
+const DEFAULT_MAX_LINE_BYTES = 24 * 1024 * 1024;
 
 export class RpcError extends Error {
   constructor(code, message, preExec = true) {
@@ -27,13 +30,16 @@ export class RpcWorker {
     this.shutdownGraceMs = opts.shutdownGraceMs || 1500;
     this.backoffBaseMs = opts.backoffBaseMs || 200;
     this.backoffMaxMs = opts.backoffMaxMs || 5000;
+    this.maxPending = opts.maxPending ?? 96;
+    this.maxLineBytes = opts.maxLineBytes ?? DEFAULT_MAX_LINE_BYTES;
 
     this.child = null;
     this.startedAt = 0;
     this.closing = false;
     this.nextId = 1;
     this.pending = new Map();
-    this.stdoutBuf = Buffer.alloc(0);
+    this.stdoutChunks = [];
+    this.stdoutBytes = 0;
     this.stderrBuf = '';
     this.failures = 0;
     this.nextStartAt = 0;
@@ -50,7 +56,8 @@ export class RpcWorker {
     });
     this.child = child;
     this.startedAt = Date.now();
-    this.stdoutBuf = Buffer.alloc(0);
+    this.stdoutChunks = [];
+    this.stdoutBytes = 0;
     this.stderrBuf = '';
 
     child.stdin.on('error', () => {
@@ -67,18 +74,53 @@ export class RpcWorker {
     return child;
   }
 
+  _abortOversizeLine(child) {
+    this.log(`[${this.name}] stdout line exceeded ${this.maxLineBytes} bytes; restarting worker`);
+    try { child.kill('SIGKILL'); } catch {}
+    this._onChildDown(child, 'oversize stdout line');
+  }
+
+  // O(N) chunk accumulation: Buffer.concat runs only when '\n' arrives, and
+  // trailing bytes are detached so large chunks are never pinned in memory.
   _onStdout(child, chunk) {
-    if (child !== this.child) return;
-    this.stdoutBuf = this.stdoutBuf.length ? Buffer.concat([this.stdoutBuf, chunk]) : chunk;
-    for (;;) {
-      const nl = this.stdoutBuf.indexOf(0x0a);
-      if (nl < 0) break;
-      const line = this.stdoutBuf.subarray(0, nl).toString('utf8').trim();
-      this.stdoutBuf = this.stdoutBuf.subarray(nl + 1);
-      if (!line) continue;
-      this._handleLine(line);
+    if (child !== this.child || !chunk.length) return;
+    let pos = 0;
+
+    while (pos < chunk.length) {
+      const nl = chunk.indexOf(0x0a, pos);
+      if (nl < 0) {
+        const remLen = chunk.length - pos;
+        if (this.stdoutBytes + remLen > this.maxLineBytes) {
+          this._abortOversizeLine(child);
+          return;
+        }
+        const tail = pos === 0 ? chunk : Buffer.from(chunk.subarray(pos));
+        this.stdoutChunks.push(tail);
+        this.stdoutBytes += tail.length;
+        return;
+      }
+
+      const partLen = nl - pos;
+      if (this.stdoutBytes + partLen > this.maxLineBytes) {
+        this._abortOversizeLine(child);
+        return;
+      }
+
+      let lineBuf;
+      if (this.stdoutChunks.length === 0) {
+        lineBuf = chunk.subarray(pos, nl);
+      } else {
+        if (partLen > 0) this.stdoutChunks.push(chunk.subarray(pos, nl));
+        lineBuf = Buffer.concat(this.stdoutChunks, this.stdoutBytes + partLen);
+        this.stdoutChunks = [];
+        this.stdoutBytes = 0;
+      }
+
+      const line = lineBuf.toString('utf8').trim();
+      pos = nl + 1;
+      if (line) this._handleLine(line);
+      if (child !== this.child) return;
     }
-    if (this.stdoutBuf.length === 0) this.stdoutBuf = Buffer.alloc(0);
   }
 
   _onStderr(chunk) {
@@ -124,7 +166,8 @@ export class RpcWorker {
   _onChildDown(child, reason) {
     if (child !== this.child) return;
     this.child = null;
-    this.stdoutBuf = Buffer.alloc(0);
+    this.stdoutChunks = [];
+    this.stdoutBytes = 0;
 
     const aliveMs = Date.now() - this.startedAt;
     if (!this.closing) {
@@ -151,12 +194,19 @@ export class RpcWorker {
     if (this.closing) {
       throw new RpcError('RPC_CLOSED', `${this.name} worker is closed`, true);
     }
+    if (this.pending.size >= this.maxPending) {
+      throw new RpcError('RPC_BUSY', `${this.name} worker queue full (${this.maxPending})`, true);
+    }
+
     const now = Date.now();
     if (!this.child && this.nextStartAt > now) {
       const waitMs = this.nextStartAt - now;
       await new Promise((r) => setTimeout(r, waitMs));
       if (this.closing) {
         throw new RpcError('RPC_CLOSED', `${this.name} worker is closed`, true);
+      }
+      if (this.pending.size >= this.maxPending) {
+        throw new RpcError('RPC_BUSY', `${this.name} worker queue full (${this.maxPending})`, true);
       }
     }
 
@@ -234,17 +284,26 @@ export class RpcPool {
     this.cesh = opts.cesh || 'cesh';
     this.wallet = opts.wallet || '';
     this.log = opts.log || (() => {});
-    this.main = opts.mainWorker || new RpcWorker({
-      name: 'rpc-main',
+    this.lookup = opts.lookupWorker || new RpcWorker({
+      name: 'rpc-lookup',
       cesh: this.cesh,
       log: this.log,
-      defaultTimeoutMs: opts.mainTimeoutMs || 15000,
+      defaultTimeoutMs: opts.lookupTimeoutMs || 15000,
+      maxPending: opts.maxLookupPending ?? 96,
+    });
+    this.http = opts.httpWorker || new RpcWorker({
+      name: 'rpc-http',
+      cesh: this.cesh,
+      log: this.log,
+      defaultTimeoutMs: opts.httpTimeoutMs || 15000,
+      maxPending: opts.maxHttpPending ?? 96,
     });
     this.bulk = opts.bulkWorker || new RpcWorker({
       name: 'rpc-bulk',
       cesh: this.cesh,
       log: this.log,
       defaultTimeoutMs: opts.bulkTimeoutMs || 60000,
+      maxPending: opts.maxBulkPending ?? 16,
     });
   }
 
@@ -255,35 +314,39 @@ export class RpcPool {
   }
 
   ping(server, opts) {
-    return this.main.call('ping', { server }, opts);
+    return this.lookup.call('ping', { server }, opts);
   }
 
   peerInfo(server, index = 0, opts) {
-    return this.main.call('peer_info', { server, index }, opts);
+    return this.lookup.call('peer_info', { server, index }, opts);
   }
 
   keynameResolve(server, name, opts) {
-    return this.main.call('keyname_resolve', { server, name }, opts);
+    return this.lookup.call('keyname_resolve', { server, name }, opts);
   }
 
   aliasGet(server, params, opts) {
-    return this.main.call('alias_get', { server, ...params }, opts);
+    return this.lookup.call('alias_get', { server, ...params }, opts);
   }
 
   serviceResolve(server, target, opts) {
-    return this.main.call('service_resolve', this._withWallet(server, { target }), opts);
+    return this.lookup.call('service_resolve', this._withWallet(server, { target }), opts);
   }
 
   serviceStart(server, target, opts) {
-    return this.main.call('service_start', this._withWallet(server, { target }), opts);
+    return this.lookup.call('service_start', this._withWallet(server, { target }), opts);
   }
 
   serviceList(server, opts) {
-    return this.main.call('service_list', this._withWallet(server), opts);
+    return this.lookup.call('service_list', this._withWallet(server), opts);
+  }
+
+  computePs(server, opts) {
+    return this.lookup.call('compute_ps', this._withWallet(server), opts);
   }
 
   fileStat(server, filePath, opts) {
-    return this.main.call('file_stat', this._withWallet(server, { path: filePath }), opts);
+    return this.lookup.call('file_stat', this._withWallet(server, { path: filePath }), opts);
   }
 
   fileGet(server, params, opts) {
@@ -291,10 +354,10 @@ export class RpcPool {
   }
 
   luaHttp(server, params, opts) {
-    return this.main.call('lua_http', this._withWallet(server, params), opts);
+    return this.http.call('lua_http', this._withWallet(server, params), opts);
   }
 
   async close() {
-    await Promise.all([this.main.close(), this.bulk.close()]);
+    await Promise.all([this.lookup.close(), this.http.close(), this.bulk.close()]);
   }
 }

@@ -18,16 +18,19 @@ esac
 [ "${CACHE_DIR#/}" != "$CACHE_DIR" ] || { echo "CACHE_DIR must be absolute: '$CACHE_DIR'" >&2; exit 1; }
 
 echo "==> clearing cesweb cache on $HOST ($CACHE_DIR)"
-ssh -o BatchMode=yes "$HOST" "
-  set -e
-  systemctl stop '$SERVICE'
-  rm -rf -- '$CACHE_DIR'
-  mkdir -p -- '$CACHE_DIR'
-  chown -R cesweb:cesweb '$CACHE_DIR'
-  systemctl start '$SERVICE'
-  sleep 1
-  systemctl is-active '$SERVICE'
-  curl -sf http://127.0.0.1:8088/healthz
-"
+ssh -o BatchMode=yes "$HOST" -- bash -s -- "$SERVICE" "$CACHE_DIR" <<'EOF'
+set -euo pipefail
+SERVICE="$1"
+CACHE_DIR="$2"
+systemctl stop "$SERVICE"
+rm -rf -- "$CACHE_DIR"
+mkdir -p -- "$CACHE_DIR"
+chown -R cesweb:cesweb "$CACHE_DIR"
+chmod 0750 "$CACHE_DIR"
+systemctl start "$SERVICE"
+sleep 1
+systemctl is-active "$SERVICE"
+curl -sf http://127.0.0.1:8088/healthz
+EOF
 echo
 echo "==> done."
