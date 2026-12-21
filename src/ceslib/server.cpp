@@ -7696,6 +7696,13 @@ std::string CesServer::_exportConfig(std::string* errReason) {
       o << "compute_work_dir = " << q(cfg_.cesComputeWorkDir) << "\n";
     if (!cfg_.cesComputeChildBinary.empty())
       o << "compute_child_binary = " << q(cfg_.cesComputeChildBinary) << "\n";
+    if (!cfg_.cesComputeWorkerBinary.empty())
+      o << "compute_worker_binary = " << q(cfg_.cesComputeWorkerBinary) << "\n";
+    o << "compute_worker_count = " << cfg_.computeWorkerCount << "\n";
+    o << "compute_micro_mem_max = " << cfg_.computeMicroMemMax << "\n";
+    o << "compute_micro_quantum_ms = " << cfg_.computeMicroQuantumMs << "\n";
+    o << "compute_mem_budget = " << cfg_.computeMemBudget << "\n";
+    o << "compute_cpu_budget_pct = " << cfg_.computeCpuBudgetPct << "\n";
     if (!cfg_.cesExtensionsDir.empty())
       o << "extensions_dir = " << q(cfg_.cesExtensionsDir) << "\n";
     o << "ext_funding_per_day = " << extFundingPerDay() << "\n";

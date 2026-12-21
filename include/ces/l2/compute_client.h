@@ -78,7 +78,7 @@ public:
     uint16_t plexPort = 0;
     bool acceptsConn = false;
     uint64_t startedAtUs = 0;
-    uint8_t wakePolicy = 0;  // 0=manual, 1=wake_on_call, 2=always_on
+    uint8_t wakePolicy = 0;  // 0=manual, 1=wake_on_call
     uint32_t idleSleepS = 0;
     uint8_t tier = 0;        // 0=micro, 1=dedicated
     uint64_t memMax = 0;
@@ -96,7 +96,7 @@ public:
     bool unpinCode = false;
     bool autoStart = false;
     uint64_t initialDeposit = 0;
-    uint8_t wakePolicy = 0;
+    uint8_t wakePolicy = 1;  // wake_on_call
     uint32_t idleSleepS = 600;
     uint8_t tier = 0;
     uint64_t memMax = 0;

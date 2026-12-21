@@ -24,9 +24,11 @@
 
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/executor_work_guard.hpp>
+#include <toml++/toml.hpp>
 
 #include <chrono>
 #include <cstring>
+#include <fstream>
 #include <optional>
 #include <string>
 #include <thread>
@@ -162,6 +164,39 @@ struct KvFixture {
   }
   uint64_t statSize(const std::string& name) {
     return exec(req(FLAT_STAT, name)).size;
+  }
+  fs::path sidecarPath(const std::string& name) {
+    return fs::path(server->_config().cesFileStoreDir) /
+           (name.substr(1) + ".sidecar.toml");
+  }
+  fs::path contentPath(const std::string& name) {
+    return fs::path(server->_config().cesFileStoreDir) / name.substr(1);
+  }
+  // The totals of the metered store.
+  void totals(uint64_t& files, uint64_t& bytes) {
+    BOOST_REQUIRE(server->fileHandler()->storeStats(files, bytes));
+  }
+  // Make a store look as if its last activity was `secs` ago. `sidecar` moves
+  // the sidecar's modified_us back, and `files` moves the write times of the
+  // store directory and of its files back.
+  void ageStore(const std::string& name, uint64_t secs, bool sidecar, bool files) {
+    if (sidecar) {
+      const fs::path sp = sidecarPath(name);
+      toml::table t = toml::parse_file(sp.string());
+      const int64_t mod = t["modified_us"].value_or<int64_t>(0);
+      t.insert_or_assign("modified_us",
+                         mod - static_cast<int64_t>(secs) * 1'000'000);
+      std::ofstream(sp.string(), std::ios::trunc) << t << '\n';
+    }
+    if (files) {
+      const fs::path cp = contentPath(name);
+      std::vector<fs::path> all{cp};
+      for (fs::directory_iterator it(cp), end; it != end; ++it)
+        all.push_back(it->path());
+      for (const auto& p : all)
+        fs::last_write_time(
+            p, fs::last_write_time(p) - static_cast<std::time_t>(secs));
+    }
   }
   // The sidecar `size` field read straight off disk (the store's disk-use estimate).
   uint64_t sidecarSize(const std::string& name) {
@@ -430,8 +465,8 @@ BOOST_AUTO_TEST_CASE(EventsLogStaysBoundedAndReloads) {
 BOOST_AUTO_TEST_CASE(SidecarSizeIsDiskEstimateDecoupledFromStat) {
   const std::string name = home() + "quota.kv";
   createStore(name);
-  // Fresh store reserves the compaction floor on disk; STAT reports 0 logical.
-  BOOST_CHECK_GE(sidecarSize(name), 64u * 1024);
+  // Fresh store reserves its base size on disk; STAT reports 0 logical.
+  BOOST_CHECK_GE(sidecarSize(name), 4u * 1024);
   BOOST_CHECK_EQUAL(statSize(name), 0u);
 
   // Grow with distinct keys so live data climbs well past the floor.
@@ -444,7 +479,7 @@ BOOST_AUTO_TEST_CASE(SidecarSizeIsDiskEstimateDecoupledFromStat) {
   BOOST_TEST_MESSAGE("logical=" << logical << " sidecar-disk=" << estDisk);
   BOOST_CHECK_GT(logical, 100u * 1024);        // real data accounted by STAT
   BOOST_CHECK_GE(estDisk, logical);            // estimate covers the disk
-  BOOST_CHECK_GE(estDisk, 64u * 1024);         // never below the floor
+  BOOST_CHECK_GE(estDisk, 4u * 1024);          // never below the floor
 }
 
 // Regression: flat ops (STAT et al.) roll whole-file rent via
@@ -469,6 +504,108 @@ BOOST_AUTO_TEST_CASE(KvFileImmuneToWholeFileRentOnFlatOps) {
   CES_REQUIRE_OK(rp.status);
   BOOST_REQUIRE(rp.found);
   BOOST_CHECK_EQUAL(s_(rp.value), "v");
+}
+
+// A new store takes one 4 KiB block of the store cap, not the 64 KiB step of
+// the events log compaction. The sidecar size follows the disk estimate in
+// steps of one block, and the store totals stay equal to the sidecar sizes.
+BOOST_AUTO_TEST_CASE(NewStoreTakesOneBlockAndTheTotalsFollow) {
+  uint64_t f0 = 0, b0 = 0;
+  totals(f0, b0);
+  const std::string name = home() + "block.kv";
+  createStore(name);
+  BOOST_CHECK_EQUAL(sidecarSize(name), 4u * 1024);
+  uint64_t f1 = 0, b1 = 0;
+  totals(f1, b1);
+  BOOST_CHECK_EQUAL(f1, f0 + 1);
+  BOOST_CHECK_EQUAL(b1, b0 + 4u * 1024);
+
+  // 40 cells of 1 KiB: the estimate goes far past one block, below the 64 KiB
+  // step of the old accounting.
+  const std::string val(1024, 'x');
+  for (int i = 0; i < 40; ++i)
+    CES_REQUIRE_OK(put(name, "k" + std::to_string(i), val, 1'000'000'000'000ull));
+  const uint64_t logical = statSize(name);
+  const uint64_t est = sidecarSize(name);
+  BOOST_CHECK_GT(logical, 40u * 1024);
+  BOOST_CHECK_LT(logical, 64u * 1024);
+  // The sidecar is at most one block behind the live data.
+  BOOST_CHECK_GT(est + 4u * 1024, logical);
+  uint64_t f2 = 0, b2 = 0;
+  totals(f2, b2);
+  BOOST_CHECK_EQUAL(f2, f1);
+  BOOST_CHECK_EQUAL(b2, b0 + est);
+}
+
+// A kv file owes no whole-file rent, so the JIT GC of a full store does not
+// delete it. Only its cells pay rent.
+BOOST_AUTO_TEST_CASE(JitGcKeepsAKvFile) {
+  const std::string name = home() + "gcsafe.kv";
+  createStore(name);
+  CES_REQUIRE_OK(put(name, "k", "v", 1'000'000'000'000ull));
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+
+  // A CREATE larger than the cap runs the GC and fails.
+  auto big = req(0x01, home() + "toobig");
+  big.size = server->_config().cesFileStoreMaxBytes + 1;
+  CES_CHECK_RC_EQ(exec(big).status, CES_ERROR_STORE_FULL);
+
+  auto r = req(KV_GET, name); r.key = b_("k");
+  auto rp = exec(r);
+  CES_REQUIRE_OK(rp.status);
+  BOOST_REQUIRE(rp.found);
+  BOOST_CHECK_EQUAL(s_(rp.value), "v");
+}
+
+// A kv file with no cell pays no rent, so the daily sweep removes it when it
+// had no activity for a day. A new store, a store with a funded cell, and a
+// store with recent activity stay.
+BOOST_AUTO_TEST_CASE(SweepRemovesAnEmptyStoreAfterADay) {
+  constexpr uint64_t k25h = 25 * 3600;
+  const std::string idle = home() + "idle.kv";
+  const std::string used = home() + "used.kv";
+  const std::string busy = home() + "busy.kv";
+  createStore(idle);
+  createStore(used);
+  createStore(busy);
+  CES_REQUIRE_OK(put(used, "rich", "y", 1'000'000'000'000ull));
+  uint64_t f0 = 0, b0 = 0;
+  totals(f0, b0);
+
+  // New and empty: the sweep keeps all three.
+  server->fileHandler()->sweepKvRent();
+  CES_REQUIRE_OK(exec(req(FLAT_STAT, idle)).status);
+  CES_REQUIRE_OK(exec(req(FLAT_STAT, used)).status);
+  CES_REQUIRE_OK(exec(req(FLAT_STAT, busy)).status);
+
+  // 25 hours pass for `idle` and `used`. `busy` has an old sidecar, but its
+  // files show activity now.
+  ageStore(idle, k25h, /*sidecar=*/true, /*files=*/true);
+  ageStore(used, k25h, /*sidecar=*/true, /*files=*/true);
+  ageStore(busy, k25h, /*sidecar=*/true, /*files=*/false);
+  server->fileHandler()->sweepKvRent();
+
+  CES_CHECK_RC_EQ(exec(req(FLAT_STAT, idle)).status, CES_ERROR_FILE_NOT_FOUND);
+  BOOST_CHECK(!fs::exists(sidecarPath(idle)));
+  BOOST_CHECK(!fs::exists(contentPath(idle)));
+  uint64_t f1 = 0, b1 = 0;
+  totals(f1, b1);
+  BOOST_CHECK_EQUAL(f1, f0 - 1);
+  BOOST_CHECK_EQUAL(b1, b0 - 4u * 1024);
+
+  CES_REQUIRE_OK(exec(req(FLAT_STAT, busy)).status);
+  { auto r = req(KV_GET, used); r.key = b_("rich");
+    auto rp = exec(r);
+    CES_REQUIRE_OK(rp.status);
+    BOOST_REQUIRE(rp.found);
+    BOOST_CHECK_EQUAL(s_(rp.value), "y"); }
+
+  // The path is free again, and a new store there starts empty.
+  createStore(idle);
+  BOOST_CHECK_EQUAL(statSize(idle), 0u);
+  CES_REQUIRE_OK(put(idle, "k", "v", 1'000'000'000'000ull));
+  { auto r = req(KV_GET, idle); r.key = b_("k");
+    BOOST_CHECK(exec(r).found); }
 }
 
 // The trustless "anyone funds any entry there" path: an external funder binds

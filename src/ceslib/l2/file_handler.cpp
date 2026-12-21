@@ -56,6 +56,7 @@
 #include <memory>
 #include <mutex>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <unordered_map>
 
 #include <cryptopp/sha.h>
@@ -475,6 +476,10 @@ namespace {
 // more than this floor (so a small store does not snapshot on every write).
 constexpr uint64_t kKvCompactFloorBytes = 64 * 1024;
 
+// Base disk use of a kv-backed store (one filesystem block), and the step of
+// its sidecar size.
+constexpr uint64_t kStoreBaseBytes = 4 * 1024;
+
 // Open (or return the cached) logkv store for kv-file `name`. The content
 // directory must already exist (the driver creates it at CREATE). Returns
 // nullptr if the directory is missing or logkv fails to load. Caller holds
@@ -664,7 +669,7 @@ struct Sidecar {
   std::array<uint8_t, 32> service_code_sha256{}; // all-zero = unpinned
   bool service_allow_foreign_unpinned = false;
   uint8_t service_wake_policy =
-      static_cast<uint8_t>(ServiceWakePolicy::Manual);
+      static_cast<uint8_t>(ServiceWakePolicy::WakeOnCall);
   uint32_t service_idle_sleep_s = kDefaultServiceIdleSleepS;
   uint8_t service_tier = static_cast<uint8_t>(ServiceTier::Micro);
   uint64_t service_mem_max = 0;
@@ -1035,6 +1040,14 @@ uint64_t computeOwedRent(uint64_t size, int64_t feeRent,
   return static_cast<uint64_t>(owed);
 }
 
+// Bytes that pay whole-file rent from the program account. The cells of a
+// service and of a kv file pay their own rent (sweepKvRent).
+inline uint64_t wholeFileRentBytes(const Sidecar& s) {
+  if (s.type == kFileTypeService) return kStoreBaseBytes;
+  if (s.type == kFileTypeKv)      return 0;
+  return s.size;
+}
+
 // The rent a file owes from its last charge to now: the rent index span
 // since its last charge (FileHandler::rentIndex). A sidecar from before the
 // index, or with an index past the store's (a lost store meta), pays the
@@ -1042,9 +1055,10 @@ uint64_t computeOwedRent(uint64_t size, int64_t feeRent,
 // use this, so they agree on which files are broke.
 uint64_t owedRentOf(const Sidecar& sc, int64_t feeRent, uint64_t nowUs,
                     uint64_t indexNow) {
+  const uint64_t bytes = wholeFileRentBytes(sc);
   if (sc.has_rent_index && indexNow >= sc.rent_index)
-    return rentForIndexSpan(sc.size, feeRent, indexNow - sc.rent_index);
-  return computeOwedRent(sc.size, feeRent, sc.last_rent_us, nowUs);
+    return rentForIndexSpan(bytes, feeRent, indexNow - sc.rent_index);
+  return computeOwedRent(bytes, feeRent, sc.last_rent_us, nowUs);
 }
 
 // Mark a rent charge at (nowUs, indexNow) in the sidecar.
@@ -1075,6 +1089,8 @@ uint64_t heldFor(CesServer* server, const Sidecar& sc) {
 //   in-flight op.
 // - If owed is zero (same microsecond, free-tier, etc.): no-op,
 //   returns true. Caller may skip writing the sidecar.
+// `*charged` is true when rent was debited. The caller then writes the
+// sidecar, or the next charge takes the same rent again.
 // True iff sc.program_pubkey is non-zero (the file has a program account).
 bool sidecarHasProgramAccount(const Sidecar& sc) {
   for (auto b : sc.program_pubkey)
@@ -1221,19 +1237,59 @@ bool loadSidecar(CesServer* server, const std::string& dir,
   return reconcileOneServerZoneFile(server, dir, name, sc);
 }
 
+// Remove a metered file from the disk and the indexes, and notify. The caller
+// holds neither the kv mutex nor the store-meta mutex.
+void removeMeteredFile(CesServer* server, const std::string& dir,
+                       const std::filesystem::path& cPath,
+                       const std::filesystem::path& sPath,
+                       const Sidecar& sc) {
+  FileHandler* fh = server->fileHandler();
+  const bool kvBacked = isKvBacked(sc.type);
+  if (kvBacked && fh->kv_) {
+    std::lock_guard<std::mutex> klk(fh->kv_->mutex);
+    fh->kv_->dropKeyLocked(cPath.string());
+  }
+  std::error_code ec;
+  if (kvBacked) std::filesystem::remove_all(cPath, ec);
+  else          std::filesystem::remove(cPath, ec);
+  std::filesystem::remove(sPath, ec);
+  {
+    std::lock_guard qlk(fh->quarantineIndexMutex_);
+    fh->quarantinedFiles_.erase(sc.name);
+  }
+  {
+    std::filesystem::path p = cPath.parent_path();
+    std::filesystem::path base = dir;
+    while (p != base) {
+      std::error_code rmec;
+      if (!std::filesystem::remove(p, rmec)) break;
+      p = p.parent_path();
+    }
+  }
+  {
+    std::lock_guard lk(fh->storeMetaMutex_);
+    adjustStoreMeta(fh, dir, -1, -static_cast<int64_t>(sc.size));
+  }
+  unindexFile(fh, sc.name);
+  notifyDeletion(server, sc.name);
+  notifyFileEvent(server, "delete", sc.name, sc.size,
+                  hexOf(sc.owner_pubkey.data(), sc.owner_pubkey.size()));
+}
+
 bool chargeRentOrDelete(CesServer* server,
                         const std::filesystem::path& cPath,
                         const std::filesystem::path& sPath,
                         Sidecar& sc,
                         int64_t feeRent,
-                        const std::string& dir) {
+                        const std::string& dir,
+                        bool* charged = nullptr) {
+  if (charged) *charged = false;
   // /s/ files are unmetered. Never accrue rent, never die of
   // exhaustion. Caller may skip writing the sidecar (last_rent_us
   // is never advanced).
   if (isServerZone(sc.name)) return true;
-  // kv and service files pay storage rent per cell (the daily sweep counts
-  // down each cell's prepaid header), not per whole-file byte.
-  if (isKvBacked(sc.type)) return true;
+  // A kv file pays rent per cell only (sweepKvRent).
+  if (sc.type == kFileTypeKv) return true;
   uint64_t now = getMicrosSinceEpoch();
   // The elapsed rent follows the multiplier over the elapsed time.
   uint64_t indexNow = server && server->fileHandler()
@@ -1254,32 +1310,11 @@ bool chargeRentOrDelete(CesServer* server,
         heldFor(server, sc) >= owed)
       return true;
     // Exhausted. Delete content + sidecar, update store meta, and notify.
-    std::error_code ec;
-    std::filesystem::remove(cPath, ec);
-    std::filesystem::remove(sPath, ec);
-    if (server->fileHandler()) {
-      std::lock_guard qlk(server->fileHandler()->quarantineIndexMutex_);
-      server->fileHandler()->quarantinedFiles_.erase(sc.name);
-    }
-    // Best-effort rmdir of empty parents.
-    {
-      std::filesystem::path p = cPath.parent_path();
-      std::filesystem::path base = dir;
-      while (p != base) {
-        std::error_code rmec;
-        if (!std::filesystem::remove(p, rmec)) break;
-        p = p.parent_path();
-      }
-    }
-    {
-      std::lock_guard lk(server->fileHandler()->storeMetaMutex_);
-      adjustStoreMeta(server->fileHandler(), dir, -1, -static_cast<int64_t>(sc.size));
-    }
-    unindexFile(server->fileHandler(), sc.name);
-    notifyDeletion(server, sc.name);
+    removeMeteredFile(server, dir, cPath, sPath, sc);
     return false;
   }
   markRentCharged(sc, now, indexNow);
+  if (charged) *charged = true;
   return true;
 }
 
@@ -1609,15 +1644,11 @@ struct ServiceSidecarInit {
   std::string codePath;
   std::array<uint8_t, 32> codeSha256{};
   bool allowForeignUnpinned = false;
-  uint8_t wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::Manual);
+  uint8_t wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::WakeOnCall);
   uint32_t idleSleepS = kDefaultServiceIdleSleepS;
   uint8_t tier = static_cast<uint8_t>(ServiceTier::Micro);
   uint64_t memMax = 0;
 };
-
-// Per-owner cap on permanent Compute Services to prevent unbounded store-cap
-// exhaustion via cheap 64 KiB reservations.
-constexpr size_t kMaxServicesPerOwner = 2048;
 
 // CREATE core, shared by both adapters and createService; runs after the async
 // zone gate. Off-strand: path/cap/GC/upfront checks, keypair gen, file + sidecar
@@ -1632,21 +1663,11 @@ CreateOutcome createCore(CesServer* server, const std::string& name,
   if (rc != CES_OK) return { rc, 0, 0 };
   const bool serverZone = isServerZone(name);
   const bool kvBacked = isKvBacked(type);
-  if (type == kFileTypeService && !serverZone) {
-    std::string ownerHex = hexOf(caller.data(), 32);
-    std::lock_guard<std::mutex> slk(server->fileHandler()->serviceIndexMutex_);
-    auto it = server->fileHandler()->servicesByOwner_.find(ownerHex);
-    if (it != server->fileHandler()->servicesByOwner_.end() &&
-        it->second.size() >= kMaxServicesPerOwner) {
-      return { CES_ERROR_STORE_FULL, 0, 0 };
-    }
-  }
-  const uint64_t capCheckSize =
-      (type == kFileTypeService) ? kKvCompactFloorBytes : size;
+  const uint64_t storeBytes = kvBacked ? kStoreBaseBytes : size;
   if (!serverZone) {
     std::lock_guard lk(server->fileHandler()->storeMetaMutex_);
     uint8_t capRc = checkCapAndMaybeGc(server, cfg.cesFileStoreDir, cfg.cesFileStoreMaxBytes,
-                                       cfg.feeFileRent, capCheckSize);
+                                       cfg.feeFileRent, storeBytes);
     if (capRc != CES_OK) return { capRc, 0, 0 };
   }
   uint64_t upfrontBurn = 0;
@@ -1654,13 +1675,11 @@ CreateOutcome createCore(CesServer* server, const std::string& name,
     // /s/ is unmetered; a plain kv store starts empty and has no store-level pot
     // (cells are funded, and burned, per-key).
     initialDeposit = 0;
-  } else if (type == kFileTypeService) {
-    // Services pay KV storage per cell (sweepKvRent) and compute upfront at
-    // start; 100% of initialDeposit lands in the service's program account.
-    upfrontBurn = 0;
   } else {
-    upfrontBurn = computeOwedRent(size, cfg.feeFileRent, 0, kGcDebounceUs,
-                                  server->fileHandler()->rentBpWith(size));
+    // A service pays the upfront rent on its base shell.
+    const uint64_t rentBytes = (type == kFileTypeService) ? kStoreBaseBytes : size;
+    upfrontBurn = computeOwedRent(rentBytes, cfg.feeFileRent, 0, kGcDebounceUs,
+                                  server->fileHandler()->rentBpWith(rentBytes));
     if (initialDeposit < upfrontBurn) return { CES_ERROR_INSUFFICIENT_BALANCE, 0, 0 };
   }
   const uint64_t programAccountInitial =
@@ -1696,6 +1715,8 @@ CreateOutcome createCore(CesServer* server, const std::string& name,
     std::filesystem::create_directory(cPath, ec);
     if (ec) return { CES_ERROR_INTERNAL, 0, 0 };
     std::lock_guard<std::mutex> lk(server->fileHandler()->kv_->mutex);
+    // GC removes a store's directory and leaves its handle in the cache.
+    server->fileHandler()->kv_->dropKeyLocked(cPath.string());
     if (!kvStoreOpenLocked(server, cfg.cesFileStoreDir, name)) {
       std::filesystem::remove_all(cPath, ec);
       return { CES_ERROR_INTERNAL, 0, 0 };
@@ -1715,8 +1736,8 @@ CreateOutcome createCore(CesServer* server, const std::string& name,
   std::memcpy(s.program_privkey.data(), progPriv.data(), 32);
   s.price_per_kb = pricePerKb;
   // A flat file's sidecar size is its byte length; a kv/service store's is its
-  // estimated disk use (live + events), which starts at the compaction floor.
-  s.size = kvBacked ? kKvCompactFloorBytes : size;
+  // estimated disk use (live + events), which starts at the base size.
+  s.size = storeBytes;
   s.type = type;
   if (type == kFileTypeService && svcInit) {
     s.service_code_path = svcInit->codePath;
@@ -1742,7 +1763,7 @@ CreateOutcome createCore(CesServer* server, const std::string& name,
   if (!serverZone) {
     std::lock_guard lk(server->fileHandler()->storeMetaMutex_);
     adjustStoreMeta(server->fileHandler(), cfg.cesFileStoreDir, +1,
-        static_cast<int64_t>(kvBacked ? kKvCompactFloorBytes : size));
+                    static_cast<int64_t>(storeBytes));
   }
   noteServerZoneMutation(server, name);
   notifyFileEvent(server, "create", name, s.size,
@@ -2283,18 +2304,16 @@ StatOutcome statCore(CesServer* server, const std::string& name,
     return { CES_ERROR_FILE_NOT_FOUND, {}, 0, 0, 0, 0, 0 };
   if (!chargeRentOrDelete(server, cPath, sPath, sc, cfg.feeFileRent, cfg.cesFileStoreDir))
     return { CES_ERROR_FILE_NOT_FOUND, {}, 0, 0, 0, 0, 0 };
-  // For a kv file the reported size is its live data (the counter), not the
-  // sidecar's disk-use estimate; and kv rent is per-cell (chargeRentOrDelete is
-  // a no-op for kv) so there is no rent advance to persist -- skip the sidecar
-  // write. Flat files persist the rent advance.
+  // Persist the rent advance. A kv file has none.
+  if (sc.type != kFileTypeKv) writeSidecar(sPath, sc);
+  // For a kv-backed file the reported size is its live data (the counter), not
+  // the sidecar's disk-use estimate.
   uint64_t reportSize = sc.size;
   if (isKvBacked(sc.type)) {
     std::lock_guard<std::mutex> kvLk(server->fileHandler()->kv_->mutex);
     if (kvStoreOpenLocked(server, cfg.cesFileStoreDir, name))
       reportSize = server->fileHandler()->kv_->liveBytes[
           resolveContentPath(cfg.cesFileStoreDir, name).string()];
-  } else {
-    writeSidecar(sPath, sc);
   }
 
   minx::Hash prog{};
@@ -2727,12 +2746,12 @@ struct KvRangeOutcome   { uint8_t status; ces::Bytes effectiveHi;
                           std::vector<ces::Bytes> values; };
 
 // Update a kv store's sidecar `size` -- its estimated disk use (live bytes +
-// current events log, floored) -- and the matching global store meta, but only
-// when that estimate has moved by at least the floor since the last write, so
-// ordinary ops write no sidecar. reservedBytes caches the last-written size
-// (seeded from the sidecar on first touch) so the check needs no sidecar read
-// and stays equal to the sidecar (global total == sum of sidecar sizes). Caller
-// holds the kv mutex.
+// current events log, floored at kStoreBaseBytes) -- and the matching global
+// store meta, but only when that estimate has moved by at least
+// kStoreBaseBytes since the last write, so ordinary ops write no sidecar.
+// reservedBytes caches the last-written size (seeded from the sidecar on first
+// touch) so the check needs no sidecar read and stays equal to the sidecar
+// (global total == sum of sidecar sizes). Caller holds the kv mutex.
 void kvRefreshQuotaLocked(CesServer* server, const std::string& dir,
                           const std::string& name, KvStore* st) {
   auto& cache = *server->fileHandler()->kv_;
@@ -2755,9 +2774,9 @@ void kvRefreshQuotaLocked(CesServer* server, const std::string& dir,
 
   uint64_t live = cache.liveBytes[key];
   uint64_t estDisk =
-      std::max<uint64_t>(kKvCompactFloorBytes, live + st->getEventsFileSize());
+      std::max<uint64_t>(kStoreBaseBytes, live + st->getEventsFileSize());
   uint64_t diff = estDisk > reserved ? estDisk - reserved : reserved - estDisk;
-  if (diff < kKvCompactFloorBytes) return;                 // immaterial: no write
+  if (diff < kStoreBaseBytes) return;                      // immaterial: no write
 
   if (!haveSc && !readSidecar(sPath, sc)) return;
   sc.size = estDisk;
@@ -3153,18 +3172,18 @@ uint64_t gcReclaim(CesServer* server, const std::string& dir, int64_t feeRent,
         const std::filesystem::path& cp, Sidecar& s) {
       if (bytesNeeded > 0 && reclaimed >= bytesNeeded) return;
       // /s/ files are exempt from rent-based GC - unmetered by
-      // definition. Permanent compute services pay per-cell KV rent + L1
-      // account rent (never whole-file byte GC) and quarantine-TTL services
-      // are reaped by sweepQuarantine() rather than here so we never take
-      // kv_->mutex under storeMetaMutex_.
+      // definition. A kv file owes no whole-file rent (sweepKvRent removes
+      // an empty one).
       if (isServerZone(s.name)) return;
-      if (s.type == kFileTypeService) return;
+      if (s.type == kFileTypeKv) return;
       // The same price as the rent charge (owedRentOf), and the credits
       // that a call in flight holds for the account count as its own.
       // Flat quarantined files past quarantine_ttl_hours are also reaped
-      // (with remaining prepaid balance refunded to owner). KV stores are
-      // reaped in sweepQuarantine() rather than here so we never acquire
-      // kv_->mutex under storeMetaMutex_.
+      // (with remaining prepaid balance refunded to owner). A kv-backed file
+      // past that time is reaped in sweepQuarantine().
+      // The store-meta mutex is held, so the kv mutex is not taken here. The
+      // cached handle of a removed service is closed by kvStoreOpenLocked or
+      // createCore.
       const bool ttlDead = (s.type == kFileTypeFlat) &&
                            isQuarantineTtlExpired(s, now, server);
       uint64_t owed = owedRentOf(s, feeRent, now, indexNow);
@@ -3264,8 +3283,8 @@ void deleteExhaustedSource(CesServer* server, const std::string& sourceName) {
   auto cPath = resolveContentPath(cfg.cesFileStoreDir, sourceName);
   Sidecar sc{};
   const bool haveSc = readSidecar(sPath, sc);
-  // Permanent compute services survive wallet exhaustion intact: their KV cells
-  // already prepaid their own rent, and the owner can top up the wallet later.
+  // A service stays when an op finds its wallet empty. Its shell rent removes
+  // it later (chargeRentOrDelete, gcReclaim).
   if (haveSc && sc.type == kFileTypeService) return;
   uint64_t size = haveSc ? sc.size : 0;
   // A call in flight holds credits of this account that come back when it
@@ -3727,6 +3746,33 @@ void FileHandler::_testPinRentBp(uint16_t bp) {
   rentIndex_.setBp(bpFor(storeBytes_), getMicrosSinceEpoch());
 }
 
+namespace {
+
+// Idle time after which the daily sweep removes an empty kv file.
+constexpr uint64_t kKvEmptyGraceUs = kUsecsPerDay;
+
+// Last activity of a kv store: the newest of the sidecar's modified_us and the
+// write times of the store's files. logkv writes at each mutation and not at
+// an open.
+uint64_t kvLastActivityUs(const std::filesystem::path& cPath, const Sidecar& sc) {
+  uint64_t last = sc.modified_us;
+  auto note = [&last](const std::filesystem::path& p) {
+    struct stat st{};
+    if (::stat(p.c_str(), &st) != 0) return;
+    const uint64_t us = static_cast<uint64_t>(st.st_mtim.tv_sec) * 1'000'000ull +
+                        static_cast<uint64_t>(st.st_mtim.tv_nsec) / 1000ull;
+    if (us > last) last = us;
+  };
+  note(cPath);
+  std::error_code ec;
+  for (auto it = std::filesystem::directory_iterator(cPath, ec);
+       !ec && it != std::filesystem::directory_iterator(); it.increment(ec))
+    note(it->path());
+  return last;
+}
+
+} // namespace
+
 void FileHandler::sweepKvRent() {
   CesServer* server = server_;
   const auto& cfg = server->_config();
@@ -3751,6 +3797,7 @@ void FileHandler::sweepKvRent() {
       if (!isKvBacked(sc.type)) continue;
 
       uint64_t liveBytes = 0;
+      bool emptyStore = false;
       {
         std::lock_guard<std::mutex> kvLk(server->fileHandler()->kv_->mutex);
         KvStore* st = kvStoreOpenLocked(server, cfg.cesFileStoreDir, name);
@@ -3792,6 +3839,18 @@ void FileHandler::sweepKvRent() {
         // each cell header and evicts at 0. No ledger debit. Update the sidecar
         // disk-size estimate against the now-smaller live data.
         kvRefreshQuotaLocked(server, cfg.cesFileStoreDir, name, st);
+        emptyStore = st->getObjects().empty();
+      }
+      // An empty kv file pays no rent. A service pays its shell rent, and
+      // sweepQuarantine owns a quarantined file.
+      if (emptyStore && sc.type == kFileTypeKv) {
+        auto cPath = resolveContentPath(cfg.cesFileStoreDir, name);
+        Sidecar cur{};   // the sweep can change the sidecar size
+        if (readSidecar(sPath, cur) && cur.type == kFileTypeKv && !cur.quarantined) {
+          const uint64_t last = kvLastActivityUs(cPath, cur);
+          if (now > last && now - last >= kKvEmptyGraceUs)
+            removeMeteredFile(server, cfg.cesFileStoreDir, cPath, sPath, cur);
+        }
       }
     } catch (const std::exception& e) {
       LOGDEBUG << "kv rent sweep skipped a store" << SVAR(name) << SVAR(e.what());
@@ -3890,14 +3949,16 @@ bool FileHandler::getProgramHash(
   Sidecar sc{};
   if (!readSidecar(sPath, sc)) return false;
   if (sc.quarantined) return false;
+  bool rentCharged = false;
   if (!chargeRentOrDelete(server, cPath, sPath, sc, cfg.feeFileRent,
-                          cfg.cesFileStoreDir)) {
+                          cfg.cesFileStoreDir, &rentCharged)) {
     return false;
   }
 
   // Permanent Compute Service: content path is a logkv directory, not Lua code.
   // Hash sha256(code_bytes || service_path) directly from service_code_path.
   if (sc.type == kFileTypeService) {
+    if (rentCharged && !writeSidecar(sPath, sc)) return false;
     std::string code;
     std::array<uint8_t, 32> codeSha{};
     if (readCodeBytesAndSha256(sc.service_code_path, sc.owner_pubkey, code, codeSha) != CES_OK)
@@ -3973,8 +4034,9 @@ bool FileHandler::debitBalance(const std::string& name, uint64_t amount,
   Sidecar sc{};
   if (!readSidecar(sPath, sc)) return false;
   if (sc.quarantined) return false;
+  bool rentCharged = false;
   if (!chargeRentOrDelete(server, cPath, sPath, sc, cfg.feeFileRent,
-                          cfg.cesFileStoreDir)) {
+                          cfg.cesFileStoreDir, &rentCharged)) {
     return false; // chargeRentOrDelete already notified
   }
 
@@ -3985,14 +4047,17 @@ bool FileHandler::debitBalance(const std::string& name, uint64_t amount,
   // ends. When they cover the shortfall the file stays: the debit fails and
   // the caller can try again later.
   if (insufficient && debit.newBalance + heldFor(server, sc) >= amount) {
+    if (rentCharged) writeSidecar(sPath, sc);
     if (deferred) *deferred = true;
     return false;
   }
   if (insufficient) {
-    // Permanent compute services keep their KV state, sidecar, and name intact
-    // when compute wallet balance runs dry — only the ephemeral Activation PID
-    // gets killed by ComputeHandler::supervisorTick.
-    if (sc.type == kFileTypeService) return false;
+    // A service stays, and the compute supervisor ends its Activation only.
+    // Its shell rent removes it later (chargeRentOrDelete, gcReclaim).
+    if (sc.type == kFileTypeService) {
+      if (rentCharged) writeSidecar(sPath, sc);
+      return false;
+    }
     // Flat file debit exhaustion - treat exactly like rent exhaustion: delete.
     std::error_code ec;
     std::filesystem::remove(cPath, ec);
@@ -4880,7 +4945,7 @@ size_t FileHandler::sweepQuarantine() {
 
     const bool ttlDead = isQuarantineTtlExpired(sc, now, server_);
     bool rentDead = false;
-    if (!ttlDead && sc.type == kFileTypeFlat) {
+    if (!ttlDead && hasProgramAccount(sc.type)) {
       uint64_t owed = owedRentOf(sc, feeRent, now, indexNow);
       uint64_t bal = readProgramAccountBalance(server_, sc);
       rentDead = (owed > bal + heldFor(server_, sc));
@@ -5329,12 +5394,23 @@ bool FileHandler::readServiceMeta(const std::string& path, ServiceMeta& out,
   out = ServiceMeta{};
   if (!server_ || validateCesFileName(path) != CES_OK) return false;
   if (isMailZone(path)) return false;
-  const std::string& dir = server_->_config().cesFileStoreDir;
+  const auto& cfg = server_->_config();
+  const std::string& dir = cfg.cesFileStoreDir;
   Sidecar sc{};
   if (!loadSidecar(server_, dir, path, sc)) return false;
   if (sc.quarantined) return false;
   if (requireService && sc.type != kFileTypeService) return false;
   if (!requireService && !hasProgramAccount(sc.type)) return false;
+  if (sc.type == kFileTypeService) {
+    // Roll the shell rent: a service that cannot pay does not resolve.
+    bool rentCharged = false;
+    if (!chargeRentOrDelete(server_, resolveContentPath(dir, path),
+                            resolveSidecarPath(dir, path), sc, cfg.feeFileRent,
+                            dir, &rentCharged))
+      return false;
+    if (rentCharged && !writeSidecar(resolveSidecarPath(dir, path), sc))
+      return false;
+  }
   out = sidecarToServiceMeta(sc);
   if (includeBalance) out.balance = readProgramAccountBalance(server_, sc);
   return true;
@@ -5381,8 +5457,7 @@ void FileHandler::createService(ServiceCreateReq req,
     reply(std::move(r));
     return;
   }
-  if (req.wakePolicy > static_cast<uint8_t>(ServiceWakePolicy::WakeOnCall) ||
-      req.tier > static_cast<uint8_t>(ServiceTier::Dedicated)) {
+  if (!isServiceWakePolicy(req.wakePolicy) || !isServiceTier(req.tier)) {
     ServiceCreateResp r; r.status = CES_ERROR_BAD_INPUT;
     reply(std::move(r));
     return;
@@ -5470,10 +5545,8 @@ FileHandler::ServiceUpdateResp FileHandler::updateService(
   uint8_t rc = validateCesFileName(req.path);
   if (rc != CES_OK) { resp.status = rc; return resp; }
   if (isMailZone(req.path)) { resp.status = CES_ERROR_BAD_NAME; return resp; }
-  if ((req.updateWakePolicy &&
-       req.wakePolicy > static_cast<uint8_t>(ServiceWakePolicy::WakeOnCall)) ||
-      (req.updateTier &&
-       req.tier > static_cast<uint8_t>(ServiceTier::Dedicated))) {
+  if ((req.updateWakePolicy && !isServiceWakePolicy(req.wakePolicy)) ||
+      (req.updateTier && !isServiceTier(req.tier))) {
     resp.status = CES_ERROR_BAD_INPUT;
     return resp;
   }

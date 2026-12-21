@@ -22,6 +22,7 @@
 #include <boost/test/unit_test.hpp>
 #include <toml++/toml.hpp>
 
+#include <cstring>
 #include <fstream>
 #include <string>
 #include <thread>
@@ -269,6 +270,39 @@ BOOST_AUTO_TEST_CASE(SidecarWithoutIndex_PaysBaseRent) {
   BOOST_CHECK_GE(info.fileBalance + 50, deposit - base2h);
   toml::table t = toml::parse_file(sidecarOf(a).string());
   BOOST_CHECK(t["rent_index"].value<int64_t>().has_value());
+}
+
+// A debit that waits for a hold keeps the file, so it records the rent that
+// it rolled. The next touch does not take that rent again.
+BOOST_AUTO_TEST_CASE(DeferredDebit_RecordsItsRentCharge) {
+  fh()->_testPinRentBp(10000);
+  const std::string a = "/h/" + ownerKey.getPublicKeyHexStr() + "/a";
+  const uint64_t hour = rentFor(kMiB, 10000, kHourUs);   // 43690
+  CES_REQUIRE_OK(create(a, kMiB, upfrontAt(kMiB, 10000) + 10 * hour));
+  std::array<uint8_t, 32> pk{};
+  BOOST_REQUIRE(fh()->readProgramPubkey(a, pk));
+  minx::Hash prog{};
+  std::memcpy(prog.data(), pk.data(), 32);
+  auto balance = [&] {
+    return static_cast<uint64_t>(server->_l2ProgramAccountBalanceSync(prog));
+  };
+  BOOST_REQUIRE_EQUAL(balance(), 10 * hour);
+
+  // A call in flight holds credits of the account. One hour passes, and a
+  // debit asks for more than the balance.
+  server->accountHolds().add(prog, 1'000'000'000);
+  ageFile(a, kHourUs, 10000);
+  bool deferred = false;
+  BOOST_CHECK(!fh()->debitBalance(a, 20 * hour, &deferred));
+  BOOST_CHECK(deferred);
+  const uint64_t afterDebit = balance();
+  BOOST_CHECK_LE(afterDebit, 9 * hour);
+  BOOST_CHECK_GE(afterDebit + 50, 9 * hour);
+
+  CesFileClient::StatInfo info;
+  CES_REQUIRE_OK(stat(a, info));
+  BOOST_CHECK_GE(balance() + 50, afterDebit);
+  server->accountHolds().remove(prog, 1'000'000'000);
 }
 
 // The rent index is saved with the store totals and goes on after a

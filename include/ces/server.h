@@ -582,9 +582,6 @@ struct CesConfig {
   uint64_t computeMicroMemMax = DEFAULT_COMPUTE_MICRO_MEM_MAX;
   // Per-dispatch wall-time CPU hook budget in ms for micro-tier isolates.
   uint32_t computeMicroQuantumMs = DEFAULT_COMPUTE_MICRO_QUANTUM_MS;
-  // Keep LuaJIT JIT compiler disabled on micro-tier isolates by default to
-  // eliminate per-VM mcode arena overhead at 1,000+ concurrent scripts.
-  bool computeMicroJit = false;
   // Pool-wide RAM budget in bytes for cgroup v2 memory.max, convex l2memBp_,
   // and >85% pressure LRU hibernation (0 = auto 50% of host MemTotal).
   uint64_t computeMemBudget = 0;

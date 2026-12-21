@@ -10,7 +10,7 @@
 //     uncatchable fatal flag unwinds through wrapped pcall/xpcall and reaps
 //     only the runaway isolate.
 //   * Sandbox: default-deny safe stdlib subset (base, table, string, math, bit),
-//     text-only chunk loading (0x1B bytecode rejected), jit.off() by default.
+//     text-only chunk loading (0x1B bytecode rejected), the JIT always off.
 //   * Concurrency: every isolate's main chunk and event callbacks run in Lua
 //     coroutines driven by a single non-blocking poll() loop over one
 //     multiplexed Unix domain socket to the host server.
@@ -110,7 +110,7 @@ constexpr uint8_t TAG_L2_CALL_GO       = 0x21;
 
 // Worker control tags (inst_id == 0).
 constexpr uint8_t TAG_WORKER_HELLO     = 0xF0;  // W->H: [u32 ver][u32 pid]
-constexpr uint8_t TAG_ISOLATE_SPAWN    = 0xF1;  // H->W: [u64 id][u64 memMax][u32 quantumMs][u8 jit][u8 flags][bootstrap...]
+constexpr uint8_t TAG_ISOLATE_SPAWN    = 0xF1;  // H->W: [u64 id][u64 memMax][u32 quantumMs][u8 reserved][u8 flags][bootstrap...]
 constexpr uint8_t TAG_ISOLATE_KILL     = 0xF2;  // H->W: [u64 id][u8 graceful]
 constexpr uint8_t TAG_ISOLATE_SPAWN_ACK = 0xF3; // W->H: [u64 id][u8 status][err...]
 constexpr uint8_t TAG_ISOLATE_EXITED   = 0xF4;  // W->H: [u64 id][u8 reason][diag...]
@@ -3281,14 +3281,12 @@ void step_isolate(Isolate* iso) {
 // ---------------------------------------------------------------------------
 
 void handle_spawn(Worker& w, const uint8_t* body, size_t len) {
-  // [u64 inst_id][u64 mem_max][u32 quantum_ms][u8 jit][u8 flags][bootstrap...]
+  // [u64 inst_id][u64 mem_max][u32 quantum_ms][u8 reserved][u8 flags][bootstrap...]
   constexpr size_t kSpawnHdr = 8 + 8 + 4 + 1 + 1;
   if (len < kSpawnHdr) return;
   uint64_t inst_id = get_u64(body);
   uint64_t mem_max = get_u64(body + 8);
   uint32_t quantum_ms = get_u32(body + 16);
-  bool jit_on = body[20] != 0;
-  // uint8_t flags = body[21];
 
   auto send_fail = [&](uint8_t status, const std::string& msg) {
     std::vector<uint8_t> rep;
@@ -3349,8 +3347,6 @@ void handle_spawn(Worker& w, const uint8_t* body, size_t len) {
                                         : (8u * 1024u * 1024u);
   iso->quantum_ns = (quantum_ms > 0) ? (uint64_t(quantum_ms) * 1'000'000ULL)
                                      : 50'000'000ULL;
-  (void)jit_on;  // JIT always stays disabled in shared multi-isolate shards so
-                 // LUA_MASKCOUNT preemption hooks cannot be bypassed by traces.
 
   std::memcpy(iso->prog_prefix, bs + kOffPrefix, WIRE_PREFIX_LEN);
   std::memcpy(iso->owner_pubkey, bs + kOffOwner, WIRE_KEY_LEN);

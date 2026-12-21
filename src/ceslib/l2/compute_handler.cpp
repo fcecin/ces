@@ -3351,6 +3351,7 @@ void initComputeCgroup(ComputeHandler& H) {
                           std::to_string(quotaUs) + " 100000\n");
     }
     H.cgroupPath_ = cgDir.string();
+    H.cgroupActive_.store(true, std::memory_order_relaxed);
     LOGINFO << "compute cgroup v2 active"
             << SVAR(H.cgroupPath_) << VAR(budget) << VAR(highBytes)
             << VAR(cfg.computeCpuBudgetPct);
@@ -3375,6 +3376,7 @@ void applyChildProcessContainment(const ComputeHandler& H, pid_t ospid) {
 
 void cleanupComputeCgroup(ComputeHandler& H) {
   if (H.cgroupPath_.empty()) return;
+  H.cgroupActive_.store(false, std::memory_order_relaxed);
   std::error_code ec;
   std::filesystem::remove(H.cgroupPath_, ec);
   H.cgroupPath_.clear();
@@ -4012,14 +4014,14 @@ void allocateAndSpawnOnWorker(
                                  : DEFAULT_COMPUTE_MICRO_QUANTUM_MS;
 
         // TAG_ISOLATE_SPAWN:
-        // [u64 inst_id][u64 mem_max][u32 quantum_ms][u8 jit][u8 flags][bootstrap...]
+        // [u64 inst_id][u64 mem_max][u32 quantum_ms][u8 reserved][u8 flags][bootstrap...]
         ces::Bytes spawnBody;
         spawnBody.reserve(22 + bsBody.size());
         ces::Buffer::put<uint64_t>(spawnBody, inst->pid);
         ces::Buffer::put<uint64_t>(spawnBody, isoMemMax);
         ces::Buffer::put<uint32_t>(spawnBody, quantumMs);
-        spawnBody.push_back(0);  // JIT stays disabled in shared multi-tenant shards
-        spawnBody.push_back(0);
+        spawnBody.push_back(0);  // reserved
+        spawnBody.push_back(0);  // flags
         spawnBody.insert(spawnBody.end(), bsBody.begin(), bsBody.end());
         enqueueWorkerFrame(
             w, makeWorkerFrame(0, kWorkerTagSpawn, 0, spawnBody.data(), spawnBody.size()));
@@ -4917,6 +4919,10 @@ void dispatchServiceCreate(std::shared_ptr<ReqCtx> ctx, ces::Bytes pre) {
     sendErrorAndLoop(ctx, CES_ERROR_BAD_INPUT); return;
   }
 
+  if (!isServiceWakePolicy(wakePolicy) || !isServiceTier(tier)) {
+    sendErrorAndLoop(ctx, CES_ERROR_BAD_INPUT); return;
+  }
+
   CesServer* server = reqServer(ctx);
   FileHandler* fh = server->fileHandler();
   ComputeHandler* H = server->computeHandler();
@@ -5006,6 +5012,11 @@ void dispatchServiceUpdate(std::shared_ptr<ReqCtx> ctx, ces::Bytes pre) {
     tier = buf.get<uint8_t>();
     memMax = buf.get<uint64_t>();
   } catch (const std::out_of_range&) {
+    sendErrorAndLoop(ctx, CES_ERROR_BAD_INPUT); return;
+  }
+
+  if (((mask & kSvcUpdateMaskWakePolicy) != 0 && !isServiceWakePolicy(wakePolicy)) ||
+      ((mask & kSvcUpdateMaskTier) != 0 && !isServiceTier(tier))) {
     sendErrorAndLoop(ctx, CES_ERROR_BAD_INPUT); return;
   }
 
@@ -6040,6 +6051,16 @@ bool ComputeHandler::resolveTarget(const std::string& rawTarget,
                              /*requireService=*/false)) {
       continue;
     }
+    const Instance* live = nullptr;
+    if (auto nit = byName_.find(meta.path);
+        nit != byName_.end() && !nit->second.empty()) {
+      if (auto iit = instances_.find(*nit->second.begin());
+          iit != instances_.end() && !iit->second->hibernating)
+        live = iit->second.get();
+    }
+    // A dormant flat file does not resolve, so RESOLVE does not show that a
+    // path exists.
+    if (!meta.isService && !live) continue;
     out.exists = true;
     out.isService = meta.isService;
     out.path = meta.path;
@@ -6056,28 +6077,22 @@ bool ComputeHandler::resolveTarget(const std::string& rawTarget,
     out.tier = meta.tier;
     out.memMax = meta.memMax;
 
-    auto nit = byName_.find(meta.path);
-    if (nit != byName_.end() && !nit->second.empty()) {
-      uint64_t pid = *nit->second.begin();
-      if (auto iit = instances_.find(pid); iit != instances_.end() && !iit->second->hibernating) {
-        const auto& inst = *iit->second;
-        out.state = static_cast<uint8_t>(ServiceRunState::Online);
-        out.pid = inst.pid;
-        out.rpcPort = inst.rpcPort;
-        out.acceptsConn = inst.acceptsConnections;
-        out.startedAtUs = inst.startedAtUs;
-        out.manifestName = inst.extName;
-        out.manifestVersion = inst.extVersion;
-        out.manifestDesc = inst.extDescription;
-        return true;
-      }
+    if (live) {
+      out.state = static_cast<uint8_t>(ServiceRunState::Online);
+      out.pid = live->pid;
+      out.rpcPort = live->rpcPort;
+      out.acceptsConn = live->acceptsConnections;
+      out.startedAtUs = live->startedAtUs;
+      out.manifestName = live->extName;
+      out.manifestVersion = live->extVersion;
+      out.manifestDesc = live->extDescription;
+      return true;
     }
-    if (meta.isService &&
-        meta.wakePolicy == static_cast<uint8_t>(ServiceWakePolicy::WakeOnCall)) {
-      out.state = static_cast<uint8_t>(ServiceRunState::Hibernated);
-    } else {
-      out.state = static_cast<uint8_t>(ServiceRunState::Offline);
-    }
+    // Only a service gets here.
+    out.state = static_cast<uint8_t>(
+        meta.wakePolicy == static_cast<uint8_t>(ServiceWakePolicy::WakeOnCall)
+            ? ServiceRunState::Hibernated
+            : ServiceRunState::Offline);
     return true;
   }
   return false;
@@ -6296,6 +6311,9 @@ std::vector<ComputeInstanceStat> ComputeHandler::snapshot() {
                        : 0;
       s.clientPort = inst->clientPort;
       s.rpcPort = inst->rpcPort;
+      s.isService = inst->isService;
+      s.isMicro = inst->worker != nullptr;
+      s.workerId = inst->worker ? inst->worker->workerId : 0;
       out.push_back(std::move(s));
     }
     std::lock_guard lk(m);

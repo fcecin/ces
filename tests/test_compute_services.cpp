@@ -30,9 +30,12 @@
 #include <minx/minx.h>
 #include <minx/rudp/rudp.h>
 #include <minx/rudp/rudp_stream.h>
+#include <toml++/toml.hpp>
 
 #include <chrono>
 #include <cstring>
+#include <fstream>
+#include <functional>
 #include <future>
 #include <random>
 #include <string>
@@ -69,7 +72,8 @@ struct ServiceFixture {
   KeyPair bob;
   KeyPair visitor;
 
-  ServiceFixture() {
+  // `tweak` changes the config before the server starts.
+  explicit ServiceFixture(const std::function<void(CesConfig&)>& tweak = {}) {
     blog::init();
     blog::set_level(blog::fatal);
     blog::set_level("plex", blog::fatal);
@@ -95,6 +99,7 @@ struct ServiceFixture {
     cfg.cesComputeChildBinary = luajitBin;
     cfg.cesComputeUser = "";
     cfg.cesComputeWorkDir = (tempDir / "cescompute").string();
+    if (tweak) tweak(cfg);
 
     server = std::make_unique<CesServer>(cfg);
     serverPort = server->start(0);
@@ -126,6 +131,52 @@ struct ServiceFixture {
     ces::Bytes bytes(content.begin(), content.end());
     CES_REQUIRE_OK(fc.write(path, 0, bytes, fb));
     fc.disconnect();
+  }
+
+  std::string home(const KeyPair& k) {
+    return "/h/" + hex32(k.getPublicKeyAsHash()) + "/";
+  }
+  fs::path sidecarOf(const std::string& path) {
+    return fs::path(server->_config().cesFileStoreDir) /
+           (path.substr(1) + ".sidecar.toml");
+  }
+  fs::path contentOf(const std::string& path) {
+    return fs::path(server->_config().cesFileStoreDir) / path.substr(1);
+  }
+  // The credits in a program account. This reads the ledger only, so it rolls
+  // no rent.
+  uint64_t wallet(const std::array<uint8_t, 32>& programPubkey) {
+    minx::Hash h{};
+    std::memcpy(h.data(), programPubkey.data(), 32);
+    const int64_t b = server->_l2ProgramAccountBalanceSync(h);
+    return b < 0 ? 0 : static_cast<uint64_t>(b);
+  }
+  // Take all credits out of the wallet of the file at `path`.
+  void emptyWallet(const std::string& path,
+                   const std::array<uint8_t, 32>& programPubkey) {
+    for (int i = 0; i < 5 && wallet(programPubkey) > 0; ++i)
+      server->fileHandler()->debitBalance(path, wallet(programPubkey));
+    BOOST_REQUIRE_EQUAL(wallet(programPubkey), 0u);
+  }
+  // Move the last rent charge of `path` back by `ageUs`, as if that time had
+  // passed at the full rent multiplier (10000 bp).
+  void ageRent(const std::string& path, uint64_t ageUs) {
+    const fs::path sp = sidecarOf(path);
+    toml::table t = toml::parse_file(sp.string());
+    const int64_t last = t["last_rent_us"].value_or<int64_t>(0);
+    t.insert_or_assign("last_rent_us", last - static_cast<int64_t>(ageUs));
+    if (auto idx = t["rent_index"].value<int64_t>())
+      t.insert_or_assign("rent_index",
+                         *idx - static_cast<int64_t>(ageUs / 1000 * 10000));
+    std::ofstream(sp.string(), std::ios::trunc) << t << '\n';
+  }
+  // Stop the Activation of a service and wait until it is gone.
+  void stopService(CesComputeClient& cc, const std::string& target) {
+    CesComputeClient::ServiceResolveInfo ri;
+    CES_REQUIRE_OK(cc.resolve(target, ri));
+    bool wasRunning = false;
+    CES_REQUIRE_OK(cc.serviceStop(target, wasRunning));
+    if (ri.pid != 0) BOOST_REQUIRE(waitInstanceGone(*server, ri.pid));
   }
 
   void overwriteFile(const KeyPair& who, const std::string& path,
@@ -291,6 +342,37 @@ struct ServiceFixture {
     nt.join();
     tt.join();
     return rc;
+  }
+};
+
+ces::Bytes bytesOf(const std::string& s) { return ces::Bytes(s.begin(), s.end()); }
+std::string strOf(const ces::Bytes& b) { return std::string(b.begin(), b.end()); }
+
+constexpr uint64_t kSecUs = 1'000'000;
+constexpr uint64_t kHourUs = 3600 * kSecUs;
+constexpr uint64_t kDayUs = 24 * kHourUs;
+
+// A server where file rent shows in an exact balance: 1'000'000 raw units for
+// each byte-day, at the full rent multiplier (pinned). The 4096-byte shell of
+// a service then owes 42'666'666 for 15 minutes and 170'666'666 for one hour.
+// Writes and reads stay cheap.
+constexpr uint64_t kRentFee = 1'000'000;
+constexpr uint64_t kShellBytes = 4096;
+
+// The rent of the shell of a service for `us` microseconds, at kRentFee.
+uint64_t shellRent(uint64_t us) {
+  return static_cast<uint64_t>(static_cast<__uint128_t>(kShellBytes) * kRentFee *
+                               us / kDayUs);
+}
+
+struct ServiceRentFixture : ServiceFixture {
+  ServiceRentFixture()
+      : ServiceFixture([](CesConfig& c) {
+          c.feeFileRent = static_cast<int64_t>(kRentFee);
+          c.feeFileWrite = 1;
+          c.feeFileRead = 1;
+        }) {
+    server->fileHandler()->_testPinRentBp(10000);
   }
 };
 
@@ -759,15 +841,32 @@ ces.run()
   CES_REQUIRE_OK(ac.connect("127.0.0.1", rpcPort, alice));
   CES_REQUIRE_OK(bc.connect("127.0.0.1", rpcPort, bob));
 
-  // F27: unimplemented AlwaysOn wakePolicy must be rejected with BAD_INPUT.
+  // F27: a wake policy past wake_on_call (2 was always_on, never built and now
+  // removed) must be rejected with BAD_INPUT, at create and at update.
   {
     CesComputeClient::ServiceCreateParams p;
     p.path = "always@alice";
     p.codePath = "/p/takeover.lua";
     p.initialDeposit = 10'000'000;
-    p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::AlwaysOn);
+    p.wakePolicy = 2;
     CesComputeClient::ServiceCreateResult r;
     BOOST_CHECK_EQUAL(ac.serviceCreate(p, r), CES_ERROR_BAD_INPUT);
+    CesComputeClient::ServiceResolveInfo ri;
+    CES_REQUIRE_OK(ac.resolve("always@alice", ri));
+    BOOST_CHECK(!ri.exists);
+
+    p.path = "policy@alice";
+    p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::Manual);
+    CES_REQUIRE_OK(ac.serviceCreate(p, r));
+    CesComputeClient::ServiceUpdateParams up;
+    up.target = "policy@alice";
+    up.updateWakePolicy = true;
+    up.wakePolicy = 2;
+    CesComputeClient::ServiceUpdateResult ur;
+    BOOST_CHECK_EQUAL(ac.serviceUpdate(up, ur), CES_ERROR_BAD_INPUT);
+    CES_REQUIRE_OK(ac.resolve("policy@alice", ri));
+    BOOST_CHECK_EQUAL(ri.wakePolicy,
+                      static_cast<uint8_t>(ServiceWakePolicy::Manual));
   }
 
   // F18: /s/ service referencing non-/s/ code must be refused.
@@ -781,15 +880,23 @@ ces.run()
     BOOST_CHECK_EQUAL(ac.serviceCreate(p, r), CES_ERROR_BAD_NAME);
   }
 
-  // F22: RESOLVE on a flat file strips ownerPubkey and programPubkey.
+  // F22: RESOLVE does not show that a dormant flat file exists, and a call by
+  // name answers as it does for a path with no file. (A flat file with a live
+  // instance resolves with no keys: ResolveShowsAFlatFileOnlyWhileItRuns.)
   {
     CesComputeClient::ServiceResolveInfo ri;
     CES_REQUIRE_OK(bc.resolve("/p/takeover.lua", ri));
-    BOOST_CHECK(ri.exists);
+    BOOST_CHECK(!ri.exists);
     BOOST_CHECK(!ri.isService);
+    BOOST_CHECK(ri.path.empty());
     std::array<uint8_t, 32> zero{};
     BOOST_CHECK(ri.ownerPubkey == zero);
     BOOST_CHECK(ri.programPubkey == zero);
+    ces::Bytes rep;
+    BOOST_CHECK_EQUAL(bc.callByName("/p/takeover.lua", 0, {}, rep),
+                      CES_ERROR_TARGET_NOT_FOUND);
+    BOOST_CHECK_EQUAL(bc.callByName("/p/no_such_file.lua", 0, {}, rep),
+                      CES_ERROR_TARGET_NOT_FOUND);
   }
 
   // F12: unpinned service referencing Alice's /p/takeover.lua must refuse to
@@ -863,6 +970,432 @@ ces.run()
 
   ac.disconnect();
   bc.disconnect();
+}
+
+// RESOLVE shows a flat file only while a LAUNCHed instance of it runs, and
+// then with no owner key and no program key. A flat file with no instance
+// looks the same as a path with no file.
+BOOST_AUTO_TEST_CASE(ResolveShowsAFlatFileOnlyWhileItRuns) {
+  uploadFile(alice, "/p/flat.lua",
+             "function on_l2call() return 'flat' end\nces.run()\n");
+  CesComputeClient ac, bc;
+  CES_REQUIRE_OK(ac.connect("127.0.0.1", rpcPort, alice));
+  CES_REQUIRE_OK(bc.connect("127.0.0.1", rpcPort, bob));
+
+  CesComputeClient::ServiceResolveInfo ri;
+  for (const char* target : {"/p/flat.lua", "/p/flat"}) {
+    CES_REQUIRE_OK(bc.resolve(target, ri));
+    BOOST_CHECK_MESSAGE(!ri.exists, target);
+  }
+
+  uint64_t pid = 0, startedAt = 0;
+  CES_REQUIRE_OK(ac.launch("/p/flat.lua", pid, startedAt));
+  BOOST_REQUIRE_GT(pid, 0u);
+  const std::array<uint8_t, 32> zero{};
+  for (const char* target : {"/p/flat.lua", "/p/flat"}) {
+    CES_REQUIRE_OK(bc.resolve(target, ri));
+    BOOST_REQUIRE_MESSAGE(ri.exists, target);
+    BOOST_CHECK(!ri.isService);
+    BOOST_CHECK_EQUAL(ri.state, static_cast<uint8_t>(ServiceRunState::Online));
+    BOOST_CHECK_EQUAL(ri.pid, pid);
+    BOOST_CHECK_EQUAL(ri.path, "/p/flat.lua");
+    BOOST_CHECK(ri.ownerPubkey == zero);
+    BOOST_CHECK(ri.programPubkey == zero);
+  }
+
+  CES_REQUIRE_OK(ac.kill(pid));
+  BOOST_REQUIRE(waitInstanceGone(*server, pid));
+  CES_REQUIRE_OK(bc.resolve("/p/flat.lua", ri));
+  BOOST_CHECK(!ri.exists);
+
+  ac.disconnect();
+  bc.disconnect();
+}
+
+// A service that names no wake policy wakes on a call, from the client
+// library and from cesh.
+BOOST_AUTO_TEST_CASE(ANewServiceWakesOnCallByDefault) {
+  uploadFile(alice, "/p/dflt.lua",
+             "function on_l2call() return 'woke' end\nces.run()\n");
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", rpcPort, alice));
+
+  CesComputeClient::ServiceCreateParams p;   // no wakePolicy set
+  p.path = "dflt@alice";
+  p.codePath = "/p/dflt.lua";
+  p.initialDeposit = 20'000'000;
+  CesComputeClient::ServiceCreateResult cr;
+  CES_REQUIRE_OK(cc.serviceCreate(p, cr));
+  BOOST_CHECK_EQUAL(cr.pid, 0u);
+
+  CesComputeClient::ServiceResolveInfo ri;
+  CES_REQUIRE_OK(cc.resolve("dflt@alice", ri));
+  BOOST_REQUIRE(ri.exists);
+  BOOST_CHECK_EQUAL(ri.wakePolicy,
+                    static_cast<uint8_t>(ServiceWakePolicy::WakeOnCall));
+  BOOST_CHECK_EQUAL(ri.state, static_cast<uint8_t>(ServiceRunState::Hibernated));
+  ces::Bytes rep;
+  CES_REQUIRE_OK(cc.callByName("dflt@alice", 0, {}, rep));
+  BOOST_CHECK_EQUAL(strOf(rep), "woke");
+  cc.disconnect();
+
+  const std::string cmd =
+      "CESH_WALLET=00" + hex32(alice.getPrivateKey()) + " " +
+      ces::e2e::findBinary("cesh") + " -q --server 127.0.0.1:" +
+      std::to_string(serverPort) + " --rpc-port " + std::to_string(rpcPort) + " ";
+  auto rCreate = ces::e2e::runShell(
+      cmd + "compute service create cli@alice --code /p/dflt.lua --deposit 20000000", 30);
+  BOOST_REQUIRE_MESSAGE(rCreate.exitCode == 0, rCreate.out);
+  auto rRes = ces::e2e::runShell(cmd + "compute service resolve cli@alice", 30);
+  BOOST_REQUIRE_MESSAGE(rRes.exitCode == 0, rRes.out);
+  BOOST_CHECK_MESSAGE(rRes.out.find("\"wakePolicy\":\"wake_on_call\"") != std::string::npos,
+                      rRes.out);
+  BOOST_CHECK_MESSAGE(rRes.out.find("\"state\":\"hibernated\"") != std::string::npos,
+                      rRes.out);
+}
+
+// A service outside /s/ pays 15 minutes of rent on its 4 KiB shell at CREATE,
+// as a flat file does on its length. The rest of the deposit is its wallet.
+// No count limit applies: the rent is the limit.
+BOOST_FIXTURE_TEST_CASE(ServiceCreateNeedsTheUpfrontShellRent, ServiceRentFixture) {
+  const uint64_t upfront = shellRent(15 * 60 * kSecUs);
+  BOOST_REQUIRE_EQUAL(upfront, 42'666'666u);
+  const std::string code = "function on_l2call() return 'ok' end\nces.run()\n";
+  uploadFile(alice, "/p/noop.lua", code, 1'000'000'000);
+
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", rpcPort, alice));
+  CesComputeClient::ServiceCreateParams p;
+  p.path = "free@alice";
+  p.codePath = "/p/noop.lua";
+  p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::Manual);
+  CesComputeClient::ServiceCreateResult r;
+
+  p.initialDeposit = 0;
+  BOOST_CHECK_EQUAL(cc.serviceCreate(p, r), CES_ERROR_INSUFFICIENT_BALANCE);
+  p.initialDeposit = upfront - 1;
+  BOOST_CHECK_EQUAL(cc.serviceCreate(p, r), CES_ERROR_INSUFFICIENT_BALANCE);
+  CesComputeClient::ServiceResolveInfo ri;
+  CES_REQUIRE_OK(cc.resolve("free@alice", ri));
+  BOOST_CHECK(!ri.exists);
+  BOOST_CHECK(!fs::exists(sidecarOf(home(alice) + "free")));
+  BOOST_CHECK(!fs::exists(contentOf(home(alice) + "free")));
+
+  // The exact upfront rent makes the service, with an empty wallet.
+  p.initialDeposit = upfront;
+  CES_REQUIRE_OK(cc.serviceCreate(p, r));
+  BOOST_CHECK_EQUAL(r.balance, 0u);
+  BOOST_CHECK_EQUAL(wallet(r.programPubkey), 0u);
+
+  // More than that goes to the wallet.
+  p.path = "paid@alice";
+  p.initialDeposit = upfront + 1000;
+  CES_REQUIRE_OK(cc.serviceCreate(p, r));
+  BOOST_CHECK_EQUAL(r.balance, 1000u);
+  BOOST_CHECK_EQUAL(wallet(r.programPubkey), 1000u);
+  cc.disconnect();
+
+  // A service in /s/ is unmetered: the server key makes one with no deposit.
+  BOOST_REQUIRE(server->fileHandler()->writeServerFile("/s/noop.lua", code));
+  CesComputeClient sc;
+  CES_REQUIRE_OK(sc.connect("127.0.0.1", rpcPort, server->_serverKeyPair()));
+  CesComputeClient::ServiceCreateParams sp;
+  sp.path = "/s/opsvc";
+  sp.codePath = "/s/noop.lua";
+  sp.initialDeposit = 0;
+  sp.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::Manual);
+  CesComputeClient::ServiceCreateResult sr;
+  CES_REQUIRE_OK(sc.serviceCreate(sp, sr));
+  sc.disconnect();
+}
+
+// When the compute bill empties the wallet, the Activation ends and the
+// service stays, with its KV state, so a deposit from anyone starts it again.
+// A service whose wallet stays empty is removed when its shell rent is due,
+// at the next touch.
+BOOST_AUTO_TEST_CASE(AnExhaustedServiceStaysUntilItsShellRentIsDue) {
+  const std::string code = R"lua(
+function on_l2call(memo)
+  if memo == "save" then
+    ces.kv:put("k", "precious_state", 100000)
+    return "saved"
+  end
+  return ces.kv:get("k") or "missing"
+end
+ces.run()
+)lua";
+  uploadFile(alice, "/p/keep.lua", code);
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", rpcPort, alice));
+  CesComputeClient::ServiceCreateParams p;
+  p.path = "keep@alice";
+  p.codePath = "/p/keep.lua";
+  p.initialDeposit = 10'000'000;
+  p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::WakeOnCall);
+  p.autoStart = true;
+  CesComputeClient::ServiceCreateResult cr;
+  CES_REQUIRE_OK(cc.serviceCreate(p, cr));
+  BOOST_REQUIRE_GT(cr.pid, 0u);
+  ces::Bytes rep;
+  CES_REQUIRE_OK(cc.callByName("keep@alice", 0, bytesOf("save"), rep));
+  BOOST_CHECK_EQUAL(strOf(rep), "saved");
+  const std::string svc = home(alice) + "keep";
+
+  // The wallet is empty, and the supervisor bills the running Activation.
+  emptyWallet(svc, cr.programPubkey);
+  BOOST_REQUIRE(waitUntil([&] {
+    server->computeHandler()->testForceTick();
+    return !runSync(server->_rpcTaskIOExecutor(), [&] {
+      return server->computeHandler()->instanceExists(cr.pid);
+    });
+  }, kTestWaitLimit, std::chrono::milliseconds(100)));
+
+  // The service is there, asleep, and cannot pay for a wake.
+  CesComputeClient::ServiceResolveInfo ri;
+  CES_REQUIRE_OK(cc.resolve("keep@alice", ri));
+  BOOST_REQUIRE(ri.exists);
+  BOOST_CHECK(ri.isService);
+  BOOST_CHECK_EQUAL(ri.state, static_cast<uint8_t>(ServiceRunState::Hibernated));
+  BOOST_CHECK_EQUAL(ri.pid, 0u);
+  BOOST_CHECK(fs::exists(sidecarOf(svc)));
+  BOOST_CHECK(fs::is_directory(contentOf(svc)));
+  CES_CHECK_RC_EQ(cc.callByName("keep@alice", 0, {}, rep),
+                  CES_ERROR_COMPUTE_FUND_TOO_LOW);
+
+  // A deposit from another account brings it back, with its state.
+  {
+    CesFileClient fc;
+    CES_REQUIRE_OK(fc.connect("127.0.0.1", rpcPort, visitor));
+    uint64_t bal = 0;
+    CES_REQUIRE_OK(fc.deposit(svc, 5'000'000, bal));
+    BOOST_CHECK_EQUAL(bal, 5'000'000u);
+    fc.disconnect();
+  }
+  CES_REQUIRE_OK(cc.callByName("keep@alice", 0, {}, rep));
+  BOOST_CHECK_EQUAL(strOf(rep), "precious_state");
+
+  // The wallet is empty again, and 30 days of shell rent fall due. The next
+  // touch removes the service.
+  stopService(cc, "keep@alice");
+  emptyWallet(svc, cr.programPubkey);
+  ageRent(svc, 30 * kDayUs);
+  CES_REQUIRE_OK(cc.resolve("keep@alice", ri));
+  BOOST_CHECK(!ri.exists);
+  BOOST_CHECK(!fs::exists(sidecarOf(svc)));
+  BOOST_CHECK(!fs::exists(contentOf(svc)));
+  std::vector<CesComputeClient::ServiceInfo> svcs;
+  CES_REQUIRE_OK(cc.serviceList(svcs));
+  for (const auto& s : svcs) BOOST_CHECK_NE(s.path, svc);
+  CES_CHECK_RC_EQ(cc.callByName("keep@alice", 0, {}, rep),
+                  CES_ERROR_TARGET_NOT_FOUND);
+  cc.disconnect();
+}
+
+// The JIT GC of a full store removes a service that cannot pay its shell
+// rent, with no touch of the service. A new service at the same path starts
+// with an empty KV store.
+BOOST_AUTO_TEST_CASE(GcRemovesADryServiceAndThePathStartsEmpty) {
+  const std::string code = R"lua(
+function on_l2call(memo)
+  if memo == "save" then
+    ces.kv:put("k", "old_state", 100000)
+    return "saved"
+  end
+  return ces.kv:get("k") or "missing"
+end
+ces.run()
+)lua";
+  uploadFile(alice, "/p/gone.lua", code);
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", rpcPort, alice));
+  CesComputeClient::ServiceCreateParams p;
+  p.path = "gone@alice";
+  p.codePath = "/p/gone.lua";
+  p.initialDeposit = 10'000'000;
+  p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::WakeOnCall);
+  p.autoStart = true;
+  CesComputeClient::ServiceCreateResult cr;
+  CES_REQUIRE_OK(cc.serviceCreate(p, cr));
+  ces::Bytes rep;
+  CES_REQUIRE_OK(cc.callByName("gone@alice", 0, bytesOf("save"), rep));
+  BOOST_CHECK_EQUAL(strOf(rep), "saved");
+  const std::string svc = home(alice) + "gone";
+
+  // A second service owes the same rent and can pay it.
+  CesComputeClient::ServiceCreateParams p2 = p;
+  p2.path = "stay@alice";
+  p2.autoStart = false;
+  CesComputeClient::ServiceCreateResult cr2;
+  CES_REQUIRE_OK(cc.serviceCreate(p2, cr2));
+  BOOST_REQUIRE_EQUAL(wallet(cr2.programPubkey), 10'000'000u);
+  const std::string svc2 = home(alice) + "stay";
+
+  // 30 days pass for the two. `gone` has an empty wallet.
+  stopService(cc, "gone@alice");
+  emptyWallet(svc, cr.programPubkey);
+  ageRent(svc, 30 * kDayUs);
+  ageRent(svc2, 30 * kDayUs);
+  uint64_t files0 = 0, bytes0 = 0;
+  BOOST_REQUIRE(server->fileHandler()->storeStats(files0, bytes0));
+
+  // A CREATE larger than the cap fails and runs the GC.
+  {
+    CesFileClient fc;
+    CES_REQUIRE_OK(fc.connect("127.0.0.1", rpcPort, alice));
+    uint64_t fb = 0, cost = 0;
+    CES_CHECK_RC_EQ(fc.create("/p/toobig", server->_config().cesFileStoreMaxBytes + 1,
+                              0, 0, fb, cost),
+                    CES_ERROR_STORE_FULL);
+    fc.disconnect();
+  }
+  BOOST_CHECK(!fs::exists(sidecarOf(svc)));
+  BOOST_CHECK(!fs::exists(contentOf(svc)));
+  uint64_t files1 = 0, bytes1 = 0;
+  BOOST_REQUIRE(server->fileHandler()->storeStats(files1, bytes1));
+  BOOST_CHECK_EQUAL(files1, files0 - 1);
+  BOOST_CHECK_LT(bytes1, bytes0);
+  CesComputeClient::ServiceResolveInfo ri;
+  CES_REQUIRE_OK(cc.resolve("gone@alice", ri));
+  BOOST_CHECK(!ri.exists);
+
+  // The GC left the service that can pay, and took no rent from it. The next
+  // touch takes the 30 days of rent on 4096 bytes, at fee_file_rent = 1.
+  BOOST_CHECK(fs::exists(sidecarOf(svc2)));
+  BOOST_CHECK_EQUAL(wallet(cr2.programPubkey), 10'000'000u);
+  CES_REQUIRE_OK(cc.resolve("stay@alice", ri));
+  BOOST_CHECK(ri.exists);
+  BOOST_CHECK_EQUAL(wallet(cr2.programPubkey), 10'000'000u - 4096u * 30u);
+
+  // The same path again: the new service does not see the old cells.
+  CES_REQUIRE_OK(cc.serviceCreate(p, cr));
+  CES_REQUIRE_OK(cc.callByName("gone@alice", 0, {}, rep));
+  BOOST_CHECK_EQUAL(strOf(rep), "missing");
+  cc.disconnect();
+}
+
+// The wallet of a service pays rent on the 4 KiB shell only. Each cell pays
+// its own rent from its prepaid header on the daily sweep, and anyone can fund
+// a cell. So no byte pays two times: 60 KB of cells cost the wallet nothing.
+// Each path that rolls the shell rent and keeps the service records the
+// charge, so the next touch does not take it again.
+BOOST_FIXTURE_TEST_CASE(ShellRentIsOnFourKiBAndTheCellsPayTheirOwn, ServiceRentFixture) {
+  const std::string code = R"lua(
+function on_l2call(memo)
+  ces.kv:put("poor", "x", 100)
+  ces.kv:put("rich", string.rep("y", 60000), 2000000000)
+  ces.kv:put("gift", "z", 100)
+  return "filled"
+end
+ces.run()
+)lua";
+  uploadFile(alice, "/p/cells.lua", code, 1'000'000'000);
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", rpcPort, alice));
+  CesComputeClient::ServiceCreateParams p;
+  p.path = "cells@alice";
+  p.codePath = "/p/cells.lua";
+  p.initialDeposit = 10'000'000'000ull;
+  p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::WakeOnCall);
+  p.autoStart = true;
+  CesComputeClient::ServiceCreateResult cr;
+  CES_REQUIRE_OK(cc.serviceCreate(p, cr));
+  BOOST_CHECK_EQUAL(cr.balance, p.initialDeposit - shellRent(15 * 60 * kSecUs));
+  ces::Bytes rep;
+  CES_REQUIRE_OK(cc.callByName("cells@alice", 0, {}, rep));
+  BOOST_REQUIRE_EQUAL(strOf(rep), "filled");
+  stopService(cc, "cells@alice");
+  const std::string svc = home(alice) + "cells";
+  FileHandler* fh = server->fileHandler();
+  auto walletNow = [&] { return wallet(cr.programPubkey); };
+
+  CesFileClient fc;   // an account that does not own the service
+  CES_REQUIRE_OK(fc.connect("127.0.0.1", rpcPort, visitor));
+
+  // An outside deposit goes to the cell. The wallet does not move.
+  const uint64_t w0 = walletNow();
+  const uint64_t v0 = static_cast<uint64_t>(
+      server->_l2ProgramAccountBalanceSync(visitor.getPublicKeyAsHash()));
+  uint64_t cell = 0;
+  CES_REQUIRE_OK(fc.kvDeposit(svc, bytesOf("gift"), 1'000'000'000, cell));
+  BOOST_CHECK_EQUAL(cell, 100u + 1'000'000'000u);
+  BOOST_CHECK_EQUAL(walletNow(), w0);
+  BOOST_CHECK_GE(v0 - static_cast<uint64_t>(server->_l2ProgramAccountBalanceSync(
+                          visitor.getPublicKeyAsHash())),
+                 1'000'000'000u);
+
+  // The sweep counts the rent of each cell down in its header. "poor" (21
+  // bytes, 100 prepaid) is dry after 0.42 s and goes. The wallet does not
+  // move.
+  std::this_thread::sleep_for(std::chrono::milliseconds(700));
+  fh->sweepKvRent();
+  BOOST_CHECK_EQUAL(walletNow(), w0);
+  CES_CHECK_RC_EQ(fc.kvDeposit(svc, bytesOf("poor"), 1, cell),
+                  CES_ERROR_FILE_NOT_FOUND);
+  CES_REQUIRE_OK(fc.kvDeposit(svc, bytesOf("rich"), 1, cell));
+  BOOST_CHECK_LT(cell, 2'000'000'000u);
+  BOOST_CHECK_GT(cell, 1'900'000'000u);
+  CES_REQUIRE_OK(fc.kvDeposit(svc, bytesOf("gift"), 1, cell));
+  BOOST_CHECK_GT(cell, 999'000'000u);
+  BOOST_CHECK_LE(cell, 1'000'000'101u);
+  BOOST_CHECK_EQUAL(walletNow(), w0);
+
+  // The store holds 60 KB, and its sidecar size says so.
+  CesFileClient::StatInfo info;
+  CES_REQUIRE_OK(fc.stat(svc, info));
+  BOOST_CHECK_GT(info.size, 60'000u);
+  {
+    toml::table t = toml::parse_file(sidecarOf(svc).string());
+    BOOST_CHECK_GT(t["size"].value_or<int64_t>(0), 60'000);
+  }
+
+  // One hour of rent on 4096 bytes. The rent for the real time of the test
+  // also falls due, and five minutes of it bound each step.
+  const uint64_t hour = shellRent(kHourUs);
+  BOOST_REQUIRE_EQUAL(hour, 170'666'666u);
+  const uint64_t slack = shellRent(5 * 60 * kSecUs);
+  auto touch = [&] {
+    CesComputeClient::ServiceResolveInfo ri;
+    CES_REQUIRE_OK(cc.resolve("cells@alice", ri));
+    BOOST_REQUIRE(ri.exists);
+  };
+  // `roll` rolls one hour of rent. It took the rent of the shell only, and the
+  // next touch takes no more than the rent of the time since.
+  auto oneHourThrough = [&](const char* what, const std::function<void()>& roll) {
+    touch();
+    uint64_t w = walletNow();
+    ageRent(svc, kHourUs);
+    roll();
+    const uint64_t drop = w - walletNow();
+    BOOST_CHECK_MESSAGE(drop >= hour, what << ": drop " << drop);
+    BOOST_CHECK_MESSAGE(drop <= hour + slack, what << ": drop " << drop);
+    w = walletNow();
+    touch();
+    BOOST_CHECK_MESSAGE(w - walletNow() <= slack,
+                        what << ": second drop " << (w - walletNow()));
+  };
+  oneHourThrough("resolve", touch);
+  oneHourThrough("failed debit", [&] {
+    BOOST_CHECK(!fh->debitBalance(svc, 999'999'999'999'999ull));
+  });
+  oneHourThrough("program hash", [&] {
+    std::array<uint8_t, 32> h{};
+    BOOST_CHECK(fh->getProgramHash(svc, h));
+  });
+  oneHourThrough("stat", [&] { CES_REQUIRE_OK(fc.stat(svc, info)); });
+
+  // DEPOSIT rolls no rent, so a service with rent due can be funded first.
+  touch();
+  const uint64_t w = walletNow();
+  ageRent(svc, kHourUs);
+  uint64_t bal = 0;
+  CES_REQUIRE_OK(fc.deposit(svc, 1, bal));
+  BOOST_CHECK_EQUAL(walletNow(), w + 1);
+  touch();
+  BOOST_CHECK_GE(w + 1 - walletNow(), hour);
+  BOOST_CHECK_LE(w + 1 - walletNow(), hour + slack);
+
+  fc.disconnect();
+  cc.disconnect();
 }
 
 BOOST_AUTO_TEST_SUITE_END()

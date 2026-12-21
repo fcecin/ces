@@ -8,6 +8,7 @@
  */
 
 #include "test_common.h"
+#include "test_http.h"
 
 #include <ces/webadmin.h>
 
@@ -18,78 +19,9 @@
 #include <cstdlib>
 #include <utility>
 
+using namespace ces::testhttp;
+
 namespace {
-
-struct HttpResp {
-  int status = 0;
-  std::string body;
-  std::string raw;
-};
-
-std::string urlEncode(const std::string& s) {
-  static const char* hex = "0123456789ABCDEF";
-  std::string o;
-  for (unsigned char c : s) {
-    if (std::isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~')
-      o += static_cast<char>(c);
-    else { o += '%'; o += hex[c >> 4]; o += hex[c & 0xF]; }
-  }
-  return o;
-}
-
-std::string form(
-    std::initializer_list<std::pair<std::string, std::string>> kv) {
-  std::string o;
-  bool first = true;
-  for (auto& [k, v] : kv) {
-    if (!first) o += '&';
-    first = false;
-    o += urlEncode(k) + "=" + urlEncode(v);
-  }
-  return o;
-}
-
-HttpResp httpReq(uint16_t port, const std::string& method,
-                 const std::string& target, const std::string& body = "",
-                 const std::string& host = "localhost",
-                 const std::string& extraHeaders = "") {
-  boost::asio::io_context io;
-  boost::asio::ip::tcp::socket sock(io);
-  sock.connect({boost::asio::ip::make_address("127.0.0.1"), port});
-  std::string req = method + " " + target + " HTTP/1.1\r\nHost: " + host +
-    "\r\nConnection: close\r\n" + extraHeaders;
-  if (method == "POST") {
-    req += "Content-Type: application/x-www-form-urlencoded\r\n";
-    req += "Content-Length: " + std::to_string(body.size()) + "\r\n";
-  }
-  req += "\r\n" + body;
-  boost::asio::write(sock, boost::asio::buffer(req));
-  std::string resp;
-  char buf[4096];
-  boost::system::error_code ec;
-  for (;;) {
-    size_t n = sock.read_some(boost::asio::buffer(buf), ec);
-    if (n) resp.append(buf, n);
-    if (ec) break;
-  }
-  HttpResp r;
-  r.raw = resp;
-  if (resp.size() >= 12) r.status = std::atoi(resp.substr(9, 3).c_str());
-  auto h = resp.find("\r\n\r\n");
-  r.body = (h == std::string::npos) ? "" : resp.substr(h + 4);
-  return r;
-}
-
-bool has(const std::string& body, const std::string& needle) {
-  return body.find(needle) != std::string::npos;
-}
-
-// Extract the integer following "key": in a flat JSON object.
-long long jnum(const std::string& body, const std::string& key) {
-  auto p = body.find("\"" + key + "\":");
-  if (p == std::string::npos) return LLONG_MIN;
-  return std::atoll(body.c_str() + p + key.size() + 3);
-}
 
 struct WebAdminFix {
   std::unique_ptr<CesServer> server;
@@ -425,6 +357,9 @@ BOOST_AUTO_TEST_CASE(L2FeeKnobsAndStatsEndpoints) {
   BOOST_CHECK_EQUAL(cp.status, 200);
   BOOST_CHECK(has(cp.body, "\"enabled\":false"));
   BOOST_CHECK(has(cp.body, "\"instances\":[]"));
+  BOOST_CHECK_EQUAL(jnum(cp.body, "totalInstances"), 0);
+  BOOST_CHECK_EQUAL(jnum(cp.body, "workerCount"), 0);
+  BOOST_CHECK(has(cp.body, "\"cgroupActive\":false"));
 
   // Extensions need file + compute mounted; neither is here -> disabled.
   auto ex = httpReq(port, "GET", "/api/extensions");
@@ -525,6 +460,60 @@ BOOST_AUTO_TEST_CASE(FeatureDetectionFollowsMounts) {
   BOOST_CHECK(!extOn);
 }
 
+// The compute view and the config view carry the worker pool: the pool
+// counters, the RAM budget in effect, the cgroup flag and the pool knobs.
+BOOST_AUTO_TEST_CASE(ComputeViewHasThePoolAndItsKnobs) {
+  fs::path d = makeUniqueTempDir("ces_web_pool");
+  minx::Hash sp; sp.fill(0xC7);
+  CesConfig cfg = makeTestConfig(d, sp, std::numeric_limits<uint64_t>::max());
+  cfg.rpcPort = 0;
+  cfg.rpcAutoPort = true;
+  cfg.cesplexMounts = {{"/ces/file/1", "builtin:file"},
+                       {"/ces/compute/1", "builtin:compute"}};
+  cfg.cesFileStoreMaxBytes = 64ull * 1024 * 1024;
+  cfg.feeFileRent = 1;
+  cfg.computeMaxInstances = 4;
+  cfg.cesComputeUser = "";
+  cfg.computeWorkerCount = 3;
+  cfg.computeMicroMemMax = 5ull * 1024 * 1024;
+  cfg.computeMicroQuantumMs = 77;
+  cfg.computeMemBudget = 123'456'789;
+  cfg.computeCpuBudgetPct = 42;
+  auto srv = std::make_unique<CesServer>(cfg);
+  srv->start(0);
+  BOOST_REQUIRE(srv->_rpcBoundPort() != 0);
+  boost::asio::io_context io;
+  ces::WebAdmin w(io, *srv);
+  BOOST_REQUIRE(w.listen("127.0.0.1", 0));
+  uint16_t p = w.boundPort();
+  std::thread t([&] { io.run(); });
+
+  const std::string c = httpReq(p, "GET", "/api/config").body;
+  BOOST_CHECK_EQUAL(jnum(c, "computeWorkerCount"), 3);
+  BOOST_CHECK_EQUAL(jnum(c, "computeMicroMemMax"), 5ll * 1024 * 1024);
+  BOOST_CHECK_EQUAL(jnum(c, "computeMicroQuantumMs"), 77);
+  BOOST_CHECK_EQUAL(jnum(c, "computeMemBudget"), 123'456'789);
+  BOOST_CHECK_EQUAL(jnum(c, "computeCpuBudgetPct"), 42);
+
+  const std::string cp = httpReq(p, "GET", "/api/compute").body;
+  BOOST_CHECK(has(cp, "\"enabled\":true"));
+  BOOST_CHECK_EQUAL(jnum(cp, "workerCount"), 0);        // no instance yet
+  BOOST_CHECK_EQUAL(jnum(cp, "poolMemUsedBytes"), 0);
+  BOOST_CHECK_EQUAL(jnum(cp, "memBudgetBytes"), 123'456'789);
+  BOOST_CHECK(has(cp, "\"cgroupActive\":true") ||
+              has(cp, "\"cgroupActive\":false"));
+  BOOST_CHECK_EQUAL(jnum(cp, "totalInstances"), 0);
+  BOOST_CHECK(has(cp, "\"truncated\":false"));
+  BOOST_CHECK(has(cp, "\"instances\":[]"));
+
+  w.stop();
+  io.stop();
+  if (t.joinable()) t.join();
+  srv->stop();
+  boost::system::error_code ec;
+  fs::remove_all(d, ec);
+}
+
 BOOST_AUTO_TEST_CASE(NetbillInactiveWithoutRpc) {
   // No rpc port in this fixture → ChannelMeter absent → active:false.
   auto r = httpReq(port, "GET", "/api/netbill");
@@ -617,6 +606,8 @@ BOOST_AUTO_TEST_CASE(ConfigExportWritesFile) {
   BOOST_CHECK(toml.find("fee_net_kib_sent") != std::string::npos);    // net metering
   BOOST_CHECK(toml.find("rpc_max_pending") != std::string::npos);     // rpc backpressure
   BOOST_CHECK(toml.find("compute_client_pool_size") != std::string::npos);
+  BOOST_CHECK(toml.find("compute_worker_count") != std::string::npos);  // worker pool
+  BOOST_CHECK(toml.find("compute_mem_budget") != std::string::npos);
   BOOST_CHECK(toml.find("ext_funding_per_day") != std::string::npos);
   BOOST_CHECK(toml.find("max_aliases") != std::string::npos);         // capacity caps
   BOOST_CHECK(toml.find("[rpc_rudp]") != std::string::npos);          // tables

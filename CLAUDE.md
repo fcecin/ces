@@ -74,6 +74,8 @@ src/cesc/           cesc CLI: compiles .cesl / assembles .casm into CesVM
                     bytecode (-o out.bin, --hex, --boot pads to 210)
 src/cesh/           shell client (main.cpp + dial.cpp/h)
 src/cesluajitd/     compute child runtime (LuaJIT-hosted, default)
+src/cesluaworkerd/   micro-tier compute worker: many Lua isolates in one
+                    process (see "Compute Services")
 src/cescompmockd/   no-Lua mock child (regression-test plumbing only)
 src/cesproxy/       TCP/UDP proxy with wire-level validation
 src/cesbench/       in-process benchmark
@@ -214,6 +216,13 @@ Disk-backed, priced per byte/day (rent) and per KB (I/O), namespaced. Ten verbs,
 
 Verbs: CREATE (any) / WRITE (owner) / READ (any signer) / STAT (any signer; metadata only) / DEPOSIT (any) / WITHDRAW (owner) / SET_PRICE (owner) / DELETE (owner) / APPEND (owner) / RESIZE (owner). There is no unsigned path in CesPlex: STAT, like every verb, rides the signed bind and pays `feeQuery`.
 
+File types (sidecar `type`):
+- `kFileTypeFlat` (0): bytes on disk plus a program account (`program_pubkey`, the `file_balance`). It pays whole-file rent on its length.
+- `kFileTypeKv` (1): a logkv directory, with no program account. Each cell has a prepaid rent header that `KV_PUT` and `KV_DEPOSIT` fund (the credits are burned). `sweepKvRent` counts the header down each day and erases a cell at 0. `KV_DEPOSIT` is the one kv verb on the wire: any signer funds any key, so the rows of other users expire on their own and cost the owner nothing. A kv file owes no whole-file rent, and GC does not delete it. The daily sweep removes a kv file that is empty and had no activity for a day (`kvLastActivityUs`: the sidecar's `modified_us` and the write times of the store's files).
+- `kFileTypeService` (2): a logkv directory plus a program account, the wallet of a Compute Service (see "L2 compute"). Its cells pay rent as kv cells do. The wallet pays whole-file rent on the 4 KiB base shell only (`kStoreBaseBytes`, `wholeFileRentBytes`), never on the live cell bytes, so no byte pays two times. CREATE needs 15 minutes of that rent upfront, and there is no count limit. `chargeRentOrDelete` and `gcReclaim` remove a service that cannot pay it. Only the owner reads service cells (GET / ITER / RANGE), and any signer can fund one.
+
+A new kv-backed store takes `kStoreBaseBytes` (4 KiB) of the store cap. Its sidecar `size` is the disk estimate (live bytes plus the events log), and follows the estimate in 4 KiB steps. `kKvCompactFloorBytes` (64 KiB) is only the size at which the events log is compacted. A path that rolls rent and keeps the file writes the sidecar (`chargeRentOrDelete` reports a charge), or the next touch takes the same rent again. Tests: `KvFileTests`, `ComputeServiceTests/ShellRentIsOnFourKiBAndTheCellsPayTheirOwn`.
+
 Four-zone naming (mandatory):
 - `/h/<64-hex-pubkey>/...` auto home dir; signer must match the hex.
 - `/f/<name>/...` key_name gated: signer must own the name `<name>` in `key_names` (`_l2CheckFZoneOwner`), and that is the ONLY gate (crypto-owned, unsquattable, one source of truth; no asset gate). `<name>` is already the normalized underscore form.
@@ -246,6 +255,17 @@ The handler keeps a pre-computed public catalog at `/s/instances.html` (`regener
 Five verbs, keyed three ways: LAUNCH and KILL (owner-gated, they mutate); LIST (by signer; your own instances, incl. `file_balance`); STAT (by pid; public to any signer; pid/uptime/cpu/rss/ports/name); INSTANCES (by source path; public; one record per live instance incl. ports). STAT and INSTANCES expose each instance's leased ports (outbound CES-client and inbound `/ces/luarpc/1` host; 0 = no lease) so anyone can find a running service and reach it, relayed via the server's rpc port (`/ces/lua/1`) or direct to the instance's own port. LAUNCH mints a fresh `pid` (multiple per source up to `computeMaxInstances`) and requires 15 min upfront slot+rss rent in `file_balance` or fails `COMPUTE_FUND_TOO_LOW`.
 
 Bind prereqs: `computeMaxInstances > 0`, `builtin:file` registered, `computeUser` resolvable.
+
+Compute Services (`kFileTypeService`). Three objects: the Program is a flat Lua file (the code), the Service is the permanent object (path, wallet, KV state, code binding, policy), and the Activation is its one live instance (a pid). A service names its code by `service_code_path`, with an optional SHA-256 pin. The code of another owner is pinned by default. A pin that does not match, or unpinned code that now has another owner, gives `COMPUTE_CODE_MISMATCH`. A service outside `/s/` gets no `/s/` privilege from `/s/` code.
+- Verbs 0x07..0x0e: RESOLVE (public), SERVICE_CREATE / UPDATE / START / STOP / LIST / DESTROY (owner), CALL_BY_NAME (any signer). `/ces/lua/1` has ATTACH_BY_NAME (0x02).
+- A target is a path, `@user/rel`, `rel@user`, or a key_name of the service's program key. An alias string `service:<target>` redirects one hop. RESOLVE gives the state (offline, hibernated, online), the pid and the ports. A flat file resolves only while a LAUNCHed instance of it runs, and then with no keys, so RESOLVE and the by-name verbs do not show that a path exists.
+- Wake policy (`ServiceWakePolicy`): `wake_on_call` (the default) or `manual`. Every other value is `BAD_INPUT`. A hibernated `wake_on_call` service starts on CALL_BY_NAME or ATTACH_BY_NAME (60 s of slot fee upfront) and hibernates after `idle_sleep_s` (default 600) with no activity, with an optional Lua `on_sleep()`. A `manual` service runs from SERVICE_START to SERVICE_STOP. Lua has `ces.self()` (path, code_path, is_service) and `ces.kv` (the service's own store).
+- Money: the compute fees and the shell rent come from the service wallet, never from the owner's account. When a compute debit finds the wallet empty, the Activation ends and the service stays with its KV state (`FileHandler::debitBalance`), so a DEPOSIT, which rolls no rent, starts it again. The shell rent then removes a service whose wallet stays empty, at the next touch (RESOLVE is one) or at GC.
+- Tiers (`ServiceTier`): `micro` (the default) runs the service as a Lua isolate in a shared `cesluaworkerd` process: a memory ceiling for each isolate (`compute_micro_mem_max`), a CPU slice for each dispatch (`compute_micro_quantum_ms`; an isolate that runs past it ends, alone), the JIT off, and no UDP ports. `dedicated` is one `cesluajitd` process, as LAUNCH and the `/s/` extensions use.
+- Worker pool: `compute_worker_binary` (unset = `cesluaworkerd` next to `ces`; with no worker binary, micro services run dedicated) and `compute_worker_count` (0 = one more worker for each 32 isolates, up to clamp(cores / 2, 2, 8)).
+- Pool budgets: `compute_mem_budget` (0 = half of the host RAM) is the cgroup v2 `memory.max` of all compute processes, with `memory.high` at 85%. Above 85% of it, idle `wake_on_call` services hibernate, and the l2mem fee gauge reads it. `compute_cpu_budget_pct` is the cgroup v2 `cpu.max` in percent of all cores (0 = no ceiling). ces makes a child cgroup for the compute processes, so a systemd unit needs `Delegate=yes`. Without the delegation ces logs a WARNING and relies on the ceiling of each isolate, the admission limit of each worker, and `oom_score_adj = 500`.
+- Clients: `cesh compute service create|resolve|upgrade|policy|start|stop|list|destroy`, `cesh compute call <target>`, `cesh dial <target>`. cesweb serves `/service/<name>[/path]`.
+- Tests: `ComputeServiceTests`, `ComputeScalePhase2Tests` (1,000 live scripts on one node).
 
 Per-instance ports: each instance gets a CES client on a statically-allocated UDP port from `[computePortBase, computePortBase + computePortCount - 1]` (TOML `compute_port_base` / `compute_port_count`; flags `--computeportbase` / `--computeportcount`), leased RAII and released on instance death. A fixed source port is what makes P2P work behind a firewall. `computePortBase == 0` means no range: instances launch local-only and their `ces.transfer` / remote verbs error permanently with `networking disabled`. Allocation is best-effort: an exhausted range is not a launch failure; the instance gets port 0 (local-only) and stays reachable via the `/ces/lua/1` relay, so `compute_port_count = 0` is valid. Each instance is leased two ports independently and best-effort (outbound CES-client port, and the instance's own inbound `/ces/luarpc/1` host), so it may get both, one, or neither. The Lua program does not own the socket; the C++ host runs the packet processor and passes the program its reserved port numbers in the bootstrap frame.
 
@@ -332,7 +352,7 @@ Created via `CES_CREATE_PAYMENT`. Cost = `(2 + days) * feeAccount`. New account:
 - Assets: decrement balance by 1; delete if balance <= 1.
 - KeyNames: charge each name's key account the derived key_name rent (`feeAccount` x 2); reclaim the cell if the account is gone or cannot pay. A reclaim rebuilds the reverse index.
 
-Logs a per-pass summary and triggers an auto-snapshot. Flat files have no periodic rent pass: rent is lazy (every non-DEPOSIT op rolls it forward; JIT GC fires on CREATE if the cap is exceeded). KV-file cells, by contrast, ARE swept on this daily pass: `sweepKvRent` charges each cell its per-byte rent and erases zero-balance keys (the daily tick is the only place kv-cell rent is charged; kv ops do not roll rent per-touch like flat files do). Compute instances are billed on the supervisor tick, not maintenance.
+Logs a per-pass summary and triggers an auto-snapshot. Flat files have no periodic rent pass: rent is lazy (every non-DEPOSIT op rolls it forward; JIT GC fires on CREATE if the cap is exceeded). KV cells (of kv files and of services), by contrast, ARE swept on this daily pass: `sweepKvRent` charges each cell its per-byte rent and erases zero-balance keys (the daily tick is the only place kv-cell rent is charged; kv ops do not roll rent per-touch like flat files do). The same pass removes a kv file that is empty and had no activity for a day. Compute instances are billed on the supervisor tick, not maintenance.
 
 ## Inter-server settlement
 
@@ -396,7 +416,7 @@ All numeric fees are raw uint64 credit values (no decimals; PRICE_UNIT is displa
 
 Load-based fee discount (feemult): every named per-op fee (`feeTx`, `feeQuery`, VM gas, account/asset rent, compute slot/cpu/rss, bucket, net metering) is scaled by a per-FeeKind basis-points multiplier (0..10000) before it is charged. `feeDiscountEnabled` (compiled default true) drives each multiplier from a live load gauge measured against a lifetime throughput watermark: an idle server discounts toward 0 (an op can cost 0 when its gauge reads idle), ramping to full fee as sustained load approaches the busiest the host has seen. A gauge that is undefined (a required cap is 0, e.g. `maxAcc`/`maxAsset`/`netPeakBps`) snaps to full price, never 0. Disabled means all multipliers pinned at 10000 (full price). The anti-spam barrier is separate (MINX PoW tickets), so 0-fee at idle is not a spam hole.
 
-Feature master-switches (full template via `ces --config`): `rpc_port` (0 disables CesPlex and SYS_RPC), `web_port` (0 disables the dashboard; loopback-only, no auth), `file_store_max_bytes` (0 disables the file feature), `compute_max_instances` (0 disables compute, needs file), `compute_port_base`/`_count` (per-instance UDP range), `admin_socket` (cesco UDS), `min_difficulty`/`no_pow_engine`/`cache_only_pow` (PoW), plus the `[[peers]]`, `[cesplex_mounts]`, and `[extension]` tables.
+Feature master-switches (full template via `ces --config`): `rpc_port` (0 disables CesPlex and SYS_RPC), `web_port` (0 disables the dashboard; loopback-only, no auth), `file_store_max_bytes` (0 disables the file feature), `compute_max_instances` (0 disables compute, needs file), `compute_port_base`/`_count` (per-instance UDP range), the worker pool and its budgets (`compute_worker_binary`, `compute_worker_count`, `compute_micro_mem_max`, `compute_micro_quantum_ms`, `compute_mem_budget`, `compute_cpu_budget_pct`), `admin_socket` (cesco UDS), `min_difficulty`/`no_pow_engine`/`cache_only_pow` (PoW), plus the `[[peers]]`, `[cesplex_mounts]`, and `[extension]` tables.
 
 ## Cesco admin console
 
@@ -411,7 +431,7 @@ The in-server operator dashboard (class `WebAdmin`), distinct from `cesweb` (the
 - Overview: identity, live stat cards, load gauges, feature flags.
 - Peers: add/remove/list peers plus runtime peer target. Shows both directions (outbound us-to-them, inbound their PoW to us).
 - Inspect: server-info a remote by address (free handshake to pubkey/min-difficulty/reachability, optional paid KV info); Mine to bootstrap a reserve; Add as outbound peer.
-- Wallet (transfer, credit/burn, snapshot), Lookup (account/asset/file), Billing (ChannelMeter), Fees (base-fee editors plus live multipliers), File / Compute (L2 monitoring plus fee/cap editors), Logs (live tail), Config (knobs, live fee multipliers, hello-banner editor).
+- Wallet (transfer, credit/burn, snapshot), Lookup (account/asset/file), Billing (ChannelMeter), Fees (base-fee editors plus live multipliers), File / Compute (L2 monitoring plus fee/cap editors; Compute shows the worker count, the pool RAM against its budget, the cgroup v2 state, the tier of each instance, and at most 200 instance rows), Logs (live tail), Config (knobs, live fee multipliers, hello-banner editor).
 
 GET endpoints emit hand-rolled JSON; POST actions take form-urlencoded bodies. Ledger reads hop onto `logicStrand_` via a `std::future`; remote inspect/mine run on worker threads joined at `stop()`, never the io thread. The live log tail is a bounded in-memory `LogRing` fed by a Boost.Log sink. Tests: `tests/test_webadmin.cpp` (suite `WebAdminTests`) drives every endpoint over raw TCP against an in-process server.
 
@@ -427,7 +447,7 @@ Offline ledger ops (no networking). Load stores, mutate, `_save()`, exit. Used b
 
 ## Client tools
 
-cesh: CLI client. Subcommands: `keys`, `query`/`squery`, `transfer`/`payment`/`cross`, `server-info`/`ping`, `builtin-info <name>` (one builtin's prices), `peer-info <id> <server>` (unsigned peer-table slot read), `mine [-t N]` (clamped to `hardware_concurrency`), `asset` (create/update/meta/fast/fund/buy/give/query/squery/run/deploy-bundle), `ramfile` (L1; put/touch/get/info/scan/read/write/append/resize/rehash/fund; `--in text:|hex:|file:`), `file` (L2 disk; put/get/stat/rm/deposit/withdraw/set-price; needs `--rpc-port`), `compute` (L2; launch/kill/ps/stat/instances; needs `--rpc-port`), `dial <pid>` (bidirectional bytes over /ces/lua/1; stdin EOF half-closes; SIGINT/SIGTERM to 130/143; `-v` prints ATTACH-ok), `keyname` (register/clear signed, query/resolve unsigned), `gossip`, `autoexec install`, `man`, `chat`, `bootstrap`.
+cesh: CLI client. Subcommands: `keys`, `query`/`squery`, `transfer`/`payment`/`cross`, `server-info`/`ping`, `builtin-info <name>` (one builtin's prices), `peer-info <id> <server>` (unsigned peer-table slot read), `mine [-t N]` (clamped to `hardware_concurrency`), `asset` (create/update/meta/fast/fund/buy/give/query/squery/run/deploy-bundle), `ramfile` (L1; put/touch/get/info/scan/read/write/append/resize/rehash/fund; `--in text:|hex:|file:`), `file` (L2 disk; put/get/stat/rm/deposit/withdraw/set-price; needs `--rpc-port`), `compute` (L2; launch/kill/ps/stat/instances/call, and `service` create/resolve/upgrade/policy/start/stop/list/destroy; needs `--rpc-port`), `dial <pid|target>` (bidirectional bytes over /ces/lua/1; a service target wakes a hibernated service; stdin EOF half-closes; SIGINT/SIGTERM to 130/143; `-v` prints ATTACH-ok), `keyname` (register/clear signed, query/resolve unsigned), `gossip`, `autoexec install`, `man`, `chat`, `bootstrap`.
 
 cesh is the `ceshcore` library plus a one-line `main` (`src/cesh/cesh_main.cpp`). `ceshRun(argc, argv)` is one cesh command, and `ceshCapture(args, input)` (`cesh_run.h`) runs one in-process with the standard streams captured and put back. The tests link `ceshcore`.
 
@@ -517,6 +537,8 @@ Network simulator:
 - File paths must start with `/h/<64-hex>/`, `/f/<name>/`, `/p/`, or `/s/`; anything else returns `BAD_NAME`.
 - `/s/` requires the server's own private key as signer. Only the operator deploys; reads are unmetered. `fileHandlerDebitBalance`/`CreditBalance` no-op on `/s/`.
 - Compute fees come out of the source file's `file_balance`, not the launcher's account. Refunds land back there.
+- Each stored byte pays rent, one time: a flat file on its length, a kv cell from its prepaid header, and a service on its 4 KiB shell (from its wallet) plus its cells (from their headers). A file that cannot pay is removed. No count limit stands in for rent.
+- The shell rent and the compute fees of a service come from its own program account. No path bills the owner's account for them.
 - The server's own account is uncounted and bottomless. Force-reset to exactly `2^46` every boot (half the `2^47-1` Int48 balance cap, so incoming transfers saturate rather than wrap); excluded from `totalCredits_` and from cesnetbot's conservation sum (server-self cells skipped, vostro/reserve cells on peers still count).
 
 ## RandomX (via MINX)

@@ -11,12 +11,14 @@
 #define BOOST_TEST_DYN_LINK
 #include "test_common.h"
 #include "test_e2e_common.h"
+#include "test_http.h"
 
 #include <ces/l2/compute_client.h>
 #include <ces/l2/compute_handler.h>
 #include <ces/l2/file_client.h>
 #include <ces/l2/file_handler.h>
 #include <ces/server.h>
+#include <ces/webadmin.h>
 
 #include <atomic>
 #include <chrono>
@@ -165,6 +167,26 @@ ces.run()
   BOOST_CHECK(!env.server->computeHandler()->testInstanceOnWorker(dr.pid));
   BOOST_CHECK_GT(env.server->computeHandler()->testInstanceClientPort(dr.pid), 0u);
   BOOST_CHECK_GT(env.server->computeHandler()->testInstanceRpcPort(dr.pid), 0u);
+
+  // The monitoring snapshot gives the tier of each instance: a micro service
+  // names its worker, and a dedicated one names none.
+  size_t micro = 0, dedicated = 0;
+  for (const auto& st : env.server->computeHandler()->snapshot()) {
+    BOOST_CHECK(st.isService);
+    if (st.pid == dr.pid) {
+      ++dedicated;
+      BOOST_CHECK(!st.isMicro);
+      BOOST_CHECK_EQUAL(st.workerId, 0u);
+    } else {
+      ++micro;
+      BOOST_CHECK(st.isMicro);
+      BOOST_CHECK_GT(st.workerId, 0u);
+    }
+  }
+  BOOST_CHECK_EQUAL(micro, 10u);
+  BOOST_CHECK_EQUAL(dedicated, 1u);
+  // The pool has a RAM budget in effect (here the automatic one).
+  BOOST_CHECK_GT(env.server->computeHandler()->effectiveMemBudgetBytes(), 0u);
 
   cc.disconnect();
 }
@@ -439,7 +461,6 @@ BOOST_AUTO_TEST_CASE(OneThousandConcurrentLiveScriptsOnOneNode) {
     cfg.computeWorkerCount = kWorkers;
     cfg.computeMicroMemMax = 4ULL * 1024 * 1024;
     cfg.computeMicroQuantumMs = 50;
-    cfg.computeMicroJit = false;
     cfg.computeTickIntervalMs = 60000;
     cfg.rpcRudpMaxChannelsPerPeer = 32;
   });
@@ -516,6 +537,33 @@ ces.run()
   BOOST_CHECK_EQUAL(wCount, static_cast<uint32_t>(kWorkers));
   BOOST_CHECK_GT(totalRss, 0u);
   BOOST_CHECK_LT(totalRss, 250ULL * 1024 * 1024);  // Hard target: < 250 MiB for 1,000 live scripts!
+
+  // The dashboard's compute view of this node: it counts all live instances,
+  // and sends 200 rows of them.
+  {
+    using namespace ces::testhttp;
+    boost::asio::io_context webIO;
+    ces::WebAdmin web(webIO, *env.server);
+    BOOST_REQUIRE(web.listen("127.0.0.1", 0));
+    std::thread webThread([&] { webIO.run(); });
+    const std::string view = httpReq(web.boundPort(), "GET", "/api/compute").body;
+    web.stop();
+    webIO.stop();
+    webThread.join();
+    BOOST_CHECK_EQUAL(jnum(view, "totalInstances"), kTotalScripts);
+    BOOST_CHECK(has(view, "\"truncated\":true"));
+    BOOST_CHECK_EQUAL(jnum(view, "workerCount"), kWorkers);
+    BOOST_CHECK_GT(jnum(view, "poolMemUsedBytes"), 0);
+    BOOST_CHECK_GT(jnum(view, "memBudgetBytes"), 0);
+    size_t rows = 0;
+    for (size_t at = view.find("{\"pid\":"); at != std::string::npos;
+         at = view.find("{\"pid\":", at + 1))
+      ++rows;
+    BOOST_CHECK_EQUAL(rows, 200u);
+    BOOST_CHECK(has(view, "\"isMicro\":true"));
+    BOOST_CHECK(!has(view, "\"isMicro\":false"));
+    BOOST_CHECK_LT(view.size(), 64u * 1024);
+  }
 
   // Call a spread of services across all 4 workers and verify isolated KV + RAM state.
   CesComputeClient cc;

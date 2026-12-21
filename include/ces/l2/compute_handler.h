@@ -67,6 +67,9 @@ struct ComputeInstanceStat {
   uint64_t uptimeSecs = 0;
   uint16_t clientPort = 0;     // outbound CES-client port (0 = none)
   uint16_t rpcPort = 0;        // inbound /ces/luarpc/1 host port (0 = none)
+  bool isService = false;      // the source is a kFileTypeService
+  bool isMicro = false;        // an isolate in a cesluaworkerd process
+  uint64_t workerId = 0;       // that worker's id (0 = a dedicated process)
 };
 
 // ---- Extension contract (ces.extension_admin{}). Read/drive a running /s/
@@ -321,7 +324,13 @@ public:
   uint64_t poolMemUsedBytes() const {
     return poolMemUsedBytes_.load(std::memory_order_relaxed);
   }
-  uint64_t effectiveMemBudgetBytes() const { return effectiveMemBudgetBytes_; }
+  // The pool RAM budget in effect, and whether its cgroup v2 is in use.
+  uint64_t effectiveMemBudgetBytes() const {
+    return effectiveMemBudgetBytes_.load(std::memory_order_relaxed);
+  }
+  bool cgroupActive() const {
+    return cgroupActive_.load(std::memory_order_relaxed);
+  }
 
   // The deadline of the calls of VM runs from now on. Set it on the rpc strand
   // while no call is in flight.
@@ -381,8 +390,9 @@ public:
   uint64_t nextWorkerId_ = 1;
   std::string resolvedWorkerBinary_;
   std::atomic<uint64_t> poolMemUsedBytes_{0};
-  uint64_t effectiveMemBudgetBytes_ = 0;
-  std::string cgroupPath_;
+  std::atomic<uint64_t> effectiveMemBudgetBytes_{0};
+  std::string cgroupPath_;                 // rpc strand only
+  std::atomic<bool> cgroupActive_{false};  // cgroupPath_ is set
   std::shared_ptr<boost::asio::steady_timer> tickTimer_;
   std::shared_ptr<boost::asio::steady_timer> idleTimer_;
   std::atomic<bool> tickRunning_{false};

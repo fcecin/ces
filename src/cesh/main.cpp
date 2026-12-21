@@ -226,7 +226,6 @@ const char* wakePolicyName(uint8_t wp) {
   switch (wp) {
     case 0: return "manual";
     case 1: return "wake_on_call";
-    case 2: return "always_on";
     default: return "unknown";
   }
 }
@@ -957,7 +956,7 @@ int ceshRun(int argc, char* argv[]) {
   cmd_csvc_create->add_option("--deposit", svc_deposit_arg,
       "Initial credits deposited into the service wallet (raw units)");
   cmd_csvc_create->add_option("--wake", svc_wake_arg,
-      "Wake policy: manual, wake_on_call (default: manual)");
+      "Wake policy: manual, wake_on_call (default: wake_on_call)");
   cmd_csvc_create->add_option("--idle-sleep", svc_idle_sleep_arg,
       "Idle seconds before wake_on_call auto-hibernates (default: 600)");
   cmd_csvc_create->add_option("--tier", svc_tier_arg,
@@ -3254,7 +3253,7 @@ int ceshRun(int argc, char* argv[]) {
           if (!svc_wake_arg.empty()) {
             if (!parseWakePolicy(svc_wake_arg, p.wakePolicy)) {
               std::cerr << "Error: invalid --wake policy '" << svc_wake_arg
-                        << "' (expected manual, wake_on_call, always_on).\n";
+                        << "' (expected manual, wake_on_call).\n";
               return 1;
             }
           }
@@ -3387,7 +3386,8 @@ int ceshRun(int argc, char* argv[]) {
           p.target = svc_target_arg;
           if (!svc_wake_arg.empty()) {
             if (!parseWakePolicy(svc_wake_arg, p.wakePolicy)) {
-              std::cerr << "Error: invalid --wake policy '" << svc_wake_arg << "'.\n";
+              std::cerr << "Error: invalid --wake policy '" << svc_wake_arg
+                        << "' (expected manual, wake_on_call).\n";
               return 1;
             }
             p.updateWakePolicy = true;

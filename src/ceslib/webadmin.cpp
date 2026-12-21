@@ -587,6 +587,11 @@ std::string buildConfig(CesServer& s) {
   kv(o, "computePortBase", c.computePortBase, false);
   kv(o, "computePortCount", c.computePortCount, false);
   kv(o, "computeClientPoolSize", static_cast<uint64_t>(c.computeClientPoolSize), false);
+  kv(o, "computeWorkerCount", c.computeWorkerCount, false);
+  kv(o, "computeMicroMemMax", c.computeMicroMemMax, false);
+  kv(o, "computeMicroQuantumMs", c.computeMicroQuantumMs, false);
+  kv(o, "computeMemBudget", c.computeMemBudget, false);
+  kv(o, "computeCpuBudgetPct", c.computeCpuBudgetPct, false);
   kv(o, "feeNetKiBSent", c.feeNetKiBSent, false);
   kv(o, "feeNetKiBReceived", c.feeNetKiBReceived, false);
   kv(o, "feeNetChannelSec", c.feeNetChannelSec, false);
@@ -649,19 +654,50 @@ std::string buildFileStore(CesServer& s) {
   return o.str();
 }
 
-// Compute monitoring: feature flags, port range, and a snapshot of every
-// running instance (CPU basis points, RSS, uptime, assigned ports).
+// Most instance rows in one compute view.
+constexpr size_t kComputeViewMaxRows = 200;
+
+// Past the limit keep the /s/ extensions, then the rows with the most CPU,
+// then the most RSS. Returns true when rows were left out.
+bool keepTopComputeRows(std::vector<ces::ComputeInstanceStat>& insts) {
+  if (insts.size() <= kComputeViewMaxRows) return false;
+  std::sort(insts.begin(), insts.end(),
+            [](const ces::ComputeInstanceStat& a,
+               const ces::ComputeInstanceStat& b) {
+              const bool as = ces::isServerZone(a.source);
+              const bool bs = ces::isServerZone(b.source);
+              if (as != bs) return as;
+              if (a.cpuBasisPoints != b.cpuBasisPoints)
+                return a.cpuBasisPoints > b.cpuBasisPoints;
+              if (a.rssBytes != b.rssBytes) return a.rssBytes > b.rssBytes;
+              return a.pid < b.pid;
+            });
+  insts.resize(kComputeViewMaxRows);
+  return true;
+}
+
+// Compute monitoring: feature flags, port range, the worker pool, and a
+// snapshot of the running instances (tier, CPU basis points, RSS, uptime,
+// assigned ports).
 std::string buildCompute(CesServer& s) {
   const CesConfig& c = s._config();
+  ComputeHandler* ch = s.computeHandler();
+  auto insts = ch ? ch->snapshot() : std::vector<ces::ComputeInstanceStat>{};
+  const size_t total = insts.size();
+  const bool truncated = keepTopComputeRows(insts);
   std::ostringstream o;
-  o << "{\"enabled\":" << (s.computeHandler() != nullptr ? "true" : "false")
+  o << "{\"enabled\":" << (ch != nullptr ? "true" : "false")
     << ",\"maxInstances\":" << c.computeMaxInstances
     << ",\"portBase\":" << c.computePortBase
     << ",\"portCount\":" << c.computePortCount
     << ",\"processMemMax\":" << c.computeProcessMemMax
+    << ",\"workerCount\":" << (ch ? ch->workerProcessCount() : 0)
+    << ",\"poolMemUsedBytes\":" << (ch ? ch->poolMemUsedBytes() : 0)
+    << ",\"memBudgetBytes\":" << (ch ? ch->effectiveMemBudgetBytes() : 0)
+    << ",\"cgroupActive\":" << (ch && ch->cgroupActive() ? "true" : "false")
+    << ",\"totalInstances\":" << total
+    << ",\"truncated\":" << (truncated ? "true" : "false")
     << ",\"instances\":[";
-  auto insts = s.computeHandler() ? s.computeHandler()->snapshot()
-                                  : std::vector<ces::ComputeInstanceStat>{};
   bool first = true;
   for (auto& i : insts) {
     if (!first) o << ",";
@@ -672,7 +708,10 @@ std::string buildCompute(CesServer& s) {
       << ",\"rssBytes\":" << i.rssBytes
       << ",\"uptimeSecs\":" << i.uptimeSecs
       << ",\"clientPort\":" << i.clientPort
-      << ",\"rpcPort\":" << i.rpcPort << "}";
+      << ",\"rpcPort\":" << i.rpcPort
+      << ",\"isService\":" << (i.isService ? "true" : "false")
+      << ",\"isMicro\":" << (i.isMicro ? "true" : "false")
+      << ",\"workerId\":" << i.workerId << "}";
   }
   o << "]}";
   return o.str();
@@ -2746,6 +2785,7 @@ R"DASH(  <div class="tab" data-tab="logs">Logs</div>
     <div class="section">
       <h2>Running instances <span class="sub">builtin:compute</span></h2>
       <div style="overflow:auto"><table class="data" id="computeTbl"></table></div>
+      <div id="computeTrunc" class="hint"></div>
     </div>
   </section>
 
@@ -3335,15 +3375,17 @@ async function loadCompute(){
   renderCompute(cp,cfg);}
 function renderCompute(cp,cfg){
   if(cp.enabled){
-    $('#computeStats').innerHTML=[['Running',fmtNum(cp.instances.length)],['Max',fmtNum(cp.maxInstances)],['Port range',cp.portCount>0?(cp.portBase+'–'+(cp.portBase+cp.portCount-1)):'none','wide']].map(c=>`<div class="card${c[2]?' '+c[2]:''}"><h3>${c[0]}</h3><div class="stat">${c[1]}</div></div>`).join('');
-    $('#computeTbl').innerHTML='<tr><th>pid</th><th>source</th><th class="num">CPU</th><th class="num">RSS</th><th class="num">uptime</th><th class="num" title="outbound CES-client port / inbound /ces/luarpc/1 host port (0 = none)">ports (CES/rpc)</th></tr>'+(cp.instances.length?cp.instances.map(i=>`<tr><td class="mono">${i.pid}</td><td class="mono">${esc(i.source)}</td><td class="num">${(i.cpuBp/100).toFixed(0)}%</td><td class="num">${fmtBytes(i.rssBytes)}</td><td class="num">${fmtDur(i.uptimeSecs)}</td><td class="num">${i.clientPort||'-'} / ${i.rpcPort||'-'}</td></tr>`).join(''):'<tr><td colspan="6" class="muted">no running instances</td></tr>');
+    $('#computeStats').innerHTML=[['Running',fmtNum(cp.totalInstances)],['Max',fmtNum(cp.maxInstances)],['Workers',fmtNum(cp.workerCount)],['Pool RAM',cp.memBudgetBytes?(fmtBytes(cp.poolMemUsedBytes)+' / '+fmtBytes(cp.memBudgetBytes)):'-','wide'],['Cgroup v2',cp.cgroupActive?'active':'fallback'],['Port range',cp.portCount>0?(cp.portBase+'–'+(cp.portBase+cp.portCount-1)):'none','wide']].map(c=>`<div class="card${c[2]?' '+c[2]:''}"><h3>${c[0]}</h3><div class="stat">${c[1]}</div></div>`).join('');
+    $('#computeTbl').innerHTML='<tr><th>pid</th><th>source</th><th title="service = a permanent Compute Service, program = a launched file; micro #N = an isolate in cesluaworkerd process N, dedicated = its own cesluajitd process">kind, tier</th><th class="num">CPU</th><th class="num">RSS</th><th class="num">uptime</th><th class="num" title="outbound CES-client port / inbound /ces/luarpc/1 host port (0 = none)">ports (CES/rpc)</th></tr>'+(cp.instances.length?cp.instances.map(i=>`<tr><td class="mono">${i.pid}</td><td class="mono">${esc(i.source)}</td><td class="mono">${i.isService?'service':'program'}, ${i.isMicro?('micro #'+i.workerId):'dedicated'}</td><td class="num">${(i.cpuBp/100).toFixed(0)}%</td><td class="num">${fmtBytes(i.rssBytes)}</td><td class="num">${fmtDur(i.uptimeSecs)}</td><td class="num">${i.clientPort||'-'} / ${i.rpcPort||'-'}</td></tr>`).join(''):'<tr><td colspan="7" class="muted">no running instances</td></tr>');
+    $('#computeTrunc').textContent=cp.truncated?('showing top '+cp.instances.length+' of '+fmtNum(cp.totalInstances)+' live instances'):'';
     $('#computeOff').textContent='';
-  }else{$('#computeStats').innerHTML='';$('#computeTbl').innerHTML='';$('#computeOff').innerHTML='<b>Compute handler not mounted.</b> Wire <span class="mono">"/ces/compute/1" = "builtin:compute"</span> (plus file) in <span class="mono">[cesplex_mounts]</span>, set <span class="mono">computeMaxInstances</span> &gt; 0, and restart.';}
+  }else{$('#computeStats').innerHTML='';$('#computeTbl').innerHTML='';$('#computeTrunc').textContent='';$('#computeOff').innerHTML='<b>Compute handler not mounted.</b> Wire <span class="mono">"/ces/compute/1" = "builtin:compute"</span> (plus file) in <span class="mono">[cesplex_mounts]</span>, set <span class="mono">computeMaxInstances</span> &gt; 0, and restart.';}
   if(!computeReady){$('#computeFees').innerHTML=feeRows(FEES_COMPUTE);fillFees(cfg.knobs,FEES_COMPUTE);
     if(cp.enabled){$('#computeCapEdit').innerHTML=capEditorHtml('computeMaxInstances','capCompMax','applyComputeCap');$('#capCompMax').value=cp.maxInstances;}
     else $('#computeCapEdit').innerHTML='<p class="hint">compute handler not mounted — wire <span class="mono">/ces/compute/1 = builtin:compute</span> in <span class="mono">[cesplex_mounts]</span> and restart.</p>';
     computeReady=true;}
-  $('#computeCap').innerHTML=[['computePortBase',cfg.knobs.computePortBase],['computePortCount',cfg.knobs.computePortCount],['computeClientPoolSize',cfg.knobs.computeClientPoolSize],['processMemMax',fmtBytes(cp.processMemMax)]].map(r=>`<tr><td class="mono">${r[0]}</td><td class="num">${typeof r[1]==='number'?fmtNum(r[1]):r[1]}</td></tr>`).join('');}
+  const k=cfg.knobs;
+  $('#computeCap').innerHTML=[['computePortBase',k.computePortBase],['computePortCount',k.computePortCount],['computeClientPoolSize',k.computeClientPoolSize],['processMemMax',fmtBytes(cp.processMemMax)],['computeWorkerCount',k.computeWorkerCount?k.computeWorkerCount:'auto'],['computeMicroMemMax',fmtBytes(k.computeMicroMemMax)],['computeMicroQuantumMs',k.computeMicroQuantumMs+' ms'],['computeMemBudget',k.computeMemBudget?fmtBytes(k.computeMemBudget):('auto'+(cp.memBudgetBytes?' ('+fmtBytes(cp.memBudgetBytes)+')':''))],['computeCpuBudgetPct',k.computeCpuBudgetPct?(k.computeCpuBudgetPct+'%'):'no ceiling']].map(r=>`<tr><td class="mono">${r[0]}</td><td class="num">${typeof r[1]==='number'?fmtNum(r[1]):r[1]}</td></tr>`).join('');}
 async function applyMinDiff(){const b=$('#cfgMinDiffBtn');b.disabled=true;b.textContent='Applying…';$('#cfgMinDiffState').textContent='';
   try{const v=$('#cfgMinDiff').value||'0';const r=await post('/api/config_set',{key:'min_difficulty',value:v});
     if(!r.ok)throw new Error(r.error||'min_difficulty');

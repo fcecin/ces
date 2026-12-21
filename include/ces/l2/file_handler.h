@@ -15,7 +15,7 @@
 // Rent is collected lazily - on every non-DEPOSIT op touching a file, and on
 // JIT GC during CREATE when the store is at capacity. No periodic "rent pass"
 // runs; dead files stay on disk until the next CREATE (or op touching them)
-// reclaims them.
+// reclaims them. kv cells are the exception: the daily sweepKvRent charges them.
 
 #pragma once
 
@@ -56,9 +56,10 @@ inline bool isServerZone(const std::string& name) {
 // File types persisted in sidecars.
 //   Flat:    opaque bytes on disk + real L1 program_pubkey account.
 //   Kv:      logkv directory on disk + per-cell prepaid rent (no L1 account).
-//   Service: logkv directory on disk (permanent state) + real L1 program_pubkey
-//            account (wallet, compute fees, optional L1 keyname) + code binding
-//            and wake/tier policy in sidecar.
+//   Service: logkv directory on disk (permanent state, per-cell prepaid rent)
+//            + real L1 program_pubkey account (wallet, compute fees, rent on
+//            the 4 KiB shell, optional L1 keyname) + code binding and
+//            wake/tier policy in sidecar.
 constexpr uint8_t kFileTypeFlat    = 0;
 constexpr uint8_t kFileTypeKv      = 1;
 constexpr uint8_t kFileTypeService = 2;
@@ -73,13 +74,19 @@ inline bool hasProgramAccount(uint8_t type) {
 enum class ServiceWakePolicy : uint8_t {
   Manual     = 0,
   WakeOnCall = 1,
-  AlwaysOn   = 2,
 };
 
 enum class ServiceTier : uint8_t {
   Micro     = 0,  // packed in cesluaworkerd isolate pool (falls back to cesluajitd if pool disabled)
   Dedicated = 1,  // standalone cesluajitd OS process
 };
+
+inline bool isServiceWakePolicy(uint8_t v) {
+  return v <= static_cast<uint8_t>(ServiceWakePolicy::WakeOnCall);
+}
+inline bool isServiceTier(uint8_t v) {
+  return v <= static_cast<uint8_t>(ServiceTier::Dedicated);
+}
 
 constexpr uint32_t kDefaultServiceIdleSleepS = 600;
 
@@ -92,7 +99,7 @@ struct ServiceMeta {
   uint64_t balance = 0;                  // current L1 program_pubkey balance (when requested)
   uint64_t createdUs = 0;
   uint64_t modifiedUs = 0;
-  uint8_t wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::Manual);
+  uint8_t wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::WakeOnCall);
   uint32_t idleSleepS = kDefaultServiceIdleSleepS;
   uint8_t tier = static_cast<uint8_t>(ServiceTier::Micro);
   uint64_t memMax = 0;                   // 0 = server default for tier
@@ -233,10 +240,10 @@ public:
   // No-op if the file feature is off or the budget is 0.
   void sweepExtensionBudget();
 
-  // Daily per-key rent sweep for kv-stores: charge each cell its rent, evict
-  // cells whose balance hits 0, and burn the collected rent from the store's
-  // program account. MUST run OFF logicStrand_ (takes the kv mutex then hops
-  // to logicStrand for the burn).
+  // Daily per-key rent sweep for kv files and services: count each cell's
+  // rent down in its prepaid header and evict cells whose balance hits 0.
+  // Removes a kv file that is empty and idle for a day. MUST run OFF
+  // logicStrand_.
   void sweepKvRent();
 
   // /s/ file read/write/remove for L2 cross-handler use (the extension
@@ -278,6 +285,7 @@ public:
                          ces::Bytes& outContent);
   // Debit `amount` from the file's program account (rolls rent first). The
   // file is DELETED if the post-roll balance cannot cover it; returns false.
+  // A service is not deleted for that (only for its rent); returns false.
   // When a call in flight holds credits of the account (CesServer::
   // accountHolds) that cover the shortfall, the file stays, nothing is
   // debited, the result is false and `*deferred` (when given) is true.
@@ -308,6 +316,7 @@ public:
 
   // Read metadata for a permanent service (or any flat/service file when
   // requireService == false). Returns false if missing, quarantined, or wrong type.
+  // Rolls the rent of a service first (false and deleted if it cannot pay).
   bool readServiceMeta(const std::string& path, ServiceMeta& out,
                        bool includeBalance = false,
                        bool requireService = true);
@@ -319,7 +328,7 @@ public:
     bool pinCode = false;                 // force pin even when owner owns codePath
     bool unpinCode = false;               // explicit opt-out of foreign-code auto-pin
     uint64_t initialDeposit = 0;
-    uint8_t wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::Manual);
+    uint8_t wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::WakeOnCall);
     uint32_t idleSleepS = kDefaultServiceIdleSleepS;
     uint8_t tier = static_cast<uint8_t>(ServiceTier::Micro);
     uint64_t memMax = 0;

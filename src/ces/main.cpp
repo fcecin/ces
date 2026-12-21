@@ -339,6 +339,46 @@ fee_file_read  = -1   # when -1: fee_file_rent / 8       (read, per KB)
 # back to bare-name PATH lookup. Set explicitly to use a specific
 # binary or pin a path that's not next to ces.
 # compute_child_binary = ""
+#
+# --- Micro-tier worker pool and pool budgets ---
+#
+# A service of tier "micro" runs as a Lua isolate in a shared cesluaworkerd
+# process. A "dedicated" service, a LAUNCHed flat program and each /s/
+# extension run as their own cesluajitd process.
+#
+# Worker binary path. Empty/unset (default) = auto-discover `cesluaworkerd`
+# next to ces's own binary, then fall back to bare-name PATH lookup. When no
+# worker binary is found, micro services run as dedicated cesluajitd processes.
+# compute_worker_binary    = ""
+#
+# Number of cesluaworkerd processes. 0 (default) = automatic: one more worker
+# for each 32 micro isolates, up to clamp(cores / 2, 2, 8).
+# compute_worker_count     = 0
+#
+# Memory ceiling of one micro isolate, in bytes (its Lua allocator refuses
+# more). The mem_max of a service can only lower it.
+# compute_micro_mem_max    = )" << DEFAULT_COMPUTE_MICRO_MEM_MAX << R"(
+#
+# CPU time slice of one isolate dispatch, in ms. An isolate that runs past it
+# is ended. The other isolates of its worker go on.
+# compute_micro_quantum_ms = )" << DEFAULT_COMPUTE_MICRO_QUANTUM_MS << R"(
+#
+# RAM budget of all compute processes together, in bytes. 0 (default) = half
+# of the host RAM. It is the cgroup v2 memory.max of the pool (memory.high is
+# 85% of it). Above 85% of it, idle wake_on_call services hibernate. The
+# memory part of the compute fee multipliers reads it.
+# compute_mem_budget       = 0
+#
+# CPU ceiling of all compute processes together, in percent of all host cores
+# (cgroup v2 cpu.max). 0 (default) = no ceiling.
+# compute_cpu_budget_pct   = 0
+#
+# Linux cgroup v2: ces makes a child cgroup for its compute processes and sets
+# memory.max, memory.high and cpu.max there. Under systemd, set Delegate=yes in
+# the [Service] section of the unit, so that ces can make that cgroup. Without
+# the delegation (a non-root shell, an unprivileged container) ces logs a
+# WARNING at startup and relies on the memory ceiling of each isolate, the
+# admission limit of each worker, and oom_score_adj = 500.
 )"
 #ifdef CES_MAIL
        << R"(#
@@ -592,7 +632,6 @@ int main(int argc, char* argv[]) {
   uint32_t optComputeWorkerCount = 0;
   uint64_t optComputeMicroMemMax = DEFAULT_COMPUTE_MICRO_MEM_MAX;
   uint32_t optComputeMicroQuantumMs = DEFAULT_COMPUTE_MICRO_QUANTUM_MS;
-  bool optComputeMicroJit = false;
   uint64_t optComputeMemBudget = 0;
   uint32_t optComputeCpuBudgetPct = 0;
   // /s/ extensions — operator-deployed Lua programs in
@@ -952,8 +991,6 @@ int main(int argc, char* argv[]) {
     app.add_option("--computemicroquantumms", optComputeMicroQuantumMs,
       "Per-dispatch CPU hook quantum in ms for micro-tier services")
       ->default_val(std::to_string(DEFAULT_COMPUTE_MICRO_QUANTUM_MS));
-    app.add_flag("--computemicrojit", optComputeMicroJit,
-      "Enable LuaJIT JIT compiler on micro-tier isolates (default off)");
     app.add_option("--computemembudget", optComputeMemBudget,
       "Pool-wide RAM budget in bytes for cgroup v2 / pressure hibernation (0 = 50% host RAM)")
       ->default_val("0");
@@ -1233,8 +1270,6 @@ int main(int argc, char* argv[]) {
                      "--computemicromemmax");
       applyIfDefault("compute_micro_quantum_ms", optComputeMicroQuantumMs,
                      "--computemicroquantumms");
-      applyIfDefault("compute_micro_jit",        optComputeMicroJit,
-                     "--computemicrojit");
       applyIfDefault("compute_mem_budget",       optComputeMemBudget,
                      "--computemembudget");
       applyIfDefault("compute_cpu_budget_pct",   optComputeCpuBudgetPct,
@@ -1644,7 +1679,6 @@ int main(int argc, char* argv[]) {
   config.computeWorkerCount     = optComputeWorkerCount;
   config.computeMicroMemMax     = optComputeMicroMemMax;
   config.computeMicroQuantumMs  = optComputeMicroQuantumMs;
-  config.computeMicroJit        = optComputeMicroJit;
   config.computeMemBudget       = optComputeMemBudget;
   config.computeCpuBudgetPct    = optComputeCpuBudgetPct;
   // Auto-discover cesluajitd and cesluaworkerd next to our own binary.

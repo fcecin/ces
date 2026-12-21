@@ -1964,4 +1964,76 @@ BOOST_AUTO_TEST_CASE(TheExportKeepsTheSettingsAndCesReadsEachKey) {
   fs::remove_all(dir, ec);
 }
 
+// The live export holds the six settings of the micro-tier worker pool, each
+// with its value, under the key that the loader reads.
+BOOST_AUTO_TEST_CASE(TheExportKeepsTheWorkerPoolSettings) {
+  fs::path dir = makeUniqueTempDir("ces_cfg_pool");
+  minx::Hash key;
+  key.fill(0x3D);
+  CesConfig cfg = makeTestConfig(dir, key, 0);
+  cfg.cesComputeWorkerBinary = "/opt/a \"b\"/cesluaworkerd";
+  cfg.computeWorkerCount = 3;
+  cfg.computeMicroMemMax = 5ull * 1024 * 1024;
+  cfg.computeMicroQuantumMs = 77;
+  cfg.computeMemBudget = 123'456'789;
+  cfg.computeCpuBudgetPct = 42;
+  std::string path;
+  {
+    CesServer srv(cfg);
+    srv.start(0);
+    path = srv._exportConfig();
+    srv.stop();
+  }
+  BOOST_REQUIRE(!path.empty());
+  std::ifstream f(path);
+  const std::string toml((std::istreambuf_iterator<char>(f)),
+                         std::istreambuf_iterator<char>());
+  assertContains(toml, "compute_worker_binary = \"/opt/a \\\"b\\\"/cesluaworkerd\"\n");
+  assertContains(toml, "compute_worker_count = 3\n");
+  assertContains(toml, "compute_micro_mem_max = 5242880\n");
+  assertContains(toml, "compute_micro_quantum_ms = 77\n");
+  assertContains(toml, "compute_mem_budget = 123456789\n");
+  assertContains(toml, "compute_cpu_budget_pct = 42\n");
+  assertNotContains(toml, "compute_micro_jit");
+
+  // The loader reads each key of the export, with no warning.
+  const std::string ces = findCesBinary();
+  RunResult r = loadConfigOnly(ces, path);
+  BOOST_CHECK_EQUAL(r.exitCode, 0);
+  assertNotContains(r.out, "Config parse error");
+  assertNotContains(r.out, kNoEffect);
+
+  // An empty worker binary is not in the export (the loader then finds one).
+  cfg.cesComputeWorkerBinary.clear();
+  cfg.dataDir = dir / "second";
+  fs::create_directories(cfg.dataDir);
+  {
+    CesServer srv(cfg);
+    srv.start(0);
+    path = srv._exportConfig();
+    srv.stop();
+  }
+  std::ifstream f2(path);
+  const std::string toml2((std::istreambuf_iterator<char>(f2)),
+                          std::istreambuf_iterator<char>());
+  assertNotContains(toml2, "compute_worker_binary");
+  assertContains(toml2, "compute_worker_count = 3\n");
+
+  boost::system::error_code ec;
+  fs::remove_all(dir, ec);
+}
+
+// A config key that ces no longer reads gets a warning from the loader, so
+// the retired compute_micro_jit does not pass unseen in an old config file.
+BOOST_AUTO_TEST_CASE(TheRetiredMicroJitKeyGetsAWarning) {
+  const std::string ces = findCesBinary();
+  fs::path dir = makeUniqueTempDir("ces_cfg_jit");
+  { std::ofstream f((dir / "old.toml").string());
+    f << "compute_micro_jit = true\n"; }
+  RunResult r = loadConfigOnly(ces, dir / "old.toml");
+  assertContains(r.out, "\"compute_micro_jit\" " + kNoEffect);
+  boost::system::error_code ec;
+  fs::remove_all(dir, ec);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
