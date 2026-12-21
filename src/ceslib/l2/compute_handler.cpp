@@ -977,13 +977,12 @@ void killByPid(ComputeHandler& H, uint64_t pid) {
     for (auto& w : waiters) {
       if (w->fired) continue;
       w->fired = true;
-      if (w->timer) { boost::system::error_code ec; w->timer->cancel(ec); }
+      if (w->timer) w->timer->cancel();
       if (w->done) w->done(CES_ERROR_COMPUTE_INSTANCE_NOT_FOUND);
     }
   }
   if (inst->hibernateTimer) {
-    boost::system::error_code ec;
-    inst->hibernateTimer->cancel(ec);
+    inst->hibernateTimer->cancel();
     inst->hibernateTimer.reset();
   }
   // Flush any coalesced pending debit before teardown (unless handler stopping).
@@ -1009,7 +1008,7 @@ void killByPid(ComputeHandler& H, uint64_t pid) {
       w->pendingSpawns.erase(psit);
       if (!ps->settled) {
         ps->settled = true;
-        if (ps->timer) { boost::system::error_code ec; ps->timer->cancel(ec); }
+        if (ps->timer) ps->timer->cancel();
         ps->slot.reset();
         if (ps->done) ps->done(0, /*hostFailure=*/false);
       }
@@ -1484,7 +1483,7 @@ void handleChildFrame(std::shared_ptr<Instance> inst) {
       for (auto& w : waiters) {
         if (w->fired) continue;
         w->fired = true;
-        if (w->timer) { boost::system::error_code ec; w->timer->cancel(ec); }
+        if (w->timer) w->timer->cancel();
         if (w->done) w->done(CES_OK);
       }
     }
@@ -3553,8 +3552,7 @@ void handleWorkerDeath(std::shared_ptr<WorkerProc> w) {
   w->dead = true;
   w->connected = false;
   if (w->acceptTimer) {
-    boost::system::error_code ec;
-    w->acceptTimer->cancel(ec);
+    w->acceptTimer->cancel();
     w->acceptTimer.reset();
   }
   if (w->acceptor) {
@@ -3600,7 +3598,7 @@ void handleWorkerDeath(std::shared_ptr<WorkerProc> w) {
   for (auto& [pid, ps] : pspawns) {
     if (!ps->settled) {
       ps->settled = true;
-      if (ps->timer) { boost::system::error_code ec; ps->timer->cancel(ec); }
+      if (ps->timer) ps->timer->cancel();
       ps->slot.reset();
       if (ps->done) ps->done(0, /*hostFailure=*/true);
     }
@@ -3665,7 +3663,7 @@ void handleWorkerFrame(std::shared_ptr<WorkerProc> w) {
     w->pendingSpawns.erase(psit);
     if (ps->settled) return;
     ps->settled = true;
-    if (ps->timer) { boost::system::error_code ec; ps->timer->cancel(ec); }
+    if (ps->timer) ps->timer->cancel();
     if (st == 0 && H.instances_.count(pid)) {
       ps->slot.reset();  // registered in instances_; release launch reservation
       if (ps->done) ps->done(pid, /*hostFailure=*/false);
@@ -3860,7 +3858,7 @@ std::shared_ptr<WorkerProc> spawnWorkerProc(ComputeHandler& H) {
       *acceptSock, [w, acceptSock](const boost::system::error_code& cec) {
         if (w->dead) return;
         boost::system::error_code ig;
-        if (w->acceptTimer) { w->acceptTimer->cancel(ig); w->acceptTimer.reset(); }
+        if (w->acceptTimer) { w->acceptTimer->cancel(); w->acceptTimer.reset(); }
         if (w->acceptor) { w->acceptor->close(ig); w->acceptor.reset(); }
         if (cec || w->owner->stopped_.load()) {
           handleWorkerDeath(w);

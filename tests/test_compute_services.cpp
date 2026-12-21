@@ -351,8 +351,7 @@ struct ServiceFixture {
     if (resFut.wait_for(std::chrono::seconds(10)) == std::future_status::ready)
       rc = resFut.get();
 
-    boost::system::error_code ig;
-    timer->cancel(ig);
+    timer->cancel();
     mx.closeSocket(false);
     ng.reset();
     tg.reset();
