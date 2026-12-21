@@ -7,6 +7,8 @@
 
 #pragma once
 
+#include "rpc/lua_http.h"
+
 #include <ces/cesplex/session.h>
 #include <ces/l2/compute_client.h>
 #include <ces/l2/file_client.h>
@@ -77,14 +79,27 @@ private:
   std::map<std::pair<std::string, std::string>, Entry> entries_;
 };
 
+// Independent session lanes for one (server, signer).
+// Main serializes signed L1/L2 ops (no nonce races).
+// Mining is shared per (host, port) for the RandomX dataset.
+// LuaHttp runs nonceless /ces/lua/1 HTTP-over-stream requests across bounded
+// parallel slots so they never head-of-line block Main or each other.
+enum class SessionLane : uint8_t {
+  Main = 0,
+  Mining = 1,
+  LuaHttp = 2,
+};
+
 // One key on one server, however the request writes the key.
 struct SessionKey {
   std::string host;
   uint16_t port = 0;
   std::string signer;       // the public key, or "" = no signer
-  bool mining = false;      // mining has its own session, so it blocks no request
+  SessionLane lane = SessionLane::Main;
+  uint8_t slot = 0;         // 0 for Main/Mining; 0..(kMaxLuaHttpSlots-1) for LuaHttp
   bool operator<(const SessionKey& o) const {
-    return std::tie(host, port, signer, mining) < std::tie(o.host, o.port, o.signer, o.mining);
+    return std::tie(host, port, signer, lane, slot) <
+           std::tie(o.host, o.port, o.signer, o.lane, o.slot);
   }
 };
 
@@ -107,6 +122,7 @@ public:
 
   void post(Job job);
   bool busy() const;
+  size_t pending() const;
   Clock::time_point lastUsed() const;
 
   // ---- For a job, on the thread of the session ----
@@ -150,6 +166,10 @@ public:
   template <class Fn>
   uint8_t mail(Fn&& fn) { return verbs(mail_, "/ces/mail/1", false, fn); }
 
+  // Run one /ces/lua/1 HTTP-over-stream request on this session's persistent
+  // UDP/RUDP transport.
+  LuaHttpResponse luaHttp(const LuaHttpRequest& req);
+
   // The client that mines. It keeps the RandomX dataset between requests.
   CesClient& miner(bool cacheOnly);
 
@@ -173,6 +193,16 @@ private:
     link.actualRpcPort = 0;
     link.serverKey.clear();
   }
+
+  struct LuaLink {
+    std::unique_ptr<LuaHttpClient> client;
+    Clock::time_point used{};
+    uint16_t requestedRpcPort = 0;
+    uint16_t actualRpcPort = 0;
+    std::string serverKey;
+  };
+
+  void closeLua();
 
   // Connect, or make sure that a connection that was quiet is still good.
   uint8_t open(std::unique_ptr<CesPlexClient>& plex, Clock::time_point used,
@@ -234,6 +264,7 @@ private:
   Link<CesComputeClient> compute_;
   Link<CesThinkClient> think_;
   Link<CesMailClient> mail_;
+  LuaLink lua_;
 
   mutable std::mutex mutex_;   // guards the members below
   std::condition_variable wake_;
@@ -255,6 +286,7 @@ public:
   size_t closeAll();
 
   static constexpr size_t kMaxSessions = 32;
+  static constexpr uint8_t kMaxLuaHttpSlots = 8;
 
 private:
   std::map<SessionKey, std::unique_ptr<Session>> sessions_;

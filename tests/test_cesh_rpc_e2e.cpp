@@ -17,6 +17,7 @@
 #include <ces/ramfilestore.h>
 #include <ces/server.h>
 #include <ces/util/hex.h>
+#include <ces/util/sync_call.h>
 
 #include <boost/json.hpp>
 
@@ -282,7 +283,7 @@ BOOST_AUTO_TEST_CASE(ControlMethodsAndBadRequestsKeepTheProcess) {
         "file_deposit", "file_delete", "alias_set", "alias_get", "service_create",
         "service_resolve", "service_list", "service_update", "service_stop", "service_destroy",
         "compute_call", "compute_ps", "compute_instances", "compute_kill", "compute_spawn",
-        "think", "mail_send", "keyname_register", "keyname_resolve", "service_start"})
+        "lua_http", "think", "mail_send", "keyname_register", "keyname_resolve", "service_start"})
     BOOST_CHECK_MESSAGE(names.count(m), m);
 
   // A bad line gets an error with a null id, and the next line is a request.
@@ -1007,6 +1008,233 @@ BOOST_AUTO_TEST_CASE(FileGetMaxPricePerKbAtomicGuard) {
   got = rpc->ok("file_get", p({{"path", remote}, {"account", "@1"},
                                {"max_price_per_kb", nullptr}}));
   BOOST_CHECK_EQUAL(unb64(str(got, "data_b64")), body);
+}
+
+// lua_http proxies HTTP/1.1 over /ces/lua/1 without subprocess forks:
+// cold wake, GET/POST, concurrent requests beside Main RPCs, max_response_bytes
+// TOO_BIG, starved/manual/missing target errors with accurate pre_exec, legacy
+// pid attach, timeout recovery, and server restart recovery.
+BOOST_AUTO_TEST_CASE(LuaHttpMethodE2E) {
+  const std::string httpCode = R"lua(
+local bufs = {}
+ces.conn.set_listener({
+  on_data = function(conn, data)
+    local id = conn.id
+    local acc = (bufs[id] or "") .. data
+    bufs[id] = acc
+    local hdrEnd = acc:find("\r\n\r\n", 1, true)
+    if not hdrEnd then return end
+    local head = acc:sub(1, hdrEnd - 1)
+    local rest = acc:sub(hdrEnd + 4)
+    local cl = tonumber(head:match("[Cc]ontent%-[Ll]ength:%s*(%d+)")) or 0
+    if #rest < cl then return end
+    bufs[id] = nil
+    local method, path = head:match("^(%S+)%s+(%S+)")
+    if path == "/hello" then
+      local b = "hello-world"
+      conn:write("HTTP/1.1 200 OK\r\nContent-Length: " .. #b .. "\r\nConnection: close\r\n\r\n" .. b)
+      conn:close()
+    elseif path == "/echo" then
+      local b = method .. ":" .. rest:sub(1, cl)
+      conn:write("HTTP/1.1 200 OK\r\nContent-Length: " .. #b .. "\r\nConnection: close\r\n\r\n" .. b)
+      conn:close()
+    elseif path == "/big" then
+      local b = string.rep("B", 65536)
+      conn:write("HTTP/1.1 200 OK\r\nContent-Length: " .. #b .. "\r\nConnection: close\r\n\r\n" .. b)
+      conn:close()
+    elseif path == "/slow" then
+      ces.sleep(1200)
+      local b = "slow-ok"
+      conn:write("HTTP/1.1 200 OK\r\nContent-Length: " .. #b .. "\r\nConnection: close\r\n\r\n" .. b)
+      conn:close()
+    elseif path == "/hang" then
+      ces.sleep(10000)
+      conn:close()
+    else
+      conn:write("HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnope")
+      conn:close()
+    end
+  end
+})
+ces.run()
+)lua";
+  rpc->ok("file_put", p({{"path", "web.lua"}, {"data", httpCode}, {"deposit", 10'000'000}}));
+
+  // Create two hibernated wake_on_call services (web + slowweb), one starved, one manual.
+  rpc->ok("service_create", p({{"path", "web@owner"}, {"code_path", home() + "web.lua"},
+                               {"deposit", 20'000'000}, {"start", false}}));
+  rpc->ok("service_create", p({{"path", "slowweb@owner"}, {"code_path", home() + "web.lua"},
+                               {"deposit", 20'000'000}, {"start", false}}));
+  json::object stCre = rpc->ok("service_create",
+                               p({{"path", "starved@owner"}, {"code_path", home() + "web.lua"},
+                                  {"deposit", 20'000'000}, {"start", false}}));
+  rpc->ok("service_create", p({{"path", "manual@owner"}, {"code_path", home() + "web.lua"},
+                               {"deposit", 20'000'000}, {"wake_policy", "manual"},
+                               {"start", false}}));
+
+  // Drain starved@owner down to exact serviceComputeReserve().
+  {
+    minx::Hash prog{};
+    minx::stringToHash(prog, str(stCre, "programPubkey"));
+    const int64_t bal = server->_l2ProgramAccountBalanceSync(prog);
+    const int64_t res = static_cast<int64_t>(server->fileHandler()->serviceComputeReserve());
+    BOOST_REQUIRE_GT(bal, res);
+    BOOST_REQUIRE(server->_l2DebitProgramAccountSync(prog, bal - res).ok);
+  }
+
+  // 1. Param validation errors (pre_exec: true).
+  const std::string at = "localhost:" + std::to_string(port);
+  rpc->err("lua_http", {{"server", at}, {"target", "web@owner"}, {"request", "GET /"}},
+           "NO_WALLET", true);
+  rpc->err("lua_http", p({{"request", "GET /"}}), "BAD_PARAMS", true);
+  rpc->err("lua_http", p({{"target", "web@owner"}, {"pid", 1}, {"request", "GET /"}}),
+           "BAD_PARAMS", true);
+  rpc->err("lua_http", p({{"target", "web@owner"}}), "BAD_PARAMS", true);
+  rpc->err("lua_http", p({{"target", "web@owner"}, {"request", "a"}, {"request_b64", "YQ=="}}),
+           "BAD_PARAMS", true);
+  rpc->err("lua_http", p({{"target", "web@owner"}, {"request", "GET /"},
+                          {"max_response_bytes", 17ull * 1024 * 1024}}),
+           "BAD_PARAMS", true);
+
+  // 2. Cold wake + HTTP GET (request UTF-8 string).
+  BOOST_CHECK_EQUAL(str(rpc->ok("service_resolve", p({{"target", "web@owner"}})), "state"),
+                    "hibernated");
+  json::object r = rpc->ok("lua_http", p({{"target", "web@owner"},
+                                          {"request", "GET /hello HTTP/1.1\r\nHost: x\r\n\r\n"}}));
+  std::string body = unb64(str(r, "response_b64"));
+  BOOST_CHECK_EQUAL(num(r, "bytes"), static_cast<int64_t>(body.size()));
+  BOOST_CHECK(body.find("HTTP/1.1 200 OK") != std::string::npos);
+  BOOST_CHECK(body.find("hello-world") != std::string::npos);
+  BOOST_CHECK_EQUAL(str(rpc->ok("service_resolve", p({{"target", "web@owner"}})), "state"),
+                    "online");
+
+  // 3. HTTP POST with binary payload via request_b64.
+  const std::string binPayload("\x00\x01\xff" "post-bin", 11);
+  const std::string postReq =
+      "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: " +
+      std::to_string(binPayload.size()) + "\r\n\r\n" + binPayload;
+  r = rpc->ok("lua_http", p({{"target", "web@owner"}, {"request_b64", b64(postReq)}}));
+  body = unb64(str(r, "response_b64"));
+  BOOST_CHECK_EQUAL(num(r, "bytes"), static_cast<int64_t>(body.size()));
+  BOOST_CHECK(body.find("POST:" + binPayload) != std::string::npos);
+
+  // 4. Concurrent requests: a slow lua_http on slowweb@owner must NOT block
+  //    fast lua_http hits on web@owner OR Main-lane service_resolve / file_stat.
+  // Warm slowweb@owner first so the timing is pure handler sleep, not cold wake.
+  rpc->ok("lua_http", p({{"target", "slowweb@owner"},
+                         {"request", "GET /hello HTTP/1.1\r\nHost: x\r\n\r\n"}}));
+  const int64_t idSlow = rpc->request(
+      "lua_http", p({{"target", "slowweb@owner"},
+                     {"request", "GET /slow HTTP/1.1\r\nHost: x\r\n\r\n"}}));
+  const int64_t idFast1 = rpc->request(
+      "lua_http", p({{"target", "web@owner"},
+                     {"request", "GET /hello HTTP/1.1\r\nHost: x\r\n\r\n"}}));
+  const int64_t idFast2 = rpc->request(
+      "lua_http", p({{"target", "web@owner"},
+                     {"request", "GET /hello HTTP/1.1\r\nHost: x\r\n\r\n"}}));
+  const int64_t idResolve = rpc->request("service_resolve", p({{"target", "web@owner"}}));
+  const int64_t idStat = rpc->request("file_stat", p({{"path", "web.lua"}}));
+
+  std::vector<int64_t> arrivalOrder;
+  std::map<int64_t, json::object> results;
+  for (int i = 0; i < 5; ++i) {
+    json::object rep = rpc->next();
+    BOOST_REQUIRE_MESSAGE(rep.at("ok").as_bool(), json::serialize(rep));
+    const int64_t rid = rep.at("id").as_int64();
+    arrivalOrder.push_back(rid);
+    results[rid] = std::move(rep);
+  }
+  BOOST_CHECK(unb64(str(results[idSlow].at("result").as_object(), "response_b64"))
+                  .find("slow-ok") != std::string::npos);
+  BOOST_CHECK(unb64(str(results[idFast1].at("result").as_object(), "response_b64"))
+                  .find("hello-world") != std::string::npos);
+  BOOST_CHECK(unb64(str(results[idFast2].at("result").as_object(), "response_b64"))
+                  .find("hello-world") != std::string::npos);
+  // Slow request (1200ms) must finish AFTER the fast concurrent requests.
+  BOOST_CHECK_EQUAL(arrivalOrder.back(), idSlow);
+  BOOST_CHECK(results.count(idResolve) && results.count(idStat));
+
+  // 5. max_response_bytes exceeded -> TOO_BIG, pre_exec: false, slot stays healthy.
+  rpc->err("lua_http", p({{"target", "web@owner"},
+                          {"request", "GET /big HTTP/1.1\r\nHost: x\r\n\r\n"},
+                          {"max_response_bytes", 1024}}),
+           "TOO_BIG", false);
+  r = rpc->ok("lua_http", p({{"target", "web@owner"},
+                             {"request", "GET /hello HTTP/1.1\r\nHost: x\r\n\r\n"}}));
+  BOOST_CHECK(unb64(str(r, "response_b64")).find("hello-world") != std::string::npos);
+
+  // 6. Starved service (COMPUTE_FUND_TOO_LOW, pre_exec: true) and manual offline
+  //    service (COMPUTE_SERVICE_OFFLINE, pre_exec: true) take 0 credits from caller.
+  server->_drainLogic();
+  const int64_t friendBal0 =
+      server->_l2ProgramAccountBalanceSync(friendKey.getPublicKeyAsHash());
+  rpc->err("lua_http", p({{"target", "starved@owner"}, {"account", "@1"},
+                          {"request", "GET /hello HTTP/1.1\r\nHost: x\r\n\r\n"}}),
+           "COMPUTE_FUND_TOO_LOW", true);
+  rpc->err("lua_http", p({{"target", "manual@owner"}, {"account", "@1"},
+                          {"request", "GET /hello HTTP/1.1\r\nHost: x\r\n\r\n"}}),
+           "COMPUTE_SERVICE_OFFLINE", true);
+  server->_drainLogic();
+  BOOST_CHECK_EQUAL(
+      server->_l2ProgramAccountBalanceSync(friendKey.getPublicKeyAsHash()),
+      friendBal0);
+
+  // 7. Missing target -> COMPUTE_INSTANCE_NOT_FOUND, pre_exec: true.
+  rpc->err("lua_http", p({{"target", "nosuch@owner"},
+                          {"request", "GET /hello HTTP/1.1\r\nHost: x\r\n\r\n"}}),
+           "COMPUTE_INSTANCE_NOT_FOUND", true);
+
+  // 8. Legacy pid attach via compute_spawn + missing pid.
+  const int64_t spawnedPid =
+      num(rpc->ok("compute_spawn", p({{"path", "web.lua"}})), "pid");
+  BOOST_REQUIRE(waitInstanceConnected(*server, static_cast<uint64_t>(spawnedPid)));
+  BOOST_REQUIRE(waitUntil([&] {
+    return runSync(server->_rpcTaskIOExecutor(), [&] {
+      return server->computeHandler()->instanceAcceptsConnections(
+          static_cast<uint64_t>(spawnedPid));
+    });
+  }));
+  r = rpc->ok("lua_http", p({{"pid", spawnedPid},
+                             {"request", "GET /hello HTTP/1.1\r\nHost: x\r\n\r\n"}}));
+  BOOST_CHECK(unb64(str(r, "response_b64")).find("hello-world") != std::string::npos);
+  rpc->ok("compute_kill", p({{"pid", spawnedPid}}));
+  BOOST_REQUIRE(waitInstanceGone(*server, static_cast<uint64_t>(spawnedPid)));
+  rpc->err("lua_http", p({{"pid", spawnedPid},
+                          {"request", "GET /hello HTTP/1.1\r\nHost: x\r\n\r\n"}}),
+           "COMPUTE_INSTANCE_NOT_FOUND", true);
+
+  // 9. Timeout after request bytes sent -> TIMEOUT, pre_exec: false, slot recovers.
+  const auto t0 = std::chrono::steady_clock::now();
+  rpc->err("lua_http", p({{"target", "slowweb@owner"},
+                          {"request", "GET /hang HTTP/1.1\r\nHost: x\r\n\r\n"},
+                          {"timeout_ms", 500}}),
+           "TIMEOUT", false);
+  BOOST_CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5));
+  r = rpc->ok("lua_http", p({{"target", "web@owner"},
+                             {"request", "GET /hello HTTP/1.1\r\nHost: x\r\n\r\n"}}));
+  BOOST_CHECK(unb64(str(r, "response_b64")).find("hello-world") != std::string::npos);
+
+  // 10. Server restart on a new rpc_port -> lua_http recovers seamlessly.
+  server->stop();
+  server.reset();
+  start(port);
+  // _registerKeyName in RpcFixture is in-memory only; restore the name after restart.
+  BOOST_REQUIRE(server->_registerKeyName(owner.getPublicKeyAsHash(), "owner"));
+  r = rpc->ok("lua_http", p({{"target", "web@owner"},
+                             {"request", "GET /hello HTTP/1.1\r\nHost: x\r\n\r\n"},
+                             {"timeout_ms", 12000}}));
+  BOOST_CHECK(unb64(str(r, "response_b64")).find("hello-world") != std::string::npos);
+  // Read-only Main-lane check also reconnects Main after the no-quiet restart
+  // and verifies web@owner is online again before destroying the test services.
+  BOOST_CHECK_EQUAL(
+      str(rpc->ok("service_resolve", p({{"target", "web@owner"}, {"timeout_ms", 12000}})),
+          "state"),
+      "online");
+
+  rpc->ok("service_destroy", p({{"target", "web@owner"}}));
+  rpc->ok("service_destroy", p({{"target", "slowweb@owner"}}));
+  rpc->ok("service_destroy", p({{"target", "starved@owner"}}));
+  rpc->ok("service_destroy", p({{"target", "manual@owner"}}));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

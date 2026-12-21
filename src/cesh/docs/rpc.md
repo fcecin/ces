@@ -45,7 +45,8 @@ effect. Amounts are in raw credits.
 The requests of one key on one `server` run one at a time, in the order that you
 send them, so signed operations have no nonce race. The requests of another key
 or another server run at the same time, and their replies come in any order.
-`mine` runs beside the other requests of its key.
+`mine` and `lua_http` run beside the other requests of their key; `lua_http`
+runs up to 8 concurrent requests per `(server, key)`.
 
 The program keeps at most 32 sessions. An idle one closes its connections after
 a minute, and the next request opens them again. After a restart of the server,
@@ -88,6 +89,7 @@ the next request connects again.
 | `compute_instances` | yes | `path` | `instances` |
 | `compute_spawn` | yes | `path` | `pid`, `startedAtUs` |
 | `compute_kill` | yes | `pid` | `pid`, `killed` |
+| `lua_http` | yes | `target` or `pid`, `request` or `request_b64`, `max_response_bytes` | `response_b64`, `bytes` |
 | `think` | yes | `prompt`, `file` | `text`, `charged`, `usage`, `limits`, and `file_error` with a file |
 | `mail_send` | yes | `to`, `subject`, `body` or `body_b64`, `attach` | `sent` |
 
@@ -97,6 +99,12 @@ the next request connects again.
   line has at most 16 MiB, so use them for a file of more than 12 MiB.
   `max_price_per_kb` on `file_get` rejects any file whose `pricePerKb` exceeds
   the cap with `PRICE_TOO_HIGH` (`pre_exec: true`) before charging read price.
+- `lua_http` opens a `/ces/lua/1` channel (reusing the persistent UDP/RUDP
+  transport), runs `ATTACH_BY_NAME` (`target`) or `ATTACH` (`pid`), sends the
+  request bytes (at most 8 MiB), and reads response bytes until clean stream
+  EOF or `max_response_bytes` (default 8 MiB, cap 16 MiB; exceeding fails with
+  `TOO_BIG`, `pre_exec: false`). Rejection during attach sets `pre_exec: true`;
+  failure after sending request bytes sets `pre_exec: false`.
 - `service_update` restarts a running service when the code or its pin
   changes, and `restart` overrides this. After an update with no restart,
   `service_resolve` gives the new code in `codeSha256` and the code that runs in
@@ -114,7 +122,7 @@ the next request connects again.
 | `UNKNOWN_METHOD`, `BAD_PARAMS` | The method or a param is wrong |
 | `NO_WALLET`, `BAD_WALLET` | A method that signs has no `wallet`, or the file or the `account` is wrong |
 | `SERVER_KEY_MISMATCH` | The server has another key than `server_key` |
-| `LOCAL_FILE`, `TOO_BIG` | A local file failed, or the file is larger than `max_bytes` |
+| `LOCAL_FILE`, `TOO_BIG` | A local file failed, or the file/response is larger than `max_bytes` / `max_response_bytes` |
 | `NOT_VERIFIED`, `UNTIMELY` | The server did not take a mined share |
 
-A stream to a program is not a method here. Use `cesh dial`.
+Interactive or long-lived streams to a program use `cesh dial`.

@@ -27,6 +27,10 @@ namespace {
 
 // The largest file in a reply line. A larger one goes to "out_path".
 constexpr uint64_t kMaxInlineFile = 12ull * 1024 * 1024;
+constexpr uint64_t kMaxLuaHttpRequest = 8ull * 1024 * 1024;
+constexpr uint64_t kDefaultLuaHttpMaxResponse = 8ull * 1024 * 1024;
+constexpr uint64_t kMaxLuaHttpMaxResponse = 16ull * 1024 * 1024;
+constexpr size_t kMaxLuaAttachTargetLen = 512;
 
 [[noreturn]] void badParams(const std::string& why) {
   throw RpcError("BAD_PARAMS", true, why);
@@ -692,6 +696,35 @@ json::object computeSpawn(Session& s, Params& p) {
   return {{"pid", pid}, {"startedAtUs", started}};
 }
 
+json::object luaHttp(Session& s, Params& p) {
+  if (p.has("pid") == p.has("target")) badParams("give one of \"target\" and \"pid\"");
+  LuaHttpRequest req;
+  req.byPid = p.has("pid");
+  if (req.byPid) {
+    req.pid = p.num("pid");
+  } else {
+    req.target = p.str("target");
+    if (req.target.size() > kMaxLuaAttachTargetLen)
+      badParams("\"target\" has at most " + std::to_string(kMaxLuaAttachTargetLen) + " bytes");
+  }
+  if (!p.has("request") && !p.has("request_b64"))
+    badParams("give \"request\" or \"request_b64\"");
+  req.request = p.bytes("request", "request_b64");
+  if (req.request.size() > kMaxLuaHttpRequest)
+    badParams("\"request\" has at most " + std::to_string(kMaxLuaHttpRequest) + " bytes");
+  req.maxResponseBytes = p.num("max_response_bytes", kDefaultLuaHttpMaxResponse,
+                               kMaxLuaHttpMaxResponse);
+  p.done();
+
+  LuaHttpResponse resp = s.luaHttp(req);
+  if (!resp.ok) {
+    const std::string code = resp.code.empty() ? statusCode(resp.status) : resp.code;
+    throw RpcError(code, resp.preExec,
+                   resp.message.empty() ? ("lua_http: " + code) : resp.message);
+  }
+  return {{"response_b64", base64(resp.body)}, {"bytes", resp.body.size()}};
+}
+
 // ---- Think and mail ----
 
 json::object think(Session& s, Params& p) {
@@ -869,6 +902,7 @@ const std::vector<Method>& methods() {
     {"compute_instances",  computeInstances, true,   15'000},
     {"compute_kill",       computeKill,      true,   15'000},
     {"compute_spawn",      computeSpawn,     true,   30'000},
+    {"lua_http",           luaHttp,          true,   15'000},
     {"think",              think,            true,  180'000},
     {"mail_send",          mailSend,         true,   30'000},
   };

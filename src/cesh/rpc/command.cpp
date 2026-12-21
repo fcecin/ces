@@ -143,7 +143,13 @@ SessionKey sessionKey(Params& p, const Method& m, Wallets& wallets, Context& ctx
   if (k.host.size() > 2 && k.host.front() == '[' && k.host.back() == ']')
     k.host = k.host.substr(1, k.host.size() - 2);
   k.port = static_cast<uint16_t>(port);
-  k.mining = std::string_view(m.name) == "mine";
+  if (std::string_view(m.name) == "mine") {
+    k.lane = SessionLane::Mining;
+  } else if (std::string_view(m.name) == "lua_http") {
+    k.lane = SessionLane::LuaHttp;
+  } else {
+    k.lane = SessionLane::Main;
+  }
 
   ctx.rpcPort = static_cast<uint16_t>(p.num("rpc_port", 0, 0xFFFF));
   ctx.serverKey = lower(p.str("server_key", ""));
@@ -154,7 +160,7 @@ SessionKey sessionKey(Params& p, const Method& m, Wallets& wallets, Context& ctx
     ctx.signer = wallets.get(wallet, account);
     // Mining sessions are keyed by (host, port) only so signers share one
     // RandomX dataset per server instead of allocating 2 GiB per key.
-    if (!k.mining) k.signer = ctx.signer->key.getPublicKeyHexStr();
+    if (k.lane != SessionLane::Mining) k.signer = ctx.signer->key.getPublicKeyHexStr();
   } else if (m.signs) {
     throw RpcError("NO_WALLET", true, std::string(m.name) + " signs: give \"wallet\"");
   }
@@ -291,7 +297,7 @@ CLI::App* addRpcCommand(CLI::App& app) {
     "  {\"id\": 1, \"ok\": false, \"error\": {\"code\": \"...\", \"pre_exec\": true, \"message\": \"...\"}}\n"
     "Each request names its server and, to sign, its wallet file. The --server, --wallet and\n"
     "--actor options, $CESH_WALLET and ~/.cesh are not used. The end of stdin ends the program.\n"
-    "`cesh man rpc` has all the methods. A stream to a program is `cesh dial`, not a method here.");
+    "`cesh man rpc` has all the methods. An interactive stream to a program is `cesh dial`.");
   return cmd;
 }
 
