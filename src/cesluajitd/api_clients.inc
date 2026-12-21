@@ -874,16 +874,7 @@ void install_ces_api(lua_State* L) {
   lua_pushcfunction(L, guarded<lua_ces_self>);          lua_setfield(L, -2, "self");
   if (g_is_service && !g_self_path.empty()) {
     // Pre-bound persistent KV handle for permanent Compute Services (ces.kv).
-    lua_newtable(L);
-    lua_pushlstring(L, g_self_path.data(), g_self_path.size());
-    lua_setfield(L, -2, "path");
-    lua_pushcfunction(L, guarded<lua_ces_store_create>);  lua_setfield(L, -2, "create");
-    lua_pushcfunction(L, guarded<lua_ces_store_put>);     lua_setfield(L, -2, "put");
-    lua_pushcfunction(L, guarded<lua_ces_store_get>);     lua_setfield(L, -2, "get");
-    lua_pushcfunction(L, guarded<lua_ces_store_erase>);   lua_setfield(L, -2, "erase");
-    lua_pushcfunction(L, guarded<lua_ces_store_keys>);    lua_setfield(L, -2, "keys");
-    lua_pushcfunction(L, guarded<lua_ces_store_range>);   lua_setfield(L, -2, "range");
-    lua_pushcfunction(L, guarded<lua_ces_store_deposit>); lua_setfield(L, -2, "deposit");
+    push_store_handle(L, g_self_path.data(), g_self_path.size());
     lua_setfield(L, -2, "kv");
   }
   lua_pushcfunction(L, guarded<lua_ces_transfer>);      lua_setfield(L, -2, "transfer");

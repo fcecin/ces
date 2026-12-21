@@ -30,6 +30,7 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -147,6 +148,7 @@ constexpr uint16_t METHOD_KV_ERASE               = 0x010d;
 constexpr uint16_t METHOD_KV_ITER                = 0x010e;
 constexpr uint16_t METHOD_KV_DEPOSIT             = 0x010f;
 constexpr uint16_t METHOD_KV_RANGE               = 0x0110;
+constexpr uint16_t METHOD_KV_STAT                = 0x0111;
 constexpr uint16_t METHOD_TRANSFER               = 0x0200;
 constexpr uint16_t METHOD_CROSS_TRANSFER         = 0x0201;
 constexpr uint16_t METHOD_RANDOM_BYTES           = 0x0202;
@@ -1920,6 +1922,43 @@ int lua_ces_store_get(lua_State* L) {
   });
 }
 
+int lua_ces_store_stat(lua_State* L) {
+  std::string path;
+  if (!store_path_arg(L, path)) {
+    lua_pushnil(L); lua_pushstring(L, "bad store handle"); return 2;
+  }
+  size_t klen = 0;
+  const char* key = luaL_checklstring(L, 2, &klen);
+  if (klen == 0 || klen > 256) {
+    lua_pushnil(L); lua_pushstring(L, "bad args"); return 2;
+  }
+  std::vector<uint8_t> args;
+  put_name(args, key, klen);
+  put_name(args, path.data(), path.size());
+  return io_call(L, METHOD_KV_STAT, args, [](lua_State* L, const Frame& reply) -> int {
+    uint8_t st = reply.body[0];
+    if (st != STATUS_OK) return push_file_err(L, st);
+    // Tail: [u8 found][u64 size][u64 balance][u64 ttl_s][32B owner]
+    if (reply.body.size() < 1 + 1 + 3 * 8 + 32) return push_file_err(L, STATUS_INTERNAL);
+    const uint8_t* p = reply.body.data() + 1;
+    const bool found = *p++ != 0;
+    lua_newtable(L);
+    lua_pushboolean(L, found ? 1 : 0); lua_setfield(L, -2, "exists");
+    if (!found) return 1;
+    lua_pushnumber(L, double(get_u64(p))); lua_setfield(L, -2, "size"); p += 8;
+    lua_pushnumber(L, double(get_u64(p))); lua_setfield(L, -2, "balance"); p += 8;
+    const uint64_t ttl = get_u64(p); p += 8;
+    lua_pushnumber(L, ttl == UINT64_MAX ? HUGE_VAL : double(ttl)); lua_setfield(L, -2, "ttl_s");
+    char hex[64];
+    for (int i = 0; i < 32; ++i) {
+      hex[2 * i]     = "0123456789abcdef"[p[i] >> 4];
+      hex[2 * i + 1] = "0123456789abcdef"[p[i] & 15];
+    }
+    lua_pushlstring(L, hex, sizeof hex); lua_setfield(L, -2, "owner");
+    return 1;
+  });
+}
+
 int lua_ces_store_erase(lua_State* L) {
   std::string path;
   if (!store_path_arg(L, path)) {
@@ -2021,7 +2060,7 @@ int lua_ces_store_deposit(lua_State* L) {
   size_t klen = 0;
   const char* key = luaL_checklstring(L, 2, &klen);
   lua_Number amt_n = luaL_checknumber(L, 3);
-  if (klen == 0 || klen > 256 || amt_n <= 0 || amt_n > 9.2233720368547e18) {
+  if (klen == 0 || klen > 256 || !(amt_n >= 1 && amt_n <= 9.2233720368547e18)) {
     lua_pushnil(L); lua_pushstring(L, "bad args"); return 2;
   }
   std::vector<uint8_t> args;
@@ -2047,6 +2086,7 @@ void push_store_handle(lua_State* L, const char* path, size_t plen) {
   lua_pushcfunction(L, guarded<lua_ces_store_keys>);    lua_setfield(L, -2, "keys");
   lua_pushcfunction(L, guarded<lua_ces_store_range>);   lua_setfield(L, -2, "range");
   lua_pushcfunction(L, guarded<lua_ces_store_deposit>); lua_setfield(L, -2, "deposit");
+  lua_pushcfunction(L, guarded<lua_ces_store_stat>);    lua_setfield(L, -2, "stat");
 }
 
 int lua_ces_store(lua_State* L) {

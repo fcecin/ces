@@ -153,25 +153,30 @@ struct FileExecReq {
   uint64_t initialDeposit = 0;    // CREATE
   uint64_t amount = 0;            // DEPOSIT, WITHDRAW, KV_DEPOSIT, KV_RANGE byte budget
   ces::Bytes body;      // WRITE, APPEND
-  ces::Bytes key;       // KV_PUT, KV_GET, KV_ERASE, KV_DEPOSIT
+  ces::Bytes key;       // KV_PUT, KV_GET, KV_ERASE, KV_DEPOSIT, KV_STAT
   ces::Bytes value;     // KV_PUT
   ces::Bytes rangeLo;   // KV_RANGE (inclusive lower bound; empty = start of store)
   ces::Bytes rangeHi;   // KV_RANGE (exclusive upper bound; empty = end of store)
 };
 
+// FileExecResp::ttlSecs of a kv cell that pays no rent.
+constexpr uint64_t kKvNoExpiry = UINT64_MAX;
+
 struct FileExecResp {
   uint8_t status = 0xFF;          // CES_OK on success, else error_code_t
   // Verb-specific outputs. Zero-valued on verbs that don't set them.
-  uint64_t fileBalance = 0;       // CREATE, WRITE, DEPOSIT, WITHDRAW, APPEND, RESIZE, STAT
-  uint64_t size = 0;              // STAT, APPEND (new size), RESIZE (new size)
+  uint64_t fileBalance = 0;       // CREATE, WRITE, DEPOSIT, WITHDRAW, APPEND, RESIZE, STAT,
+                                  // KV_PUT, KV_DEPOSIT, KV_STAT (the key's prepaid rent)
+  uint64_t size = 0;              // STAT, APPEND (new size), RESIZE (new size), KV_STAT (value)
+  uint64_t ttlSecs = 0;           // KV_STAT (kKvNoExpiry = the cell pays no rent)
   uint64_t pricePerKb = 0;        // STAT, SET_PRICE
   uint64_t createdUs = 0;         // STAT
   uint64_t modifiedUs = 0;        // STAT
   uint64_t refunded = 0;          // DELETE
-  std::array<uint8_t, 32> ownerPubkey{};  // STAT
+  std::array<uint8_t, 32> ownerPubkey{};  // STAT, KV_STAT
   ces::Bytes data;      // READ
   ces::Bytes value;             // KV_GET
-  bool found = false;           // KV_GET
+  bool found = false;           // KV_GET, KV_STAT
   std::vector<ces::Bytes> keys; // KV_ITER, KV_RANGE (sorted; parallel to values)
   std::vector<ces::Bytes> values; // KV_RANGE (parallel to keys)
   ces::Bytes rangeEnd;          // KV_RANGE: == requested hi if complete, else

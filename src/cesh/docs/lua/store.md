@@ -15,8 +15,9 @@ stops.
 | `db:create()` | `true`. Makes the store. When a file is at that path, it fails with `PATH_CONFLICT` |
 | `db:put(key, value [, deposit])` | `true, key_balance, store_size`. `deposit` raw goes into the key's balance |
 | `db:get(key)` | The value, or a single `nil` for a key that is not there. `nil, code` is an error |
+| `db:stat(key)` | `{exists, size, balance, ttl_s, owner}` with no value bytes, or `{exists = false}` for a key that is not there. `nil, code` is an error |
 | `db:erase(key)` | `true`, also for a key that is not there |
-| `db:deposit(key, raw)` | The key's new balance. Anyone can pay for any key |
+| `db:deposit(key, raw)` | The key's new balance, or `nil, code`. Anyone can pay for any key |
 | `db:keys()` | An array of all the keys |
 | `db:range(lo, hi [, max_bytes])` | `entries, next`. The keys from `lo` up to `hi`, in order, as `{key=, value=}`. `""` is the start or the end |
 
@@ -24,9 +25,29 @@ stops.
 - Each key has a balance of its own that pays its rent. A key with a
   balance of 0 goes at the next daily rent sweep. Give each key that must
   stay a deposit, with `put` or `deposit`.
-- Each `put` pays a small write fee from the program's balance.
+- Each `put` pays a small write fee from the program's balance. A `deposit`
+  pays no fee and leaves the value, so use it to keep a key.
+- `ttl_s` is the number of seconds that the key's balance pays for. `size` is
+  the bytes of the value, and `owner` is the key of the store's owner in hex.
+- In a service, `ces.kv` is the handle of its own store. Its `deposit` never
+  takes the credits that the service needs for 24 hours of its own rent. It
+  fails with `INSUFFICIENT_BALANCE` and takes nothing.
 - `range` gives a part when the range is big: then `next` is the first key
   that it did not give. Call `range(next, hi)` again until `next` is `hi`.
+
+## Keep a key
+
+```lua
+-- Once a day, give each post with less than a week left another 0.05 credit.
+ces.every(86400000, function()
+  local keys = ces.kv:keys()
+  if not keys then return end      -- an error: try again tomorrow
+  for _, key in ipairs(keys) do
+    local st = ces.kv:stat(key)    -- nil is an error, not a missing key
+    if st and st.exists and st.ttl_s < 7 * 86400 then ces.kv:deposit(key, 5000000) end
+  end
+end)
+```
 
 ## High scores
 

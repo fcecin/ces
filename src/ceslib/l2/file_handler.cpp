@@ -170,6 +170,7 @@ constexpr uint8_t kVerbKvErase   = 0x0e;
 constexpr uint8_t kVerbKvIter    = 0x0f;
 constexpr uint8_t kVerbKvDeposit = 0x10;
 constexpr uint8_t kVerbKvRange   = 0x11;
+constexpr uint8_t kVerbKvStat    = 0x12;
 
 // Max kv key length (bytes). Values are bounded by kMaxWriteLen like a write.
 constexpr size_t kMaxKvKeyLen = 256;
@@ -2772,6 +2773,8 @@ struct KvGetOutcome     { uint8_t status; ces::Bytes value; bool found; };
 struct KvEraseOutcome   { uint8_t status; uint64_t size; };
 struct KvIterOutcome    { uint8_t status; std::vector<ces::Bytes> keys; };
 struct KvDepositOutcome { uint8_t status; uint64_t balance; };
+struct KvStatOutcome    { uint8_t status; bool found; uint64_t size;
+                          uint64_t balance; uint64_t ttlSecs; minx::Hash owner; };
 struct KvRangeOutcome   { uint8_t status; ces::Bytes effectiveHi;
                           std::vector<ces::Bytes> keys;
                           std::vector<ces::Bytes> values; };
@@ -2971,24 +2974,71 @@ KvDepositOutcome kvDepositCore(CesServer* server, const std::string& name,
   return { CES_OK, funded };
 }
 
+// The checks of each kv read. Reads the sidecar into `sc`. The KV state of a
+// service is private to its owner, and a plain kv file is public.
+uint8_t kvReadGate(CesServer* server, const std::string& name,
+                   const minx::Hash& caller, Sidecar& sc) {
+  uint8_t rc = validateCesFileName(name);
+  if (rc != CES_OK) return rc;
+  auto sPath = resolveSidecarPath(server->_config().cesFileStoreDir, name);
+  if (!readSidecar(sPath, sc)) return CES_ERROR_FILE_NOT_FOUND;
+  if (sc.quarantined) return CES_ERROR_FILE_NOT_FOUND;
+  if (!isKvBacked(sc.type)) return CES_ERROR_BAD_INPUT;
+  if (sc.type == kFileTypeService &&
+      std::memcmp(sc.owner_pubkey.data(), caller.data(), 32) != 0) {
+    return CES_ERROR_NOT_OWNER;
+  }
+  return CES_OK;
+}
+
+// Seconds that the prepaid rent of a cell lasts from now, at the base price
+// that sweepKvRent charges. The sweep erases a cell with no balance at any price.
+uint64_t kvCellTtlSecs(uint64_t bytes, int64_t feeRent, const KvCell& c, uint64_t nowUs) {
+  if (c.balance == 0) return 0;
+  if (feeRent <= 0 || bytes == 0) return kKvNoExpiry;
+  const uint64_t owed = computeOwedRent(bytes, feeRent, c.lastChargedUs, nowUs);
+  if (owed >= c.balance) return 0;
+  const __uint128_t secs = static_cast<__uint128_t>(c.balance - owed) *
+                           (kUsecsPerDay / 1'000'000) /
+                           (static_cast<__uint128_t>(bytes) * static_cast<uint64_t>(feeRent));
+  return static_cast<uint64_t>(std::min<__uint128_t>(secs, kKvNoExpiry - 1));
+}
+
+// Size, prepaid rent and time to live of one key. No value bytes, no charge.
+KvStatOutcome kvStatCore(CesServer* server, const std::string& name,
+                         const ces::Bytes& key, const minx::Hash& caller) {
+  if (key.empty() || key.size() > kMaxKvKeyLen)
+    return { CES_ERROR_BAD_INPUT, false, 0, 0, 0, {} };
+  const auto& cfg = server->_config();
+  Sidecar sc{};
+  uint8_t rc = kvReadGate(server, name, caller, sc);
+  if (rc != CES_OK) return { rc, false, 0, 0, 0, {} };
+
+  std::lock_guard<std::mutex> kvLk(server->fileHandler()->kv_->mutex);
+  KvStore* st = kvStoreOpenLocked(server, cfg.cesFileStoreDir, name);
+  if (!st) return { CES_ERROR_INTERNAL, false, 0, 0, 0, {} };
+  auto it = st->find(toLogkvBytes(key));
+  if (it == st->end()) return { CES_OK, false, 0, 0, 0, {} };
+  KvCell c{};
+  if (!kvCellParse(it->second, c)) return { CES_ERROR_INTERNAL, false, 0, 0, 0, {} };
+  minx::Hash owner;
+  std::memcpy(owner.data(), sc.owner_pubkey.data(), 32);
+  // The /s/ zone has no rent sweep.
+  const uint64_t ttl = isServerZone(name)
+    ? kKvNoExpiry
+    : kvCellTtlSecs(key.size() + it->second.size(), cfg.feeFileRent, c, getMicrosSinceEpoch());
+  return { CES_OK, true, c.userLen, c.balance, ttl, owner };
+}
+
 KvGetOutcome kvGetCore(CesServer* server, const std::string& name,
                        const ces::Bytes& key, const minx::Hash& caller,
                        const L2Billing& bill) {
   (void)bill;  // reads are free at the kv layer (bandwidth is billed at the channel)
   if (key.empty() || key.size() > kMaxKvKeyLen) return { CES_ERROR_BAD_INPUT, {}, false };
-  uint8_t rc = validateCesFileName(name);
-  if (rc != CES_OK) return { rc, {}, false };
   const auto& cfg = server->_config();
-  auto sPath = resolveSidecarPath(cfg.cesFileStoreDir, name);
   Sidecar sc{};
-  if (!readSidecar(sPath, sc)) return { CES_ERROR_FILE_NOT_FOUND, {}, false };
-  if (sc.quarantined) return { CES_ERROR_FILE_NOT_FOUND, {}, false };
-  if (!isKvBacked(sc.type)) return { CES_ERROR_BAD_INPUT, {}, false };
-  // Service KV state is private to the service owner (unlike plain public kFileTypeKv).
-  if (sc.type == kFileTypeService &&
-      std::memcmp(sc.owner_pubkey.data(), caller.data(), 32) != 0) {
-    return { CES_ERROR_NOT_OWNER, {}, false };
-  }
+  uint8_t rc = kvReadGate(server, name, caller, sc);
+  if (rc != CES_OK) return { rc, {}, false };
 
   std::lock_guard<std::mutex> kvLk(server->fileHandler()->kv_->mutex);
   KvStore* st = kvStoreOpenLocked(server, cfg.cesFileStoreDir, name);
@@ -3042,18 +3092,10 @@ KvEraseOutcome kvEraseCore(CesServer* server, const std::string& name,
 KvIterOutcome kvIterCore(CesServer* server, const std::string& name,
                          const minx::Hash& caller, const L2Billing& bill) {
   (void)bill;  // iteration is free at the kv layer
-  uint8_t rc = validateCesFileName(name);
-  if (rc != CES_OK) return { rc, {} };
   const auto& cfg = server->_config();
-  auto sPath = resolveSidecarPath(cfg.cesFileStoreDir, name);
   Sidecar sc{};
-  if (!readSidecar(sPath, sc)) return { CES_ERROR_FILE_NOT_FOUND, {} };
-  if (sc.quarantined) return { CES_ERROR_FILE_NOT_FOUND, {} };
-  if (!isKvBacked(sc.type)) return { CES_ERROR_BAD_INPUT, {} };
-  if (sc.type == kFileTypeService &&
-      std::memcmp(sc.owner_pubkey.data(), caller.data(), 32) != 0) {
-    return { CES_ERROR_NOT_OWNER, {} };
-  }
+  uint8_t rc = kvReadGate(server, name, caller, sc);
+  if (rc != CES_OK) return { rc, {} };
 
   std::lock_guard<std::mutex> kvLk(server->fileHandler()->kv_->mutex);
   KvStore* st = kvStoreOpenLocked(server, cfg.cesFileStoreDir, name);
@@ -3073,18 +3115,10 @@ KvIterOutcome kvIterCore(CesServer* server, const std::string& name,
 KvRangeOutcome kvRangeCore(CesServer* server, const std::string& name,
                            const ces::Bytes& lo, const ces::Bytes& hi,
                            uint64_t maxBytes, const minx::Hash& caller) {
-  uint8_t rc = validateCesFileName(name);
-  if (rc != CES_OK) return { rc, {}, {}, {} };
   const auto& cfg = server->_config();
-  auto sPath = resolveSidecarPath(cfg.cesFileStoreDir, name);
   Sidecar sc{};
-  if (!readSidecar(sPath, sc)) return { CES_ERROR_FILE_NOT_FOUND, {}, {}, {} };
-  if (sc.quarantined) return { CES_ERROR_FILE_NOT_FOUND, {}, {}, {} };
-  if (!isKvBacked(sc.type)) return { CES_ERROR_BAD_INPUT, {}, {}, {} };
-  if (sc.type == kFileTypeService &&
-      std::memcmp(sc.owner_pubkey.data(), caller.data(), 32) != 0) {
-    return { CES_ERROR_NOT_OWNER, {}, {}, {} };
-  }
+  uint8_t rc = kvReadGate(server, name, caller, sc);
+  if (rc != CES_OK) return { rc, {}, {}, {} };
 
   if (maxBytes == 0 || maxBytes > kKvRangeMaxBytes) maxBytes = kKvRangeMaxBytes;
   const bool hasHi = !hi.empty();
@@ -3305,6 +3339,13 @@ uint8_t resolveSourceForBilling(CesServer* server, const std::string& sourceName
   std::memcpy(outProg.data(), sc.program_pubkey.data(), 32);
   outMetered = true;
   return CES_OK;
+}
+
+bool isServiceFile(CesServer* server, const std::string& name) {
+  Sidecar sc{};
+  return !name.empty() &&
+         readSidecar(resolveSidecarPath(server->_config().cesFileStoreDir, name), sc) &&
+         sc.type == kFileTypeService;
 }
 
 void deleteExhaustedSource(CesServer* server, const std::string& sourceName) {
@@ -3573,10 +3614,36 @@ void execKvDeposit(CesServer* server, FileExecReq req,
                    std::function<void(FileExecResp)> cb,
                    boost::asio::any_io_executor cbEx) {
   execWithSource(server, req, cb, cbEx,
-    [&](L2Billing bill, minx::Hash, bool) -> FileExecResp {
+    [&](L2Billing bill, minx::Hash srcProg, bool metered) -> FileExecResp {
+      // A service pays only the credits above the reserve for its shell rent.
+      const uint64_t reserve =
+        metered && isServiceFile(server, req.sourceName)
+          ? server->fileHandler()->serviceComputeReserve() : 0;
+      L2Billing aboveReserve = [&](ces::LedgerTxn& t, uint64_t cost) -> L2ChargeResult {
+        const int64_t bal = t.balance(srcProg);
+        if (reserve > 0 &&
+            static_cast<__uint128_t>(bal > 0 ? bal : 0) <
+              static_cast<__uint128_t>(cost) + reserve)
+          return { CES_ERROR_INSUFFICIENT_BALANCE, false };
+        return bill(t, cost);
+      };
       KvDepositOutcome out = kvDepositCore(server, req.name, req.key,
-                                           req.amount, bill);
+                                           req.amount, aboveReserve);
       FileExecResp r; r.status = out.status; r.fileBalance = out.balance;
+      return r;
+    });
+}
+
+void execKvStat(CesServer* server, FileExecReq req,
+                std::function<void(FileExecResp)> cb,
+                boost::asio::any_io_executor cbEx) {
+  execWithSource(server, req, cb, cbEx,
+    [&](L2Billing, minx::Hash, bool) -> FileExecResp {
+      KvStatOutcome out = kvStatCore(server, req.name, req.key,
+                                     hashOf(req.ownerPubkey));
+      FileExecResp r; r.status = out.status; r.found = out.found;
+      r.size = out.size; r.fileBalance = out.balance; r.ttlSecs = out.ttlSecs;
+      std::memcpy(r.ownerPubkey.data(), out.owner.data(), 32);
       return r;
     });
 }
@@ -5070,6 +5137,7 @@ void FileHandler::exec(
       case kVerbKvIter:   execKvIter  (server, req, cb, cbEx); return;
       case kVerbKvDeposit: execKvDeposit(server, req, cb, cbEx); return;
       case kVerbKvRange:  execKvRange (server, req, cb, cbEx); return;
+      case kVerbKvStat:   execKvStat  (server, req, cb, cbEx); return;
       default: break;
     }
   } catch (const std::exception& e) {

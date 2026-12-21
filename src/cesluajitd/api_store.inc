@@ -3,7 +3,7 @@
 // ---------------------------------------------------------------------------
 //
 // ces.store(path) returns a handle bound to a kv-file path; its methods
-// (:create / :put / :get / :erase / :keys / :deposit) ride the same in-process
+// (:create / :put / :get / :stat / :erase / :keys / :deposit) ride the same in-process
 // file path as ces.file_*, with kv verbs. Each key is a self-renting cell: a
 // deposit funds the key's rent balance, the daily rent sweep charges and evicts
 // it at balance 0, and a read returns only the stored bytes. The handle holds
@@ -104,6 +104,46 @@ int lua_ces_store_get(lua_State* L) {
   if (reply.body.size() < 6 + size_t(vlen))
     return push_file_err(L, STATUS_INTERNAL);
   lua_pushlstring(L, reinterpret_cast<const char*>(reply.body.data() + 6), vlen);
+  return 1;
+  });
+}
+
+// db:stat(key) -> { exists, size, balance, ttl_s, owner } | nil, err
+//   No value bytes. A missing key gives { exists = false }. ttl_s is the time
+//   that the key's balance pays for, math.huge where no rent is due.
+int lua_ces_store_stat(lua_State* L) {
+  std::string path;
+  if (!store_path_arg(L, path)) {
+    lua_pushnil(L); lua_pushstring(L, "bad store handle"); return 2;
+  }
+  size_t klen = 0;
+  const char* key = luaL_checklstring(L, 2, &klen);
+  if (klen == 0 || klen > 256) {
+    lua_pushnil(L); lua_pushstring(L, "bad args"); return 2;
+  }
+  std::vector<uint8_t> args;
+  put_name(args, key, klen);
+  put_name(args, path.data(), path.size());
+  return io_call(L, METHOD_KV_STAT, args, [](lua_State* L, const Frame& reply) -> int {
+  uint8_t st = reply.body[0];
+  if (st != STATUS_OK) return push_file_err(L, st);
+  // Tail: [u8 found][u64 size][u64 balance][u64 ttl_s][32B owner]
+  if (reply.body.size() < 1 + 1 + 3 * 8 + 32) return push_file_err(L, STATUS_INTERNAL);
+  const uint8_t* p = reply.body.data() + 1;
+  const bool found = *p++ != 0;
+  lua_newtable(L);
+  lua_pushboolean(L, found ? 1 : 0); lua_setfield(L, -2, "exists");
+  if (!found) return 1;
+  lua_pushnumber(L, double(get_u64(p))); lua_setfield(L, -2, "size"); p += 8;
+  lua_pushnumber(L, double(get_u64(p))); lua_setfield(L, -2, "balance"); p += 8;
+  const uint64_t ttl = get_u64(p); p += 8;
+  lua_pushnumber(L, ttl == UINT64_MAX ? HUGE_VAL : double(ttl)); lua_setfield(L, -2, "ttl_s");
+  char hex[64];
+  for (int i = 0; i < 32; ++i) {
+    hex[2 * i]     = "0123456789abcdef"[p[i] >> 4];
+    hex[2 * i + 1] = "0123456789abcdef"[p[i] & 15];
+  }
+  lua_pushlstring(L, hex, sizeof hex); lua_setfield(L, -2, "owner");
   return 1;
   });
 }
@@ -218,7 +258,8 @@ int lua_ces_store_range(lua_State* L) {
 
 // db:deposit(key, amount) → cell_balance | nil, err
 //   Add `amount` to an existing key's rent balance: the funding that keeps the
-//   record alive against the rent sweep. Any caller may fund any key.
+//   record alive against the rent sweep. Any caller may fund any key. No write
+//   fee. A service pays only the credits above the reserve for its shell rent.
 int lua_ces_store_deposit(lua_State* L) {
   std::string path;
   if (!store_path_arg(L, path)) {
@@ -227,7 +268,7 @@ int lua_ces_store_deposit(lua_State* L) {
   size_t klen = 0;
   const char* key = luaL_checklstring(L, 2, &klen);
   lua_Number amt_n = luaL_checknumber(L, 3);
-  if (klen == 0 || klen > 256 || amt_n <= 0 || amt_n > 9.2233720368547e18) {
+  if (klen == 0 || klen > 256 || !(amt_n >= 1 && amt_n <= 9.2233720368547e18)) {
     lua_pushnil(L); lua_pushstring(L, "bad args"); return 2;
   }
   std::vector<uint8_t> args;
@@ -244,13 +285,9 @@ int lua_ces_store_deposit(lua_State* L) {
   });
 }
 
-// ces.store(path) → handle { path, create, put, get, erase, keys, range, deposit }
-int lua_ces_store(lua_State* L) {
-  size_t plen = 0;
-  const char* path = luaL_checklstring(L, 1, &plen);
-  if (plen == 0 || plen > 1024) {
-    lua_pushnil(L); lua_pushstring(L, "bad path"); return 2;
-  }
+// Push the handle of the store at `path`, for ces.store and for ces.kv:
+// { path, create, put, get, stat, erase, keys, range, deposit }.
+void push_store_handle(lua_State* L, const char* path, size_t plen) {
   lua_newtable(L);
   lua_pushlstring(L, path, plen);                       lua_setfield(L, -2, "path");
   lua_pushcfunction(L, guarded<lua_ces_store_create>);  lua_setfield(L, -2, "create");
@@ -260,6 +297,17 @@ int lua_ces_store(lua_State* L) {
   lua_pushcfunction(L, guarded<lua_ces_store_keys>);    lua_setfield(L, -2, "keys");
   lua_pushcfunction(L, guarded<lua_ces_store_range>);   lua_setfield(L, -2, "range");
   lua_pushcfunction(L, guarded<lua_ces_store_deposit>); lua_setfield(L, -2, "deposit");
+  lua_pushcfunction(L, guarded<lua_ces_store_stat>);    lua_setfield(L, -2, "stat");
+}
+
+// ces.store(path) -> handle (push_store_handle)
+int lua_ces_store(lua_State* L) {
+  size_t plen = 0;
+  const char* path = luaL_checklstring(L, 1, &plen);
+  if (plen == 0 || plen > 1024) {
+    lua_pushnil(L); lua_pushstring(L, "bad path"); return 2;
+  }
+  push_store_handle(L, path, plen);
   return 1;
 }
 

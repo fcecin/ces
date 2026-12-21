@@ -78,6 +78,7 @@ constexpr uint16_t METHOD_KV_ERASE         = 0x010d;
 constexpr uint16_t METHOD_KV_ITER          = 0x010e;
 constexpr uint16_t METHOD_KV_DEPOSIT       = 0x010f;
 constexpr uint16_t METHOD_KV_RANGE         = 0x0110;
+constexpr uint16_t METHOD_KV_STAT          = 0x0111;
 constexpr uint16_t METHOD_TRANSFER         = 0x0200;
 constexpr uint16_t METHOD_CROSS_TRANSFER   = 0x0201;
 constexpr uint16_t METHOD_RANDOM_BYTES     = 0x0202;

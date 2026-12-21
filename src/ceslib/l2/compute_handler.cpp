@@ -242,6 +242,7 @@ constexpr uint16_t kApiMethodKvErase      = 0x010d;
 constexpr uint16_t kApiMethodKvIter       = 0x010e;
 constexpr uint16_t kApiMethodKvDeposit    = 0x010f;
 constexpr uint16_t kApiMethodKvRange      = 0x0110;
+constexpr uint16_t kApiMethodKvStat       = 0x0111;
 // Ledger / RNG bindings exposed to the Lua sandbox:
 //   TRANSFER     — program-initiated transfer from the file's program
 //                  account (ces.program_pubkey()). On /s/ that account is
@@ -322,6 +323,7 @@ constexpr uint8_t kFileVerbKvErase  = 0x0e;
 constexpr uint8_t kFileVerbKvIter    = 0x0f;
 constexpr uint8_t kFileVerbKvDeposit = 0x10;
 constexpr uint8_t kFileVerbKvRange   = 0x11;
+constexpr uint8_t kFileVerbKvStat    = 0x12;
 
 constexpr uint8_t kApiStatusOk            = 0x00;
 constexpr uint8_t kApiStatusNotConnected  = 0x01;
@@ -2736,6 +2738,7 @@ void handleChildApiCall(std::shared_ptr<Instance> inst,
       break;
     }
     case kApiMethodKvGet:
+    case kApiMethodKvStat:
     case kApiMethodKvErase: {
       // [u16 keylen][key][u16 namelen][name]
       std::string keyStr;
@@ -2746,8 +2749,9 @@ void handleChildApiCall(std::shared_ptr<Instance> inst,
       if (!parseName(mbody, mlen, off, req.name)) {
         sendApiReply(inst, corr_id, kApiStatusInternal); return;
       }
-      req.verb = (method == kApiMethodKvGet)
-        ? kFileVerbKvGet : kFileVerbKvErase;
+      req.verb = (method == kApiMethodKvGet)    ? kFileVerbKvGet
+                 : (method == kApiMethodKvStat) ? kFileVerbKvStat
+                                                : kFileVerbKvErase;
       break;
     }
     case kApiMethodKvIter: {
@@ -2848,6 +2852,15 @@ void handleChildApiCall(std::shared_ptr<Instance> inst,
           ces::Buffer::put<uint32_t>(tail,
             static_cast<uint32_t>(resp.value.size()));
           tail.insert(tail.end(), resp.value.begin(), resp.value.end());
+          break;
+        }
+        case kApiMethodKvStat: {
+          tail.push_back(resp.found ? 1 : 0);
+          ces::Buffer::put<uint64_t>(tail, resp.size);
+          ces::Buffer::put<uint64_t>(tail, resp.fileBalance);
+          ces::Buffer::put<uint64_t>(tail, resp.ttlSecs);
+          tail.insert(tail.end(),
+            resp.ownerPubkey.begin(), resp.ownerPubkey.end());
           break;
         }
         case kApiMethodKvErase: {

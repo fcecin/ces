@@ -1150,6 +1150,103 @@ BOOST_AUTO_TEST_CASE(ResolveGivesTheCodeAndTheTierThatRun) {
   cc.disconnect();
 }
 
+// kv:stat and kv:deposit on both runtimes. A deposit makes the key live longer,
+// takes only its amount, and leaves the value.
+BOOST_AUTO_TEST_CASE(KvStatAndDepositKeepAKeyAlive) {
+  const std::string code = R"lua(
+local function show(st, err)
+  if not st then return "nil," .. tostring(err) end
+  if not st.exists then return "missing" end
+  return string.format("%d,%.0f,%.0f,%s", st.size, st.balance, st.ttl_s, st.owner)
+end
+local function handle(memo)
+  local op, key, amount = memo:match("^(%w+) (%w+) ?(%S*)$")
+  if op == "put" then return tostring((ces.kv:put(key, "12345", tonumber(amount)))) end
+  if op == "get" then return tostring((ces.kv:get(key))) end
+  if op == "stat" then return show(ces.kv:stat(key)) end
+  if op == "other" then return show(ces.store("/p/nothere"):stat(key)) end
+  if op == "nan" then return tostring((select(2, ces.kv:deposit(key, 0/0)))) end
+  local bal, err = ces.kv:deposit(key, tonumber(amount))
+  return bal and string.format("%.0f", bal) or ("nil," .. tostring(err))
+end
+function on_l2call(memo)
+  local ok, r = pcall(handle, memo)
+  return ok and r or ("lua: " .. tostring(r))
+end
+ces.run()
+)lua";
+  uploadFile(alice, "/p/kvstat.lua", code);
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", rpcPort, alice));
+  const std::string owner = hex32(alice.getPublicKeyAsHash());
+  const uint64_t cell = 1 + 16 + 5;   // key "k", header, value
+  auto lua = [](uint8_t rc) { return "nil," + std::to_string(int(rc)); };
+
+  for (const ServiceTier tier : {ServiceTier::Micro, ServiceTier::Dedicated}) {
+    const std::string name = tier == ServiceTier::Micro ? "kvm" : "kvd";
+    BOOST_TEST_CONTEXT(name) {
+      CesComputeClient::ServiceCreateParams p;
+      p.path = name + "@alice";
+      p.codePath = "/p/kvstat.lua";
+      p.initialDeposit = 20'000'000;
+      p.tier = static_cast<uint8_t>(tier);
+      p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::Manual);
+      p.autoStart = true;
+      CesComputeClient::ServiceCreateResult cr;
+      CES_REQUIRE_OK(cc.serviceCreate(p, cr));
+      auto ask = [&](const std::string& memo) {
+        ces::Bytes rep;
+        CES_REQUIRE_OK(cc.callByName(p.path, 0, ces::Bytes(memo.begin(), memo.end()), rep));
+        return std::string(rep.begin(), rep.end());
+      };
+      // Seconds that `balance` pays for, less a few that the test takes.
+      auto checkStat = [&](uint64_t balance) {
+        const std::string got = ask("stat k");
+        unsigned long long size = 0, bal = 0, ttl = 0;
+        char who[65] = {};
+        BOOST_REQUIRE_EQUAL(
+            std::sscanf(got.c_str(), "%llu,%llu,%llu,%64s", &size, &bal, &ttl, who), 4);
+        BOOST_CHECK_EQUAL(size, 5u);
+        BOOST_CHECK_EQUAL(bal, balance);
+        BOOST_CHECK_EQUAL(std::string(who), owner);
+        const uint64_t full = balance * 86400 / cell;   // feeFileRent = 1
+        BOOST_CHECK_LE(ttl, full);
+        BOOST_CHECK_GE(ttl + 120 + 86400 / cell, full);
+      };
+
+      // A missing key is not an error, and an error is not a missing key.
+      BOOST_CHECK_EQUAL(ask("stat k"), "missing");
+      BOOST_CHECK_EQUAL(ask("other k"), lua(CES_ERROR_FILE_NOT_FOUND));
+      BOOST_CHECK_EQUAL(ask("deposit k 100"), lua(CES_ERROR_FILE_NOT_FOUND));
+
+      BOOST_CHECK_EQUAL(ask("put k 0"), "true");
+      BOOST_CHECK_EQUAL(ask("stat k"), "5,0,0," + owner);   // the next sweep erases it
+      BOOST_CHECK_EQUAL(ask("put k 1000"), "true");
+      checkStat(1000);
+      BOOST_CHECK_EQUAL(ask("deposit k 5000"), "6000");
+      checkStat(6000);
+      BOOST_CHECK_EQUAL(ask("get k"), "12345");
+
+      for (const char* bad : {"0", "0.5", "-1", "1e30"})
+        BOOST_CHECK_EQUAL(ask(std::string("deposit k ") + bad), "nil,bad args");
+      BOOST_CHECK_EQUAL(ask("nan k"), "bad args");
+
+      // A deposit never takes the reserve for the shell rent. No other debit
+      // runs here: the supervisor bills after its tick only.
+      lowerWallet(cr.programPubkey, reserve() + 700);
+      BOOST_CHECK_EQUAL(ask("deposit k 701"), lua(CES_ERROR_INSUFFICIENT_BALANCE));
+      BOOST_CHECK_EQUAL(wallet(cr.programPubkey), reserve() + 700);
+      checkStat(6000);
+      BOOST_CHECK_EQUAL(ask("deposit k 700"), "6700");   // the amount, and no write fee
+      BOOST_CHECK_EQUAL(wallet(cr.programPubkey), reserve());
+      BOOST_CHECK_EQUAL(ask("deposit k 1"), lua(CES_ERROR_INSUFFICIENT_BALANCE));
+      checkStat(6700);
+      BOOST_CHECK_EQUAL(ask("get k"), "12345");
+    }
+  }
+  cc.disconnect();
+}
+
 // A service that names no wake policy wakes on a call, from the client
 // library and from cesh.
 BOOST_AUTO_TEST_CASE(ANewServiceWakesOnCallByDefault) {
