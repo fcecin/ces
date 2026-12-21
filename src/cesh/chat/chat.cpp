@@ -46,6 +46,7 @@ const std::set<std::string> kReads = {
 
 const std::map<std::string, std::string> kRefused = {
   {"chat", "a chat inside the chat"},
+  {"rpc", "it reads requests from stdin until it ends; run it outside the chat"},
   {"bootstrap", "it mines until stopped and starts a shell; run it outside the chat"}};
 
 std::string oneLine(std::string s) {

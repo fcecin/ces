@@ -1,0 +1,713 @@
+// ===========================================================================
+// `cesh rpc` end-to-end: one real cesh process that answers JSON lines, against
+// an in-process server with files and compute.
+// ===========================================================================
+
+#define BOOST_TEST_DYN_LINK
+#include "test_common.h"
+#include "test_compute_wait.h"
+#include "test_e2e_common.h"
+
+#include <ces/account.h>
+#include <ces/l2/compute_handler.h>
+#include <ces/l2/file_handler.h>
+#include <ces/l2/think_backend.h>
+#include <ces/l2/think_handler.h>
+#include <ces/ramfilestore.h>
+#include <ces/server.h>
+#include <ces/util/hex.h>
+
+#include <boost/json.hpp>
+
+#include <cryptopp/base64.h>
+
+#include <atomic>
+#include <chrono>
+#include <csignal>
+#include <fstream>
+#include <map>
+#include <mutex>
+#include <set>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <fcntl.h>
+#include <poll.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+using namespace ces;
+namespace json = boost::json;
+
+namespace {
+
+std::string b64(const std::string& s) {
+  std::string out;
+  CryptoPP::StringSource(s, true,
+    new CryptoPP::Base64Encoder(new CryptoPP::StringSink(out), false));
+  return out;
+}
+
+std::string unb64(const std::string& s) {
+  std::string out;
+  CryptoPP::StringSource(s, true, new CryptoPP::Base64Decoder(new CryptoPP::StringSink(out)));
+  return out;
+}
+
+std::string str(const json::object& o, const char* k) {
+  return json::value_to<std::string>(o.at(k));
+}
+
+int64_t num(const json::object& o, const char* k) {
+  return json::value_to<int64_t>(o.at(k));
+}
+
+// The cesh process. stderr goes to a file, and stdout must be JSON lines only.
+class RpcProcess {
+public:
+  RpcProcess(const std::string& ceshBin, const fs::path& home) : home_(home) {
+    int in[2], out[2];
+    BOOST_REQUIRE_EQUAL(::pipe(in), 0);
+    BOOST_REQUIRE_EQUAL(::pipe(out), 0);
+    const std::string err = (home / "rpc.err").string();
+    pid_ = ::fork();
+    BOOST_REQUIRE_GE(pid_, 0);
+    if (pid_ == 0) {
+      ::dup2(in[0], 0);
+      ::dup2(out[1], 1);
+      const int e = ::open(err.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0600);
+      ::dup2(e, 2);
+      for (int fd = 3; fd < 256; ++fd) ::close(fd);
+      // A default wallet that rpc must not use.
+      ::setenv("HOME", home.c_str(), 1);
+      ::unsetenv("CESH_WALLET");
+      ::unsetenv("CESH_SERVER");
+      ::execl(ceshBin.c_str(), ceshBin.c_str(), "--log", "info", "rpc", nullptr);
+      ::_exit(127);
+    }
+    ::close(in[0]);
+    ::close(out[1]);
+    in_ = in[1];
+    out_ = out[0];
+  }
+  ~RpcProcess() {
+    if (in_ >= 0) ::close(in_);
+    if (pid_ > 0) { ::kill(pid_, SIGKILL); ::waitpid(pid_, nullptr, 0); }
+    ::close(out_);
+  }
+
+  void send(const std::string& line) {
+    const std::string s = line + "\n";
+    for (size_t at = 0; at < s.size();) {
+      const ssize_t n = ::write(in_, s.data() + at, s.size() - at);
+      BOOST_REQUIRE_GT(n, 0);
+      at += static_cast<size_t>(n);
+    }
+  }
+  int64_t request(const std::string& method, json::object params) {
+    const int64_t id = ++id_;
+    send(json::serialize(json::object{{"id", id}, {"method", method}, {"params", std::move(params)}}));
+    return id;
+  }
+  // The next line as JSON. A line that is not JSON fails the test.
+  json::object next(int timeoutMs = 60000) {
+    const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+    for (;;) {
+      const size_t nl = buf_.find('\n');
+      if (nl != std::string::npos) {
+        const std::string line = buf_.substr(0, nl);
+        buf_.erase(0, nl + 1);
+        boost::system::error_code ec;
+        json::value v = json::parse(line, ec);
+        BOOST_REQUIRE_MESSAGE(!ec && v.is_object(), "not a JSON line: " + line.substr(0, 200));
+        return v.as_object();
+      }
+      const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+        end - std::chrono::steady_clock::now()).count();
+      pollfd p{out_, POLLIN, 0};
+      BOOST_REQUIRE_MESSAGE(left > 0 && ::poll(&p, 1, static_cast<int>(left)) > 0, "no reply");
+      char chunk[65536];
+      const ssize_t n = ::read(out_, chunk, sizeof chunk);
+      BOOST_REQUIRE_MESSAGE(n > 0, "cesh rpc closed its stdout");
+      buf_.append(chunk, static_cast<size_t>(n));
+    }
+  }
+  json::object call(const std::string& method, json::object params) {
+    const int64_t id = request(method, std::move(params));
+    json::object r = next();
+    BOOST_REQUIRE_EQUAL(r.at("id").as_int64(), id);
+    return r;
+  }
+  // The result of a request that must succeed.
+  json::object ok(const std::string& method, json::object params) {
+    json::object r = call(method, std::move(params));
+    BOOST_REQUIRE_MESSAGE(r.at("ok").as_bool(), method + ": " + json::serialize(r));
+    return r.at("result").as_object();
+  }
+  // A request that must fail with `code` and `preExec`.
+  void err(const std::string& method, json::object params, const std::string& code, bool preExec) {
+    check(call(method, std::move(params)), code, preExec, method);
+  }
+  static void check(const json::object& r, const std::string& code, bool preExec,
+                    const std::string& what) {
+    BOOST_REQUIRE_MESSAGE(!r.at("ok").as_bool(), what + ": " + json::serialize(r));
+    const json::object& e = r.at("error").as_object();
+    BOOST_CHECK_MESSAGE(str(e, "code") == code, what + ": " + json::serialize(r));
+    BOOST_CHECK_MESSAGE(e.at("pre_exec").as_bool() == preExec, what + ": " + json::serialize(r));
+    BOOST_CHECK(!e.at("message").as_string().empty());
+  }
+
+  void closeStdin() { ::close(in_); in_ = -1; }
+  // The exit code, or -1 when the process does not end.
+  int wait(int timeoutMs = 20000) {
+    for (int i = 0; i < timeoutMs / 20; ++i) {
+      int st = 0;
+      if (::waitpid(pid_, &st, WNOHANG) == pid_) {
+        pid_ = -1;
+        return WIFEXITED(st) ? WEXITSTATUS(st) : 1000 + WTERMSIG(st);
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    return -1;
+  }
+  // UDP sockets that the process has open.
+  size_t udpSockets() const {
+    std::set<std::string> udp;
+    for (const char* table : {"/proc/net/udp", "/proc/net/udp6"}) {
+      std::ifstream f(table);
+      std::string line;
+      std::getline(f, line);
+      while (std::getline(f, line)) {
+        std::istringstream is(line);
+        std::string w;
+        for (int i = 0; i < 10; ++i) is >> w;
+        udp.insert("socket:[" + w + "]");
+      }
+    }
+    size_t n = 0;
+    std::error_code ec;
+    for (const auto& e : std::filesystem::directory_iterator(
+           "/proc/" + std::to_string(pid_) + "/fd", ec)) {
+      const auto to = std::filesystem::read_symlink(e.path(), ec);
+      if (!ec && udp.count(to.string())) ++n;
+    }
+    return n;
+  }
+
+private:
+  fs::path home_;
+  pid_t pid_ = -1;
+  int in_ = -1, out_ = -1;
+  int64_t id_ = 0;
+  std::string buf_;
+};
+
+struct RpcFixture {
+  fs::path tempDir = makeUniqueTempDir("cesh_rpc");
+  std::unique_ptr<CesServer> server;
+  CesConfig cfg;
+  uint16_t port = 0;
+  KeyPair owner, friendKey;
+  std::string wallet;
+  std::unique_ptr<RpcProcess> rpc;
+
+  RpcFixture() {
+    blog::init();
+    blog::set_level(blog::fatal);
+    minx::Hash serverPriv;
+    serverPriv.fill(0xD7);
+    cfg = makeTestConfig(tempDir, serverPriv, std::numeric_limits<uint64_t>::max());
+    cfg.rpcPort = 0;
+    cfg.rpcAutoPort = true;
+    cfg.cesplexMounts = {{"/ces/file/1", "builtin:file"},
+                         {"/ces/compute/1", "builtin:compute"},
+                         {"/ces/lua/1", "builtin:lua"}};
+    cfg.cesFileStoreMaxBytes = 64ull * 1024 * 1024;
+    cfg.feeFileRent = 1;
+    cfg.computeMaxInstances = 8;
+    cfg.feeComputeSlotSec = 1;
+    cfg.cesComputeChildBinary = ces::e2e::findBinary("cesluajitd");
+    cfg.cesComputeWorkerBinary = ces::e2e::findBinary("cesluaworkerd");
+    cfg.cesComputeUser = "";
+    cfg.cesComputeWorkDir = (tempDir / "cescompute").string();
+    start(0);
+    server->_brr(owner.getPublicKeyAsHash(), 50'000'000'000);
+    server->_brr(friendKey.getPublicKeyAsHash(), 50'000'000'000);
+    BOOST_REQUIRE(server->_registerKeyName(owner.getPublicKeyAsHash(), "owner"));
+
+    wallet = (tempDir / "wallet").string();
+    std::ofstream(wallet) << "00" << owner.getPrivateKeyHexStr() << "\n"
+                          << "00" << friendKey.getPrivateKeyHexStr() << "\n";
+    // The wallet that a person has. rpc must never read it.
+    fs::create_directories(tempDir / ".cesh");
+    fs::copy_file(wallet, tempDir / ".cesh" / "CESH_WALLET");
+    rpc = std::make_unique<RpcProcess>(ces::e2e::findCeshBinary(), tempDir);
+  }
+  ~RpcFixture() {
+    rpc.reset();
+    if (server) server->stop();
+    boost::system::error_code ec;
+    fs::remove_all(tempDir, ec);
+  }
+  void start(uint16_t at) {
+    server = std::make_unique<CesServer>(cfg);
+    port = server->start(at);
+    BOOST_REQUIRE_GT(port, 0);
+    wait_net();
+  }
+
+  // The params that select the session, and `more`.
+  json::object p(json::object more = {}) {
+    more["server"] = "localhost:" + std::to_string(port);
+    more["wallet"] = wallet;
+    return more;
+  }
+  std::string home() const { return "/h/" + owner.getPublicKeyHexStr() + "/"; }
+};
+
+}  // namespace
+
+BOOST_FIXTURE_TEST_SUITE(CeshRpcE2ETests, RpcFixture)
+
+BOOST_AUTO_TEST_CASE(ControlMethodsAndBadRequestsKeepTheProcess) {
+  json::object v = rpc->ok("version", {});
+  BOOST_CHECK_EQUAL(num(v, "protocol"), 1);
+  std::set<std::string> names;
+  for (const auto& m : v.at("methods").as_array()) names.insert(json::value_to<std::string>(m));
+  for (const char* m :
+       {"version", "shutdown", "wallet_info", "ping", "peer_info", "balance", "server_info",
+        "builtin_info", "mine", "transfer", "cross_transfer", "file_put", "file_get", "file_stat",
+        "file_deposit", "file_delete", "alias_set", "alias_get", "service_create",
+        "service_resolve", "service_list", "service_update", "service_stop", "service_destroy",
+        "compute_call", "compute_ps", "compute_instances", "compute_kill", "compute_spawn",
+        "think", "mail_send", "keyname_register", "keyname_resolve", "service_start"})
+    BOOST_CHECK_MESSAGE(names.count(m), m);
+
+  // A bad line gets an error with a null id, and the next line is a request.
+  auto bad = [&](const std::string& line, const std::string& code) {
+    rpc->send(line);
+    const json::object r = rpc->next();
+    BOOST_CHECK(r.at("id").is_null());
+    RpcProcess::check(r, code, true, line.substr(0, 60));
+  };
+  bad("{\"id\":1,", "BAD_JSON");
+  bad("hello", "BAD_JSON");
+  bad(std::string("\xff\xfe{}"), "BAD_JSON");
+  bad("[1,2]", "BAD_REQUEST");
+  bad("{\"method\":\"version\"}", "BAD_REQUEST");
+  bad("{\"id\":1.5,\"method\":\"version\"}", "BAD_REQUEST");
+  bad(std::string(200, '['), "BAD_JSON");
+  bad("{\"id\":1,\"x\":\"" + std::string(17 * 1024 * 1024, 'a') + "\"}", "LINE_TOO_LONG");
+  rpc->send("");   // an empty line is no request
+  rpc->send("{\"id\":\"text id\",\"method\":\"version\"}\r");
+  BOOST_CHECK_EQUAL(str(rpc->next(), "id"), "text id");
+
+  rpc->err("nothing", {}, "UNKNOWN_METHOD", true);
+  rpc->err("ping", {}, "BAD_PARAMS", true);
+  for (const char* s : {"localhost", "localhost:", ":1", "localhost:70000", "localhost:x"})
+    rpc->err("ping", {{"server", s}}, "BAD_PARAMS", true);
+  rpc->err("ping", {{"server", "localhost:1"}, {"sever_key", "00"}}, "BAD_PARAMS", true);
+  rpc->err("file_stat", p({{"path", 5}}), "BAD_PARAMS", true);
+  rpc->err("file_deposit", p({{"path", "x"}, {"amount", -1}}), "BAD_PARAMS", true);
+  rpc->err("file_put", p({{"path", "x"}, {"data_b64", "a?=="}}), "BAD_PARAMS", true);
+  rpc->err("file_put", p({{"path", "x"}, {"data", "a"}, {"data_b64", "YQ=="}}), "BAD_PARAMS", true);
+
+  // The wallet comes from the request only, never from $HOME.
+  const std::string at = "localhost:" + std::to_string(port);
+  for (const char* m : {"file_stat", "transfer", "compute_ps", "server_info", "mine", "think"})
+    rpc->err(m, {{"server", at}}, "NO_WALLET", true);
+  rpc->err("wallet_info", {}, "NO_WALLET", true);
+  rpc->err("balance", {{"server", at}}, "NO_WALLET", true);
+  rpc->err("balance", {{"server", at}, {"wallet", "/no/such/file"}}, "BAD_WALLET", true);
+  rpc->err("balance", {{"server", at}, {"wallet", wallet}, {"account", "@7"}}, "BAD_WALLET", true);
+
+  const json::object w = rpc->ok("wallet_info", {{"wallet", wallet}, {"account", "@1"}});
+  BOOST_CHECK_EQUAL(str(w, "pubkey"), friendKey.getPublicKeyHexStr());
+  BOOST_CHECK_EQUAL(str(w, "home"), "/h/" + friendKey.getPublicKeyHexStr() + "/");
+  BOOST_CHECK_EQUAL(num(w, "keys"), 2);
+
+  // The end of stdin ends the process, after the replies of the open requests.
+  rpc->request("balance", p());
+  rpc->closeStdin();
+  BOOST_CHECK(rpc->next().at("ok").as_bool());
+  BOOST_CHECK_EQUAL(rpc->wait(), 0);
+}
+
+BOOST_AUTO_TEST_CASE(ShutdownAnswersTheOpenRequestsFirst) {
+  const int64_t a = rpc->request("balance", p());
+  const int64_t b = rpc->request("shutdown", {});
+  BOOST_CHECK_EQUAL(rpc->next().at("id").as_int64(), a);
+  const json::object r = rpc->next();
+  BOOST_CHECK_EQUAL(r.at("id").as_int64(), b);
+  BOOST_CHECK(r.at("ok").as_bool());
+  BOOST_CHECK_EQUAL(rpc->wait(), 0);
+}
+
+// Signed operations of one key, sent with no wait between them. Each one gets
+// its own nonce, in order, over one socket.
+BOOST_AUTO_TEST_CASE(ABurstOfTransfersHasNoNonceRaceAndUsesOneConnection) {
+  const json::object ping = rpc->ok("ping", {{"server", "localhost:" + std::to_string(port)}});
+  BOOST_CHECK_EQUAL(str(ping, "status"), "ok");
+  BOOST_CHECK_EQUAL(num(ping, "rpcPort"), server->_rpcBoundPort());
+  BOOST_CHECK(ping.contains("rtt_ms"));
+
+  const int64_t before = num(rpc->ok("balance", p({{"account", "@1"}})), "balance");
+  const size_t sockets = rpc->udpSockets();
+  constexpr int kCount = 40;
+  std::vector<int64_t> ids;
+  for (int i = 0; i < kCount; ++i)
+    ids.push_back(rpc->request("transfer", p({{"to", "@1"}, {"amount", 1000 + i}})));
+  int64_t sent = 0;
+  for (int i = 0; i < kCount; ++i) {
+    const json::object r = rpc->next();
+    BOOST_CHECK_MESSAGE(r.at("ok").as_bool(), json::serialize(r));
+    BOOST_CHECK_EQUAL(r.at("id").as_int64(), ids[size_t(i)]);
+    sent += 1000 + i;
+  }
+  // The one socket of the owner's session, on top of those before.
+  BOOST_CHECK_EQUAL(rpc->udpSockets(), sockets + 1);
+
+  // One key in each of its forms is one session, so its nonces do not race.
+  const std::string key = minx::hashToString(server->_serverKeyPair().getPublicKeyAsHash());
+  const std::vector<json::object> forms = {
+    {}, {{"account", "@0"}}, {{"account", owner.getPublicKeyHexStr()}}, {{"server_key", key}},
+    {{"rpc_port", server->_rpcBoundPort()}}, {{"wallet", tempDir.string() + "/./wallet"}}};
+  for (int i = 0; i < 30; ++i) {
+    json::object q = forms[size_t(i) % forms.size()];
+    q["to"] = "@1";
+    q["amount"] = 1;
+    const json::value w = q.contains("wallet") ? q.at("wallet") : json::value(wallet);
+    q = p(std::move(q));
+    q["wallet"] = w;
+    rpc->request("transfer", std::move(q));
+  }
+  for (int i = 0; i < 30; ++i) {
+    const json::object r = rpc->next();
+    BOOST_CHECK_MESSAGE(r.at("ok").as_bool(), json::serialize(r));
+  }
+  sent += 30;
+  BOOST_CHECK_EQUAL(rpc->udpSockets(), sockets + 1);
+  BOOST_CHECK_EQUAL(num(rpc->ok("balance", p({{"account", "@1"}})), "balance"), before + sent);
+
+  // Reads on the rpc port keep one more connection, for all of them.
+  rpc->ok("file_put", p({{"path", "burst.txt"}, {"data", "x"}, {"deposit", 1000000}}));
+  const size_t withFile = rpc->udpSockets();
+  for (int i = 0; i < 20; ++i) rpc->request("file_stat", p({{"path", "burst.txt"}}));
+  for (int i = 0; i < 20; ++i) BOOST_CHECK(rpc->next().at("ok").as_bool());
+  BOOST_CHECK_EQUAL(rpc->udpSockets(), withFile);
+
+  BOOST_CHECK_GE(num(rpc->ok("close_sessions", {}), "closed"), 2);
+  BOOST_CHECK_EQUAL(rpc->udpSockets(), 0u);
+  rpc->ok("file_stat", p({{"path", "burst.txt"}}));
+
+  // Sessions of other keys run beside this one, and the pool has a limit.
+  for (int i = 0; i < 40; ++i) {
+    KeyPair k;
+    const std::string w = (tempDir / ("w" + std::to_string(i))).string();
+    std::ofstream(w) << "00" << k.getPrivateKeyHexStr() << "\n";
+    rpc->request("balance", {{"server", "localhost:" + std::to_string(port)}, {"wallet", w}});
+  }
+  for (int i = 0; i < 40; ++i) {
+    const json::object r = rpc->next();
+    BOOST_REQUIRE_MESSAGE(r.at("ok").as_bool(), json::serialize(r));
+    BOOST_CHECK(!r.at("result").as_object().at("exists").as_bool());
+  }
+  BOOST_CHECK_LE(rpc->udpSockets(), 33u);
+}
+
+BOOST_AUTO_TEST_CASE(FilesRoundTripBinary) {
+  std::string data;
+  for (int i = 0; i < 700 * 1024; ++i) data.push_back(static_cast<char>((i * 31 + i / 256) & 0xFF));
+  json::object st = rpc->ok("file_put", p({{"path", "blob.bin"}, {"data_b64", b64(data)},
+                                           {"deposit", 100000000}}));
+  BOOST_CHECK_EQUAL(str(st, "remote"), home() + "blob.bin");
+  BOOST_CHECK_EQUAL(num(st, "size"), int64_t(data.size()));
+
+  const json::object got = rpc->ok("file_get", p({{"path", home() + "blob.bin"}}));
+  BOOST_CHECK(unb64(str(got, "data_b64")) == data);
+
+  st = rpc->ok("file_stat", p({{"path", "/h/@0/blob.bin"}}));
+  BOOST_CHECK_EQUAL(str(st, "owner"), owner.getPublicKeyHexStr());
+  const json::object dep = rpc->ok("file_deposit", p({{"path", "blob.bin"}, {"amount", 5000}}));
+  BOOST_CHECK_LE(num(dep, "balance"), num(st, "balance") + 5000);
+  BOOST_CHECK_GE(num(dep, "balance"), num(st, "balance") + 5000 - 1000);
+
+  // A shorter content, with the default deposit, and local files.
+  const std::string in = (tempDir / "in.txt").string(), out = (tempDir / "out.txt").string();
+  std::ofstream(in) << "from a file";
+  st = rpc->ok("file_put", p({{"path", "blob.bin"}, {"file_path", in}}));
+  BOOST_CHECK_EQUAL(num(st, "size"), 11);
+  const json::object toFile = rpc->ok("file_get", p({{"path", "blob.bin"}, {"out_path", out}}));
+  BOOST_CHECK(!toFile.contains("data_b64"));
+  std::ifstream f(out);
+  BOOST_CHECK_EQUAL(std::string(std::istreambuf_iterator<char>(f), {}), "from a file");
+
+  rpc->err("file_get", p({{"path", "blob.bin"}, {"max_bytes", 5}}), "TOO_BIG", true);
+  rpc->err("file_put", p({{"path", "x"}, {"file_path", "/no/such/file"}}), "LOCAL_FILE", true);
+  rpc->err("file_put", p({{"path", "/p/x"}, {"data", "abc"}, {"deposit", 90'000'000'000}}),
+           "INSUFFICIENT_BALANCE", true);
+  rpc->err("file_delete", p({{"path", "blob.bin"}, {"account", "@1"}}), "FILE_NOT_FOUND", true);
+  rpc->err("file_delete", p({{"path", home() + "blob.bin"}, {"account", "@1"}}), "NOT_OWNER", true);
+  rpc->ok("file_delete", p({{"path", "blob.bin"}}));
+  rpc->err("file_stat", p({{"path", "blob.bin"}}), "FILE_NOT_FOUND", true);
+  rpc->err("file_get", p({{"path", "blob.bin"}}), "FILE_NOT_FOUND", true);
+}
+
+BOOST_AUTO_TEST_CASE(AServiceFromCreateToDestroy) {
+  auto code = [](const std::string& tag) {
+    return "function on_l2call(memo)\n"
+           "  if memo == 'slow' then ces.sleep(20000) end\n"
+           "  if memo == 'raw' then return '\\255\\0x' end\n"
+           "  return '" + tag + ":' .. #memo .. ':' .. ces.sha256(memo):byte(1)\n"
+           "end\nces.run()\n";
+  };
+  auto shaHex = [](const std::string& s) {
+    return minx::hashToString(ces::sha256(reinterpret_cast<const uint8_t*>(s.data()), s.size()));
+  };
+  const std::string v1 = code("v1"), v2 = code("v2");
+  rpc->ok("file_put", p({{"path", "v1.lua"}, {"data", v1}, {"deposit", 5000000}}));
+  rpc->ok("file_put", p({{"path", "v2.lua"}, {"data", v2}, {"deposit", 5000000}}));
+
+  rpc->err("service_create", p({{"path", "app@owner"}, {"code_path", "nope@owner"}, {"deposit", 1}}),
+           "FILE_NOT_FOUND", true);
+  rpc->err("service_create", p({{"path", "app@owner"}, {"code_path", home() + "v1.lua"},
+                                {"wake_policy", "sometimes"}}), "BAD_PARAMS", true);
+  // The create is done, and then the start has too few credits. So the request
+  // changed something.
+  rpc->err("service_create", p({{"path", "poor@owner"}, {"code_path", home() + "v1.lua"},
+                                {"deposit", 1000}, {"start", true}}),
+           "COMPUTE_FUND_TOO_LOW", false);
+  rpc->ok("service_destroy", p({{"target", "poor@owner"}}));
+
+  json::object r = rpc->ok("service_create", p({{"path", "app@owner"}, {"pin", true},
+                                                {"code_path", home() + "v1.lua"},
+                                                {"deposit", 20000000}, {"start", true}}));
+  BOOST_CHECK_EQUAL(str(r, "codeSha256"), shaHex(v1));
+  BOOST_CHECK_GT(num(r, "pid"), 0);
+  rpc->err("service_create", p({{"path", "app@owner"}, {"code_path", home() + "v1.lua"},
+                                {"deposit", 20000000}}), "PATH_CONFLICT", true);
+
+  r = rpc->ok("service_resolve", p({{"target", "app@owner"}}));
+  BOOST_CHECK_EQUAL(str(r, "state"), "online");
+  BOOST_CHECK_EQUAL(str(r, "tier"), "micro");
+  BOOST_CHECK_EQUAL(str(r, "runningCodeSha256"), shaHex(v1));
+  BOOST_CHECK(!rpc->ok("service_resolve", p({{"target", "none@owner"}})).at("exists").as_bool());
+
+  // A memo with newlines and any bytes, larger than the 8 KiB of a command line.
+  std::string memo;
+  for (int i = 0; i < 40000; ++i) memo.push_back(static_cast<char>(i % 256));
+  auto expect = [&](const std::string& tag, const std::string& m) {
+    const minx::Hash h = ces::sha256(reinterpret_cast<const uint8_t*>(m.data()), m.size());
+    return tag + ":" + std::to_string(m.size()) + ":" + std::to_string(h[0]);
+  };
+  r = rpc->ok("compute_call", p({{"target", "app@owner"}, {"memo_b64", b64(memo)}, {"value", 5}}));
+  BOOST_CHECK_EQUAL(str(r, "reply"), expect("v1", memo));
+  BOOST_CHECK_EQUAL(unb64(str(r, "reply_b64")), expect("v1", memo));
+  const std::string lines = "line one\nline \"two\"\n\ttab";
+  r = rpc->ok("compute_call", p({{"target", "app@owner"}, {"memo", lines}}));
+  BOOST_CHECK_EQUAL(str(r, "reply"), expect("v1", lines));
+  // A reply that is not text comes as bytes only.
+  r = rpc->ok("compute_call", p({{"target", "app@owner"}, {"memo", "raw"}}));
+  BOOST_CHECK(r.at("reply").is_null());
+  BOOST_CHECK(unb64(str(r, "reply_b64")) == std::string("\xff\0x", 3));
+
+  // An update with no restart: the pin is v2, and v1 runs.
+  r = rpc->ok("service_update", p({{"target", "app@owner"}, {"code_path", home() + "v2.lua"},
+                                   {"pin", true}, {"restart", false}}));
+  BOOST_CHECK_EQUAL(str(r, "codeSha256"), shaHex(v2));
+  r = rpc->ok("service_resolve", p({{"target", "app@owner"}}));
+  BOOST_CHECK_EQUAL(str(r, "codeSha256"), shaHex(v2));
+  BOOST_CHECK_EQUAL(str(r, "runningCodeSha256"), shaHex(v1));
+  // The restart is the default of an update of the code.
+  rpc->ok("service_update", p({{"target", "app@owner"}, {"code_path", home() + "v2.lua"},
+                               {"pin", true}}));
+  r = rpc->ok("compute_call", p({{"target", "app@owner"}, {"memo", "hi"}}));
+  BOOST_CHECK_EQUAL(str(r, "reply"), expect("v2", "hi"));
+  rpc->err("service_update", p({{"target", "none@owner"}, {"pin", true}}), "FILE_NOT_FOUND", true);
+
+  // The deadline of the request hangs up on the call. The program started it, so
+  // the outcome is not known, and the session goes on.
+  const auto t0 = std::chrono::steady_clock::now();
+  rpc->err("compute_call", p({{"target", "app@owner"}, {"memo", "slow"}, {"timeout_ms", 700}}),
+           "TIMEOUT", false);
+  BOOST_CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(10));
+  rpc->ok("compute_call", p({{"target", "app@owner"}, {"memo", "hi"}}));
+
+  // An alias of a named account leads to the service.
+  rpc->ok("keyname_register", p({{"name", "short"}, {"account", "@1"}}));
+  r = rpc->ok("keyname_resolve", p({{"name", "short"}}));
+  BOOST_CHECK_EQUAL(str(r, "key"), friendKey.getPublicKeyHexStr());
+  BOOST_CHECK(!rpc->ok("alias_get", p({{"account", "@1"}})).at("found").as_bool());
+  r = rpc->ok("alias_set", p({{"text", "service:app@owner and more"}, {"account", "@1"}}));
+  const int64_t alias = num(r, "aliasId");
+  rpc->ok("alias_set", p({{"text", "service:app@owner"}, {"account", "@1"}}));
+  r = rpc->ok("alias_get", p({{"account", "@1"}}));
+  BOOST_CHECK_EQUAL(num(r, "aliasId"), alias);
+  BOOST_CHECK_EQUAL(str(r, "text"), "service:app@owner");
+  r = rpc->ok("alias_get", p({{"key", "short"}}));
+  BOOST_CHECK_EQUAL(str(r, "text"), "service:app@owner");
+  r = rpc->ok("service_resolve", p({{"target", "short"}}));
+  BOOST_CHECK_EQUAL(str(r, "path"), home() + "app");
+
+  // Stop, and the calls to a manual service that does not run.
+  rpc->ok("service_update", p({{"target", "app@owner"}, {"wake_policy", "manual"}}));
+  BOOST_CHECK(rpc->ok("service_stop", p({{"target", "app@owner"}})).at("wasRunning").as_bool());
+  r = rpc->ok("service_resolve", p({{"target", "app@owner"}}));
+  BOOST_CHECK_EQUAL(str(r, "state"), "offline");
+  BOOST_CHECK_EQUAL(str(r, "runningCodeSha256"), "");
+  rpc->err("compute_call", p({{"target", "app@owner"}}), "COMPUTE_SERVICE_OFFLINE", true);
+  rpc->err("compute_call", p({{"target", "none@owner"}}), "TARGET_NOT_FOUND", true);
+  rpc->ok("service_start", p({{"target", "app@owner"}}));
+
+  const json::object list = rpc->ok("service_list", p());
+  BOOST_REQUIRE_EQUAL(list.at("services").as_array().size(), 1u);
+  rpc->ok("service_destroy", p({{"target", "app@owner"}}));
+  BOOST_CHECK(!rpc->ok("service_resolve", p({{"target", "app@owner"}})).at("exists").as_bool());
+}
+
+BOOST_AUTO_TEST_CASE(InstancesByPidAndTheErrorsOfTheLedger) {
+  rpc->ok("file_put", p({{"path", "echo.lua"}, {"deposit", 50000000},
+                         {"data", "function on_l2call(m) return m end\nces.run()\n"}}));
+  const int64_t pid = num(rpc->ok("compute_spawn", p({{"path", "echo.lua"}})), "pid");
+  json::object r = rpc->ok("compute_instances", p({{"path", "echo.lua"}}));
+  BOOST_REQUIRE_EQUAL(r.at("instances").as_array().size(), 1u);
+  BOOST_CHECK_EQUAL(num(r.at("instances").as_array()[0].as_object(), "pid"), pid);
+  BOOST_CHECK_EQUAL(rpc->ok("compute_ps", p()).at("instances").as_array().size(), 1u);
+  // A launch gives the pid before the program runs.
+  BOOST_REQUIRE(waitInstanceConnected(*server, static_cast<uint64_t>(pid)));
+  BOOST_CHECK_EQUAL(str(rpc->ok("compute_call", p({{"pid", pid}, {"memo", "yo"}})), "reply"), "yo");
+  rpc->err("compute_call", p({{"pid", pid}, {"target", "x@owner"}}), "BAD_PARAMS", true);
+  rpc->ok("compute_kill", p({{"pid", pid}}));
+  BOOST_REQUIRE(waitInstanceGone(*server, static_cast<uint64_t>(pid)));
+  rpc->err("compute_call", p({{"pid", pid}}), "COMPUTE_INSTANCE_NOT_FOUND", true);
+  rpc->err("compute_kill", p({{"pid", pid}}), "COMPUTE_INSTANCE_NOT_FOUND", true);
+
+  const std::string nobody = KeyPair().getPublicKeyHexStr();
+  rpc->err("transfer", p({{"to", nobody}, {"amount", 1}}), "TARGET_NOT_FOUND", true);
+  rpc->err("transfer", p({{"to", "no_such_name"}, {"amount", 1}}), "BAD_PARAMS", true);
+  rpc->err("transfer", p({{"to", "@1"}, {"amount", 90'000'000'000}}), "INSUFFICIENT_BALANCE", true);
+  rpc->ok("transfer", p({{"to", nobody}, {"amount", 1000000}, {"open", true}}));
+  rpc->err("cross_transfer", p({{"to", "@1"}, {"amount", 5}, {"dest_server", "example.com:1"}}),
+           "UNKNOWN_PEER", true);
+
+  BOOST_CHECK(rpc->ok("server_info", p()).contains("builtin"));
+  BOOST_CHECK(rpc->ok("builtin_info", p({{"name", "file"}})).contains("feeFileRent"));
+  r = rpc->ok("peer_info", {{"server", "localhost:" + std::to_string(port)}, {"index", 0}});
+  BOOST_CHECK(!r.at("found").as_bool());
+  // This server mounts no think and no mail.
+  rpc->err("think", p({{"prompt", "hi"}}), "PROTO_REJECTED", true);
+  rpc->err("mail_send", p({{"to", "a@b.c"}, {"subject", "s"}, {"body", "b"}}), "PROTO_REJECTED", true);
+
+  // The time of the request also limits a new connection to a dead rpc port.
+  const auto t0 = std::chrono::steady_clock::now();
+  rpc->ok("close_sessions", {});
+  rpc->err("file_stat", p({{"path", "echo.lua"}, {"rpc_port", 1}, {"timeout_ms", 800}}),
+           "UNREACHABLE", true);
+  BOOST_CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5));
+
+  // The key that the caller expects, or none.
+  const std::string key = minx::hashToString(server->_serverKeyPair().getPublicKeyAsHash());
+  rpc->ok("balance", p({{"server_key", key}}));
+  rpc->ok("file_stat", p({{"path", "echo.lua"}, {"server_key", key},
+                          {"rpc_port", server->_rpcBoundPort()}}));
+  rpc->err("transfer", p({{"to", "@1"}, {"amount", 1}, {"server_key", nobody}}),
+           "SERVER_KEY_MISMATCH", true);
+}
+
+// The server restarts on its port, with a new rpc port. The same session goes on.
+BOOST_AUTO_TEST_CASE(ASessionOutlivesARestartOfTheServer) {
+  rpc->ok("file_put", p({{"path", "keep.txt"}, {"data", "kept"}, {"deposit", 10000000}}));
+  const int64_t before = num(rpc->ok("balance", p({{"account", "@1"}})), "balance");
+  server->stop();
+  server.reset();
+
+  // Nobody answers: nothing was sent, so nothing changed.
+  std::this_thread::sleep_for(std::chrono::milliseconds(2100));
+  rpc->err("transfer", p({{"to", "@1"}, {"amount", 7}, {"timeout_ms", 2000}}), "UNREACHABLE", true);
+  rpc->err("file_deposit", p({{"path", "keep.txt"}, {"amount", 7}, {"timeout_ms", 2000}}),
+           "UNREACHABLE", true);
+
+  start(port);
+  rpc->ok("transfer", p({{"to", "@1"}, {"amount", 7}}));
+  rpc->ok("file_deposit", p({{"path", "keep.txt"}, {"amount", 7}}));
+  BOOST_CHECK_EQUAL(unb64(str(rpc->ok("file_get", p({{"path", "keep.txt"}})), "data_b64")), "kept");
+  BOOST_CHECK_EQUAL(num(rpc->ok("balance", p({{"account", "@1"}})), "balance"), before + 7);
+
+  // A restart with no quiet time. A read finds the dead connection and goes on.
+  server->stop();
+  server.reset();
+  start(port);
+  BOOST_CHECK_EQUAL(str(rpc->ok("file_stat", p({{"path", "keep.txt"}, {"timeout_ms", 12000}})), "remote"),
+                    home() + "keep.txt");
+  rpc->ok("file_deposit", p({{"path", "keep.txt"}, {"amount", 7}}));
+}
+
+// A server with no rpc port has no files. When it gets the port, the next request
+// finds it, also when the session was never quiet.
+BOOST_AUTO_TEST_CASE(ASessionFindsARpcPortThatComesLater) {
+  server->stop();
+  server.reset();
+  cfg.rpcAutoPort = false;
+  start(port);
+  rpc->ok("balance", p());
+  rpc->err("file_stat", p({{"path", "x"}}), "DISABLED", true);
+  server->stop();
+  server.reset();
+  cfg.rpcAutoPort = true;
+  start(port);
+  rpc->err("file_stat", p({{"path", "x"}}), "FILE_NOT_FOUND", true);
+}
+
+// think and mail go to a script and a sink in this process, with no network.
+BOOST_AUTO_TEST_CASE(ThinkAndMail) {
+  struct Script : ThinkBackend {
+    std::atomic<uint8_t> status{CES_OK};
+    ThinkOutcome run(const ThinkInput& in, uint32_t, const std::atomic<bool>&,
+                     const std::function<bool(std::string_view)>& onText) override {
+      ThinkOutcome o;
+      o.status = status;
+      if (o.status != CES_OK) return o;
+      onText("you said ");
+      onText(in.text);
+      o.billing = ThinkOutcome::kUsage;
+      o.usage = {100, 40, 3};
+      return o;
+    }
+  };
+  auto script = std::make_shared<Script>();
+  server->stop();
+  server.reset();
+  cfg.cesplexMounts["/ces/think/1"] = "builtin:think";
+  cfg.thinkFeeIn = 1'000'000;
+  cfg.thinkFeeOut = 2'000'000;
+#ifdef CES_MAIL
+  cfg.cesplexMounts["/ces/mail/1"] = "builtin:mail";
+  cfg.mailFeePerMB = 1'000'000;
+#endif
+  start(port);
+  BOOST_REQUIRE(server->thinkHandler() != nullptr);
+  server->thinkHandler()->_testSetBackend(script);
+
+  json::object r = rpc->ok("think", p({{"prompt", "line \"1\"\nline 2 \u00e9"}}));
+  BOOST_CHECK_EQUAL(str(r, "text"), "you said line \"1\"\nline 2 \u00e9");
+  BOOST_CHECK_GT(num(r, "charged"), 0);
+  BOOST_CHECK_EQUAL(num(r.at("usage").as_object(), "prompt_tokens"), 100);
+  script->status = CES_ERROR_INTERNAL;
+  rpc->err("think", p({{"prompt", "x"}}), "INTERNAL", false);
+
+#ifdef CES_MAIL
+  std::mutex mu;
+  std::vector<CesServer::MailMessage> sent;
+  server->_testSetMailSink([&](const CesServer::MailMessage& m) {
+    std::lock_guard<std::mutex> lk(mu);
+    sent.push_back(m);
+  });
+  BOOST_CHECK(rpc->ok("mail_send", p({{"to", "a@example.com"}, {"subject", "hi"},
+                                      {"body", "line 1\nline 2"}})).at("sent").as_bool());
+  BOOST_REQUIRE(waitUntil([&] { std::lock_guard<std::mutex> lk(mu); return !sent.empty(); }));
+  BOOST_CHECK_EQUAL(sent[0].to, "a@example.com");
+#endif
+}
+
+BOOST_AUTO_TEST_SUITE_END()

@@ -20,6 +20,7 @@
 #include "cesh_run.h"
 #include "common.h"
 #include "disk_file.h"
+#include "rpc/command.h"
 #include "bootstrap_command.h"
 #include "platform.h"
 #include "chat/command.h"
@@ -963,6 +964,9 @@ int ceshRun(int argc, char* argv[]) {
   ChatArgs chat_args;
   auto* cmd_chat = addChatCommand(app, chat_args);
 
+  // ---- rpc (JSON requests on stdin, for a program) ----
+  auto* cmd_rpc = addRpcCommand(app);
+
   // ---- bootstrap (wallet, ces.pubcom.org, mining, then a shell) ----
   BootstrapArgs bootstrap_args;
   auto* cmd_bootstrap = addBootstrapCommand(app, bootstrap_args);
@@ -1054,6 +1058,8 @@ int ceshRun(int argc, char* argv[]) {
     server_arg = e;
   if (const char* e = std::getenv("CESH_PROXY"); e && app.get_option("--proxy")->count() == 0)
     proxy_arg = e;
+
+  if (cmd_rpc->parsed()) return runRpc();
 
   if (cmd_chat->parsed())
     return runChat(chat_args, ChatGlobals{server_arg, proxy_arg, server_key_arg,

@@ -7,6 +7,7 @@
 // compose, and that CesFileClient / CesComputeClient are thin verb wrappers
 // over.
 
+#include <algorithm>
 #include <ces/cesplex/session.h>
 #include <ces/cesplex/bind_client.h>
 #include <ces/cesplex/mux.h>   // kRudpStreamCloseTimeout, CesPlexHost
@@ -436,6 +437,20 @@ public:
 
   void cancel() { cancelled_.store(true); }
   void setNopEvery(std::chrono::milliseconds every) { nopEvery_ = every; }
+  void setDeadline(std::chrono::steady_clock::time_point at,
+                   std::chrono::steady_clock::duration step) {
+    deadline_ = at;
+    step_ = step;
+  }
+
+  // How long a step can wait: `limit`, or less (setDeadline).
+  std::chrono::steady_clock::duration stepLimit(
+      std::chrono::steady_clock::duration limit) const {
+    limit = std::min(limit, step_);
+    if (deadline_ == std::chrono::steady_clock::time_point::max()) return limit;
+    const auto left = deadline_ - std::chrono::steady_clock::now();
+    return std::max(std::min(left, limit), std::chrono::steady_clock::duration::zero());
+  }
 
   // Record why a read or write failed, for stepRc.
   bool ioFailed(uint8_t rc) {
@@ -477,7 +492,7 @@ public:
           run->set_value(!ec);
         });
     });
-    if (fut.wait_for(kVerbTimeout) != std::future_status::ready)
+    if (fut.wait_for(stepLimit(kVerbTimeout)) != std::future_status::ready)
       return ioFailed(CES_ERROR_TIMEOUT);
     if (!fut.get()) return ioFailed(CES_ERROR_CONNECTION_LOST);
 
@@ -555,7 +570,7 @@ public:
             run->set_value(!ec);
           });
       });
-    if (fut.wait_for(timeout) != std::future_status::ready)
+    if (fut.wait_for(stepLimit(timeout)) != std::future_status::ready)
       return ioFailed(CES_ERROR_TIMEOUT);
     if (!fut.get()) return ioFailed(CES_ERROR_CONNECTION_LOST);
     out = std::move(*buf);
@@ -584,6 +599,10 @@ public:
         return ioFailed(CES_ERROR_CONNECTION_LOST);
       }
       const auto now = std::chrono::steady_clock::now();
+      if (now >= deadline_) {
+        close();   // hang up, so the server settles the call now
+        return ioFailed(CES_ERROR_TIMEOUT);
+      }
       if (now < nextNop) continue;
       if (!writeAll(ces::Bytes{CES_PLEX_VERB_NOP})) return false;
       nextNop = now + nopEvery_;
@@ -747,7 +766,7 @@ private:
           run->set_value(!ec);
         });
     });
-    if (fut.wait_for(kVerbTimeout) != std::future_status::ready)
+    if (fut.wait_for(stepLimit(kVerbTimeout)) != std::future_status::ready)
       return ioFailed(CES_ERROR_TIMEOUT);
     return fut.get() || ioFailed(CES_ERROR_CONNECTION_LOST);
   }
@@ -763,7 +782,7 @@ private:
           run->set_value(!ec);
         });
     });
-    if (fut.wait_for(kVerbTimeout) != std::future_status::ready)
+    if (fut.wait_for(stepLimit(kVerbTimeout)) != std::future_status::ready)
       return ioFailed(CES_ERROR_TIMEOUT);
     return fut.get() || ioFailed(CES_ERROR_CONNECTION_LOST);
   }
@@ -830,7 +849,7 @@ private:
           });
       });
     closeBefore_.reset();
-    if (fut.wait_for(kConnectTimeout) != std::future_status::ready) {
+    if (fut.wait_for(stepLimit(kConnectTimeout)) != std::future_status::ready) {
       LOGWARNING << "cesplexclient: bind handshake timed out" << SVAR(peer_)
                  << SVAR(protocol_);
       // Close the stream of this attempt: the pending read fails, and a late
@@ -882,6 +901,9 @@ private:
   uint8_t ioRc_ = CES_OK;           // why the last read or write failed
   std::atomic<bool> cancelled_{false};
   std::chrono::milliseconds nopEvery_ = kNopEvery;
+  std::chrono::steady_clock::time_point deadline_ =
+    std::chrono::steady_clock::time_point::max();
+  std::chrono::steady_clock::duration step_ = std::chrono::steady_clock::duration::max();
 };
 
 // ---- CesPlexChannel public forwards ----
@@ -928,6 +950,11 @@ uint8_t CesPlexChannel::driveVerb(
 void CesPlexChannel::cancel() { impl_->cancel(); }
 
 void CesPlexChannel::markDirty() { impl_->markDirty(); }
+
+void CesPlexChannel::setDeadline(std::chrono::steady_clock::time_point at,
+                                 std::chrono::steady_clock::duration step) {
+  impl_->setDeadline(at, step);
+}
 
 void CesPlexChannel::_testSetNopEvery(std::chrono::milliseconds every) {
   impl_->setNopEvery(every);
@@ -1059,6 +1086,7 @@ public:
     // The protocol driver rides our owned transport.
     chan_ = std::make_unique<CesPlexChannel>(taskIO_, rudp_.get());
     if (hasPendingServerPk_) chan_->setServerPubkey(pendingServerPk_);
+    setDeadline(deadline_);
     return chan_->select(peer, protocol, signerKey);
   }
 
@@ -1118,6 +1146,10 @@ public:
     hasPendingServerPk_ = true;
     if (chan_) chan_->setServerPubkey(pk);
   }
+  void setDeadline(std::chrono::steady_clock::time_point at) {
+    deadline_ = at;
+    if (chan_) chan_->setDeadline(at);
+  }
   minx::Bytes buildEnvelope(uint8_t verb, std::span<const uint8_t> preamble) {
     return chan_ ? chan_->buildEnvelope(verb, preamble) : minx::Bytes{};
   }
@@ -1168,6 +1200,8 @@ private:
   uint16_t boundPort_ = 0;
   bool hasPendingServerPk_ = false;
   minx::Hash pendingServerPk_{};
+  std::chrono::steady_clock::time_point deadline_ =
+    std::chrono::steady_clock::time_point::max();
   // Declared last → destroyed first, before the taskIO_/rudp_ it borrows.
   std::unique_ptr<CesPlexChannel> chan_;
 };
@@ -1184,6 +1218,10 @@ uint8_t CesPlexClient::connect(const std::string& host, uint16_t rpcPort,
 }
 
 void CesPlexClient::disconnect() { impl_->disconnect(); }
+
+void CesPlexClient::setDeadline(std::chrono::steady_clock::time_point at) {
+  impl_->setDeadline(at);
+}
 
 CesPlexChannel* CesPlexClient::channel() { return impl_->channel(); }
 

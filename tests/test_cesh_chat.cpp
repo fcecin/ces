@@ -256,6 +256,7 @@ BOOST_AUTO_TEST_CASE(Classify_Table) {
   BOOST_CHECK(kindOf("mine") == Kind::Action);                    // one solution, then it ends
   BOOST_CHECK(kindOf("chat") == Kind::Refused);
   BOOST_CHECK(kindOf("bootstrap") == Kind::Refused);
+  BOOST_CHECK(kindOf("rpc") == Kind::Refused);
   BOOST_CHECK(kindOf("man --serve 8080") == Kind::Refused);
   BOOST_CHECK(classify({}, &why) == Kind::Refused);
 }

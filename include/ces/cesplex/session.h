@@ -215,6 +215,16 @@ public:
   // new channel. Other verbs ignore it. From any thread.
   void cancel();
 
+  // The time when the verbs give up, also one that waits with no limit
+  // (untilClosed) and the bind of a new channel. It stays until the next call,
+  // and time_point::max() (the default) is no limit. A verb that gives up returns
+  // CES_ERROR_TIMEOUT, and a bind CES_ERROR_UNREACHABLE. `step` limits the wait
+  // for each single read or write of a verb, so that a caller that can try again
+  // finds a dead connection before `at`. From the thread of the verbs.
+  void setDeadline(std::chrono::steady_clock::time_point at,
+                   std::chrono::steady_clock::duration step =
+                     std::chrono::steady_clock::duration::max());
+
   // How often a verb that waits with no limit tells the server that its client is
   // there (CES_PLEX_VERB_NOP). A test makes it short.
   void _testSetNopEvery(std::chrono::milliseconds every);
@@ -327,6 +337,9 @@ public:
   // Provide the server pubkey so response signatures verify (else each
   // response logs one LOGERROR and is treated as unverifiable).
   void setServerPubkey(const minx::Hash& pk);
+
+  // CesPlexChannel::setDeadline. Before connect() it also limits the bind.
+  void setDeadline(std::chrono::steady_clock::time_point at);
 
   // The bound channel (valid after connect()), so a verb client can ride
   // this client's transport instead of opening its own.

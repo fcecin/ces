@@ -363,7 +363,7 @@ if(CES_BUILD_CESH)
     COMMENT "Embedding the cesh manual"
     VERBATIM)
   file(GLOB CESH_CPP CONFIGURE_DEPENDS "src/cesh/*.cpp" "src/cesh/man/*.cpp"
-       "src/cesh/chat/*.cpp")
+       "src/cesh/chat/*.cpp" "src/cesh/rpc/*.cpp")
   list(FILTER CESH_CPP EXCLUDE REGEX "src/cesh/cesh_main\\.cpp$")
   add_library(ceshcore STATIC ${CESH_CPP} ${CESH_MAN_GEN})
   target_include_directories(ceshcore PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/cesh)
