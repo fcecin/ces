@@ -2155,4 +2155,85 @@ BOOST_AUTO_TEST_CASE(ResolveReportsCanWakeAndLowBalanceWithoutWaking) {
   cc.disconnect();
 }
 
+// ATTACH_BY_NAME and CALL_BY_NAME to a starved (canWake == false) or manual
+// hibernated/offline service reject before debiting the caller's wake/query fee.
+BOOST_AUTO_TEST_CASE(AttachByNameToStarvedOrManualServiceTakesZeroCallerCredits) {
+  BOOST_REQUIRE_GT(server->_config().feeQuery, 0);
+  const std::string code = R"lua(
+ces.conn.set_listener({
+  on_data = function(conn, d)
+    conn:write("echo:" .. d)
+    conn:close()
+  end
+})
+function on_l2call(m) return "call:" .. m end
+ces.run()
+)lua";
+  uploadFile(alice, "/p/wake_guard.lua", code);
+
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", rpcPort, alice));
+  CesFileClient fc;
+  CES_REQUIRE_OK(fc.connect("127.0.0.1", rpcPort, alice));
+
+  // 1. Hibernated wake_on_call service drained to exact reserve (canWake == false).
+  CesComputeClient::ServiceCreateParams wp;
+  wp.path = "starved@alice";
+  wp.codePath = "/p/wake_guard.lua";
+  wp.initialDeposit = 20'000'000;
+  wp.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::WakeOnCall);
+  CesComputeClient::ServiceCreateResult wcr;
+  CES_REQUIRE_OK(cc.serviceCreate(wp, wcr));
+  lowerWallet(wcr.programPubkey, reserve());
+
+  // 2. Offline manual service (even if funded, cannot auto-wake).
+  CesComputeClient::ServiceCreateParams mp;
+  mp.path = "manual@alice";
+  mp.codePath = "/p/wake_guard.lua";
+  mp.initialDeposit = 20'000'000;
+  mp.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::Manual);
+  CesComputeClient::ServiceCreateResult mcr;
+  CES_REQUIRE_OK(cc.serviceCreate(mp, mcr));
+
+  auto visitorBal = [&] {
+    server->_drainLogic();
+    return server->_l2ProgramAccountBalanceSync(visitor.getPublicKeyAsHash());
+  };
+
+  // ATTACH_BY_NAME to starved service: COMPUTE_FUND_TOO_LOW, 0 credits taken.
+  const int64_t bal0 = visitorBal();
+  std::string greeting, recv;
+  CES_CHECK_RC_EQ(attachByNameExchange(visitor, "starved@alice", "hi", greeting, recv),
+                  CES_ERROR_COMPUTE_FUND_TOO_LOW);
+  BOOST_CHECK_EQUAL(visitorBal(), bal0);
+
+  // ATTACH_BY_NAME to manual offline service: COMPUTE_SERVICE_OFFLINE, 0 credits taken.
+  CES_CHECK_RC_EQ(attachByNameExchange(visitor, "manual@alice", "hi", greeting, recv),
+                  CES_ERROR_COMPUTE_SERVICE_OFFLINE);
+  BOOST_CHECK_EQUAL(visitorBal(), bal0);
+
+  // CALL_BY_NAME from visitor to starved and manual services: 0 credits taken.
+  CesComputeClient vcc;
+  CES_REQUIRE_OK(vcc.connect("127.0.0.1", rpcPort, visitor));
+  ces::Bytes rep;
+  CES_CHECK_RC_EQ(vcc.callByName("starved@alice", 0, bytesOf("hi"), rep),
+                  CES_ERROR_COMPUTE_FUND_TOO_LOW);
+  BOOST_CHECK_EQUAL(visitorBal(), bal0);
+  CES_CHECK_RC_EQ(vcc.callByName("manual@alice", 0, bytesOf("hi"), rep),
+                  CES_ERROR_COMPUTE_SERVICE_OFFLINE);
+  BOOST_CHECK_EQUAL(visitorBal(), bal0);
+
+  // Fund the starved service so it can wake: ATTACH_BY_NAME now wakes and works.
+  uint64_t newBal = 0;
+  CES_REQUIRE_OK(fc.deposit(home(alice) + "starved", 10'000'000, newBal));
+  CES_REQUIRE_OK(attachByNameExchange(visitor, "starved@alice", "ok", greeting, recv));
+  BOOST_CHECK_EQUAL(recv, "echo:ok");
+  // Actual wake charged the caller's wake fee.
+  BOOST_CHECK_LE(visitorBal(), bal0 - server->_config().feeQuery);
+
+  vcc.disconnect();
+  fc.disconnect();
+  cc.disconnect();
+}
+
 BOOST_AUTO_TEST_SUITE_END()

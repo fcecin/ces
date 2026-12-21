@@ -14,6 +14,7 @@
 
 #include <ces/cesplex/mux.h>
 #include <ces/l2/compute_handler.h>
+#include <ces/l2/file_handler.h>
 #include <ces/l2/ledger_txn.h>
 #include <ces/ramfilestore.h>          // ces::sha256
 #include <ces/keys.h>
@@ -341,6 +342,17 @@ void LuaHandler::readAttachVerb(std::shared_ptr<LuaConnCtx> ctx) {
                   if (info.state ==
                           static_cast<uint8_t>(ServiceRunState::Hibernated) &&
                       info.isService) {
+                    if (info.wakePolicy ==
+                        static_cast<uint8_t>(ServiceWakePolicy::Manual)) {
+                      sendAttachReply(
+                        ctx, verb, CES_ERROR_COMPUTE_SERVICE_OFFLINE, sigHash);
+                      return;
+                    }
+                    if (!info.canWake && !ch->isWakeInFlight(info.path)) {
+                      sendAttachReply(
+                        ctx, verb, CES_ERROR_COMPUTE_FUND_TOO_LOW, sigHash);
+                      return;
+                    }
                     // Charge the caller at least base feeQuery before waking a
                     // hibernated service (never discounted to 0 on an idle box).
                     const auto& cfg = server_->_config();

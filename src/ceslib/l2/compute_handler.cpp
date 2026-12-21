@@ -5389,6 +5389,16 @@ void dispatchCallByName(std::shared_ptr<ReqCtx> ctx, ces::Bytes pre) {
     if (info.state == static_cast<uint8_t>(ServiceRunState::Offline)) {
       sendErrorAndLoop(ctx, CES_ERROR_COMPUTE_SERVICE_OFFLINE); return;
     }
+    if (info.state == static_cast<uint8_t>(ServiceRunState::Hibernated) &&
+        info.isService) {
+      if (info.wakePolicy ==
+          static_cast<uint8_t>(ServiceWakePolicy::Manual)) {
+        sendErrorAndLoop(ctx, CES_ERROR_COMPUTE_SERVICE_OFFLINE); return;
+      }
+      if (!info.canWake && !H->isWakeInFlight(info.path)) {
+        sendErrorAndLoop(ctx, CES_ERROR_COMPUTE_FUND_TOO_LOW); return;
+      }
+    }
 
     // Charge per-op query fee BEFORE any auto-wake so an attacker cannot wake
     // hibernated services for free. Opt out of dedup (reqNonce=0) like CALL.

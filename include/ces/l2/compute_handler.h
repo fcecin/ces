@@ -283,6 +283,10 @@ public:
 
   // True iff `pid` is currently registered in the supervisor.
   bool instanceExists(uint64_t pid);
+  // True iff a wake/start is already in flight for `servicePath` (strand-only).
+  bool isWakeInFlight(const std::string& servicePath) const {
+    return pendingWakes_.find(servicePath) != pendingWakes_.end();
+  }
   // True iff the instance has its accept gate open (ces.conn.set_listener).
   bool instanceAcceptsConnections(uint64_t pid);
   // The instance's declared greeting (empty if none / request-driven).
