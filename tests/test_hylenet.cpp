@@ -13,11 +13,13 @@
 #include "test_compute_wait.h"   // waitUntil
 #include "test_e2e_common.h"
 
+#include <ces/buffer.h>
 #include <ces/keys.h>
 #include <ces/server.h>
 #include <ces/l2/compute_client.h>
 #include <ces/l2/file_client.h>
 #include <ces/l2/peer_handler.h>
+#include <ces/util/sync_call.h>
 
 #include <boost/asio/ip/address.hpp>
 #include <boost/test/unit_test.hpp>
@@ -37,6 +39,7 @@ using namespace ces::exttest;
 #include <hyle/core/crypto.h>
 #include <hyle/services/ops.h>
 #include <hyle/services/schema.h>
+#include <hyle/services/transport.h>
 
 namespace {
 
@@ -856,6 +859,30 @@ BOOST_AUTO_TEST_CASE(NetRestartedNodeComesBackToAnOldChain) {
                                   std::chrono::milliseconds(100)),
                         "the restarted node never came back");
   BOOST_TEST(!nc.waitEntryOwned(3, "old", u.pub).empty());
+}
+
+// A CES peer that is no validator cannot hold the chain: its messages are no sign of life of a round.
+BOOST_AUTO_TEST_CASE(NetAStrangerCannotHoldTheTimeouts) {
+  NetChain nc(5, 4);
+  nc.stopNode(3);   // its turns as proposer end by the timeout
+  CesServer& stranger = *nc.nodes[4]->server;
+  const std::string service = "hyle/" + nc.chain;
+  std::jthread noise([&](std::stop_token st) {
+    for (uint64_t n = 1; !st.stop_requested(); ++n) {
+      ces::Bytes m{static_cast<uint8_t>(hyle::services::MsgType::Consensus), 0};
+      ces::Buffer::put<uint64_t>(m, n);   // each message is new
+      runSync(stranger._rpcTaskIOExecutor(), [&] {
+        for (int i = 0; i < 3; i++)
+          stranger.peerHandler()->sendMessage(nc.nodes[i]->pub, service, m.data(), m.size());
+      });
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));   // the timeout is 200 ms
+    }
+  });
+  auto height = [&] { return std::stoull(nc.cmd(0, "height").substr(3)); };
+  const uint64_t h = height();
+  BOOST_TEST(waitUntil([&] { return height() >= h + 8; }, std::chrono::seconds(40),
+                       std::chrono::milliseconds(100)),
+             "the chain stood while a stranger sent noise");
 }
 
 BOOST_AUTO_TEST_SUITE_END()

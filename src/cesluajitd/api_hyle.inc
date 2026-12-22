@@ -331,6 +331,13 @@ struct CesPeerTransport : hyle::services::Transport {
     return true;
   }
 
+  // True iff `from` is a validator of the next height. Votes, proposals and the answers to a
+  // catch-up request come from validators only. Any other CES peer can be a stranger: it can send
+  // transactions and ask for data, and nothing else.
+  bool fromValidator(const hyle::PubKey& from) const {
+    return std::find(peers.begin(), peers.end(), from) != peers.end();
+  }
+
   // Inbound from drain_peer; `data` = inner frame [u8 type][u8 ch][payload]. Returns true iff a
   // FRESH consensus/prop message was delivered (drives the timeout clock; Tx and dups return false
   // so a mempool stream or a re-flood storm cannot starve a needed timeout).
@@ -346,6 +353,8 @@ struct CesPeerTransport : hyle::services::Transport {
     const bool sync = (type == MT::ValueReq || type == MT::SnapReq || type == MT::SnapResp ||
                        type == MT::BulkChunk);
     const bool consensus = (type == MT::Consensus || type == MT::Prop);
+    const bool answer = (type == MT::SnapResp || type == MT::BulkChunk);
+    if ((consensus || answer) && !fromValidator(from)) return false;
     const bool fresh = sync || markSeen(data, len);
     if (!fresh && !consensus) return false;
     hyle::wire::View pl(data + 2, len - 2);
@@ -371,6 +380,10 @@ static uint64_t g_hyle_net_pace_ms = 1000;
 // quorum, votes still trickling -- never times out early; only a genuine stall (silent proposer)
 // fires it. Default is WAN-safe (sub-second RTT keeps the clock reset); tune via conf.
 static uint64_t g_hyle_net_timeout_ms = 1000;
+// New messages move the clock above, also useless ones of a dishonest validator. So a timeout fires in
+// any case when no block and no timeout came for this many times the timeout.
+static constexpr long long kHyleNetMaxHold = 10;
+static std::chrono::steady_clock::time_point g_hyle_net_last_step{};
 
 static bool hyleNetDeliverPeer(const uint8_t* from32, const std::string& service,
                                const uint8_t* payload, size_t plen) {
@@ -472,6 +485,7 @@ int lua_ces_hyle_net_start(lua_State* L) {
   g_hyle_net_last_commit = std::chrono::steady_clock::now();
   g_hyle_net_last_progress = g_hyle_net_last_commit;
   g_hyle_net_last_regossip = g_hyle_net_last_commit;
+  g_hyle_net_last_step = g_hyle_net_last_commit;
   lua_pushboolean(L, 1);
   return 1;
 }
@@ -509,6 +523,7 @@ int lua_ces_hyle_net_tick(lua_State* L) {
   if (g_hyle_node->height() != g_hyle_net_last_h) {
     g_hyle_net_last_h = g_hyle_node->height();
     g_hyle_net_last_commit = now;
+    g_hyle_net_last_step = now;
     // Refresh the transport peers from the LIVE validator set so membership changes (add/remove)
     // route consensus correctly -- a newly added validator starts receiving, a removed one stops.
     if (g_hyle_net_tp && g_hyle_key) {
@@ -522,12 +537,17 @@ int lua_ces_hyle_net_tick(lua_State* L) {
       }
     }
   }
+  const auto since = [now](std::chrono::steady_clock::time_point t) {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(now - t).count();
+  };
+  const auto timeout = static_cast<long long>(g_hyle_net_timeout_ms);
   if (prog) {
     g_hyle_net_last_progress = now;
-  } else if (std::chrono::duration_cast<std::chrono::milliseconds>(now - g_hyle_net_last_progress)
-                 .count() >= static_cast<long long>(g_hyle_net_timeout_ms)) {
+  } else if (since(g_hyle_net_last_progress) >= timeout ||
+             since(g_hyle_net_last_step) >= kHyleNetMaxHold * timeout) {
     g_hyle_node->fire_one_timeout();
     g_hyle_net_last_progress = now;
+    g_hyle_net_last_step = now;
   }
   lua_pushnumber(L, static_cast<lua_Number>(g_hyle_node->height()));
   return 1;
