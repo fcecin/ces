@@ -153,20 +153,12 @@ inline constexpr auto kRudpStreamCloseTimeout = std::chrono::seconds(3);
 //
 // LIFETIME CONTRACT — every handler MUST obey this:
 //
-//   The handler is the SOLE strong owner of the stream after serve()
-//   returns. CesPlex holds only a weak reference, used for routing
-//   inbound bytes while the handler is active. When the handler is
-//   done (successful completion, error, or peer disconnect), it must
-//   drop every shared_ptr it holds to the stream. That destructs the
-//   stream, which closes the RUDP channel, and CesPlex's weak_ptr
-//   expires. CesPlex detects expiry lazily (on the next inbound
-//   receive for that channel) and erases its session bookkeeping.
-//
-//   Consequence: if a handler stashes a shared_ptr<RudpStream> into
-//   a long-lived context and forgets to release it, the channel
-//   leaks. The framework does not detect or alarm on this; handlers
-//   that spawn async op chains should have their outermost
-//   continuation release the stream on both success AND failure paths.
+//   The Rudp holds the stream while the channel exists, so the channel
+//   stays open when a handler drops its own references. A handler that is
+//   done must end the channel on success AND on failure, with
+//   shutdown(kRudpStreamCloseTimeout), so that its last bytes go out, or
+//   with close(). A channel that nobody ends stays open until the RUDP
+//   inactivity time, and its payer pays for it.
 
 // -----------------------------------------------------------------------
 // SYS_L2_CALL — VM-to-L2 paid call routing

@@ -338,7 +338,8 @@ public:
   void serve(std::shared_ptr<minx::RudpStream> stream,
              ces::BoundChannelContext bound) override {
     if (!g_luarpc_listening.load(std::memory_order_relaxed)) {
-      (void)stream;   // dropped on return → channel closes
+      // The Rudp holds the stream too, so a dropped reference closes nothing.
+      stream->shutdown(ces::kRudpStreamCloseTimeout);
       return;
     }
     uint64_t id = g_luarpc_next_id++;

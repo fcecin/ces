@@ -784,6 +784,45 @@ BOOST_FIXTURE_TEST_CASE(DailyTimerOnTheTaskThreadEnds, LuaOneTaskThreadFixture) 
                         "the file sweeps or the logic strand did not end after the daily timer");
 }
 
+// A program that stopped its listener takes no new dials. The dialer of its
+// endpoint gets the end of the connection at once, and not after the idle time.
+BOOST_FIXTURE_TEST_CASE(ADialToAProgramWithNoListenerEnds, LuaRpcFixture) {
+  KeyPair beacon;
+  const auto beaconPk = beacon.getPublicKeyAsHash();
+  server->_brr(beaconPk, 1);
+  const std::string ownerHex = ownerKey.getPublicKeyHexStr();
+
+  // The first call opens the endpoint, and nil stops new dials.
+  const std::string serverPath = "/h/" + ownerHex + "/deaf.bin";
+  const std::string serverSrc =
+    "ces.conn.set_listener({ on_data = function(c, b) end })\n"
+    "ces.conn.set_listener(nil)\n"
+    "ces.conn.run()\n";
+  const auto serverPk = deploy(serverPath, serverSrc);
+  const uint64_t serverId = launch(serverPath);
+  uint16_t serverRpc = 0;
+  waitUntil([&] { serverRpc = server->computeHandler()->testInstanceRpcPort(serverId); return serverRpc != 0; });
+  BOOST_REQUIRE_MESSAGE(serverRpc != 0, "deaf server got no rpc port");
+  std::this_thread::sleep_for(std::chrono::seconds(2));   // endpoint bind
+
+  // 7 for a connection that ends.
+  const std::string clientSrc =
+    "ces.conn.set_listener({\n"
+    "  on_data = function(c, b) end,\n"
+    "  on_close = function(c) ces.transfer('" + luaBytes(beaconPk.data(), 32) + "', 7) end })\n"
+    "ces.conn.connect('127.0.0.1:" + std::to_string(serverRpc)
+      + "', '" + luaBytes(serverPk.data(), 32) + "')\n"
+    "ces.conn.run()\n";
+  const std::string clientPath = "/h/" + ownerHex + "/deafclient.bin";
+  const auto clientPk = deploy(clientPath, clientSrc);
+  server->_brr(clientPk, 1'000'000'000);
+  launch(clientPath);
+
+  int64_t bal = 0;
+  waitUntil([&] { bal = balanceOf(beaconPk); return bal >= 8; }, std::chrono::seconds(20));
+  BOOST_CHECK_EQUAL(bal, 8);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 // ===========================================================================
