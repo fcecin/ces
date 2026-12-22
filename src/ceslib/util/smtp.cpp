@@ -191,12 +191,26 @@ std::string quotedName(const std::string& name) {
   return out;
 }
 
+// The text part of a mail: its headers, an empty line and the text, with CR LF
+// line ends. SMTP allows 998 bytes in a line (RFC 5321, 4.5.3.1.6), so a text
+// with a longer one goes out in base64.
+std::string textPart(const std::string& text) {
+  const std::string type = "Content-Type: text/plain; charset=utf-8\r\n";
+  const std::string body = crlfLines(text);
+  size_t longest = 0, start = 0;
+  for (size_t end; (end = body.find("\r\n", start)) != std::string::npos; start = end + 2)
+    longest = std::max(longest, end - start);
+  longest = std::max(longest, body.size() - start);
+  if (longest > 998)
+    return type + "Content-Transfer-Encoding: base64\r\n\r\n" + b64wrapped(body);
+  return type + "Content-Transfer-Encoding: 8bit\r\n\r\n" + body + "\r\n";
+}
+
 // Assemble the RFC 5322 message (a MIME multipart/mixed when an attachment is
 // present, otherwise a plain text body).
 std::string buildMessage(const SmtpConfig& cfg, const std::string& to,
                          const std::string& subject, const std::string& text,
                          const MailAttachment* attachment) {
-  const std::string body = crlfLines(text);
   const std::string headers =
     "From: " + cfg.from + "\r\n" +
     "To: " + to + "\r\n" +
@@ -204,10 +218,7 @@ std::string buildMessage(const SmtpConfig& cfg, const std::string& to,
     "Date: " + mailDate() + "\r\n" +
     "Message-ID: " + mailId(cfg.from) + "\r\n" +
     "MIME-Version: 1.0\r\n";
-  const std::string textType =
-    "Content-Type: text/plain; charset=utf-8\r\n"
-    "Content-Transfer-Encoding: 8bit\r\n";
-  if (!attachment) return headers + textType + "\r\n" + body + "\r\n";
+  if (!attachment) return headers + textPart(text);
   const std::string b = "ces_mime_boundary_a1b2c3d4";
   const std::string name = quotedName(attachment->filename);
   return
@@ -215,9 +226,7 @@ std::string buildMessage(const SmtpConfig& cfg, const std::string& to,
     "Content-Type: multipart/mixed; boundary=\"" + b + "\"\r\n"
     "\r\n"
     "--" + b + "\r\n" +
-    textType +
-    "\r\n" +
-    body + "\r\n"
+    textPart(text) +
     "--" + b + "\r\n"
     "Content-Type: " + attachment->contentType +
     "; name=\"" + name + "\"\r\n"

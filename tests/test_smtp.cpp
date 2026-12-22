@@ -15,8 +15,11 @@
 #include <boost/asio.hpp>
 #include <boost/test/unit_test.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <regex>
+#include <sstream>
 #include <string>
 #include <thread>
 
@@ -288,6 +291,32 @@ BOOST_AUTO_TEST_CASE(Submit_HasADateAndANewId) {
     id = m[1];
   }
   BOOST_CHECK_NE(ids[0], ids[1]);
+}
+
+// SMTP allows 998 bytes in a line. A text with a longer one goes out in base64,
+// and a line of 998 bytes goes out as it is.
+BOOST_AUTO_TEST_CASE(Submit_ALongLineGoesOutInBase64) {
+  for (const size_t len : {size_t(998), size_t(999), size_t(5000)}) {
+    BOOST_TEST_CONTEXT(len) {
+      MockSmtp mock;
+      SmtpConfig cfg;
+      cfg.host = "127.0.0.1";
+      cfg.port = mock.port;
+      cfg.from = "relay@ces";
+      std::string err;
+      const bool ok = smtpSend(cfg, "u@example.com", "S", std::string(len, 'a'),
+                               nullptr, &err);
+      BOOST_CHECK_MESSAGE(ok, "smtpSend failed: " << err);
+      waitUntil([&] { return mock.completed.load(); });
+      size_t longest = 0;
+      std::istringstream in(mock.data);
+      for (std::string l; std::getline(in, l);) longest = std::max(longest, l.size());
+      BOOST_CHECK_LE(longest, 998u);
+      const bool coded = mock.data.find("Content-Transfer-Encoding: base64") != std::string::npos;
+      BOOST_CHECK_EQUAL(coded, len > 998);
+      BOOST_CHECK(mock.data.find(coded ? "YWFhYWFh" : "aaaaaa") != std::string::npos);
+    }
+  }
 }
 
 BOOST_AUTO_TEST_SUITE_END()
