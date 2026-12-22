@@ -319,6 +319,17 @@ inline bool creditWouldOverflow(int64_t balance, uint64_t amount) {
   return balance >= 0 && amount > static_cast<uint64_t>(BALANCE_MAX - balance);
 }
 
+// CES_OK when an account with this balance takes `amount`, else the error. A
+// payment account (a balance below 0) takes its own amount only, which settles
+// it.
+inline uint8_t creditError(int64_t balance, uint64_t amount) {
+  if (balance < 0)
+    return amount == static_cast<uint64_t>(-balance)
+             ? CES_OK : CES_ERROR_WRONG_PAYMENT_AMOUNT;
+  return creditWouldOverflow(balance, amount) ? CES_ERROR_BALANCE_OVERFLOW
+                                              : CES_OK;
+}
+
 inline bool balanceCovers(int64_t balance, uint64_t amount) {
   return balance >= 0 && static_cast<uint64_t>(balance) >= amount;
 }

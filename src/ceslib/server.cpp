@@ -722,8 +722,7 @@ public:
     if (ownerIt == server_.accounts_->end()) return CES_ERROR_ORIGIN_NOT_FOUND;
     if (uint8_t rc = debitCaller(amount); rc != CES_OK) return rc;
     maybeSaveAccount(programOwnerPrefix_);
-    ownerIt->second.setBalance(
-      saturatingAddBalance(ownerIt->second.getBalance(), amount));
+    creditAccount(ownerIt->second, amount);
     return CES_OK;
   }
 
@@ -736,8 +735,7 @@ public:
     if (callerIt == server_.accounts_->end()) return CES_ERROR_ORIGIN_NOT_FOUND;
     if (uint8_t rc = debitProgramOwner(amount); rc != CES_OK) return rc;
     maybeSaveAccount(caller_);
-    callerIt->second.setBalance(
-      saturatingAddBalance(callerIt->second.getBalance(), amount));
+    creditAccount(callerIt->second, amount);
     return CES_OK;
   }
 
@@ -894,8 +892,7 @@ public:
     auto sellerIt = server_.accounts_->find(sellerId);
     if (sellerIt != server_.accounts_->end()) {
       maybeSaveAccount(sellerId);
-      sellerIt->second.setBalance(
-        saturatingAddBalance(sellerIt->second.getBalance(), realPrice));
+      creditAccount(sellerIt->second, realPrice);
     }
     maybeSaveAsset(key);
     setAssetOwner(it->second, caller_);
@@ -968,7 +965,10 @@ public:
       return CES_ERROR_QUEUE_FULL;
     }
     HashPrefix peerPrefix = Account::getMapKey(peerKey);
-    if (uint8_t rc = checkCredit(peerPrefix, amount); rc != CES_OK) return rc;
+    // Not checkCredit: a payment account of 1 unit on the key of a peer must not
+    // stop the cross-transfers to it.
+    if (creditWouldOverflow(readAccountBalance(peerPrefix), amount))
+      return CES_ERROR_BALANCE_OVERFLOW;
     if (uint8_t rc = debitCaller(amount); rc != CES_OK) {
       LOGDEBUG << "VM cross-transfer: debit failed" << VAR(amount) << VAR(rc);
       return rc;
@@ -976,8 +976,7 @@ public:
     maybeSaveAccount(peerPrefix);
     auto peerIt = server_.accounts_->find(peerPrefix);
     if (peerIt != server_.accounts_->end()) {
-      peerIt->second.setBalance(
-        saturatingAddBalance(peerIt->second.getBalance(), amount));
+      creditAccount(peerIt->second, amount);
     } else {
       Account newAcc(peerKey, static_cast<int64_t>(amount), 0);
       server_.accounts_->getObjects().emplace(peerPrefix, newAcc);
@@ -1170,13 +1169,13 @@ private:
   // budget and its allowance. So only a program of the caller can set it.
   bool mayBillCaller() const { return programOwnerPrefix_ == caller_; }
 
-  // Returns CES_ERROR_BALANCE_OVERFLOW if crediting `amount` onto the account
-  // at `prefix` (or a fresh 0-balance account) would exceed the int48 cap.
-  // Value moves check this before debiting, so a move never saturate-burns.
+  // CES_OK if the account at `prefix` (or a fresh 0-balance account) takes
+  // `amount` (creditError). Value moves check this before debiting, so a move
+  // never destroys credits.
   uint8_t checkCredit(const HashPrefix& prefix, uint64_t amount) {
     auto it = server_.accounts_->find(prefix);
     int64_t bal = (it != server_.accounts_->end()) ? it->second.getBalance() : 0;
-    return creditWouldOverflow(bal, amount) ? CES_ERROR_BALANCE_OVERFLOW : CES_OK;
+    return creditError(bal, amount);
   }
   // A transfer to a key with no account makes one, up to max_accounts.
   uint8_t checkCredit(const minx::Hash& key, uint64_t amount) {
@@ -1185,6 +1184,18 @@ private:
         server_.accounts_->find(prefix) == server_.accounts_->end())
       return CES_ERROR_INTERNAL;
     return checkCredit(prefix, amount);
+  }
+
+  // Add `amount` to `acc`. The exact amount settles a payment account, as
+  // ActiveAccount::settlePayment does.
+  static void creditAccount(Account& acc, uint64_t amount) {
+    if (acc.getBalance() < 0 &&
+        amount == static_cast<uint64_t>(-acc.getBalance())) {
+      acc.setBalance(static_cast<int64_t>(amount));
+      acc.setNonce(0);
+      return;
+    }
+    acc.setBalance(saturatingAddBalance(acc.getBalance(), amount));
   }
 
   bool assetsFull(uint64_t n) const {
@@ -1198,8 +1209,7 @@ private:
     maybeSaveAccount(destPrefix);
     auto destIt = server_.accounts_->find(destPrefix);
     if (destIt != server_.accounts_->end()) {
-      destIt->second.setBalance(
-        saturatingAddBalance(destIt->second.getBalance(), amount));
+      creditAccount(destIt->second, amount);
     } else {
       Account newAcc(dest, amount, 0);
       server_.accounts_->getObjects().emplace(destPrefix, newAcc);
@@ -3341,10 +3351,12 @@ uint8_t CesServer::buyAsset(const minx::Hash& originKey,
   // Reject before debiting the buyer if the seller can't hold the price, so a
   // purchase never destroys credits by saturating.
   ActiveAccount seller = accounts_.get(asset.getOwnerId());
-  if (seller.exists() && creditWouldOverflow(seller.balance(), price)) {
-    buyer.chargeError(errFee);
-    LOGDEBUG << "buyAsset: seller would exceed balance cap";
-    return CES_ERROR_BALANCE_OVERFLOW;
+  if (seller.exists()) {
+    if (uint8_t crc = creditError(seller.balance(), price); crc != CES_OK) {
+      buyer.chargeError(errFee);
+      LOGDEBUG << "buyAsset: the seller cannot take the price" << VAR(int(crc));
+      return crc;
+    }
   }
 
   uint64_t totalCost = price + buyFee;

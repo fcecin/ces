@@ -209,9 +209,14 @@ void Accounts::ActiveAccount::debitBill(uint64_t amount) {
 void Accounts::ActiveAccount::credit(uint64_t amount) {
   if (!exists())
     return;
+  int64_t current = balance();
+  // The exact amount settles a payment account.
+  if (current < 0 && amount == static_cast<uint64_t>(-current)) {
+    settlePayment(amount);
+    return;
+  }
   parent.log_.changed(amount);
 
-  int64_t current = balance();
   int64_t newBal;
   if (static_cast<uint64_t>(BALANCE_MAX) -
         static_cast<uint64_t>(current) >=
@@ -220,7 +225,9 @@ void Accounts::ActiveAccount::credit(uint64_t amount) {
   } else {
     newBal = BALANCE_MAX;
   }
-  parent.totalCredits_ += (newBal - current);
+  // A balance below 0 is not in the total.
+  parent.totalCredits_ += std::max<int64_t>(0, newBal) -
+                          std::max<int64_t>(0, current);
   data().setBalance(newBal);
   parent.store_.persist(it);
   LOGTRACE << "credit" << VAR(id) << VAR(amount) << VAR(newBal);

@@ -608,4 +608,52 @@ BOOST_AUTO_TEST_CASE(AProgramMakesNoAccountPastTheCap) {
   fs::remove_all(dir, ec);
 }
 
+// A payment account takes only its own amount from a program too, and the exact
+// amount settles it.
+BOOST_FIXTURE_TEST_CASE(AProgramSettlesAPaymentAccount, OverflowFixture) {
+  KeyPair payer, shop, bill;
+  const minx::Hash pk = payer.getPublicKeyAsHash(), sk = shop.getPublicKeyAsHash(),
+                   bk = bill.getPublicKeyAsHash();
+  fund(pk, 1'000'000'000);
+  fund(sk, 1'000'000);
+  CES_REQUIRE_OK(xfer(sk, bk, 5000, CesServer::TransferMode::Payment));
+  BOOST_REQUIRE_EQUAL(bal(bk), -5000);
+  const auto pay = [&](uint8_t id, uint64_t amount) {
+    minx::Hash progId;
+    progId.fill(id);
+    CES_REQUIRE_OK(server->createAsset(pk, Account::getMapKey(pk), progId,
+                                       buildOwnerPaysProgram(bk, amount), /*days=*/100, 0));
+    server->_drainLogic();
+    BOOST_CHECK(server->_executeScheduledRunSync(Account::getMapKey(pk), progId, 10'000'000,
+                                                 std::numeric_limits<uint64_t>::max(), {}));
+    BOOST_CHECK_EQUAL(circ(), bal(pk) + bal(sk) + std::max<int64_t>(0, bal(bk)));
+  };
+  pay(0xC1, 3000);
+  BOOST_CHECK_EQUAL(bal(bk), -5000);
+  pay(0xC2, 5000);
+  BOOST_CHECK_EQUAL(bal(bk), 5000);
+  BOOST_CHECK_EQUAL(server->_nonceOf(bk), 0u);
+}
+
+// The price of an asset does not pay a part of a bill of its seller.
+BOOST_FIXTURE_TEST_CASE(ASaleDoesNotChangeAPaymentAccount, OverflowFixture) {
+  KeyPair seller, buyer;
+  const minx::Hash sk = seller.getPublicKeyAsHash(), bk = buyer.getPublicKeyAsHash();
+  const HashPrefix sellerPfx = Account::getMapKey(sk);
+  fund(sk, 1000);
+  fund(bk, 1'000'000'000);
+  minx::Hash aid;
+  aid.fill(0xC3);
+  CES_REQUIRE_OK(server->createAsset(sk, sellerPfx, aid, AssetData{}, /*days=*/10, 0));
+  CES_REQUIRE_OK(server->updateAssetMeta(sk, aid, sellerPfx, /*price=*/1, 0));
+  server->_burn(sk, ces::BALANCE_MAX);   // the account of the seller ends
+  server->_drainLogic();
+  CES_REQUIRE_OK(xfer(bk, sk, 5000, CesServer::TransferMode::Payment));
+  const int64_t before = bal(bk);
+  CES_CHECK_RC_EQ(server->buyAsset(bk, aid, ces::PRICE_UNIT, 0), CES_ERROR_WRONG_PAYMENT_AMOUNT);
+  BOOST_CHECK_EQUAL(bal(sk), -5000);
+  BOOST_CHECK_EQUAL(bal(bk), before);
+  BOOST_CHECK_EQUAL(circ(), before);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
