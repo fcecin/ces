@@ -7,6 +7,7 @@
 
 #define BOOST_TEST_DYN_LINK
 #include "test_common.h"
+#include "test_compute_wait.h"
 
 #include <ces/account.h>
 #include <ces/buffer.h>
@@ -16,11 +17,15 @@
 #include <ces/l2/file_client.h>
 #include <ces/l2/mail_handler.h>
 
+#include <boost/asio.hpp>
 #include <boost/test/unit_test.hpp>
 
+#include <atomic>
+#include <fstream>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 using namespace ces;
 
@@ -215,6 +220,158 @@ BOOST_AUTO_TEST_CASE(Submit_CantPay_Denied) {
   std::lock_guard<std::mutex> lk(rec.mu);
   BOOST_CHECK(!rec.got);
 }
+BOOST_AUTO_TEST_SUITE_END()
+
+namespace {
+
+// A relay that takes many connections at a time, and counts them.
+struct BusyRelay {
+  using tcp = boost::asio::ip::tcp;
+  boost::asio::io_context io;
+  tcp::acceptor acc{io, tcp::endpoint(boost::asio::ip::address_v4::loopback(), 0)};
+  std::atomic<int> now{0}, most{0}, mails{0};
+  std::atomic<bool> stop{false};
+  std::vector<std::thread> sessions;
+  std::thread th{[this] { serve(); }};
+
+  uint16_t port() const { return acc.local_endpoint().port(); }
+  ~BusyRelay() {
+    stop = true;
+    boost::system::error_code ec;
+    tcp::socket poke(io);
+    poke.connect(acc.local_endpoint(), ec);   // ends the accept
+    th.join();
+    for (auto& t : sessions) t.join();
+  }
+  void serve() {
+    for (;;) {
+      auto s = std::make_shared<tcp::socket>(io);
+      boost::system::error_code ec;
+      acc.accept(*s, ec);
+      if (ec || stop.load()) return;
+      sessions.emplace_back([this, s] { session(*s); });
+    }
+  }
+  void session(tcp::socket& s) {
+    const int n = ++now;
+    for (int m = most.load(); n > m && !most.compare_exchange_weak(m, n);) {}
+    try {
+      boost::asio::streambuf b;
+      auto say = [&](const std::string& r) { boost::asio::write(s, boost::asio::buffer(r + "\r\n")); };
+      auto line = [&] {
+        boost::asio::read_until(s, b, "\r\n");
+        std::istream is(&b);
+        std::string l;
+        std::getline(is, l);
+        if (!l.empty()) l.pop_back();
+        return l;
+      };
+      say("220 relay");
+      for (;;) {
+        const std::string l = line();
+        if (l == "DATA") {
+          say("354 go");
+          while (line() != ".") {}
+          std::this_thread::sleep_for(std::chrono::milliseconds(50));
+          ++mails;
+          say("250 queued");
+        } else if (l == "QUIT") {
+          say("221 bye");
+          break;
+        } else {
+          say("250 ok");
+        }
+      }
+    } catch (...) {
+    }
+    --now;
+  }
+};
+
+}  // namespace
+
+BOOST_AUTO_TEST_SUITE(MailRelayTests)
+
+// A burst of mails does not open a connection to the relay for each mail at the
+// same time. All of them go out.
+BOOST_AUTO_TEST_CASE(ABurstUsesFewConnections) {
+  blog::init();
+  blog::set_level(blog::fatal);
+  BusyRelay relay;
+  const fs::path dir = makeUniqueTempDir("mailburst");
+  minx::Hash priv;
+  priv.fill(0xE6);
+  CesConfig cfg = makeTestConfig(dir, priv, std::numeric_limits<uint64_t>::max());
+  cfg.mailRelayHost = "127.0.0.1";
+  cfg.mailRelayPort = relay.port();
+  cfg.mailFrom = "relay@ces";
+  {
+    CesServer server(cfg);
+    server.start(0);
+    CesServer::MailMessage m;
+    m.to = "u@example.com";
+    m.subject = "News";
+    m.body = "Body";
+    for (int i = 0; i < 20; ++i) server.mailDeliver(m);
+    BOOST_CHECK(waitUntil([&] { return relay.mails.load() == 20; }));
+    server.stop();
+  }
+  // Two at a time, and the relay can still count the two that just ended.
+  BOOST_CHECK_LE(relay.most.load(), 4);
+  boost::system::error_code ec;
+  fs::remove_all(dir, ec);
+}
+
+// A burst of mails makes a few threads, and not one for each mail. The mails
+// that wait hold a limited memory, and one that does not fit is refused.
+BOOST_AUTO_TEST_CASE(ABurstUsesFewThreadsAndLittleMemory) {
+  blog::init();
+  blog::set_level(blog::fatal);
+  // A relay that takes the connection and says nothing, so each delivery waits.
+  using tcp = boost::asio::ip::tcp;
+  boost::asio::io_context io;
+  tcp::acceptor silent(io, tcp::endpoint(boost::asio::ip::address_v4::loopback(), 0));
+
+  const fs::path dir = makeUniqueTempDir("mailthreads");
+  minx::Hash priv;
+  priv.fill(0xE8);
+  CesConfig cfg = makeTestConfig(dir, priv, std::numeric_limits<uint64_t>::max());
+  cfg.mailRelayHost = "127.0.0.1";
+  cfg.mailRelayPort = silent.local_endpoint().port();
+  cfg.mailFrom = "relay@ces";
+  auto threads = [] {
+    std::ifstream f("/proc/self/status");
+    for (std::string l; std::getline(f, l);)
+      if (l.rfind("Threads:", 0) == 0) return std::stoi(l.substr(8));
+    return 0;
+  };
+  {
+    CesServer server(cfg);
+    server.start(0);
+    const int before = threads();
+    CesServer::MailMessage m;
+    m.to = "u@example.com";
+    m.subject = "News";
+    m.body = "Body";
+    for (int i = 0; i < 50; ++i) server.mailDeliver(m);
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    BOOST_CHECK_LE(threads() - before, 10);   // two deliveries, each with its watchdog
+
+    BOOST_CHECK(server.mailHasRoom(17u << 20));
+    m.body.assign(17u << 20, 'x');
+    for (int i = 0; i < 4; ++i) server.mailDeliver(m);
+    BOOST_CHECK(!server.mailHasRoom(1));
+
+    // The relay goes away. Each delivery fails at once, and the queue gets empty.
+    silent.close();
+    BOOST_CHECK(waitUntil([&] { return server.mailHasRoom(60u << 20); }));
+    BOOST_CHECK(waitUntil([&] { return threads() - before < 2; }));
+    server.stop();
+  }
+  boost::system::error_code ec;
+  fs::remove_all(dir, ec);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 #endif  // CES_MAIL

@@ -149,6 +149,8 @@ uint8_t MailHandler::mailSubmit(const minx::Hash& payer, const std::string& to,
   const uint64_t encoded = estimateEncoded(text.size(), attSize, hasAtt);
   if (encoded > cfg.mailMaxEncodedBytes) return CES_ERROR_BAD_INPUT;  // too big
   const uint64_t price = ceilMB(encoded) * cfg.mailFeePerMB;
+  // A mail that waits for the relay is in memory.
+  if (!server_->mailHasRoom(text.size() + attSize)) return CES_ERROR_QUEUE_FULL;
   if (!server_->mailChargeSync(payer, price))
     return CES_ERROR_INSUFFICIENT_BALANCE;
 

@@ -1611,6 +1611,9 @@ public:
     std::string attachmentData;
   };
   void mailDeliver(const MailMessage& m);
+  // False when the mails that wait for the relay hold too much memory to add one
+  // with `bytes` of text and attachment. Ask before the charge.
+  bool mailHasRoom(uint64_t bytes) const;
   void _testSetMailSink(std::function<void(const MailMessage&)> sink);
 
   // Charge (burn) `price` from `payer` for one outbound mail. Returns false if

@@ -26,6 +26,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <future>
@@ -6406,6 +6407,65 @@ void CesServer::_testRegisterL2Handler(const std::string& name,
 }
 
 #ifdef CES_MAIL
+namespace {
+
+// The mails that wait for the relay. A relay takes few connections at a time from
+// one client, so few threads deliver, one mail after the other. Never destroyed: a
+// detached thread can use it while the process ends.
+struct MailQueue {
+  struct Job {
+    SmtpConfig relay;
+    CesServer::MailMessage mail;
+  };
+  std::mutex mu;
+  std::deque<Job> waiting;
+  uint64_t bytes = 0;   // the texts and attachments in `waiting`
+  int threads = 0;
+};
+MailQueue& mailQueue() {
+  static auto* q = new MailQueue;
+  return *q;
+}
+constexpr int kMailThreads = 2;
+constexpr uint64_t kMailWaitingMax = 64ull * 1024 * 1024;
+
+// One thread of the queue. It ends when no mail waits.
+void deliverMails() {
+  MailQueue& q = mailQueue();
+  for (;;) {
+    MailQueue::Job job;
+    {
+      std::lock_guard<std::mutex> lk(q.mu);
+      if (q.waiting.empty()) {
+        --q.threads;
+        return;
+      }
+      job = std::move(q.waiting.front());
+      q.waiting.pop_front();
+      q.bytes -= job.mail.body.size() + job.mail.attachmentData.size();
+    }
+    try {
+      ces::MailAttachment att;
+      const bool hasAtt = !job.mail.attachmentName.empty();
+      if (hasAtt) {
+        att.filename = job.mail.attachmentName;
+        att.data = std::move(job.mail.attachmentData);
+      }
+      ces::smtpSend(job.relay, job.mail.to, job.mail.subject, job.mail.body,
+                    hasAtt ? &att : nullptr, nullptr);
+    } catch (...) {}
+  }
+}
+
+}  // namespace
+
+bool CesServer::mailHasRoom(uint64_t bytes) const {
+  if (mailSink_ || cfg_.mailRelayHost.empty()) return true;
+  MailQueue& q = mailQueue();
+  std::lock_guard<std::mutex> lk(q.mu);
+  return q.waiting.empty() || q.bytes + bytes <= kMailWaitingMax;
+}
+
 void CesServer::mailDeliver(const MailMessage& m) {
   if (mailSink_) { mailSink_(m); return; }   // test / custom relay hook
   if (cfg_.mailRelayHost.empty()) {
@@ -6413,28 +6473,27 @@ void CesServer::mailDeliver(const MailMessage& m) {
             << SVAR(m.to) << SVAR(m.subject) << VAR(m.body.size());
     return;
   }
-  // Off-strand: SMTP blocks. Everything is copied by value and the worker
-  // touches no server state, so the detached thread is safe across shutdown.
-  // Best-effort; no logging from the worker.
+  // Off-strand: SMTP blocks. The queue has copies, and its threads touch no
+  // server state, so they are safe across shutdown. Best-effort; no logging
+  // from them.
   SmtpConfig sc;
   sc.host = cfg_.mailRelayHost;
   sc.port = cfg_.mailRelayPort;
   sc.from = cfg_.mailFrom;
   sc.user = cfg_.mailUser;
   sc.pass = cfg_.mailPass;
-  MailMessage msg = m;
-  std::thread([sc, msg]() {
-    try {
-      if (msg.attachmentName.empty()) {
-        ces::smtpSend(sc, msg.to, msg.subject, msg.body, nullptr, nullptr);
-      } else {
-        ces::MailAttachment att;
-        att.filename = msg.attachmentName;
-        att.data = msg.attachmentData;
-        ces::smtpSend(sc, msg.to, msg.subject, msg.body, &att, nullptr);
-      }
-    } catch (...) {}
-  }).detach();
+  MailQueue& q = mailQueue();
+  std::lock_guard<std::mutex> lk(q.mu);
+  q.waiting.push_back({std::move(sc), m});
+  q.bytes += m.body.size() + m.attachmentData.size();
+  if (q.threads >= kMailThreads) return;
+  try {
+    std::thread(deliverMails).detach();
+    ++q.threads;   // the new thread waits for q.mu
+  } catch (const std::system_error&) {
+    // The process can make no thread now. The mail waits for a thread that runs,
+    // or for the next mail.
+  }
 }
 
 void CesServer::_testSetMailSink(std::function<void(const MailMessage&)> sink) {
