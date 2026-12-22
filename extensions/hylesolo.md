@@ -138,7 +138,8 @@ nodekey                   (owner only) the validator private key, to load into c
 
 - Buy it. A paid call to the program (`cesh compute call <pid> <raw> --in
   text:buy`) moves that much hyle from the validator to the caller's key, which
-  is *also* that caller's hyle account (see Identity).
+  is *also* that caller's hyle account (see Identity). Buy with an ed25519 key:
+  the hyle of a secp256k1 key is lost, because no key can sign for that account.
 - Mint it, as the validator. `nodekey` gives the owner the validator key. With
   it in the wallet: `cesh hyle <pid> mint <key> <amount> --wait`. CES does not
   encrypt, so ask for `nodekey` on the server itself.

@@ -153,16 +153,23 @@ sandbox, so a program cannot exfiltrate the permanent server identity.
 
 ## Funding: per-block autofill
 
-There is no alloc and no faucet. `credit_autofill_ceiling` tops every validator's
-balance toward the ceiling once per block, through consensus itself -- so a node
-that runs the chain is self-funding, with no quorum dance. A funded validator can
-then transfer to any account, sell hyle for CES credits (a paid call), or propose a
-sudo mint. With the ceiling at 0 no validator has a credit, a sudo needs
-`fee_sudo`, and so nobody on the chain can ever have one: set it above 0.
+There is no alloc and no faucet. The chain itself funds its validators in each block:
+every validator gets what the RICHEST one is missing to `credit_autofill_ceiling`, plus
+`refill_rate`, up to the ceiling. A funded validator can then transfer to any account,
+sell hyle for CES credits (a paid call), or propose a sudo mint. With the ceiling at 0
+no validator has a credit, a sudo needs `fee_sudo`, and so nobody on the chain can ever
+have one: set it above 0.
+
+**Set `refill_rate` above 0.** A validator that spends gets only `refill_rate` per block
+while another one is full. With 0 it gets nothing, and cannot sell or pay the fee of a
+sudo any more.
+
+Buy with an ed25519 key. The hyle of a secp256k1 key is lost, because no key can sign
+for that account.
 
 ```
-credit_autofill_ceiling = 0   # 0 = off: then no account has credits, not even for a sudo fee
-refill_rate             = 0   # extra per-block top-up beyond the lift to the ceiling
+credit_autofill_ceiling = 1000000000   # 0 = off (the default)
+refill_rate             = 10000000     # what a validator that spent gets back per block
 ```
 
 ---
@@ -187,6 +194,11 @@ entry put with a `fund` create credit. Every other act must find the money it mo
 Drop `/s/hylenet.conf` (a `key = value` file). Every validator must ship the SAME
 `chain_id`, `validators`, and economy -- a mismatch is a different genesis and the
 node forks off. The config is read on Start; the panel's config form only saves.
+
+After votes changed the members, write the CURRENT members into `validators` before a
+node restarts, and into the config of a new node. A node trusts a snapshot when more
+than two thirds of its list signed it, so a list with too many servers that left keeps
+it out for ever. The nodes that run do not need the change.
 
 ```
 chain_id = hylenet

@@ -93,7 +93,7 @@ local function do_start()
     chain_id     = cfg.chain_id or "hylesolo",
     -- The sole validator (this program) is allocated the operator's dev bankroll: whoever holds
     -- the node key (via `nodekey`) can transfer it out or mint more.
-    alloc        = num("alloc", 1000000000000000),
+    alloc        = num("alloc", 1000000000),
     fee_transfer = num("fee_transfer", 10),
     fee_entry    = num("fee_entry", 10),
     fee_sudo     = num("fee_sudo", 1),
