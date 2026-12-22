@@ -969,4 +969,59 @@ ces.run()
   cc.disconnect();
 }
 
+// The bill of a tick counts the CPU of the full time since the last tick, and
+// not only the last report of the worker.
+BOOST_AUTO_TEST_CASE(ATickBillsTheCpuThatWasUsedBeforeTheLastReport) {
+  ScaleServer env([](CesConfig& cfg) {
+    cfg.computeMaxInstances = 4;
+    cfg.computeWorkerCount = 1;
+    cfg.feeComputeCpuSec = 1'000'000'000;   // 1 raw for each nanosecond
+    cfg.feeComputeRssByteDay = 1;
+  });
+  env.uploadFile(env.alice, "/p/burn.lua", R"lua(
+function on_l2call()
+  local x = 0
+  for slice = 1, 20 do
+    for i = 1, 500000 do x = x + i end
+    ces.sleep(5)
+  end
+  return "done"
+end
+ces.run()
+)lua");
+
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", env.rpcPort, env.alice));
+  CesComputeClient::ServiceCreateParams p;
+  p.path = "burn@alice";
+  p.codePath = "/p/burn.lua";
+  p.initialDeposit = 50'000'000'000;
+  p.idleSleepS = 3600;
+  p.autoStart = true;
+  CesComputeClient::ServiceCreateResult r;
+  CES_REQUIRE_OK(cc.serviceCreate(p, r));
+  BOOST_REQUIRE(env.server->computeHandler()->testInstanceOnWorker(r.pid));
+
+  // Bill the start, so the next tick has the CPU of the call only.
+  env.server->computeHandler()->testForceTick();
+  ces::Bytes rep;
+  CES_REQUIRE_OK(cc.callByName("burn@alice", 0, {}, rep));
+  // Two reports of the worker later, the last one says that the program is idle.
+  std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+  CesComputeClient::InstanceInfo info;
+  BOOST_REQUIRE(waitUntil([&] {
+    CES_REQUIRE_OK(cc.stat(r.pid, info));
+    return info.cpuBasisPoints == 0;
+  }));
+
+  minx::Hash wallet{};
+  std::memcpy(wallet.data(), r.programPubkey.data(), 32);
+  const int64_t before = env.server->_l2ProgramAccountBalanceSync(wallet);
+  env.server->computeHandler()->testForceTick();
+  const int64_t after = env.server->_l2ProgramAccountBalanceSync(wallet);
+  // 10 million steps of the interpreter take far more than 5 ms.
+  BOOST_CHECK_GE(before - after, 5'000'000);
+  cc.disconnect();
+}
+
 BOOST_AUTO_TEST_SUITE_END()

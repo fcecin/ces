@@ -489,6 +489,7 @@ struct Instance : std::enable_shared_from_this<Instance> {
   uint64_t lastCpuTicks = 0;            // utime+stime at last sample (clock ticks)
   uint64_t lastSampleUs = 0;            // wall-clock at last sample
   uint32_t cpuBasisPoints = 0;          // 0..10000, of one core
+  uint64_t cpuNsUnbilled = 0;           // worker isolate: CPU since the last bill
   uint64_t rssBytes = 0;                // resident pages × page size, last sample
   std::string socketPath;
   // Async-I/O endpoint to the child. Wraps the accepted fd as an
@@ -3745,6 +3746,7 @@ void handleWorkerFrame(std::shared_ptr<WorkerProc> w) {
         __uint128_t bp = (static_cast<__uint128_t>(cpuNs) * 10000ULL) /
                          (static_cast<__uint128_t>(deltaUs) * 1000ULL);
         inst.cpuBasisPoints = static_cast<uint32_t>(bp > 10000 ? 10000 : bp);
+        inst.cpuNsUnbilled += cpuNs;
         inst.lastSampleUs = now;
       }
     }
@@ -4665,7 +4667,11 @@ void supervisorTick(ComputeHandler& H, bool forceFlush = false) {
       }
 
       __uint128_t cpuDebit = 0;
-      if (cpuRate > 0 && inst->cpuBasisPoints > 0) {
+      if (inst->worker) {
+        const uint64_t cpuNs =
+          std::min<uint64_t>(inst->cpuNsUnbilled, elapsedUs * 1000);
+        cpuDebit = static_cast<__uint128_t>(cpuNs) * cpuRate / 1'000'000'000ull;
+      } else if (cpuRate > 0 && inst->cpuBasisPoints > 0) {
         cpuDebit = static_cast<__uint128_t>(inst->cpuBasisPoints)
                  * static_cast<__uint128_t>(cpuRate)
                  * static_cast<__uint128_t>(elapsedUs)
@@ -4692,6 +4698,7 @@ void supervisorTick(ComputeHandler& H, bool forceFlush = false) {
                                  ? UINT64_MAX
                                  : (inst->pendingDebit + debit);
         inst->lastTickUs = now;
+        inst->cpuNsUnbilled = 0;
         // Coalesce small ticks into periodic sidecar writes to avoid 1K/min
         // disk IOPS, while bounding unflushed debt by the upfront commitment
         // and flushing immediately when balance is low, threshold is reached,
