@@ -1927,4 +1927,33 @@ ces.run()
   cc.disconnect();
 }
 
+// The mem_max of a dedicated service cannot be so small that the runtime itself
+// has no room. The program runs, as on the micro tier.
+BOOST_AUTO_TEST_CASE(ASmallMemMaxDoesNotStopADedicatedService) {
+  ScaleServer env([](CesConfig& cfg) { cfg.computeMaxInstances = 4; });
+  env.uploadFile(env.alice, "/p/small.lua",
+                 "function on_l2call() return 'ok' end\nces.run()\n");
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", env.rpcPort, env.alice));
+  CesComputeClient::ServiceCreateParams p;
+  p.path = "small@alice";
+  p.codePath = "/p/small.lua";
+  p.initialDeposit = 20'000'000;
+  p.tier = static_cast<uint8_t>(ServiceTier::Dedicated);
+  p.memMax = 2 * 1024 * 1024;
+  p.autoStart = true;
+  CesComputeClient::ServiceCreateResult r;
+  CES_REQUIRE_OK(cc.serviceCreate(p, r));
+  BOOST_REQUIRE(!env.server->computeHandler()->testInstanceOnWorker(r.pid));
+
+  ces::Bytes rep;
+  CES_REQUIRE_OK(cc.callByName("small@alice", 0, {}, rep));
+  BOOST_CHECK_EQUAL(std::string(rep.begin(), rep.end()), "ok");
+  // It is the first process, and not a second start.
+  CesComputeClient::ServiceResolveInfo ri;
+  CES_REQUIRE_OK(cc.resolve("small@alice", ri));
+  BOOST_CHECK_EQUAL(ri.pid, r.pid);
+  cc.disconnect();
+}
+
 BOOST_AUTO_TEST_SUITE_END()

@@ -3182,8 +3182,13 @@ void allocateAndSpawnInstance(
     return;
   }
 
-  const uint64_t procMemMax = (inst->memMax > 0 && inst->memMax < cfg.computeProcessMemMax)
-                                ? inst->memMax : cfg.computeProcessMemMax;
+  // The limit counts the address space of the runtime too. Below this floor the
+  // process ends before the first line of the program.
+  constexpr uint64_t kMinProcessMem = 64ULL * 1024 * 1024;
+  const uint64_t procMemMax =
+    inst->memMax > 0 ? std::min(std::max(inst->memMax, kMinProcessMem),
+                                cfg.computeProcessMemMax)
+                     : cfg.computeProcessMemMax;
   pid_t ospid = spawnChild(cfg.cesComputeChildBinary,
                            inst->socketPath,
                            cfg.cesComputeUser,

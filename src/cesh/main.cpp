@@ -797,7 +797,8 @@ int ceshRun(int argc, char* argv[]) {
   cmd_csvc_create->add_option("--tier", svc_tier_arg,
       "Execution tier: micro, dedicated (default: micro)");
   cmd_csvc_create->add_option("--mem-max", svc_mem_max_arg,
-      "Max RAM ceiling in bytes (0 = server default)");
+      "Max RAM ceiling in bytes (0 = server default). The dedicated tier uses "
+      "at least 64 MiB, because the runtime counts there too");
   cmd_csvc_create->add_option("--sha256", svc_sha256_arg,
       "Explicit 64-hex SHA-256 pin for the code image");
   cmd_csvc_create->add_flag("--pin", svc_pin_flag,
@@ -832,7 +833,8 @@ int ceshRun(int argc, char* argv[]) {
   cmd_csvc_policy->add_option("--tier", svc_tier_arg,
       "Execution tier: micro, dedicated");
   cmd_csvc_policy->add_option("--mem-max", svc_mem_max_arg,
-      "Max RAM ceiling in bytes (0 = server default)");
+      "Max RAM ceiling in bytes (0 = server default). The dedicated tier uses "
+      "at least 64 MiB, because the runtime counts there too");
   cmd_csvc_policy->add_flag("--restart", svc_restart_flag,
       "Restart a running activation to apply tier/mem changes immediately");
 
