@@ -156,13 +156,14 @@ int main(int argc, char* argv[]) {
   if (optTaskThreads < 1)
     optTaskThreads = 1;
 
-  std::string optDataDir = "./cesbench_data";
+  std::string optDir = ".";
   bool optVerbose = false;
   bool optSecp = false;
 
   CLI::App app{"cesbench"};
   app.add_option("-n,--count", optTxCount, "Total transactions");
-  app.add_option("-d,--dir", optDataDir, "Data directory");
+  app.add_option("-d,--dir", optDir,
+                 "Where to make the directory cesbench_data for the ledger");
   app.add_option("-t,--threads", optTaskThreads, "Task threads");
   app.add_flag("-v,--verbose", optVerbose, "Enable verbose logging");
   app.add_flag("--secp", optSecp, "Use secp256k1 keys instead of ed25519");
@@ -173,6 +174,9 @@ int main(int argc, char* argv[]) {
   // One sender per transaction: avoids out-of-order nonce failures over UDP.
   uint64_t optPoolSize = optTxCount;
 
+  // Each run starts with an empty ledger. The directory is always our own, so
+  // this deletes nothing that belongs to the user.
+  const std::string optDataDir = (fs::path(optDir) / "cesbench_data").string();
   fs::remove_all(optDataDir);
   fs::create_directories(optDataDir);
 
