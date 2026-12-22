@@ -1499,6 +1499,18 @@ BOOST_AUTO_TEST_CASE(AStalePidFileEndsNoOtherProgram) {
   ::kill(pid, SIGKILL);
 }
 
+BOOST_AUTO_TEST_CASE(ACreditThatFailsLeavesTheServerUp) {
+  const std::string home = "--home " + workDir.string();
+  const uint16_t base = findFreeUdpPortRange(1);
+  BOOST_REQUIRE(base != 0);
+  BOOST_REQUIRE_EQUAL(
+    run(cesnetBin + " " + home + " init 1 --base-port " + std::to_string(base)).exitCode, 0);
+  BOOST_REQUIRE_EQUAL(run(cesnetBin + " " + home + " up").exitCode, 0);
+
+  BOOST_CHECK(run(cesnetBin + " " + home + " credit 0 500 notakey").exitCode != 0);
+  assertContains(run(cesnetBin + " " + home + " status").out, "UP");
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 // ============================================================================

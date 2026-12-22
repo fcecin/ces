@@ -372,8 +372,12 @@ function cmdCredit(args) {
   }
 
   console.log(`  Crediting ${amount} to ${pubkey.slice(0, 16)}...`);
-  execSync(`${cesBin()} --config ${configFile} credit ${amount} ${pubkey}`,
-    { stdio: "ignore" });
+  // The server starts again also when the credit fails, for example for a bad key.
+  const credit = spawnSync(cesBin(), ["--config", configFile, "credit", amount, pubkey],
+                           { encoding: "utf8" });
+  const failed = credit.status !== 0;
+  if (failed)
+    console.error(`  The credit failed: ${(credit.stderr || "").trim().split("\n").pop()}`);
 
   if (wasRunning) {
     const newPid = launchServer(cesBin(), dir, idx);
@@ -387,6 +391,7 @@ function cmdCredit(args) {
     console.log(`  Restarted server${idx} (pid ${newPid})`);
   }
 
+  if (failed) process.exit(1);
   console.log("Done.");
 }
 
