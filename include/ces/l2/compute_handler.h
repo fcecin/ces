@@ -426,4 +426,9 @@ bool _computeTestReadProcSample(int pid,
                                 uint64_t& outTicks,
                                 uint64_t& outRssBytes);
 
+// Why no program can run as `user`, or "" when it can. A ces that runs as root
+// starts each program under that user, and a program process that stays root
+// ends before its first line.
+std::string computeUserError(bool cesIsRoot, const std::string& user);
+
 } // namespace ces

@@ -889,6 +889,72 @@ BOOST_AUTO_TEST_CASE(ComputeBindRequiresFileHandler) {
   fs::remove_all(tmp, ec);
 }
 
+// A ces that runs as root needs another user for its programs. start() refuses
+// without one, as the config template says.
+BOOST_AUTO_TEST_CASE(ComputeOfARootServerNeedsItsUser) {
+  BOOST_CHECK(!computeUserError(/*cesIsRoot=*/true, "no-such-user-ces").empty());
+  BOOST_CHECK(!computeUserError(true, "").empty());
+  BOOST_CHECK(!computeUserError(true, "root").empty());
+  BOOST_CHECK_EQUAL(computeUserError(false, "no-such-user-ces"), "");
+}
+
+// A server whose compute did not start takes no launch, and no fee. Here the
+// parent of the work directory is a file, so the directory cannot be made.
+BOOST_AUTO_TEST_CASE(ComputeThatDidNotStartTakesNoLaunch) {
+  fs::path tmp = makeUniqueTempDir("compute_e2e_refused");
+  std::ofstream((tmp / "file").string()) << "x";
+
+  minx::Hash priv; priv.fill(0xCB);
+  CesConfig cfg = makeTestConfig(
+    tmp, priv, std::numeric_limits<uint64_t>::max());
+  cfg.rpcPort = 0;
+  cfg.rpcAutoPort = true;
+  cfg.cesplexMounts = {
+    {"/ces/file/1",    "builtin:file"},
+    {"/ces/compute/1", "builtin:compute"},
+  };
+  cfg.cesFileStoreMaxBytes = 128ull * 1024 * 1024;
+  cfg.feeFileRent = 1;
+  cfg.computeMaxInstances = 8;
+  cfg.feeComputeSlotSec = 1;
+  cfg.cesComputeChildBinary = ces::e2e::findBinary("cescompmockd");
+  cfg.cesComputeWorkDir = (tmp / "file" / "work").string();
+
+  auto server = std::make_unique<CesServer>(cfg);
+  server->start(0);
+  const uint16_t rpcPort = server->_rpcBoundPort();
+  BOOST_REQUIRE(rpcPort > 0);
+
+  KeyPair ownerKey;
+  server->_brr(ownerKey.getPublicKeyAsHash(), 10'000'000'000);
+  server->_drainLogic();
+  const std::string path = "/h/" + ownerKey.getPublicKeyHexStr() + "/prog.bin";
+
+  CesFileClient fc;
+  fc.setServerPubkey(server->_serverKeyPair().getPublicKeyAsHash());
+  CES_REQUIRE_OK(fc.connect("localhost", rpcPort, ownerKey));
+  uint64_t balance = 0, cost = 0;
+  CES_REQUIRE_OK(fc.create(path, /*size=*/1, /*pricePerKb=*/0,
+                           /*deposit=*/1'000'000, balance, cost));
+
+  CesComputeClient cc;
+  cc.setServerPubkey(server->_serverKeyPair().getPublicKeyAsHash());
+  CES_REQUIRE_OK(cc.connect("localhost", rpcPort, ownerKey));
+  uint64_t pid = 0, startedAt = 0;
+  CES_CHECK_RC_EQ(cc.launch(path, pid, startedAt), CES_ERROR_COMPUTE_DISABLED);
+
+  CesFileClient::StatInfo info;
+  CES_REQUIRE_OK(fc.stat(path, info));
+  BOOST_CHECK_EQUAL(info.fileBalance, balance);
+
+  cc.disconnect();
+  fc.disconnect();
+  server->stop();
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  boost::system::error_code ec;
+  fs::remove_all(tmp, ec);
+}
+
 // ---------------------------------------------------------------------------
 // Standalone: a child that never connects back must not wedge the strand.
 // ---------------------------------------------------------------------------

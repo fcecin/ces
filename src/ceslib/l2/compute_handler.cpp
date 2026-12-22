@@ -77,6 +77,7 @@
 #include <sys/types.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <pwd.h>
 #include <signal.h>
 #include <unistd.h>
 #include <errno.h>
@@ -4224,6 +4225,10 @@ void dispatchLaunch(std::shared_ptr<ReqCtx> ctx, ces::Bytes pre) {
   if (launchSlotsInUse(*reqServer(ctx)->computeHandler()) >= cfg.computeMaxInstances) {
     sendErrorAndLoop(ctx, CES_ERROR_COMPUTE_MAX_INSTANCES); return;
   }
+  // start() refused, and the log has the reason. No timer bills, so nothing runs.
+  if (!reqServer(ctx)->computeHandler()->tickRunning_.load()) {
+    sendErrorAndLoop(ctx, CES_ERROR_COMPUTE_DISABLED); return;
+  }
 
   // Source-file owner + balance check via the file handler.
   // Legacy LAUNCH targets flat .lua files only; permanent services use SERVICE_START.
@@ -5781,6 +5786,15 @@ void ComputeHandler::reloadBySource(const std::string& sourceName) {
   });
 }
 
+std::string computeUserError(bool cesIsRoot, const std::string& user) {
+  if (!cesIsRoot) return "";
+  if (user.empty()) return "ces runs as root, and compute_user is empty";
+  const struct passwd* pw = ::getpwnam(user.c_str());
+  if (!pw) return "ces runs as root, and compute_user does not exist on this host";
+  if (pw->pw_uid == 0 || pw->pw_gid == 0) return "compute_user must not be root";
+  return "";
+}
+
 uint8_t ComputeHandler::start() {
   CesServer* server = server_;
   const auto& cfg = server->_config();
@@ -5792,6 +5806,12 @@ uint8_t ComputeHandler::start() {
   if (server->fileHandler() == nullptr) {
     LOGERROR << "requires builtin:file; refusing to bind";
     return CES_ERROR_COMPUTE_NO_FILE_HANDLER;
+  }
+
+  if (const std::string err = computeUserError(::geteuid() == 0, cfg.cesComputeUser);
+      !err.empty()) {
+    LOGERROR << err << SVAR(cfg.cesComputeUser);
+    return CES_ERROR_COMPUTE_DISABLED;
   }
 
   // Create the workdir eagerly — if we can't, bail now.
@@ -5880,7 +5900,8 @@ uint8_t ComputeHandler::launchInternal(const std::string& name) {
   CesServer* server = server_;
   if (!server) return CES_ERROR_COMPUTE_DISABLED;
   const auto& cfg = server->_config();
-  if (cfg.computeMaxInstances == 0) return CES_ERROR_COMPUTE_DISABLED;
+  if (cfg.computeMaxInstances == 0 || !tickRunning_.load())
+    return CES_ERROR_COMPUTE_DISABLED;
   // No user-cap check: extensions are operator infrastructure, exempt from
   // computeMaxInstances (which bounds USER instances). A user filling the cap must never
   // block the operator's own extensions; they are bounded by the compute port range.
@@ -6322,7 +6343,7 @@ void ComputeHandler::ensureServiceRunning(
     std::function<void(uint8_t rc, uint64_t pid)> done,
     std::function<uint8_t()> chargeCaller,
     std::function<void()> refundCaller) {
-  if (!server_ || stopped_.load()) {
+  if (!server_ || stopped_.load() || !tickRunning_.load()) {
     if (done) done(CES_ERROR_COMPUTE_DISABLED, 0);
     return;
   }
