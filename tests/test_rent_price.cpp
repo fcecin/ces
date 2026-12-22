@@ -23,9 +23,12 @@
 #include <toml++/toml.hpp>
 
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <string>
 #include <thread>
+
+#include <sys/stat.h>
 
 using namespace ces;
 
@@ -380,6 +383,18 @@ BOOST_AUTO_TEST_CASE(ALostStoreMeta_PaysOnlySinceTheLastCharge) {
   // A minute of rent at the base price is 728.
   BOOST_CHECK_LE(info.fileBalance, day);
   BOOST_CHECK_GE(info.fileBalance + 728, day);
+}
+
+// The sidecar has the private key of the program account: only its owner reads it.
+BOOST_AUTO_TEST_CASE(ASidecarIsForItsOwnerOnly) {
+  const mode_t old = ::umask(022);
+  const uint8_t rc = create("/p/keymode", 1000, 1'000'000);
+  ::umask(old);
+  BOOST_REQUIRE_EQUAL(int(rc), int(CES_OK));
+  const auto mode =
+    std::filesystem::status(sidecarOf("/p/keymode").string()).permissions();
+  BOOST_CHECK(mode == (std::filesystem::perms::owner_read |
+                       std::filesystem::perms::owner_write));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

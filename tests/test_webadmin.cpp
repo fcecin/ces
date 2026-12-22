@@ -17,7 +17,10 @@
 #include <cctype>
 #include <climits>
 #include <cstdlib>
+#include <filesystem>
 #include <utility>
+
+#include <sys/stat.h>
 
 using namespace ces::testhttp;
 
@@ -646,6 +649,18 @@ BOOST_AUTO_TEST_CASE(LogLevelSetAndReport) {
 BOOST_AUTO_TEST_CASE(TheMineActionHasItsOwnTimeLimit) {
   auto r = httpReq(port, "GET", "/");
   BOOST_CHECK(has(r.body, "post('/api/mine',{address:addr,count:c},6*3600*1000)"));
+}
+
+// The exported config has the private key of the server: only its owner reads it.
+BOOST_AUTO_TEST_CASE(TheExportedConfigIsForItsOwnerOnly) {
+  const mode_t old = ::umask(022);
+  const auto r = httpReq(port, "POST", "/api/config_export", "");
+  ::umask(old);
+  BOOST_REQUIRE(has(r.body, "\"ok\":true"));
+  const auto mode =
+    std::filesystem::status((tempDir / "ces.toml").string()).permissions();
+  BOOST_CHECK(mode == (std::filesystem::perms::owner_read |
+                       std::filesystem::perms::owner_write));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

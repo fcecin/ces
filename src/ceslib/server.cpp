@@ -11,6 +11,7 @@
 #include <ces/l2/peer_handler.h>
 #include <ces/cesvm.h>
 #include <ces/util/ctrlc.h>
+#include <ces/util/fileperm.h>
 #include <ces/util/hash.h>
 #include <ces/util/helpers.h>
 #include <ces/ramfilestore.h>
@@ -1257,16 +1258,21 @@ static std::string normalizeHello(std::string s) {
   return s;
 }
 
-// Write a small file of the data directory in full, or leave the old one: a
-// temporary file first, then a rename. So the old file survives a full disk and
-// a crash in the middle. It keeps the mode of the old file. Throws on a failure.
-static void replaceFile(const std::string& path, const std::string& content) {
+// Write a small file in full, or leave the old one (a temporary file, then a
+// rename). It keeps the mode of the old file, or is for its owner only. Throws
+// on a failure.
+static void replaceFile(const std::string& path, const std::string& content,
+                        bool ownerOnly = false) {
   const std::string tmp = path + ".tmp";
   std::error_code ec;
   std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-  const auto old = std::filesystem::status(path, ec);
-  if (std::filesystem::exists(old))
+  if (ownerOnly) {
+    if (const std::string why = setSecurePermission(tmp); !why.empty())
+      throw std::runtime_error("cannot protect " + tmp + ": " + why);
+  } else if (const auto old = std::filesystem::status(path, ec);
+             std::filesystem::exists(old)) {
     std::filesystem::permissions(tmp, old.permissions(), ec);
+  }
   f << content;
   f.close();
   if (!f) {
@@ -8106,7 +8112,7 @@ std::string CesServer::_exportConfig(std::string* errReason) {
     o << "# peerdata.toml) and not captured here; peers reload from\n";
     o << "# peerdata.toml automatically. Re-add any [extension] <name> = 1 you rely on.\n";
 
-    replaceFile(path, o.str());
+    replaceFile(path, o.str(), /*ownerOnly=*/true);   // it has the private key
     LOGINFO << "config exported via admin" << SVAR(path);
     return path;
   } catch (std::exception& e) {

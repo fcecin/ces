@@ -1015,6 +1015,10 @@ bool writeSidecar(const std::filesystem::path& path, const Sidecar& s) {
   {
     std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
     if (!f) return false;
+    // It has the private key of the program account.
+    std::error_code permEc;
+    std::filesystem::permissions(tmp, std::filesystem::perms::owner_read |
+                                        std::filesystem::perms::owner_write, permEc);
     f << tbl << '\n';
     f.flush();   // a full disk shows only here
     written = f.good();
