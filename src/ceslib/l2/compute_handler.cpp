@@ -346,8 +346,9 @@ constexpr uint8_t kWorkerTagSpawnAck  = 0xF3;
 constexpr uint8_t kWorkerTagExited    = 0xF4;
 constexpr uint8_t kWorkerTagStats     = 0xF5;
 
-// Per-instance cap on queued outbound IPC frames before a best-effort
-// DELIVER (incoming CES_APP_COMPUTE_MSG) is dropped instead of enqueued.
+// Per-instance cap on queued outbound IPC frames before a best-effort frame
+// (a DELIVER of an incoming CES_APP_COMPUTE_MSG, or a gossip) is dropped
+// instead of enqueued.
 // CES_APP_COMPUTE_MSG is a lossy lane by contract — an undeliverable
 // message is dropped silently — so shedding it when the child is behind
 // is correct, and it bounds server memory against a remote flood aimed at
@@ -1177,6 +1178,13 @@ void kickOutboundIfIdle(std::shared_ptr<Instance> inst) {
     });
 }
 
+// True when the child is so far behind that a best-effort frame is dropped.
+// The isolates of a worker share one queue.
+bool deliverBacklogFull(const Instance& inst) {
+  if (inst.worker) return inst.worker->outbox.size() >= kMaxDeliverBacklog * 8;
+  return inst.peer && inst.outbox.size() >= kMaxDeliverBacklog;
+}
+
 // Send a TAG_DELIVER frame to the child.
 // Body = [8B sender_pfx][payload bytes].
 void sendDeliverFrame(std::shared_ptr<Instance> inst,
@@ -1185,15 +1193,8 @@ void sendDeliverFrame(std::shared_ptr<Instance> inst,
   // Best-effort lane: if the child is already deep behind on its outbound
   // queue, drop this message rather than grow the server's memory without
   // bound. A program that wants every message must keep draining.
-  if (inst->worker) {
-    if (inst->worker->outbox.size() >= kMaxDeliverBacklog * 8) {
-      LOGDEBUG << "deliver dropped (worker outbox full)"
-               << VAR(inst->pid) << VAR(inst->worker->outbox.size());
-      return;
-    }
-  } else if (inst->peer && inst->outbox.size() >= kMaxDeliverBacklog) {
-    LOGDEBUG << "deliver dropped (outbox full)"
-             << VAR(inst->pid) << VAR(inst->outbox.size());
+  if (deliverBacklogFull(*inst)) {
+    LOGDEBUG << "deliver dropped (outbox full)" << VAR(inst->pid);
     return;
   }
   ces::Bytes body;
@@ -6635,9 +6636,12 @@ void ComputeHandler::deliverGossip(const minx::Hash& author,
   ces::Buffer::put<uint32_t>(body, static_cast<uint32_t>(len));
   if (len > 0) body.insert(body.end(), msg, msg + len);
   // Fan to every local instance; the child calls its on_gossip if defined.
-  for (auto& [pid, inst] : instances_)
+  // Best-effort, as DELIVER: a program that is far behind loses the message.
+  for (auto& [pid, inst] : instances_) {
+    if (deliverBacklogFull(*inst)) continue;
     enqueueOutbound(inst, makeFrame(kIpcTagGossipIn, 0,
                                     body.data(), body.size()));
+  }
 }
 
 uint8_t ComputeHandler::cesplexL2Call(const L2CallRequest& req,

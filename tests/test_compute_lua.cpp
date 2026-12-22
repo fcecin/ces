@@ -1097,4 +1097,31 @@ BOOST_FIXTURE_TEST_CASE(ExecTargetInsufficientKeepsSource, LuaComputeFixture) {
     "source file was wrongly deleted by a target-side INSUFFICIENT");
 }
 
+// Gossip to a program that does not read its socket is dropped at the same
+// depth as a DELIVER. A program sends gossip with a budget of 0 for free, so
+// without the cap it fills the memory of the server.
+BOOST_AUTO_TEST_CASE(GossipFloodIsBounded) {
+  const std::string path =
+    "/h/" + ownerKey.getPublicKeyHexStr() + "/deaf.lua";
+  uploadScript(path, "while true do end\n");   // never reads its socket
+  const uint64_t instId = launchScript(path);
+  BOOST_REQUIRE(instId > 0);
+  BOOST_REQUIRE(waitInstanceConnected(*server, instId));
+
+  ComputeHandler* h = server->computeHandler();
+  const minx::Hash key{};
+  const ces::Bytes msg(1024, 'x');
+  runSync(server->_rpcTaskIOExecutor(), [&] {
+    for (int i = 0; i < 5000; ++i)
+      h->deliverGossip(key, key, key, key, msg.data(), msg.size());
+  });
+  const size_t depth = h->testFloodDeliver(instId, 0);
+  BOOST_CHECK_MESSAGE(depth > 0 && depth < 2000,
+    "a gossip flood must stop at the cap, not at its size; depth=" << depth);
+
+  // The program sheds gossip. It does not die.
+  BOOST_CHECK(runSync(server->_rpcTaskIOExecutor(),
+                      [&] { return h->instanceExists(instId); }));
+}
+
 BOOST_AUTO_TEST_SUITE_END()

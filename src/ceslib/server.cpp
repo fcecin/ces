@@ -7026,7 +7026,7 @@ uint64_t CesServer::originateGossip(const ces::Bytes& msg, uint64_t budget,
   // strand-only). The author pays nothing to itself; the fan-out spends this
   // server's reserves at peers.
   FanoutPlan plan = computeGossipFanout(budget, /*excludeKey=*/Hash{});
-  LOGINFO << "gossip originate" << SVAR(minx::hashToString(msgId))
+  LOGDEBUG << "gossip originate" << SVAR(minx::hashToString(msgId))
           << VAR(budget) << VAR(plan.fanned);
   deliverGossipLocal(authorId, authorId, msgId, dest, msg);
   postLogic([this, authorId, msgId, dest, msg, plan]() {
