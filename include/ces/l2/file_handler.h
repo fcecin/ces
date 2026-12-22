@@ -510,10 +510,11 @@ public:
   std::unordered_map<std::string, std::string> pathToProgramPubkeyHex_;
   std::unordered_map<std::string, std::string> pathToOwnerHex_;
   std::unordered_map<std::string, std::map<std::string, ServiceMeta>> servicesByOwner_;
-  // Serializes CAS seal promotions and signed head updates per path, blocking
-  // concurrent writers from mutating a source file mid-hash.
+  // Reader/writer per-path lock serializing exclusive mutations (SEAL, HEAD_PUT,
+  // WRITE, DEPOSIT, GC, quarantine) while allowing concurrent shared READ/STAT.
   std::mutex sealMutex_;
   std::unordered_set<std::string> sealingPaths_;
+  std::unordered_map<std::string, uint32_t> pathReadCounts_;
   std::unique_ptr<FileKvCache> kv_;
 
 private:

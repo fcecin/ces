@@ -1421,6 +1421,7 @@ BOOST_AUTO_TEST_CASE(CasSealHeadPutAndTargetDeposit) {
   BOOST_CHECK_EQUAL(str(fi, "cas"), "1");
   BOOST_CHECK_EQUAL(str(fi, "head"), "1");
   BOOST_CHECK_EQUAL(str(fi, "depositTarget"), "1");
+  BOOST_CHECK_EQUAL(str(fi, "maxSealBytes"), "16777216");
 
   // 2. Direct file_put to /p/cas/ or /p/key/ fails closed with BAD_NAME.
   rpc->err("file_put", p({{"path", "/p/cas/squat"}, {"data", "junk"}, {"deposit", 2000000}}),
@@ -1666,7 +1667,7 @@ BOOST_AUTO_TEST_CASE(CasSealHeadPutAndTargetDeposit) {
     const int64_t balAfter =
         server->_l2ProgramAccountBalanceSync(owner.getPublicKeyAsHash());
     BOOST_CHECK_LT(balAfter, balBefore);
-    const fs::path pubDir = fs::path(cfg.cesFileStoreDir) / "p" / "key" / fresh.getPublicKeyHexStr();
+    const fs::path pubDir = fs::path(server->_config().cesFileStoreDir) / "p" / "key" / fresh.getPublicKeyHexStr();
     BOOST_CHECK(!fs::exists(pubDir));
   }
 
@@ -1691,6 +1692,55 @@ BOOST_AUTO_TEST_CASE(CasSealHeadPutAndTargetDeposit) {
         "INSUFFICIENT_BALANCE", true);
     server->fileHandler()->_testPinRentBp(0);
     BOOST_CHECK_EQUAL(server->_l2ProgramAccountBalanceSync(progPk), 1);
+  }
+
+  // 14. Caller specifying a huge deposit that exceeds their own balance fails
+  //     BEFORE creating /p/key/<pub>/ directory or writing temp files, billing feeQuery.
+  {
+    KeyPair brokeHead;
+    const std::string bhPath = "/p/key/" + brokeHead.getPublicKeyHexStr() + "/huge";
+    server->_drainLogic();
+    const int64_t balBefore =
+        server->_l2ProgramAccountBalanceSync(owner.getPublicKeyAsHash());
+    BOOST_REQUIRE_GT(balBefore, 0);
+    rpc->err("file_head_put", p({
+        {"path", bhPath}, {"seq_ms", nowMs},
+        {"deposit", static_cast<uint64_t>(balBefore) + 100'000'000ULL},
+        {"sig", signHead(brokeHead, "huge", nowMs, pl1)}, {"data", pl1}}),
+        "INSUFFICIENT_BALANCE", true);
+    server->_drainLogic();
+    const int64_t balAfter =
+        server->_l2ProgramAccountBalanceSync(owner.getPublicKeyAsHash());
+    BOOST_CHECK_LT(balAfter, balBefore);
+    const fs::path pubDir = fs::path(server->_config().cesFileStoreDir) / "p" / "key" / brokeHead.getPublicKeyHexStr();
+    BOOST_CHECK(!fs::exists(pubDir));
+  }
+
+  // 15. Unquarantining a rent-expired 0-byte reserved CAS stub removes the stub
+  //     cleanly so the CAS path can be sealed fresh instead of returning a broken 0-byte file.
+  {
+    const std::string uqBody = "reclaimable-quarantined-cas-body";
+    const std::string uqSha = minx::hashToString(
+        ces::sha256(reinterpret_cast<const uint8_t*>(uqBody.data()), uqBody.size()));
+    const std::string uqStage = home() + "uq_stage.bin";
+    rpc->ok("file_put", p({{"path", uqStage}, {"data", uqBody}, {"deposit", 4'000'000}}));
+    json::object uqSealed = rpc->ok("file_seal", p({{"path", uqStage}}));
+    const std::string uqCas = str(uqSealed, "remote");
+    BOOST_REQUIRE_EQUAL(uqCas, "/p/cas/" + uqSha);
+    BOOST_REQUIRE(server->fileHandler()->quarantineFile(uqCas, "policy", "test"));
+    // Simulate rent-expiry stripping content while quarantine tombstone remained:
+    // truncate content to 0 bytes so it matches a rent-expired reserved stub.
+    const fs::path contentFile = fs::path(server->_config().cesFileStoreDir) / "p" / "cas" / uqSha;
+    BOOST_REQUIRE(fs::exists(contentFile));
+    fs::remove(contentFile);
+    BOOST_REQUIRE(server->fileHandler()->unquarantineFile(uqCas));
+    rpc->err("file_stat", p({{"path", uqCas}}), "FILE_NOT_FOUND", true);
+    // Re-sealing the same content succeeds cleanly now that the stub was removed.
+    const std::string uqStage2 = home() + "uq_stage2.bin";
+    rpc->ok("file_put", p({{"path", uqStage2}, {"data", uqBody}, {"deposit", 4'000'000}}));
+    json::object uqSealed2 = rpc->ok("file_seal", p({{"path", uqStage2}}));
+    BOOST_CHECK_EQUAL(str(uqSealed2, "remote"), uqCas);
+    BOOST_CHECK_EQUAL(unb64(str(rpc->ok("file_get", p({{"path", uqCas}})), "data_b64")), uqBody);
   }
 }
 
