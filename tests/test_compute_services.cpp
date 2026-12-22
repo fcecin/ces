@@ -1979,10 +1979,6 @@ ces.run()
   oneHourThrough("refused purchase", [&] {
     BOOST_CHECK(!fh->debitBalance(svc, 999'999'999'999'999ull));
   });
-  oneHourThrough("program hash", [&] {
-    std::array<uint8_t, 32> h{};
-    BOOST_CHECK(fh->getProgramHash(svc, h));
-  });
   oneHourThrough("stat", [&] { CES_REQUIRE_OK(fc.stat(svc, info)); });
 
   // DEPOSIT rolls no rent, so a service with rent due can be funded first.

@@ -1237,4 +1237,53 @@ ces.run()
   cc.disconnect();
 }
 
+// The identity hash of an asset is the hash of the code that made it. The owner
+// writes other bytes into the file of a running program, and the assets of the
+// program keep the hash of the code that runs.
+BOOST_AUTO_TEST_CASE(AuthenticAssetHashIsTheCodeThatRuns) {
+  const std::string path = "/h/" + ownerKey.getPublicKeyHexStr() + "/swap.lua";
+  minx::Hash aid{};
+  aid.fill(0xE7);
+  const minx::Hash rcpt = clientKey.getPublicKeyAsHash();
+  auto luaEsc = [](const minx::Hash& h) {
+    std::string out;
+    for (uint8_t b : h) out += "\\" + std::to_string(static_cast<int>(b));
+    return out;
+  };
+  const std::string src =
+    "local pfx = ces.client_recv()\n"
+    "local ok = ces.authentic_asset_create('" + luaEsc(aid) + "', '" +
+      luaEsc(rcpt) + "', 'gold', 30)\n"
+    "ces.client_send(pfx, ok and 'OK' or 'ERR')\n";
+  uploadScript(path, src, /*initialDeposit=*/2'000'000'000ULL);
+  const uint64_t pid = launchScript(path);
+  BOOST_REQUIRE(waitInstanceConnected(*server, pid));
+
+  CesFileClient fc;
+  CES_REQUIRE_OK(fc.connect("localhost", rpcPort, ownerKey));
+  uint64_t bal = 0;
+  CES_REQUIRE_OK(fc.write(path, 0, ces::Bytes(src.size(), '-'), bal));
+  fc.disconnect();
+
+  sendAppToProgram(progPrefixOf(path), "go");
+  BOOST_REQUIRE(listener->wait_for(1, kTestWaitLimit));
+
+  CesClient qc(testServerEp(serverPort), false);
+  qc.start(0);
+  KeyPair qk;
+  qc.setKey(qk);
+  BOOST_REQUIRE(qc.connect());
+  server->_brr(qk.getPublicKeyAsHash(), 1'000'000'000);
+  server->_drainLogic();
+  std::vector<AssetEntry> got;
+  const uint8_t rc = qc.queryAssetSigned(aid, 0, got);
+  qc.stop();
+  CES_REQUIRE_OK(rc);
+  BOOST_REQUIRE_EQUAL(got.size(), 1u);
+  const std::string in = src + path;
+  const minx::Hash want =
+    ces::sha256(reinterpret_cast<const uint8_t*>(in.data()), in.size());
+  BOOST_CHECK(std::memcmp(got[0].content.data(), want.data(), 32) == 0);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

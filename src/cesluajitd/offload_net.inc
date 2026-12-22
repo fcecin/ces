@@ -696,8 +696,8 @@ int lua_ces_request_funds(lua_State* L) {
 //   → true | nil, err_code
 //
 // Mints an IMMUTABLE asset whose first 32 bytes are this program's
-// identity hash sha256(source_bytes || source_path), looked up from
-// the source file's sidecar. The remaining 178 bytes hold the
+// identity hash sha256(source_bytes || source_path) of the code that
+// runs. The remaining 178 bytes hold the
 // caller-supplied payload (zero-padded if shorter). The asset's
 // owner is `recipient_pubkey`. Asset rent is paid by the program's
 // owner account (whoever owns the source file).

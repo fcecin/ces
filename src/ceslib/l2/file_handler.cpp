@@ -686,10 +686,8 @@ struct Sidecar {
   // last_rent_us, then get an index at their next charge.
   uint64_t rent_index = 0;
   bool has_rent_index = false;
-  // Lazily-computed sha256(content || path) used by authentic
-  // asset minting. All-zero means "not yet computed" - recompute
-  // on demand. Cleared back to all-zero by any content-mutating
-  // verb (WRITE, APPEND, RESIZE) so the next mint recomputes.
+  // sha256 of the content of a sealed file or a signed head. The start
+  // compares it with the content of a head. All-zero for each other file.
   std::array<uint8_t, 32> program_hash{};
   // kFileTypeFlat (opaque bytes), kFileTypeKv (logkv key-value store), or
   // kFileTypeService (permanent compute service: logkv store + L1 program
@@ -1076,9 +1074,7 @@ bool readSidecar(const std::filesystem::path& path, Sidecar& s) {
   if (!getU64("modified_us", s.modified_us)) return false;
   if (!getU64("last_rent_us", s.last_rent_us)) return false;
   s.has_rent_index = getU64("rent_index", s.rent_index);
-  // program_hash is optional (added later, missing in older sidecars
-  // and on the freshly-emitted form before the first authentic-mint).
-  // Treat missing or unparseable as "not yet computed" (all-zero).
+  // program_hash is optional. Missing or unparseable is all-zero.
   std::string hashHex;
   if (getStr("program_hash", hashHex)) {
     if (!hexTo(hashHex, s.program_hash.data(), s.program_hash.size()))
@@ -2231,7 +2227,7 @@ WriteOutcome writeCore(CesServer* server, const std::string& name,
     Sidecar sc2{};
     if (!readSidecar(sPath, sc2)) return { CES_ERROR_INTERNAL, 0 };
     sc2.modified_us = std::max(sc2.modified_us + 1, getMicrosSinceEpoch());
-    sc2.program_hash.fill(0);    // content changed -> invalidate cached hash
+    sc2.program_hash.fill(0);
     if (!writeSidecar(sPath, sc2)) return { CES_ERROR_INTERNAL, 0 };
     notifyFileEvent(server, "write", name, sc2.size,
                     hexOf(sc2.owner_pubkey.data(), sc2.owner_pubkey.size()));
@@ -5223,85 +5219,6 @@ bool FileHandler::creditBalance(const std::string& name, uint64_t amount) {
   creditProgramAccount(server, sc, amount);
   sc.modified_us = std::max(sc.modified_us, getMicrosSinceEpoch());
   writeSidecar(sPath, sc);
-  return true;
-}
-
-bool FileHandler::getProgramHash(
-    const std::string& name,
-    std::array<uint8_t, 32>& outHash) {
-  CesServer* server = server_;
-  if (!server) return false;
-  const auto& cfg = server->_config();
-  auto sPath = resolveSidecarPath(cfg.cesFileStoreDir, name);
-  auto cPath = resolveContentPath(cfg.cesFileStoreDir, name);
-  Sidecar sc{};
-  if (!readSidecar(sPath, sc)) return false;
-  if (sc.quarantined) return false;
-  if (!chargeRentOrDelete(server, cPath, sPath, sc, cfg.feeFileRent,
-                          cfg.cesFileStoreDir)) {
-    return false;
-  }
-
-  // Permanent Compute Service: content path is a logkv directory, not Lua code.
-  // Hash sha256(code_bytes || service_path) directly from service_code_path.
-  if (sc.type == kFileTypeService) {
-    std::string code;
-    std::array<uint8_t, 32> codeSha{};
-    if (readCodeBytesAndSha256(sc.service_code_path, sc.owner_pubkey, code, codeSha) != CES_OK)
-      return false;
-    if (isNonZero32(sc.service_code_sha256) && codeSha != sc.service_code_sha256)
-      return false;
-    CryptoPP::SHA256 hasher;
-    if (!code.empty()) {
-      hasher.Update(reinterpret_cast<const CryptoPP::byte*>(code.data()), code.size());
-    }
-    hasher.Update(reinterpret_cast<const CryptoPP::byte*>(name.data()), name.size());
-    std::array<uint8_t, 32> digest{};
-    hasher.Final(reinterpret_cast<CryptoPP::byte*>(digest.data()));
-    if (!isNonZero32(digest)) return false;
-    outHash = digest;
-    return true;
-  }
-
-  // Cached?
-  bool cached = false;
-  for (auto b : sc.program_hash) if (b != 0) { cached = true; break; }
-  if (cached) {
-    outHash = sc.program_hash;
-    return true;
-  }
-
-  // Compute sha256(content || name) by streaming the file.
-  // The owner can grow the source after the launch.
-  if (sc.size > kMaxCodeBytes) return false;
-  CryptoPP::SHA256 hasher;
-  std::ifstream f(cPath, std::ios::binary);
-  if (!f) return false;
-  std::array<char, 4096> buf;
-  while (f) {
-    f.read(buf.data(), static_cast<std::streamsize>(buf.size()));
-    auto got = f.gcount();
-    if (got > 0) {
-      hasher.Update(reinterpret_cast<const CryptoPP::byte*>(buf.data()),
-                    static_cast<size_t>(got));
-    }
-  }
-  if (f.bad()) return false;
-  hasher.Update(reinterpret_cast<const CryptoPP::byte*>(name.data()),
-                name.size());
-  std::array<uint8_t, 32> digest{};
-  hasher.Final(reinterpret_cast<CryptoPP::byte*>(digest.data()));
-
-  // All-zero is the "uncomputed" sentinel. A real SHA-256 is non-zero with
-  // overwhelming probability; if one ever comes out all-zero, treat it as a
-  // failure rather than storing it as the sentinel.
-  bool digestZero = true;
-  for (auto b : digest) if (b != 0) { digestZero = false; break; }
-  if (digestZero) return false;
-
-  sc.program_hash = digest;
-  if (!writeSidecar(sPath, sc)) return false;
-  outHash = digest;
   return true;
 }
 

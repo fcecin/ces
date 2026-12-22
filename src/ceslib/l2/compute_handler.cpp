@@ -269,9 +269,9 @@ constexpr uint16_t kApiMethodBucketGet    = 0x0212;
 
 // ces.authentic_asset_create(asset_id, recipient_pubkey, payload, days).
 // Mints an IMMUTABLE asset whose first 32 bytes are the program's
-// identity hash sha256(source_file_bytes || source_file_path), looked
-// up from the source file's sidecar (computed lazily on first call,
-// cached until the file is content-modified). User payload occupies
+// identity hash sha256(source_file_bytes || source_file_path) of the
+// code that the instance runs (Instance::programHash), also when the
+// file on the disk is another one now. User payload occupies
 // the remaining 178 bytes of asset content. The new asset is owned
 // by `recipient_pubkey` (may differ from the program's owner — the
 // typical case is "program mints loot to a player"). Asset rent is
@@ -402,10 +402,6 @@ inline bool fhReadProgramPrivkey(CesServer* sv, const std::string& name,
                                  std::array<uint8_t, 32>& o) {
   FileHandler* fh = fileHOf(sv);  return fh && fh->readProgramPrivkey(name, o);
 }
-inline bool fhGetProgramHash(CesServer* sv, const std::string& name,
-                             std::array<uint8_t, 32>& o) {
-  FileHandler* fh = fileHOf(sv);  return fh && fh->getProgramHash(name, o);
-}
 
 } // namespace
 
@@ -463,6 +459,7 @@ struct Instance : std::enable_shared_from_this<Instance> {
   std::string sourceName;
   std::string codePath;                 // equals sourceName for flat files; service_code_path for services
   std::array<uint8_t, 32> codeSha256{}; // SHA-256 of loaded code bytes
+  std::array<uint8_t, 32> programHash{}; // sha256(loaded code bytes || sourceName)
   bool isService = false;               // true iff backed by kFileTypeService
   bool privileged = false;              // true iff isServerZone(sourceName) && isServerZone(codePath)
   uint8_t wakePolicy = 0;
@@ -2559,18 +2556,9 @@ void handleChildApiCall(std::shared_ptr<Instance> inst,
       sendApiReply(inst, corr_id, kApiStatusInternal); return;
     }
 
-    // Lookup (or compute on first use) the program-identity hash
-    // from the source file's sidecar. Done synchronously here on
-    // rpcTaskIO_ — it's a single sha256 of a small file (Lua
-    // source). After the first hit it's cached in the sidecar.
-    std::array<uint8_t, AUTHENTIC_ASSET_HASH_SIZE> progHash{};
-    if (!fhGetProgramHash(inst->owner->server_, inst->sourceName, progHash)) {
-      sendApiReply(inst, corr_id, CES_ERROR_INTERNAL); return;
-    }
-
     // Assemble the 210-byte content: [32B programHash][payload, zero-padded].
     AssetData content{};
-    std::memcpy(content.data(), progHash.data(), AUTHENTIC_ASSET_HASH_SIZE);
+    std::memcpy(content.data(), inst->programHash.data(), AUTHENTIC_ASSET_HASH_SIZE);
     if (payloadLen > 0)
       std::memcpy(content.data() + AUTHENTIC_ASSET_HASH_SIZE, payload, payloadLen);
 
@@ -2993,6 +2981,19 @@ ces::Bytes readSourceBytes(const CesConfig& cfg,
   return out;
 }
 
+// The identity of a program that runs `code` as `name`: sha256(code || name).
+std::array<uint8_t, 32> programIdentityHash(const ces::Bytes& code,
+                                            const std::string& name) {
+  ces::Bytes in;
+  in.reserve(code.size() + name.size());
+  in.insert(in.end(), code.begin(), code.end());
+  in.insert(in.end(), name.begin(), name.end());
+  const minx::Hash h = ces::sha256(in.data(), in.size());
+  std::array<uint8_t, 32> out{};
+  std::memcpy(out.data(), h.data(), out.size());
+  return out;
+}
+
 // ---------------------------------------------------------------------------
 // Verb dispatch — the signed-request loop lives in the CesPlex framework
 // (cesPlexServe / CesPlexRequest, see cesplex/mux.h). ReqCtx aliases
@@ -3195,6 +3196,7 @@ void allocateAndSpawnInstance(
     done(0);
     return;
   }
+  inst->programHash = programIdentityHash(srcBytes, inst->sourceName);
 
   int lfd = createListenSocket(inst->socketPath);
   if (lfd < 0) {
@@ -4084,6 +4086,7 @@ void allocateAndSpawnOnWorker(
     done(0, /*hostFailure=*/true);
     return;
   }
+  inst->programHash = programIdentityHash(srcBytes, inst->sourceName);
 
   ces::Bytes bsBody = buildBootstrapBody(*inst, srcBytes.data(), srcBytes.size());
   pickOrSpawnWorker(

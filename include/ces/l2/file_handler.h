@@ -314,10 +314,6 @@ public:
   uint64_t serviceComputeReserve() const;
   // Credit `amount` into the file's program account (rolls rent first).
   bool creditBalance(const std::string& name, uint64_t amount);
-  // sha256(file_content || file_path), cached in the sidecar until the file
-  // is content-mutated. Used by builtin:compute for authentic asset minting.
-  bool getProgramHash(const std::string& name,
-                      std::array<uint8_t, 32>& outHash);
   // Register a callback invoked right after a file is deleted by any internal
   // path. Fires in registration order on the deleting thread. No deregister.
   void registerDeletionCallback(std::function<void(const std::string&)> cb);
