@@ -138,6 +138,27 @@ BOOST_FIXTURE_TEST_CASE(SetKeepsIdAndOverwrites, AliasFixture) {
   BOOST_CHECK_EQUAL(out.getContent()[0], static_cast<uint8_t>('t'));  // content overwritten
 }
 
+// A stop writes the changes that the logs of the aliases and the key names hold in
+// memory.
+BOOST_FIXTURE_TEST_CASE(AStopKeepsTheLastChanges, AliasFixture) {
+  KeyPair a;
+  const minx::Hash key = a.getPublicKeyAsHash();
+  fund(key, 1'000'000);
+  uint32_t id = 0;
+  CES_REQUIRE_OK(setAlias(key, ces::ALIAS_OP_STRING, str("one"), id));
+  CES_REQUIRE_OK(server->registerKeyName(key, str("stopkeeps"), 0));
+  const CesConfig cfg = server->_config();
+  server->stop();
+  server = std::make_unique<CesServer>(cfg);
+  BOOST_REQUIRE(server->start(0) > 0);
+  ces::Alias out;
+  BOOST_REQUIRE(server->queryAlias(id, out));
+  BOOST_CHECK_EQUAL(out.getContent()[0], static_cast<uint8_t>('o'));
+  minx::Hash owner{};
+  BOOST_CHECK(server->queryKeyNameByName(str("stopkeeps"), owner));
+  BOOST_CHECK(owner == key);
+}
+
 // Delete is the only way to drop / rotate the id: after delete, a fresh set
 // allocates a new id.
 BOOST_FIXTURE_TEST_CASE(DeleteThenSetMintsNewId, AliasFixture) {

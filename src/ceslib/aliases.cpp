@@ -8,7 +8,7 @@ namespace ces {
 Aliases::Aliases(const std::string& dataDir, uint64_t minAlias,
                  uint64_t flushValue, size_t bufferSize)
     : store_(dataDir, logkv::StoreFlags::createDir, bufferSize),
-      flushValue_(flushValue) {
+      log_("aliases", flushValue) {
   store_.getObjects().reserve(minAlias);
 }
 
@@ -25,12 +25,11 @@ Aliases::ActiveAlias Aliases::getFirst() {
 }
 
 void Aliases::checkFlush(uint64_t amount) {
-  flushAccumulator_ += amount;
-  if (flushAccumulator_ > flushValue_) {
-    flushAccumulator_ = 0;
-    store_.flush();
-  }
+  log_.changed(amount);
+  log_.check(store_);
 }
+
+void Aliases::flushLog(bool sync) { log_.write(store_, sync); }
 
 bool Aliases::ActiveAlias::exists() const { return it != parent.store_.end(); }
 

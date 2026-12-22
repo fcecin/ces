@@ -1,6 +1,7 @@
 #pragma once
 
 #include <ces/alias.h>
+#include <ces/table_log.h>
 #include <ces/types.h>
 #include <logkv/store.h>
 
@@ -57,13 +58,13 @@ public:
   ActiveAlias getFirst();
 
   void checkFlush(uint64_t amount);
+  void flushLog(bool sync = false);
 
 private:
   friend struct ActiveAlias;
 
   AliasStore store_;
-  uint64_t flushValue_;
-  uint64_t flushAccumulator_ = 0;
+  TableLog log_;
 };
 
 } // namespace ces

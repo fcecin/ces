@@ -11,7 +11,7 @@ namespace ces {
 KeyNames::KeyNames(const std::string& dataDir, uint64_t minKeyName,
                    uint64_t flushValue, size_t bufferSize)
     : store_(dataDir, logkv::StoreFlags::createDir, bufferSize),
-      flushValue_(flushValue) {
+      log_("key names", flushValue) {
   store_.getObjects().reserve(minKeyName);
   rebuildReverse();
 }
@@ -123,11 +123,10 @@ bool KeyNames::keyForName(const KeyNameData& name, Hash& outKey) const {
 }
 
 void KeyNames::checkFlush(uint64_t amount) {
-  flushAccumulator_ += amount;
-  if (flushAccumulator_ > flushValue_) {
-    flushAccumulator_ = 0;
-    store_.flush();
-  }
+  log_.changed(amount);
+  log_.check(store_);
 }
+
+void KeyNames::flushLog(bool sync) { log_.write(store_, sync); }
 
 }  // namespace ces

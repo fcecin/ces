@@ -10,7 +10,7 @@ namespace ces {
 Accounts::Accounts(const std::string& dataDir, uint64_t minAcc,
                    uint64_t flushValue, size_t bufferSize)
     : store_(dataDir, logkv::StoreFlags::createDir, bufferSize),
-      flushValue_(flushValue) {
+      log_("accounts", flushValue) {
   store_.getObjects().reserve(minAcc);
   // Sum positive balances only (negative = payment markers)
   for (const auto& [key, acc] : store_.getObjects()) {
@@ -46,12 +46,11 @@ void Accounts::createAccount(const HashPrefix& id, const Account& acc) {
 }
 
 void Accounts::checkFlush(uint64_t amount) {
-  flushAccumulator_ += amount;
-  if (flushAccumulator_ > flushValue_) {
-    flushAccumulator_ = 0;
-    store_.flush();
-  }
+  log_.changed(amount);
+  log_.check(store_);
 }
+
+void Accounts::flushLog(bool sync) { log_.write(store_, sync); }
 
 bool Accounts::checkAddOverflow(uint64_t a, uint64_t b, uint64_t& res) {
 #if defined(__GNUC__) || defined(__clang__)

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <ces/keyname.h>
+#include <ces/table_log.h>
 #include <ces/types.h>
 #include <logkv/store.h>
 
@@ -61,6 +62,7 @@ class KeyNames {
   static bool validName(const KeyNameData& name);
 
   void checkFlush(uint64_t amount);
+  void flushLog(bool sync = false);
   const boost::unordered_flat_map<KeyNameData, Hash>& reverse() const {
     return byName_;
   }
@@ -73,8 +75,7 @@ class KeyNames {
 
   KeyNameStore store_;
   boost::unordered_flat_map<KeyNameData, Hash> byName_;  // normalized -> key
-  uint64_t flushValue_;
-  uint64_t flushAccumulator_ = 0;
+  TableLog log_;
 };
 
 }  // namespace ces

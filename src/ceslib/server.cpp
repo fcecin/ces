@@ -1977,8 +1977,10 @@ void CesServer::stop(bool flushEvents) {
 
   if (flushEvents) {
     LOGINFO << "flushing event logs...";
-    accounts_->flush(true);
-    assets_->flush(true);
+    accounts_.flushLog(true);
+    assets_.flushLog(true);
+    aliases_.flushLog(true);
+    keyNames_.flushLog(true);
     LOGINFO << "event logs flushed";
   }
   LOGDEBUG << "destroying minx";
@@ -4761,9 +4763,9 @@ CesServer::VmRunResult CesServer::executeVmRun(const VmRunRequest& req) {
   // that breaks conservation on crash-recovery. Flushing here makes the run
   // atomic with respect to durability.
   if (!undoLog.empty() || spent < req.budget || vmHost.refilledTotal > 0) {
-    accounts_->flush();
-    assets_->flush();
-    aliases_->flush();
+    accounts_.flushLog();
+    assets_.flushLog();
+    aliases_.flushLog();
   }
 
   // Fire deferred XFER_VM watch hooks: a program's SYS_TRANSFER credited a

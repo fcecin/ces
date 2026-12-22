@@ -8,7 +8,7 @@ namespace ces {
 Assets::Assets(const std::string& dataDir, uint64_t minAsset,
                uint64_t flushValue, size_t bufferSize)
     : store_(dataDir, logkv::StoreFlags::createDir, bufferSize),
-      flushValue_(flushValue) {
+      log_("assets", flushValue) {
   store_.getObjects().reserve(minAsset);
 }
 
@@ -25,12 +25,11 @@ Assets::ActiveAsset Assets::getFirst() {
 }
 
 void Assets::checkFlush(uint64_t amount) {
-  flushAccumulator_ += amount;
-  if (flushAccumulator_ > flushValue_) {
-    flushAccumulator_ = 0;
-    store_.flush();
-  }
+  log_.changed(amount);
+  log_.check(store_);
 }
+
+void Assets::flushLog(bool sync) { log_.write(store_, sync); }
 
 bool Assets::ActiveAsset::exists() const { return it != parent.store_.end(); }
 
