@@ -20,10 +20,6 @@ namespace ces {
 // Retry this many times before surfacing the error.
 static constexpr int MAX_CHUNK_COLLISION_RETRIES = 10;
 
-// How many times an upload looks for a chunk that got no answer. One look waits
-// about 9 s when the network is gone.
-static constexpr int MAX_CHUNK_NO_ANSWER_LOOKS = 5;
-
 // Upper bound on the bytes ramfileGet pre-reserves from a head's declared
 // size, so a corrupt/hostile head can't request a giant allocation up front.
 // The output still grows past this if the real chain actually carries more.
@@ -107,6 +103,40 @@ static uint8_t fetchAsset(CesClient& client, const minx::Hash& key,
   return CES_OK;
 }
 
+// Does a step of a chain go out again? The steps before it are paid, so only a
+// refusal ends the operation. One try with no answer waits about 9 s. A wrong
+// nonce comes back at once: another request of the same key was faster.
+class Again {
+public:
+  bool operator()(uint8_t rc) {
+    if (rc == CES_ERROR_WRONG_NONCE) return ++wrongNonce_ <= 50;
+    if (rc == CES_ERROR_TIMEOUT || rc == CES_ERROR_INTERNAL)
+      return ++noAnswer_ <= 5;
+    return false;
+  }
+
+private:
+  int wrongNonce_ = 0;
+  int noAnswer_ = 0;
+};
+
+// The request has the full new content, so it can go out two times.
+static uint8_t updateChunk(CesClient& client, const minx::Hash& key,
+                           const AssetData& content) {
+  uint8_t rc = client.updateAssetFast(key, content);
+  for (Again again; again(rc);) rc = client.updateAssetFast(key, content);
+  return rc;
+}
+
+// When the answer to a request that was done is lost, this asset gets its days
+// two times. To stop here costs more: the next command starts at the first asset.
+static uint8_t fundChunk(CesClient& client, const minx::Hash& key,
+                         uint16_t days) {
+  uint8_t rc = client.fundAsset(key, days);
+  for (Again again; again(rc);) rc = client.fundAsset(key, days);
+  return rc;
+}
+
 // Fetch the head asset at `headKey`, parse the file header, and return it.
 // Returns CES_OK on success, CES_ERROR_INTERNAL if the content is not a valid
 // file header, or the underlying query error code.
@@ -134,7 +164,7 @@ static uint8_t touchHead(CesClient& client, const minx::Hash& headKey,
     header.createdTime, header.modifiedTime,
     header.metadata.data(), RAMFILE_HEAD_META_SIZE,
     header.firstChunk);
-  return client.updateAssetFast(headKey, headContent);
+  return updateChunk(client, headKey, headContent);
 }
 
 // Another directory can have grown the file after this scan. Add the chunks that
@@ -163,19 +193,19 @@ static uint8_t catchUpKeys(CesClient& client, const RamfileHeader& header,
 }
 
 // Create one chunk. The chunks before it are paid, and only this process has
-// their keys, so a short gap in the network must not end the upload. With no
-// answer, look for the chunk, and send it again.
+// their keys, so a short gap in the network must not end the upload. Before the
+// request goes out again, look for the chunk.
 static uint8_t createChunk(CesClient& client, const minx::Hash& key,
                            const AssetData& content, uint16_t days) {
   uint8_t rc = client.createAsset(key, content, days);
-  for (int i = 0; i < MAX_CHUNK_NO_ANSWER_LOOKS &&
-                  (rc == CES_ERROR_TIMEOUT || rc == CES_ERROR_INTERNAL); ++i) {
+  for (Again again; again(rc);) {
     AssetData there;
     const uint8_t seen = fetchAsset(client, key, there);
     if (seen == CES_OK)
       return there == content ? CES_OK : CES_ERROR_ASSET_EXISTS;
-    if (seen == CES_ERROR_ASSET_NOT_FOUND)
-      rc = client.createAsset(key, content, days);
+    rc = seen == CES_ERROR_ASSET_NOT_FOUND
+           ? client.createAsset(key, content, days)
+           : seen;
   }
   return rc;
 }
@@ -344,7 +374,7 @@ uint8_t ramfileGet(CesClient& client, const minx::Hash& headKey,
 
 uint8_t ramfileFund(CesClient& client, const minx::Hash& headKey, uint16_t days) {
   // Fund head
-  uint8_t rc = client.fundAsset(headKey, days);
+  uint8_t rc = fundChunk(client, headKey, days);
   if (rc != CES_OK) return rc;
 
   // Read head to get first chunk
@@ -357,7 +387,7 @@ uint8_t ramfileFund(CesClient& client, const minx::Hash& headKey, uint16_t days)
   std::set<minx::Hash> visited;
   while (!isZeroHash(nextKey)) {
     if (!visited.insert(nextKey).second) return CES_ERROR_INTERNAL; // cycle
-    rc = client.fundAsset(nextKey, days);
+    rc = fundChunk(client, nextKey, days);
     if (rc != CES_OK) return rc;
 
     // Read chunk to follow chain
@@ -406,7 +436,7 @@ uint8_t ramfileFundFromScan(CesClient& client,
   if (rc == CES_OK) rc = catchUpKeys(client, header, keys);
   if (rc != CES_OK) return rc;
   for (auto& key : keys) {
-    rc = client.fundAsset(key, days);
+    rc = fundChunk(client, key, days);
     if (rc != CES_OK) return rc;
   }
   return CES_OK;
@@ -569,7 +599,7 @@ uint8_t ramfileWrite(CesClient& client, const std::vector<minx::Hash>& keys,
     size_t take = std::min(space, dataLen - written);
     std::memcpy(&chunkContent[startByte], data + written, take);
 
-    rc = client.updateAssetFast(keys[chunkKeyIdx], chunkContent);
+    rc = updateChunk(client, keys[chunkKeyIdx], chunkContent);
     if (rc != CES_OK) { writeErr = rc; break; }
 
     written += take;
@@ -653,7 +683,7 @@ uint8_t ramfileResize(CesClient& client, std::vector<minx::Hash>& keys,
         if (rc != CES_OK) return rc;
         std::memcpy(&tailContent[RAMFILE_NEXT_OFFSET],
                     newKeys.front().data(), RAMFILE_NEXT_SIZE);
-        rc = client.updateAssetFast(keys.back(), tailContent);
+        rc = updateChunk(client, keys.back(), tailContent);
         if (rc != CES_OK) return rc;
       }
 

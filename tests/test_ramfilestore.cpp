@@ -5,6 +5,7 @@
 #include "test_common.h"
 #include <ces/ramfilestore.h>
 
+#include <atomic>
 #include <fstream>
 
 using namespace ces;
@@ -766,6 +767,46 @@ BOOST_FIXTURE_TEST_CASE(PutThatCannotBePaidKeepsTheCredits, CesFixture) {
   BOOST_REQUIRE_EQUAL(after / chunk, 120);
   ces::Bytes fits(119 * RAMFILE_CHUNK_DATA_SIZE, 0x22);
   CES_CHECK_OK(ramfilePut(*client, key, fits.data(), fits.size(), 30));
+}
+
+// Another request of the same key takes the nonce that a step of an upload has.
+// The step goes out again. The upload ends well, and each asset is funded one
+// time.
+BOOST_FIXTURE_TEST_CASE(PutAndFundBesideAnotherCommandOfTheKey, CesFixture) {
+  const minx::Hash shop = KeyPair().getPublicKeyAsHash();
+  server->_brr(shop, 1'000'000);
+  server->_drainLogic();
+  CesClient other(testServerEp(serverPort), /*useDataset=*/false);
+  BOOST_REQUIRE(other.start(0));
+  other.setKey(clientKey);
+  BOOST_REQUIRE(other.connect());
+  std::atomic<bool> done{false};
+  std::thread second([&] {
+    int64_t left = 0;
+    while (!done) {
+      other.transfer(shop, 1, left);
+      std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    }
+  });
+
+  ces::Bytes data(30 * RAMFILE_CHUNK_DATA_SIZE, 0x5A);
+  minx::Hash key; key.fill(0); key[0] = 0xDD;
+  const uint8_t put = ramfilePut(*client, key, data.data(), data.size(), 1);
+  const uint8_t fund = put == CES_OK ? ramfileFund(*client, key, 2) : put;
+  done = true;
+  second.join();
+  other.stop();
+  CES_REQUIRE_OK(put);
+  CES_REQUIRE_OK(fund);
+
+  ces::Bytes got;
+  CES_REQUIRE_OK(ramfileGet(*client, key, got));
+  BOOST_CHECK(got == data);
+  std::vector<minx::Hash> keys;
+  CES_REQUIRE_OK(ramfileScan(*client, key, keys));
+  BOOST_REQUIRE_EQUAL(keys.size(), 31u);
+  for (const auto& k : keys)   // 1 + 1 at the create, and 2
+    BOOST_CHECK_EQUAL(assetDays(server->_adminQueryAsset(k).balance), 4);
 }
 
 BOOST_AUTO_TEST_SUITE_END()
