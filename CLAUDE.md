@@ -240,7 +240,7 @@ Plus `feeQuery` from the bound signer on every signed op. READ also pays the own
 
 On-disk: paths mirror the filesystem under `cesFileStoreDir`. Each file is content at `<path>` plus a TOML sidecar at `<path>.sidecar.toml` (owner_pubkey, file_balance, price_per_kb, size, timestamps, last_rent_us; written atomically). A global `.store.toml` holds `total_files`/`total_bytes`/`last_gc_us`, guarded by one process-wide mutex.
 
-Rent is lazy: every non-DEPOSIT op rolls rent forward (`size x feeFileRent x elapsed`); if `file_balance < owed` the file is deleted mid-op and returns `FILE_NOT_FOUND`. CREATE/APPEND/RESIZE-grow require >= 15 minutes upfront rent on the delta. A CREATE that overflows `cesFileStoreMaxBytes` triggers `gcReclaim(bytesNeeded)`, which deletes files whose balance cannot cover owed rent, debounced to at most one scan per 15 min.
+Rent is lazy: every non-DEPOSIT op rolls rent forward (`size x feeFileRent x elapsed`); if `file_balance < owed` the file is deleted mid-op and returns `FILE_NOT_FOUND`. CREATE/APPEND/RESIZE-grow require >= 15 minutes upfront rent on the delta. A CREATE that overflows `cesFileStoreMaxBytes` triggers `gcReclaim`, which deletes all files whose balance cannot cover owed rent, debounced to at most one scan per 15 min.
 
 Cross-handler exec: `fileHandlerExec(req, cb, executor)` is an in-process verb path used by `builtin:compute`. The Lua program acts under owner X's authority but all credits are billed to the source file's `file_balance`, not X's account; refunds land back there. Zone-ownership still applies.
 

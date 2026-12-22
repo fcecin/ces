@@ -476,4 +476,24 @@ BOOST_AUTO_TEST_CASE(Deposit_ThatCannotSaveTheFileIsRefused) {
   fc.disconnect();
 }
 
+// A GC removes all files that cannot pay, and not only enough for the CREATE
+// that started it. The next GC comes 15 minutes later, so an expired file that
+// stays would hold its space until then.
+BOOST_AUTO_TEST_CASE(Gc_RemovesAllBrokeFiles) {
+  fh()->_testPinRentBp(10000);
+  const std::string home = "/h/" + ownerKey.getPublicKeyHexStr() + "/";
+  const uint64_t size = 4 * kMiB;
+  const uint64_t hour = rentFor(size, 10000, kHourUs);
+  for (const char* n : {"a", "b", "c", "d"})
+    CES_REQUIRE_OK(create(home + n, size, upfrontAt(size, 10000) + hour));
+  // The store is full now. Two hours pass for three files that can pay one.
+  for (const char* n : {"a", "b", "c"}) ageFile(home + n, 2 * kHourUs, 10000);
+
+  CES_CHECK_OK(create(home + "small", 1024, upfrontAt(1024, 10000) + 1000));
+  const uint64_t big = 10 * kMiB;
+  CES_CHECK_OK(create(home + "big", big, upfrontAt(big, 10000) + 1000));
+  CesFileClient::StatInfo info;
+  CES_CHECK_OK(stat(home + "d", info));   // it can pay, so it stays
+}
+
 BOOST_AUTO_TEST_SUITE_END()

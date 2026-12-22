@@ -1678,10 +1678,10 @@ void dispatchSeal   (std::shared_ptr<ReqCtx> ctx, ces::Bytes pre);
 void dispatchHeadPut(std::shared_ptr<ReqCtx> ctx, ces::Bytes pre);
 
 // JIT rent GC - forward decl so dispatchers that grow total_bytes
-// (CREATE, APPEND, RESIZE-grow) can call it below. Caller must hold
-// the store-meta mutex.
-uint64_t gcReclaim(CesServer* server, const std::string& dir, int64_t feeRent,
-                   uint64_t bytesNeeded);
+// (CREATE, APPEND, RESIZE-grow) can call it below. Removes each file that
+// cannot pay its rent, because the next run is kGcDebounceUs away. Returns the
+// bytes. Caller must hold the store-meta mutex.
+uint64_t gcReclaim(CesServer* server, const std::string& dir, int64_t feeRent);
 
 // Cap-and-GC helper. Returns CES_OK if `addBytes` fits under `cap`
 // (possibly after a debounced GC), CES_ERROR_STORE_FULL otherwise.
@@ -3612,8 +3612,7 @@ void walkFileStore(const std::filesystem::path& root,
   }
 }
 
-uint64_t gcReclaim(CesServer* server, const std::string& dir, int64_t feeRent,
-                   uint64_t bytesNeeded) {
+uint64_t gcReclaim(CesServer* server, const std::string& dir, int64_t feeRent) {
   uint64_t reclaimed = 0;
   int64_t files_delta = 0;
   int64_t bytes_delta = 0;
@@ -3623,7 +3622,6 @@ uint64_t gcReclaim(CesServer* server, const std::string& dir, int64_t feeRent,
   walkFileStore(std::filesystem::path(dir),
     [&](const std::filesystem::path& sp,
         const std::filesystem::path& cp, Sidecar& s) {
-      if (bytesNeeded > 0 && reclaimed >= bytesNeeded) return;
       // /s/ files are exempt from rent-based GC - unmetered by
       // definition. A kv file owes no whole-file rent (sweepKvRent removes
       // an empty one).
@@ -3709,7 +3707,7 @@ uint8_t checkCapAndMaybeGc(CesServer* server,
     return CES_ERROR_STORE_FULL;
   }
   uint64_t need = (m.total_bytes + addBytes) - cap;
-  uint64_t reclaimed = gcReclaim(server, dir, feeRent, need);
+  uint64_t reclaimed = gcReclaim(server, dir, feeRent);
   readStoreMeta(metaP, m);
   m.last_gc_us = now;
   writeStoreMeta(server->fileHandler(), metaP, m);
