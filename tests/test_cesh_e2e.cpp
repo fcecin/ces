@@ -1327,6 +1327,14 @@ BOOST_AUTO_TEST_CASE(QueryShowsTheDebtOfAPaymentAccount) {
   }
 }
 
+// The budget of a gossip is in raw units, as the server reads it.
+BOOST_AUTO_TEST_CASE(GossipHelpGivesTheRealUnit) {
+  auto r = run(cmd("gossip --help"));
+  BOOST_CHECK_EQUAL(r.exitCode, 0);
+  assertContains(r.out, "raw");
+  assertNotContains(r.out, "whole credits");
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 // ============================================================================

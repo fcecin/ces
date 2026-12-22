@@ -377,7 +377,8 @@ int ceshRun(int argc, char* argv[]) {
     "gossip", "Flood a message across the server mesh (paid per hop)");
   cmd_gossip->add_option("msg", gossip_msg_arg, "Message text")->required();
   cmd_gossip->add_option("budget", gossip_budget_arg,
-    "Propagation budget (whole credits)")->required();
+    "Propagation budget in raw units (1 credit = 100000000 raw). Each hop takes "
+    "its fee from it")->required();
   cmd_gossip->add_option("dest", gossip_dest_arg,
     "Target server pubkey (64-hex); omit = broadcast to all");
 
