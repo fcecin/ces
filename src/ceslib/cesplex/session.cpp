@@ -344,6 +344,9 @@ void CesPlexReplyStream::pump() {
 namespace {
 
 constexpr auto kVerbTimeout = std::chrono::seconds(60);
+// A body is read in pieces of this size, and each piece has the time of one
+// step. So a long body on a slow link ends only when its bytes stop.
+constexpr size_t kReadPiece = 16 * 1024;
 // How often a verb that waits with no limit (untilClosed) sends a byte, and how
 // often it looks at cancel(). A server drops an idle channel after 60 s or more, so
 // three bytes fit before that.
@@ -468,6 +471,7 @@ public:
 
   void cancel() { cancelled_.store(true); }
   void setNopEvery(std::chrono::milliseconds every) { nopEvery_ = every; }
+  void setVerbTimeout(std::chrono::milliseconds t) { verbTimeout_ = t; }
   void setDeadline(std::chrono::steady_clock::time_point at,
                    std::chrono::steady_clock::duration step) {
     deadline_ = at;
@@ -481,6 +485,13 @@ public:
     if (deadline_ == std::chrono::steady_clock::time_point::max()) return limit;
     const auto left = deadline_ - std::chrono::steady_clock::now();
     return std::max(std::min(left, limit), std::chrono::steady_clock::duration::zero());
+  }
+
+  // The time for a request body of `n` bytes to go out, and for the answer to it.
+  // The Rudp still sends up to 1.25 MB during the wait for the answer, so both
+  // waits grow with the body, by a second for each KB.
+  std::chrono::steady_clock::duration bodyLimit(size_t n) const {
+    return verbTimeout_ + std::chrono::seconds(n / 1024);
   }
 
   // Record why a read or write failed, for stepRc.
@@ -549,7 +560,7 @@ public:
           run->set_value(!ec);
         });
     });
-    if (fut.wait_for(stepLimit(kVerbTimeout)) != std::future_status::ready)
+    if (fut.wait_for(stepLimit(verbTimeout_)) != std::future_status::ready)
       return ioFailed(CES_ERROR_TIMEOUT);
     if (!fut.get()) return ioFailed(CES_ERROR_CONNECTION_LOST);
 
@@ -576,7 +587,18 @@ public:
   }
 
   bool readExact(ces::Bytes& out, size_t n) {
-    return readExactFor(out, n, kVerbTimeout);
+    if (n <= kReadPiece) return readExactFor(out, n, verbTimeout_);
+    ces::Bytes all;
+    all.reserve(n);
+    while (all.size() < n) {
+      ces::Bytes piece;
+      if (!readExactFor(piece, std::min(kReadPiece, n - all.size()),
+                        verbTimeout_))
+        return false;
+      all.insert(all.end(), piece.begin(), piece.end());
+    }
+    out = std::move(all);
+    return true;
   }
 
   bool readExactFor(ces::Bytes& out, size_t n,
@@ -698,7 +720,9 @@ public:
       return fail(stepRc());
 
     ces::Bytes statusBuf;
-    if (!(untilClosed ? awaitAnswer(statusBuf) : readExact(statusBuf, 1)))
+    if (!(untilClosed ? awaitAnswer(statusBuf)
+                      : readExactFor(statusBuf, 1,
+                                     bodyLimit(extraBodyToSend.size()))))
       return fail(stepRc());
     uint8_t status = statusBuf[0];
 
@@ -798,7 +822,7 @@ private:
           run->set_value(!ec);
         });
     });
-    if (fut.wait_for(stepLimit(kVerbTimeout)) != std::future_status::ready)
+    if (fut.wait_for(stepLimit(verbTimeout_)) != std::future_status::ready)
       return ioFailed(CES_ERROR_TIMEOUT);
     return fut.get() || ioFailed(CES_ERROR_CONNECTION_LOST);
   }
@@ -814,7 +838,7 @@ private:
           run->set_value(!ec);
         });
     });
-    if (fut.wait_for(stepLimit(kVerbTimeout)) != std::future_status::ready)
+    if (fut.wait_for(stepLimit(bodyLimit(buf->size()))) != std::future_status::ready)
       return ioFailed(CES_ERROR_TIMEOUT);
     return fut.get() || ioFailed(CES_ERROR_CONNECTION_LOST);
   }
@@ -939,6 +963,7 @@ private:
   BindError lastBindErr_ = BindError::None;
   std::atomic<bool> cancelled_{false};
   std::chrono::milliseconds nopEvery_ = kNopEvery;
+  std::chrono::milliseconds verbTimeout_ = kVerbTimeout;   // of one step
   std::chrono::steady_clock::time_point deadline_ =
     std::chrono::steady_clock::time_point::max();
   std::chrono::steady_clock::duration step_ = std::chrono::steady_clock::duration::max();
@@ -1000,6 +1025,10 @@ void CesPlexChannel::setDeadline(std::chrono::steady_clock::time_point at,
 
 void CesPlexChannel::_testSetNopEvery(std::chrono::milliseconds every) {
   impl_->setNopEvery(every);
+}
+
+void CesPlexChannel::_testSetVerbTimeout(std::chrono::milliseconds t) {
+  impl_->setVerbTimeout(t);
 }
 
 uint8_t CesPlexChannel::driveVerb(

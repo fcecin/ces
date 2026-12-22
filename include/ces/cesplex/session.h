@@ -236,6 +236,10 @@ public:
   // there (CES_PLEX_VERB_NOP). A test makes it short.
   void _testSetNopEvery(std::chrono::milliseconds every);
 
+  // How long one step of a verb waits: a read of at most 16 KB, or a write. The
+  // default is 60 s. A test makes it short.
+  void _testSetVerbTimeout(std::chrono::milliseconds t);
+
   // Provide the server pubkey so response signatures verify (else each
   // response logs one LOGERROR and is treated as unverifiable).
   void setServerPubkey(const minx::Hash& pk);

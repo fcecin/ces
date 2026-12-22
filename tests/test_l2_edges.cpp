@@ -287,4 +287,49 @@ BOOST_AUTO_TEST_CASE(APromisedBodyTakesNoMemory) {
   fs::remove_all(dir, ec);
 }
 
+// The time of a step is for a server that does not answer. A body that keeps
+// moving can take longer than that, in both directions.
+BOOST_AUTO_TEST_CASE(ALongBodyOnASlowLinkArrives) {
+  const fs::path dir = makeUniqueTempDir("plex_slow");
+  minx::Hash priv;
+  priv.fill(0xCE);
+  CesConfig cfg = makeTestConfig(dir, priv, std::numeric_limits<uint64_t>::max());
+  cfg.rpcPort = 0;
+  cfg.rpcAutoPort = true;
+  cfg.cesplexMounts = {{"/ces/file/1", "builtin:file"}};
+  cfg.cesFileStoreMaxBytes = 64ull * 1024 * 1024;
+  cfg.feeFileRent = 1;
+  cfg.rpcRudpBytesPerSecond = 400'000;
+  cfg.rpcRudpBurstBytes = 64 * 1024;
+  {
+    CesServer server(cfg);
+    BOOST_REQUIRE(server.start(0) > 0);
+    KeyPair owner;
+    server._brr(owner.getPublicKeyAsHash(), 10'000'000'000);
+    server._drainLogic();
+
+    CesPlexClient link;
+    CES_REQUIRE_OK(link.connect("localhost", server._rpcBoundPort(),
+                                "/ces/file/1", owner));
+    link.channel()->_testSetVerbTimeout(std::chrono::milliseconds(500));
+    CesFileClient fc;
+    fc.attach(*link.channel());
+
+    const std::string path = "/h/" + owner.getPublicKeyHexStr() + "/slow.bin";
+    const ces::Bytes data(1'000'000, 0x61);
+    uint64_t fb = 0, cost = 0;
+    CES_REQUIRE_OK(fc.create(path, data.size(), 0, 1'000'000'000, fb, cost));
+    CES_REQUIRE_OK(fc.write(path, 0, data, fb));
+    ces::Bytes got;
+    minx::Hash range{};
+    CES_REQUIRE_OK(fc.read(path, 0, static_cast<uint32_t>(data.size()), got, range));
+    BOOST_CHECK(got == data);
+
+    link.disconnect();
+    server.stop(false);
+  }
+  boost::system::error_code ec;
+  fs::remove_all(dir, ec);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
