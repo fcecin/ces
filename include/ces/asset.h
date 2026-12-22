@@ -37,6 +37,13 @@ struct Asset {
   }
   HashPrefix getOwnerId() const { return ownerId_; }
 
+  // The account that a program in this asset acts for, or none. An asset that
+  // owns another one is only the first 8 bytes of a key, and anyone can take
+  // the ones of an account.
+  HashPrefix principal() const {
+    return isAssetOwned(balance_) ? HashPrefix{} : ownerId_;
+  }
+
   void setPrice(uint32_t price) { price_ = price; }
   uint32_t getPrice() const { return price_; }
 

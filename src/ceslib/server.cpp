@@ -293,7 +293,8 @@ static inline uint8_t checkAssetWriteAuth(const Asset& asset,
     if (owner != Account::getMapKey(selfAssetKey))
       return CES_ERROR_NOT_OWNER;
   } else {
-    if (owner != caller && owner != programOwner)
+    // An asset with no owner is not the one of a run that acts for nobody.
+    if (owner == HashPrefix{} || (owner != caller && owner != programOwner))
       return CES_ERROR_NOT_OWNER;
   }
   return CES_OK;
@@ -5012,7 +5013,7 @@ void CesServer::handleRunAsset(const CesRunAsset& req,
     return;
   }
 
-  HashPrefix programOwnerPrefix = programAsset.data().getOwnerId();
+  HashPrefix programOwnerPrefix = programAsset.data().principal();
   AssetData programContent = programAsset.data().getContent();
 
   // --- Run the VM transaction. executeVmRun owns the undo log, deferred
@@ -8629,7 +8630,7 @@ bool CesServer::executeScheduledRun(ScheduledRun& run) {
     if (!programAsset.exists()) return true; // program gone but account OK
     const AssetData& programContent = programAsset.data().getContent();
     vreq.selfAssetKey       = run.assetId;
-    vreq.programOwnerPrefix = programAsset.data().getOwnerId();
+    vreq.programOwnerPrefix = programAsset.data().principal();
     vreq.code = ces::Bytes(programContent.begin(), programContent.end());
     // Scheduled / autoexec / RPC-followup runs all fire through this path;
     // they self-describe as SCHEDULED (autoexec, a boot-time scheduled run,
