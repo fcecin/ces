@@ -415,4 +415,29 @@ BOOST_AUTO_TEST_CASE(AKvFileTakesNoDeposit) {
   BOOST_CHECK_EQUAL(theirs.deposit("/s/index.html", 1000, bal), CES_ERROR_BAD_INPUT);
 }
 
+// A shrink on a full disk cannot save the new size. The file stays as it was, so
+// a read of its full length works.
+BOOST_AUTO_TEST_CASE(AShrinkOnAFullDiskChangesNothing) {
+  const std::string name = home + "shrink.txt";
+  uint64_t bal = 0, cost = 0, size = 0;
+  CES_REQUIRE_OK(mine.create(name, 5000, 0, 100'000'000, bal, cost));
+  CES_REQUIRE_OK(mine.write(name, 0, ces::Bytes(5000, 'x'), bal));
+  uint8_t rc = CES_OK;
+  {
+    FullDisk full;
+    rc = mine.resize(name, 100, size);
+  }
+  BOOST_CHECK_EQUAL(rc, CES_ERROR_INTERNAL);
+  ces::Bytes out;
+  minx::Hash h;
+  CES_CHECK_OK(mine.read(name, 0, 5000, out, h));
+  BOOST_CHECK(out == ces::Bytes(5000, 'x'));
+
+  // With space again the shrink works, and the bytes of a growth are zeros.
+  CES_REQUIRE_OK(mine.resize(name, 100, size));
+  CES_REQUIRE_OK(mine.resize(name, 200, size));
+  CES_REQUIRE_OK(mine.read(name, 100, 100, out, h));
+  BOOST_CHECK(out == ces::Bytes(100, 0));
+}
+
 BOOST_AUTO_TEST_SUITE_END()

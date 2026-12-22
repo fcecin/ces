@@ -3078,9 +3078,15 @@ ResizeOutcome resizeCore(CesServer* server, const std::string& name,
     if (!readSidecar(sPath, scd)) return { CES_ERROR_INTERNAL, 0, 0 };
     return { CES_OK, scd.size, bal };
   }
+  // The sidecar never gives more bytes than the content has, also when the disk
+  // is full or the server stops here. So a growth extends the content first, and
+  // a shrink cuts it last. Bytes that a stop left behind the end go first.
   std::error_code ec;
-  std::filesystem::resize_file(cPath, newSize, ec);
-  if (ec) return { CES_ERROR_INTERNAL, 0, 0 };
+  if (bytesDelta >= 0) {
+    std::filesystem::resize_file(cPath, sc.size, ec);
+    if (!ec) std::filesystem::resize_file(cPath, newSize, ec);
+    if (ec) return { CES_ERROR_INTERNAL, 0, 0 };
+  }
   Sidecar sc2{};
   if (!readSidecar(sPath, sc2)) return { CES_ERROR_INTERNAL, 0, 0 };
   setFlatSize(sc2, newSize, getMicrosSinceEpoch(),
@@ -3088,6 +3094,12 @@ ResizeOutcome resizeCore(CesServer* server, const std::string& name,
   sc2.modified_us = std::max(sc2.modified_us + 1, getMicrosSinceEpoch());
   sc2.program_hash.fill(0);
   if (!writeSidecar(sPath, sc2)) return { CES_ERROR_INTERNAL, 0, 0 };
+  if (bytesDelta < 0) {
+    std::filesystem::resize_file(cPath, newSize, ec);
+    if (ec) {
+      LOGWARNING << "file: the content is longer than its size" << SVAR(name);
+    }
+  }
   if (bytesDelta != 0 && !serverZone) {
     std::lock_guard lk(server->fileHandler()->storeMetaMutex_);
     adjustStoreMeta(server->fileHandler(), cfg.cesFileStoreDir, 0, bytesDelta);
