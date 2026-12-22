@@ -6,6 +6,7 @@
 #include <QMessageBox>
 #include <QJsonArray>
 #include <QPointer>
+#include <QPushButton>
 #include <QRegularExpression>
 
 #include <cmath>
@@ -237,12 +238,21 @@ int RpcServer::resolveOrigin(const QString& origin) {
     return idx;
 
   if (!autoApprove_) {
-    auto reply = QMessageBox::question(nullptr, "Wallet Access Request",
+    if (blocked_.contains(origin)) return -1;
+    QMessageBox box(QMessageBox::Question, "Wallet Access Request",
       QString("%1\n\nwants wallet access.\nA new account will be created for this app.\n\nAllow?")
         .arg(origin),
-      QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+      QMessageBox::Yes | QMessageBox::No);
+    box.setTextFormat(Qt::PlainText);
+    box.setDefaultButton(QMessageBox::No);
+    // Esc and the close button of the window are a plain No.
+    box.setEscapeButton(QMessageBox::No);
+    auto* never = box.addButton("No, and do not ask again",
+                                QMessageBox::RejectRole);
+    box.exec();
 
-    if (reply != QMessageBox::Yes) {
+    if (box.clickedButton() == never) blocked_.insert(origin);
+    if (box.standardButton(box.clickedButton()) != QMessageBox::Yes) {
       log("RPC: denied origin " + origin);
       return -1;
     }

@@ -20,6 +20,7 @@
 #include <QJsonObject>
 #include <QJsonDocument>
 #include <QList>
+#include <QSet>
 #include <functional>
 #include <string>
 
@@ -102,4 +103,6 @@ private:
   RpcWalletBridge bridge_;
   ConsoleWidget* console_;
   bool autoApprove_;
+  // Sites that the person does not want to be asked about, until cesqt ends.
+  QSet<QString> blocked_;
 };
