@@ -8,6 +8,8 @@
 #include <QPointer>
 
 #include <cmath>
+#include <cstring>
+#include <stdexcept>
 
 #include "console.h"
 
@@ -188,6 +190,19 @@ void RpcServer::sendCorsHeaders(QTcpSocket* socket, const QString& origin) {
   socket->disconnectFromHost();
 }
 
+// The content of an asset from the text of a page. A text that does not fit is
+// an error: the page must not get "ok" for a part of its data.
+static ces::AssetData contentFromText(const QString& text) {
+  const QByteArray utf8 = text.toUtf8();
+  ces::AssetData ad{};
+  if (static_cast<size_t>(utf8.size()) > ad.size())
+    throw std::runtime_error("'content' has " + std::to_string(utf8.size()) +
+                             " bytes, and an asset has room for " +
+                             std::to_string(ad.size()));
+  std::memcpy(ad.data(), utf8.data(), static_cast<size_t>(utf8.size()));
+  return ad;
+}
+
 static bool isOriginLabel(const std::string& label) {
   return label == "null" || label.find("://") != std::string::npos;
 }
@@ -313,10 +328,7 @@ QJsonObject RpcServer::dispatch(const QJsonObject& request, int keyIndex) {
 
     return executeOnServer(keyIndex, [&](ces::CesClient& client) {
       minx::Hash aid = parseAssetKey(assetKey);
-
-      ces::AssetData ad{};
-      QByteArray contentUtf8 = content.toUtf8();
-      memcpy(ad.data(), contentUtf8.data(), std::min<int>(contentUtf8.size(), 210));
+      ces::AssetData ad = contentFromText(content);
 
       uint8_t rc = client.createAsset(aid, ad, static_cast<uint16_t>(days));
       if (rc == ces::CES_OK)
@@ -386,9 +398,7 @@ QJsonObject RpcServer::dispatch(const QJsonObject& request, int keyIndex) {
 
     return executeOnServer(keyIndex, [&](ces::CesClient& client) {
       minx::Hash aid = parseAssetKey(assetKey);
-      ces::AssetData ad{};
-      QByteArray contentUtf8 = content.toUtf8();
-      memcpy(ad.data(), contentUtf8.data(), std::min<int>(contentUtf8.size(), 210));
+      ces::AssetData ad = contentFromText(content);
       ces::HashPrefix owner = ces::Account::getMapKey(bridge_.keyPair(keyIndex).getPublicKeyAsHash());
       uint8_t rc = client.updateAsset(aid, owner, ad, static_cast<uint32_t>(price));
       if (rc == ces::CES_OK) return QJsonObject{{"result", "ok"}};
@@ -404,9 +414,7 @@ QJsonObject RpcServer::dispatch(const QJsonObject& request, int keyIndex) {
 
     return executeOnServer(keyIndex, [&](ces::CesClient& client) {
       minx::Hash aid = parseAssetKey(assetKey);
-      ces::AssetData ad{};
-      QByteArray contentUtf8 = content.toUtf8();
-      memcpy(ad.data(), contentUtf8.data(), std::min<int>(contentUtf8.size(), 210));
+      ces::AssetData ad = contentFromText(content);
       uint8_t rc = client.updateAssetFast(aid, ad);
       if (rc == ces::CES_OK) return QJsonObject{{"result", "ok"}};
       return errorResult(-32000, ces::errorString(rc));
@@ -510,9 +518,12 @@ minx::Hash RpcServer::parseAssetKey(const QString& key) {
   if (key.size() == 64) {
     minx::stringToHash(aid, key.toStdString());
   } else {
+    const QByteArray utf8 = key.toUtf8();
+    if (static_cast<size_t>(utf8.size()) > aid.size())
+      throw std::runtime_error("'key' has " + std::to_string(utf8.size()) +
+                               " bytes, and the name of an asset has at most 32");
     aid.fill(0);
-    QByteArray utf8 = key.toUtf8();
-    memcpy(aid.data(), utf8.data(), std::min<int>(utf8.size(), 32));
+    std::memcpy(aid.data(), utf8.data(), static_cast<size_t>(utf8.size()));
   }
   return aid;
 }

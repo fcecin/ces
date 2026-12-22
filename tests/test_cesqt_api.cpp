@@ -514,4 +514,27 @@ BOOST_AUTO_TEST_CASE(AnAmountIsNotCut) {
   }
 }
 
+// A name or a content that does not fit an asset is an error. It is not cut.
+BOOST_AUTO_TEST_CASE(ATextThatDoesNotFitIsAnError) {
+  const std::string full(210, 'a');
+  auto ok = rpcCall(rpcPort, testOrigin, "createAsset",
+    "{\"key\":\"fits\",\"content\":\"" + full + "\",\"days\":10}");
+  BOOST_CHECK_MESSAGE(ok.find("\"ok\"") != std::string::npos, ok);
+
+  auto r1 = rpcCall(rpcPort, testOrigin, "updateAsset",
+    "{\"key\":\"fits\",\"content\":\"" + full + "b\"}");
+  BOOST_CHECK_MESSAGE(r1.find("\"error\"") != std::string::npos, r1);
+  auto r2 = rpcCall(rpcPort, testOrigin, "updateAssetFast",
+    "{\"key\":\"fits\",\"content\":\"" + full + "b\"}");
+  BOOST_CHECK_MESSAGE(r2.find("\"error\"") != std::string::npos, r2);
+
+  // Without the check, this name and .../slot2 are the same asset.
+  const std::string name = "mygame/players/alice/inventory/slot1";
+  auto r3 = rpcCall(rpcPort, testOrigin, "createAsset",
+    "{\"key\":\"" + name + "\",\"content\":\"one\",\"days\":10}");
+  BOOST_CHECK_MESSAGE(r3.find("\"error\"") != std::string::npos, r3);
+  auto r4 = rpcCall(rpcPort, testOrigin, "queryAsset", "{\"key\":\"" + name + "\"}");
+  BOOST_CHECK_MESSAGE(r4.find("\"error\"") != std::string::npos, r4);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
