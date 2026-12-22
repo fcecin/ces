@@ -430,6 +430,33 @@ BOOST_AUTO_TEST_CASE(ProgramTransferFiresWatch) {
   BOOST_CHECK_LT(after, before + 1'000'000);  // XFER_VM watch fired and charged
 }
 
+// Only a signed request moves the nonce of an account. The gas of a hook and the
+// budget of a scheduled run do not, so a request that is on its way stays good.
+BOOST_AUTO_TEST_CASE(HookGasAndScheduledRunKeepTheNonce) {
+  const auto nonce = [&](const KeyPair& k) {
+    return server->_adminQueryAccount(k.getPublicKeyAsHash()).nonce;
+  };
+  installGate(burnHook(/*iters=*/2000, /*refillReq=*/10'000'000, /*crash=*/false),
+              ALIAS_OP_HOOK_WATCH, /*ceiling=*/20'000'000);
+  const uint32_t recvNonce = nonce(recv);
+  const int64_t before = bal(recv);
+  BOOST_REQUIRE_EQUAL(sendToRecv(kAbove), static_cast<int>(CES_OK));
+  BOOST_REQUIRE_LT(bal(recv), before + static_cast<int64_t>(kAbove));   // the hook paid
+  BOOST_CHECK_EQUAL(nonce(recv), recvNonce);
+
+  minx::Hash progId;
+  progId.fill(0x6B);
+  const HashPrefix sendPfx = Account::getMapKey(send.getPublicKeyAsHash());
+  BOOST_REQUIRE_EQUAL(server->createAsset(send.getPublicKeyAsHash(), sendPfx, progId,
+                                          gateAccept(), /*days=*/2, 0),
+                      static_cast<int>(CES_OK));
+  server->_drainLogic();
+  const uint32_t sendNonce = nonce(send);
+  BOOST_REQUIRE(server->_executeScheduledRunSync(
+    sendPfx, progId, 1'000'000, std::numeric_limits<uint64_t>::max(), {}));
+  BOOST_CHECK_EQUAL(nonce(send), sendNonce);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 // ---------------------------------------------------------------------------

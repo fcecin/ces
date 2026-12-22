@@ -4755,7 +4755,7 @@ CesServer::VmRunResult CesServer::executeVmRun(const VmRunRequest& req) {
       // A refill that consumes the whole balance deletes the account (debit's
       // newBal<=0 branch) - the owner's footgun, bounded by the sidecar
       // refill ceiling they chose.
-      if (pay > 0) caller.debit(pay);
+      if (pay > 0) caller.debitBill(pay);
     }
   }
 
@@ -8649,7 +8649,7 @@ bool CesServer::executeScheduledRun(ScheduledRun& run) {
   // A prepaid run (future-time wire CES_RUN_ASSET) was already debited at
   // submission, so it does not pay two times.
   if (!run.prepaid) {
-    origin.debit(run.budget);
+    origin.debitBill(run.budget);   // only a signed op moves the nonce
     accounts_.checkFlush();
   }
 
