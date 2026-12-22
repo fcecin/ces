@@ -769,11 +769,17 @@ std::string Chat::runKeys(const std::vector<std::string>& args, const std::strin
       return head + "not run; the keys come from $CESH_WALLET, which has no file to save a "
                     "new key to. The user can keep keys in a wallet file instead "
                     "(cesh keys gen 1 -w ~/.cesh/CESH_WALLET, then unset CESH_WALLET)\n\n";
+    // The chat names the wallet file. A file that the line names can be in the
+    // scratch, which the model reads, or be any other file of the user.
+    for (auto& x : args)
+      if (x.rfind("-w", 0) == 0 || x == "--save" || x.rfind("--save=", 0) == 0) {
+        show("(not run: the chat saves new keys in " + opt_.walletPath + " only)");
+        return head + "not run; leave out " + x + ": the chat saves new keys in the wallet file itself\n\n";
+      }
     std::vector<std::string> a = args;
-    bool hasW = false;
-    for (auto& x : a) hasW = hasW || x == "-w" || x.rfind("-w=", 0) == 0;
-    if (!hasW) { a.push_back("-w"); a.push_back(opt_.walletPath); }
-    show(echo("cesh " + line + (hasW ? "" : " -w " + opt_.walletPath)));
+    a.push_back("-w");
+    a.push_back(opt_.walletPath);
+    show(echo("cesh " + line + " -w " + opt_.walletPath));
     if (!confirm(describeAction(a) + ". Run it?")) return declined(head);
     if (sub == "add") {
       std::string key = hooks_.secret

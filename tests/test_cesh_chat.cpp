@@ -1239,6 +1239,23 @@ BOOST_AUTO_TEST_CASE(Show_HasNoControlCharacters) {
   BOOST_CHECK(shows(s, "Hi? ?[>q there.\nMore."));
 }
 
+// The chat names the wallet file. A file that the model names would be in the
+// scratch, where the model reads it.
+BOOST_AUTO_TEST_CASE(Keys_TheModelDoesNotNameTheFile) {
+  for (const char* line : {"keys gen 1 -w newkey", "keys add -w newkey", "keys gen 1 --save newkey"}) {
+    Script s;
+    s.replies = {Say("", {line}), "ok"};
+    s.answers = {true};
+    Options o = testOptions();
+    o.walletPath = "/home/u/.cesh/CESH_WALLET";
+    Chat chat(o, keyHooks(s), Memory());
+    chat.turn("make me a key");
+    BOOST_CHECK_MESSAGE(s.ran.empty(), line);
+    BOOST_CHECK_MESSAGE(s.asks == 0, line);
+    BOOST_CHECK_MESSAGE(has(chat.transcript(), "leave out "), line);
+  }
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 #ifndef CES_CLIENT_ONLY
