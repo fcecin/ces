@@ -397,6 +397,16 @@ std::string buildLlmChatJson(const AuditLlmRequest& req, bool includeVision) {
   root["messages"] = std::move(msgs);
   return json::serialize(root);
 }
+
+// The most output tokens of one verdict. A model that reasons takes its
+// thoughts from the same limit, before it answers.
+uint32_t verdictMaxTokens(const CesConfig& cfg, bool reasoning,
+                          const std::string& effort) {
+  constexpr uint32_t kVerdictTokens = 512;
+  const bool thinks = reasoning || (!effort.empty() && effort != "none");
+  return thinks ? std::max(kVerdictTokens, cfg.thinkMaxOutTokens)
+                : kVerdictTokens;
+}
 #endif  // CES_AGENT || CES_THINK
 
 uint8_t chargeVerbQuery(CesServer* server,
@@ -1324,7 +1334,10 @@ AuditLlmResult AuditHandler::invokeLlm(const AuditLlmRequest& req) const {
   if (auto* mon = server_->contentMonitor(); mon && mon->hasLlmBackend()) {
     // Paid audit submissions must not debit the operator's background budget
     // and observe both AuditHandler::stopped_ and ContentMonitor::requestStop().
-    auto tr = mon->classifyRawChat(chatJson, 512,
+    const auto& cfg = server_->_config();
+    auto tr = mon->classifyRawChat(chatJson,
+                                   verdictMaxTokens(cfg, cfg.agent.reasoning,
+                                                    cfg.agent.reasoningEffort),
                                    /*chargeOperatorBudget=*/false, cancel);
     AuditLlmResult res;
     if (!tr.ok) {
@@ -1386,8 +1399,12 @@ AuditLlmResult AuditHandler::invokeLlm(const AuditLlmRequest& req) const {
       return true;
     };
     ThinkOutcome o;
+    const auto& cfg = server_->_config();
     try {
-      o = be->run(in, 512, *cancel, onText);
+      o = be->run(in,
+                  verdictMaxTokens(cfg, cfg.thinkReasoning,
+                                   cfg.thinkReasoningEffort),
+                  *cancel, onText);
     } catch (const std::exception&) {
       res.ok = false;
       res.workDone = !reply.empty();

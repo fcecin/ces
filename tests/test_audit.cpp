@@ -5015,4 +5015,37 @@ BOOST_AUTO_TEST_CASE(AnOwnPolicyKeepsTheAnswerFormat) {
   BOOST_CHECK(seen.find("\"genuine_extraction\"") != std::string::npos);
 }
 
+#ifdef CES_THINK
+// A model that reasons takes its thoughts from the output limit. So an audit
+// gives it the limit of the think config, and not only the size of a verdict.
+BOOST_AUTO_TEST_CASE(AModelThatReasonsGetsRoomForItsAnswer) {
+  struct LimitThink final : ThinkBackend {
+    std::atomic<uint32_t> seen{0};
+    ThinkOutcome run(
+        const ThinkInput&, uint32_t maxOut, const std::atomic<bool>&,
+        const std::function<bool(std::string_view)>& onText) override {
+      seen = maxOut;
+      onText(R"({"score":10,"category":"clean","genuine_extraction":true})");
+      ThinkOutcome o;
+      o.status = CES_OK;
+      return o;
+    }
+  };
+  for (const bool reasoning : {false, true}) {
+    AuditFixture fx([&](CesConfig& cfg) {
+      cfg.cesplexMounts["/ces/think/1"] = "builtin:think";
+      cfg.thinkReasoning = reasoning;
+      cfg.thinkMaxOutTokens = 4096;
+    });
+    auto fake = std::make_shared<LimitThink>();
+    fx.server->thinkHandler()->_testSetBackend(fake);
+    fx.putFile(fx.aliceKey, "/p/reason.txt", "a harmless text");
+    auto rep = fx.runViaWire(
+        fx.bobKey, "audit.submit(audit.read('/p/reason.txt'))");
+    BOOST_CHECK_EQUAL(rep.verdict, "clean");
+    BOOST_CHECK_EQUAL(fake->seen.load(), reasoning ? 4096u : 512u);
+  }
+}
+#endif
+
 BOOST_AUTO_TEST_SUITE_END()
