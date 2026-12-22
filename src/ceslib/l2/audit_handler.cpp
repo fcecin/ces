@@ -1920,8 +1920,8 @@ AuditDslRunResult AuditHandler::runScript(const minx::Hash& payer,
       if (!lres.ok) {
         // Sterile / misconfigured backend error: never evict innocent files,
         // do not cache transient errors, and refund when no model inference
-        // ran.
-        if (!lres.workDone && totalPrice > 0) {
+        // ran, or when a stop of this server ended the call.
+        if ((!lres.workDone || h_.stopped_.load()) && totalPrice > 0) {
           h_.server_->auditRefundSync(payer_, totalPrice);
           v.charged = 0;
         }
@@ -2214,7 +2214,9 @@ void AuditHandler::serve(std::shared_ptr<minx::RudpStream> stream,
                         R"({"ok":false,"error":"reply too large","submitted":false})";
                   }
 
-                  if (!self->stopped_.load()) {
+                  // stop() waits for this thread, and the rpc port still
+                  // carries a reply then. So a submitted audit is answered.
+                  if (!self->stopped_.load() || r.submitted) {
                     if (wireStatus == CES_OK) {
                       ces::Bytes bodyBytes(bodyStr.begin(), bodyStr.end());
                       minx::Hash bh =

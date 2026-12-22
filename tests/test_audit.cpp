@@ -4955,4 +4955,40 @@ BOOST_AUTO_TEST_CASE(AReportIsInTheLogOfTheOperator) {
       "no log line for the report: " + text->str());
 }
 
+// A stop of the server ends the model call of an audit. The caller gets the
+// whole price back, also when the model had started to answer.
+BOOST_AUTO_TEST_CASE(AStopRefundsTheAuditThatItEnds) {
+  AuditFixture fx;
+  std::promise<void> entered;
+  std::atomic<bool> go{false};
+  fx.server->auditHandler()->_testSetLlmFn(
+      [&](const AuditLlmRequest&) -> AuditLlmResult {
+        entered.set_value();
+        while (!go.load())
+          std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        AuditLlmResult r;
+        r.ok = false;
+        r.workDone = true;   // the head of the answer was there
+        r.error = "stopped";
+        return r;
+      });
+  fx.putFile(fx.aliceKey, "/p/stopped.txt", "a text for the model");
+
+  const minx::Hash payer = fx.hetznerKey.getPublicKeyAsHash();
+  const int64_t before = fx.server->auditBalanceSync(payer);
+  AuditDslRunResult res;
+  std::thread run([&] {
+    res = fx.server->auditHandler()->runScript(
+        payer, "audit.submit(audit.read('/p/stopped.txt'))");
+  });
+  entered.get_future().wait();
+  BOOST_CHECK_LT(fx.server->auditBalanceSync(payer), before);
+  fx.server->auditHandler()->stop();   // this run is not a job, so it returns
+  go.store(true);
+  run.join();
+
+  BOOST_CHECK_EQUAL(res.totalCharged, 0u);
+  BOOST_CHECK_EQUAL(fx.server->auditBalanceSync(payer), before);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
