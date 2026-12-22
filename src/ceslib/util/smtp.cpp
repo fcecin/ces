@@ -10,6 +10,7 @@
 
 #include <openssl/ssl.h>
 
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
@@ -121,6 +122,24 @@ bool cmd(Stream& s, boost::asio::streambuf& buf, const std::string& line,
   return true;
 }
 
+// The text of a header. A text that is not ASCII goes out as RFC 2047 words.
+// A word has at most 45 bytes of the text, and no character is cut.
+std::string headerText(const std::string& s) {
+  auto high = [](char c) { return static_cast<unsigned char>(c) >= 0x80; };
+  if (std::find_if(s.begin(), s.end(), high) == s.end()) return s;
+  std::string out;
+  for (size_t i = 0; i < s.size();) {
+    size_t n = std::min<size_t>(45, s.size() - i);
+    while (n > 1 && i + n < s.size() &&
+           (static_cast<unsigned char>(s[i + n]) & 0xC0) == 0x80)
+      --n;
+    if (!out.empty()) out += "\r\n ";
+    out += "=?UTF-8?B?" + b64(s.substr(i, n)) + "?=";
+    i += n;
+  }
+  return out;
+}
+
 // Assemble the RFC 5322 message (a MIME multipart/mixed when an attachment is
 // present, otherwise a plain text body).
 std::string buildMessage(const SmtpConfig& cfg, const std::string& to,
@@ -130,16 +149,19 @@ std::string buildMessage(const SmtpConfig& cfg, const std::string& to,
   const std::string headers =
     "From: " + cfg.from + "\r\n" +
     "To: " + to + "\r\n" +
-    "Subject: " + subject + "\r\n";
-  if (!attachment) return headers + "\r\n" + body + "\r\n";
+    "Subject: " + headerText(subject) + "\r\n" +
+    "MIME-Version: 1.0\r\n";
+  const std::string textType =
+    "Content-Type: text/plain; charset=utf-8\r\n"
+    "Content-Transfer-Encoding: 8bit\r\n";
+  if (!attachment) return headers + textType + "\r\n" + body + "\r\n";
   const std::string b = "ces_mime_boundary_a1b2c3d4";
   return
     headers +
-    "MIME-Version: 1.0\r\n"
     "Content-Type: multipart/mixed; boundary=\"" + b + "\"\r\n"
     "\r\n"
-    "--" + b + "\r\n"
-    "Content-Type: text/plain; charset=utf-8\r\n"
+    "--" + b + "\r\n" +
+    textType +
     "\r\n" +
     body + "\r\n"
     "--" + b + "\r\n"

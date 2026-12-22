@@ -227,6 +227,24 @@ BOOST_AUTO_TEST_CASE(Submit_TextLinesEndInCrlf) {
               std::string::npos);
 }
 
+// A text with letters above ASCII says that it is UTF-8, also with no
+// attachment, and its subject goes out in RFC 2047 words.
+BOOST_AUTO_TEST_CASE(Submit_Utf8TextAndSubjectAreDeclared) {
+  MockSmtp mock;
+  SmtpConfig cfg;
+  cfg.host = "127.0.0.1";
+  cfg.port = mock.port;
+  cfg.from = "relay@ces";
+  std::string err;
+  const bool ok = smtpSend(cfg, "u@example.com", "Ol\xc3\xa1", "At\xc3\xa9 logo",
+                           nullptr, &err);
+  BOOST_CHECK_MESSAGE(ok, "smtpSend failed: " << err);
+  waitUntil([&] { return mock.completed.load(); });
+  BOOST_CHECK(mock.data.find("Content-Type: text/plain; charset=utf-8") != std::string::npos);
+  BOOST_CHECK(mock.data.find("Subject: =?UTF-8?B?T2zDoQ==?=") != std::string::npos);
+  BOOST_CHECK(mock.data.find("At\xc3\xa9 logo") != std::string::npos);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 #endif  // CES_MAIL
