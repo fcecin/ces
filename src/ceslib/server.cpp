@@ -2086,6 +2086,7 @@ bool CesServer::doSnapshot(const char* reason) {
   LOGINFO << "snapshot" << VAL("reason", reason);
   accounts_->flush(true);
   accounts_->save(logkv::StoreSaveMode::forkSave);
+  aliases_->flush(true);
   aliases_->save(logkv::StoreSaveMode::forkSave);
   keyNames_->flush(true);
   keyNames_->save(logkv::StoreSaveMode::forkSave);
@@ -6672,6 +6673,7 @@ void CesServer::_save() {
     throw std::runtime_error("_save() cannot be called while server is running");
   accounts_->flush(true);
   accounts_->save(logkv::StoreSaveMode::syncSave);
+  aliases_->flush(true);
   aliases_->save(logkv::StoreSaveMode::syncSave);
   keyNames_->flush(true);
   keyNames_->save(logkv::StoreSaveMode::syncSave);
