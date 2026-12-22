@@ -325,4 +325,27 @@ BOOST_AUTO_TEST_CASE(APlayedDepositStaysPlayedForItsWholeWindow) {
   peer.closeStream();
 }
 
+// A bet that the house cannot pay, with the fee of the payout, goes back to the
+// player. The deposit is in the house already, and dice plays only the last
+// transfer, so a refusal alone would keep it.
+BOOST_AUTO_TEST_CASE(ABetThatTheHouseCannotPayGoesBack) {
+  ServerOps ops(*server);
+  PlexLuaPeer peer;
+  PlexLineReader rd(peer);
+  const minx::Hash house = diceSetup(*this, peer, rd);
+  const minx::Hash userPub = userKey.getPublicKeyAsHash();
+
+  const int64_t before = ops.balance(userPub);
+  const uint64_t bet = static_cast<uint64_t>(ops.balance(house));
+  CES_REQUIRE_OK(ops.deposit(userPub, house, bet));
+
+  const std::string result = playOnce(peer, rd);
+  BOOST_CHECK_MESSAGE(result.find("went back") != std::string::npos, result);
+  // The player paid the fee of the own transfer, and nothing else.
+  BOOST_CHECK_EQUAL(before - ops.balance(userPub),
+                    static_cast<int64_t>(server->_config().feeTx));
+  BOOST_CHECK_EQUAL(readAvailable(peer, rd), 0);   // and not two times
+  peer.closeStream();
+}
+
 BOOST_AUTO_TEST_SUITE_END()

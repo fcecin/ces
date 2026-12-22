@@ -108,10 +108,10 @@ Inside the dial, `help`, `balance`, `quit` work as expected.
 - **One transfer = one bet.** Each deposit can be played exactly
   once. Replay attempts get `that deposit was already played`.
 - **Bet amount = your last transfer.** No need to type the amount
-  with `play` — the program reads `lastXferAmount` directly. There
-  is no upper cap; the transfer layer already enforces "you can't
-  bet more than you have." Only zero-amount transfers (`< 1`) are
-  rejected — those would have been just-the-fee donations.
+  with `play` — the program reads `lastXferAmount` directly. A bet
+  that the house cannot pay goes back to your account when you type
+  `play`. Only zero-amount transfers (`< 1`) are rejected — those
+  would have been just-the-fee donations.
 - **Deposit must postdate the dice instance.** Server restart
   resets the freshness floor; pre-restart deposits get
   `your last payment predates this dice instance`.

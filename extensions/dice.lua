@@ -203,25 +203,38 @@ local function handle_play(conn)
 
   local payout = n * 2
 
-  -- Solvency: never take a bet the house can't pay 2x on. The deposit already
-  -- sits in the house account, so its balance must be >= payout. Reject
-  -- WITHOUT consuming, so the deposit stays playable once the house is funded.
+  -- Solvency: never take a bet the house can't pay 2x on, with the fee of that
+  -- transfer. The deposit already sits in the house account, so its balance
+  -- must cover both.
   local house, herr = ces.account_read(HOUSE_PUBKEY)
   if not house then
     send_line(conn, "house unavailable (" .. tostring(herr) .. "); try again.")
     return
   end
-  if house.balance < payout then
-    send_line(conn, "house can't cover a " .. payout ..
-                    " payout right now; bet less or try later.")
-    return
-  end
+  local info = ces.server_info and ces.server_info()
+  local solvent = house.balance >= payout + (info and info.fee_tx or 0)
 
   -- Consume FIRST so a quick double-tap can't double-spend the same transfer.
   -- Fail-closed: if the replay cache is full, refuse rather than play a bet we
   -- cannot dedup. The deposit is not consumed, so it stays playable for a retry.
   if not consumed:put(deposit_key(conn.pubkey, xfer_time), "1") then
     send_line(conn, "house busy right now; try `play` again shortly.")
+    return
+  end
+
+  -- A refused bet goes back. The house has it, and only the last transfer of a
+  -- player can be played, so the player would lose it with the next one.
+  if not solvent then
+    local back, berr = ces.transfer(conn.pubkey, n)
+    if back then
+      send_line(conn, "house can't cover a " .. payout .. " payout right now, so your " ..
+                      n .. " went back to your account. bet less.")
+    else
+      send_line(conn, "house can't cover a " .. payout .. " payout right now, and your " ..
+                      n .. " did not go back: " .. tostring(berr))
+    end
+    stat_note(hex(conn.pubkey):sub(1, 12) .. " bet " .. n .. " -> refused, " ..
+              (back and "sent back" or "REFUND FAILED"))
     return
   end
 
