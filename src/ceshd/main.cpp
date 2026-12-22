@@ -275,7 +275,7 @@ int main(int argc, char* argv[]) {
   app.add_option("--homes", homesRoot,
                  "Directory for the homes: a request with a wallet works in the home of its "
                  "first key, and the home stays between commands");
-  app.add_option("--home-mb", homeMb, "The most that a home holds, in MB")
+  app.add_option("--home-mb", homeMb, "The room in a home, in MB")
     ->capture_default_str();
   app.add_option("--max-running", maxRunning, "Commands that run at the same time, at most")
     ->capture_default_str();

@@ -14,7 +14,7 @@ ceshd --socket /run/ceshd/ceshd.sock --scratch /run/ceshd/scratch
 | `--socket-mode MODE` | `600` | The mode of the socket file, in octal |
 | `--scratch DIR` | `/tmp` | The directory for the scratch directory of each command |
 | `--homes DIR` | (none) | The directory for the homes (see "Homes"). Without it, each command gets a new scratch directory. |
-| `--home-mb MB` | `64` | The most that a home can hold |
+| `--home-mb MB` | `64` | The room in a home, measured before each command (see "Homes") |
 | `--max-running N` | `32` | The maximum number of commands that run at the same time |
 | `--timeout SECS` | `300` | The time that a command can run. Then ceshd stops it. |
 | `--cpu SECS` | `60` | The CPU time of each command |
@@ -65,7 +65,9 @@ ceshd removes a scratch directory before it sends the reply. Nothing from a comm
 
 With `--homes DIR`, a request with a wallet gets the home of the first key of the wallet: `DIR/<the public key in hex>`. The home stays between commands. So the files of cesh in `~/.cesh` (the notes and the scratch of `cesh chat`) and the files that commands write are there for the next command of the same key. Another key cannot see them. A request without a wallet gets a new scratch directory.
 
-A home can hold `--home-mb` at most. Each file and each directory counts at least 4096 bytes. Before a command starts, the child measures its home. A file of the command can grow only into the space that is left. A command that writes more than that ends on `SIGXFSZ` (the reply is `signal 25`). Other commands of a full home continue to run.
+A home has room for `--home-mb`. Each file and each directory counts at least 4096 bytes. Before a command starts, the child measures its home. Each file of the command can grow only into the space that is left. A command with a larger file ends on `SIGXFSZ` (the reply is `signal 25`). Other commands of a full home continue to run.
+
+The limit is for each file. A command that writes many files, or many commands at the same time, can put more than `--home-mb` in a home. After that, the home takes no more. Put the homes, and also the scratch directories, on a file system of a fixed size, so that a guest cannot fill the disk of the host.
 
 ## The confinement
 
