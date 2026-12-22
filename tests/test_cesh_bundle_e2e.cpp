@@ -166,4 +166,55 @@ BOOST_AUTO_TEST_CASE(MissingManifestFails) {
   assertContains(r.out, "cannot read");
 }
 
+// The key of a block is public, and anyone can make an asset there first. The
+// deploy stops, and makes no boot asset.
+BOOST_AUTO_TEST_CASE(AnotherAssetAtABlockKeyStopsTheDeploy) {
+  auto dir = makeBundle("big", kBigSource, "s4");
+  std::string key;
+  {
+    std::ifstream mf(tempDir / dir / "manifest.txt");
+    std::string line;
+    while (key.empty() && std::getline(mf, line)) {
+      std::istringstream ls(line);
+      std::string kind, k;
+      if (ls >> kind >> k && kind == "chunk") key = k;
+    }
+  }
+  BOOST_REQUIRE_EQUAL(key.size(), 64u);
+  auto thief = makeFunded();
+  BOOST_REQUIRE_EQUAL(
+    runShell(cmdW(thief.walletHex, "asset create " + key + " --hexcontent 01 --days 2")).exitCode, 0);
+
+  auto dep = runShell(cmd("asset deploy-bundle victim " + dir + " --days 2"));
+  BOOST_CHECK_NE(dep.exitCode, 0);
+  assertContains(dep.out, "another asset is at the key");
+  // The missing boot asset has no owner.
+  assertContains(runShell(cmd("asset run victim --budget 1000000")).out, "ASSET_NOT_FOUND");
+}
+
+// Blocks of another account with the same code are reused, with a warning. Blocks
+// of the same account are reused with none.
+BOOST_AUTO_TEST_CASE(BlocksOfAnotherAccountGiveAWarning) {
+  auto dir = makeBundle("big", kBigSource, "s5");
+  auto other = makeFunded(5'000'000'000);
+  BOOST_REQUIRE_EQUAL(
+    runShell(cmdW(other.walletHex, "asset deploy-bundle first " + dir + " --days 2")).exitCode, 0);
+  auto dep = runShell(cmd("asset deploy-bundle second " + dir + " --days 2"));
+  BOOST_CHECK_EQUAL(dep.exitCode, 0);
+  assertContains(dep.out, "belongs to another account");
+
+  auto own = runShell(cmdW(other.walletHex, "asset deploy-bundle third " + dir + " --days 2"));
+  BOOST_CHECK_EQUAL(own.exitCode, 0);
+  assertNotContains(own.out, "belongs to another account");
+}
+
+// A reused block that ends before the asked days gives a warning.
+BOOST_AUTO_TEST_CASE(AReusedBlockWithFewDaysGivesAWarning) {
+  auto dir = makeBundle("big", kBigSource, "s6");
+  BOOST_REQUIRE_EQUAL(runShell(cmd("asset deploy-bundle short " + dir + " --days 2")).exitCode, 0);
+  auto dep = runShell(cmd("asset deploy-bundle longer " + dir + " --days 9"));
+  BOOST_CHECK_EQUAL(dep.exitCode, 0);
+  assertContains(dep.out, "prepaid days left");
+}
+
 BOOST_AUTO_TEST_SUITE_END()

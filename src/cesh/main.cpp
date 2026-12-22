@@ -2020,9 +2020,9 @@ int ceshRun(int argc, char* argv[]) {
       // "chunk <64-hex-key> <file>", "table <64-hex-key> <file> [root]"
       // and one "boot - boot.bin"; comments start with '#'. Chunks and
       // tables are created at their manifest keys first, the boot loader
-      // last under the user-chosen id. Chunk/table keys are derived from
-      // their content, so CES_ERROR_ASSET_EXISTS means the identical
-      // block is already on the ledger: count it as reused and move on.
+      // last under the user-chosen id. A block that exists is reused only if
+      // its content is the same: the keys come from the content, but the
+      // ledger lets anyone make any asset at a free key.
       std::filesystem::path dir(bundle_dir_arg);
       std::ifstream mf(dir / "manifest.txt");
       if (!mf) {
@@ -2055,11 +2055,41 @@ int ceshRun(int argc, char* argv[]) {
           std::cerr << "Deploy Failed: bad manifest line: " << line << "\n";
           return 1;
         }
-        uint8_t rc = cc.createAsset(parseAssetKey(keyHex), readBlock(file),
-                                    asset_days_arg);
+        const auto key = parseAssetKey(keyHex);
+        const AssetData block = readBlock(file);
+        uint8_t rc = cc.createAsset(key, block, asset_days_arg);
         if (rc == CES_OK) {
           ++created;
         } else if (rc == CES_ERROR_ASSET_EXISTS) {
+          HashPrefix owner{};
+          AssetData there{};
+          uint16_t balance = 0;
+          uint32_t price = 0;
+          rc = cc.queryAsset(key, owner, there, balance, price);
+          if (rc != CES_OK) {
+            std::cerr << "Deploy Failed: cannot read " << kind << " " << file << " ("
+                      << keyHex << "): " << errorString(rc) << "\n";
+            return 1;
+          }
+          if (there != block) {
+            std::cerr << "Deploy Failed: another asset is at the key of " << kind << " "
+                      << file << " (" << keyHex << "). Make the bundle with another --salt.\n";
+            return 1;
+          }
+          if (owner != cc.getMyId()) {
+            // Only the signed query has the flags of the asset.
+            std::vector<AssetEntry> found;
+            const bool sealed = cc.queryAssetSigned(key, 0, found) == CES_OK &&
+                                !found.empty() && isAssetImmutable(found[0].balance);
+            if (!sealed)
+              std::cerr << "Warning: " << kind << " " << file << " belongs to another account, "
+                           "which can change your code later. Another --salt makes blocks of "
+                           "your own.\n";
+          }
+          if (assetDays(balance) < asset_days_arg)
+            std::cerr << "Warning: " << kind << " " << file << " has only "
+                      << assetDays(balance) << " prepaid days left; cesh asset fund "
+                      << keyHex << " --days N adds some\n";
           ++reused;
         } else {
           std::cerr << "Deploy Failed: " << kind << " " << file << " ("
