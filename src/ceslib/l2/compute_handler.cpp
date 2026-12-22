@@ -204,6 +204,8 @@ constexpr uint8_t kIpcTagL2CallResult   = 0x1d;  // child → server (asks to st
 // Status byte of kIpcTagL2CallResult. Each other value is "no handler".
 constexpr uint8_t kL2CallAccepted       = 0;
 constexpr uint8_t kL2CallBusy           = 2;
+// The program ends, and did not start this call, which it had asked for.
+constexpr uint8_t kL2CallNotStarted     = 3;
 constexpr uint8_t kIpcTagL2CallGo       = 0x21;  // server -> child ([u64 callId][u8 start?])
 constexpr uint8_t kIpcTagConnTaken      = 0x22;  // child → server ([u64 connId][u32 len]: takes a CONN_DATA_IN)
 constexpr uint8_t kIpcTagL2CallReply    = 0x1f;  // child → server (on_l2call return bytes)
@@ -6833,7 +6835,9 @@ void ComputeHandler::l2Result(uint64_t pid, uint64_t callId, uint8_t status) {
   if (!live) return;
   // Refund now (empty reply), the payee is never touched.
   it->second.report(callId,
-                    status == kL2CallBusy ? L2CallOutcome::Busy : L2CallOutcome::NoHandler,
+                    status == kL2CallBusy         ? L2CallOutcome::Busy
+                    : status == kL2CallNotStarted ? L2CallOutcome::Timeout
+                                                  : L2CallOutcome::NoHandler,
                     minx::Hash{}, ces::Bytes{});
   pendingL2_.erase(it);
 }

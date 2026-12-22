@@ -171,6 +171,7 @@ constexpr uint16_t METHOD_LOAD                   = 0x0241;
 constexpr uint8_t L2_CALL_ACCEPTED   = 0;
 constexpr uint8_t L2_CALL_NO_HANDLER = 1;
 constexpr uint8_t L2_CALL_BUSY       = 2;
+constexpr uint8_t L2_CALL_NOT_STARTED = 3;  // the isolate ends, and did not start the call
 
 constexpr uint8_t STATUS_OK               = 0x00;
 constexpr uint8_t STATUS_NOT_CONNECTED    = 0x01;
@@ -4053,6 +4054,23 @@ void dispatch_isolate_frame(Worker& w, uint64_t inst_id, Frame f) {
   }
 }
 
+// The calls that this isolate asked for and did not start. Their callers get their
+// credits back. A task that never ran has the status 0, and one that waits has
+// LUA_YIELD.
+void give_back_unstarted_calls(Worker& w, const Isolate& iso) {
+  auto back = [&](uint64_t callId) {
+    std::vector<uint8_t> rb;
+    put_u64(rb, callId);
+    rb.push_back(L2_CALL_NOT_STARTED);
+    w.enqueue_frame(iso.inst_id, TAG_L2_CALL_RESULT, 0, rb.data(), rb.size());
+  };
+  for (const auto& [callId, f] : iso.l2call_wait) back(callId);
+  for (const auto& rc : iso.ready) {
+    auto it = iso.l2call_co.find(rc.co);
+    if (it != iso.l2call_co.end() && lua_status(rc.co) == 0) back(it->second.call_id);
+  }
+}
+
 void reap_dead_isolates(Worker& w) {
   if (w.reap_list.empty()) return;
   auto list = std::move(w.reap_list);
@@ -4063,6 +4081,7 @@ void reap_dead_isolates(Worker& w) {
     auto iso = std::move(it->second);
     w.isolates.erase(it);
 
+    give_back_unstarted_calls(w, *iso);
     if (!iso->spawn_ack_sent) {
       uint8_t st = SPAWN_STATUS_RUNTIME;
       if (iso->exit_reason == EXIT_REASON_OOM) st = SPAWN_STATUS_OOM;

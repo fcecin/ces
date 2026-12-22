@@ -198,6 +198,7 @@ std::map<uint64_t, Frame> g_l2call_wait;         // asked to start, by callId
 std::map<lua_State*, uint64_t>  g_l2call_co;     // on_l2call coroutine -> its callId (reply)
 static void resume_coro(lua_State* mainL, lua_State* co, int nargs);
 static void flush_net_usage();
+[[noreturn]] static void end_process(int code);
 static void conn_advance(lua_State* mainL, uint64_t id);
 static void luarpc_advance(lua_State* mainL, uint64_t id);
 static void drain_luarpc_advance(lua_State* mainL);

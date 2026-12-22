@@ -14,6 +14,7 @@
 #include "test_e2e_common.h"
 #include "test_http.h"
 
+#include <ces/buffer.h>
 #include <ces/l2/compute_client.h>
 #include <ces/l2/compute_handler.h>
 #include <ces/l2/file_client.h>
@@ -23,6 +24,8 @@
 #include <ces/server.h>
 #include <ces/webadmin.h>
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
@@ -2089,6 +2092,71 @@ ces.run()
   BOOST_CHECK_LE(got, 64);
   BOOST_CHECK(runSync(env.server->_rpcTaskIOExecutor(),
                       [&] { return h->instanceExists(r.pid); }));
+  cc.disconnect();
+}
+
+namespace {
+// Gives the program eight calls in one go, "end" first, and waits for the outcomes.
+std::vector<int> eightCalls(CesServer& s, uint64_t pid) {
+  auto out = std::make_shared<std::array<std::atomic<int>, 8>>();
+  for (auto& o : *out) o = -1;
+  runSync(s._rpcTaskIOExecutor(), [&] {
+    for (size_t i = 0; i < out->size(); ++i) {
+      const std::string memo = i == 0 ? "end" : "x";
+      L2CallRequest req;
+      req.callId = 900'000 + i;
+      req.payer.fill(1);
+      req.value = 1000;
+      ces::Buffer::put<uint64_t>(req.blob, pid);
+      req.blob.insert(req.blob.end(), memo.begin(), memo.end());
+      const uint8_t rc = s.computeHandler()->cesplexL2Call(
+          req, [out, i](uint64_t, L2CallOutcome o, const minx::Hash&, const ces::Bytes&) {
+            (*out)[i] = static_cast<int>(o);
+          });
+      if (rc != CES_OK) (*out)[i] = 100 + rc;
+    }
+  });
+  BOOST_CHECK(waitUntil([&] {
+    return std::all_of(out->begin(), out->end(), [](const auto& o) { return o >= 0; });
+  }));
+  return std::vector<int>(out->begin(), out->end());
+}
+}  // namespace
+
+// The first call ends the program. It pays. The calls that did not start are refunded, also
+// when the server had said to start them.
+BOOST_AUTO_TEST_CASE(CallsThatAnEndingProgramDidNotStartAreRefunded) {
+  ScaleServer env([](CesConfig& cfg) { cfg.computeWorkerCount = 1; });
+  env.uploadFile(env.alice, "/p/ends.lua", R"lua(
+function on_l2call(memo)
+  if memo == "end" then error("the end") end
+  return "ok"
+end
+ces.run()
+)lua");
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", env.rpcPort, env.alice));
+  for (const ServiceTier tier : {ServiceTier::Micro, ServiceTier::Dedicated}) {
+    BOOST_TEST_CONTEXT("tier " << int(tier)) {
+      CesComputeClient::ServiceCreateParams p;
+      p.path = "ends" + std::to_string(int(tier)) + "@alice";
+      p.codePath = "/p/ends.lua";
+      p.initialDeposit = 20'000'000;
+      p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::Manual);
+      p.tier = static_cast<uint8_t>(tier);
+      p.autoStart = true;
+      CesComputeClient::ServiceCreateResult r;
+      CES_REQUIRE_OK(cc.serviceCreate(p, r));
+      ces::Bytes rep;
+      CES_REQUIRE_OK(cc.callByName(p.path, 0, {'h', 'i'}, rep));   // it takes calls now
+      BOOST_REQUIRE_EQUAL(std::string(rep.begin(), rep.end()), "ok");
+
+      const std::vector<int> out = eightCalls(*env.server, r.pid);
+      BOOST_CHECK_EQUAL(out[0], static_cast<int>(L2CallOutcome::Delivered));
+      for (size_t i = 1; i < out.size(); ++i)
+        BOOST_CHECK_EQUAL(out[i], static_cast<int>(L2CallOutcome::Timeout));
+    }
+  }
   cc.disconnect();
 }
 

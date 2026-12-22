@@ -323,8 +323,7 @@ static void resume_coro(lua_State* mainL, lua_State* co, int nargs) {
     bool handler = g_error_co.count(co) > 0;
     if (handler || r == LUA_ERRMEM || !deliver_error(mainL, err)) {
       host_log(4, std::string(handler ? "error handler: " : "uncaught: ") + err);
-      flush_net_usage();
-      ::_exit(1);
+      end_process(1);
     }
   }
 
@@ -603,6 +602,35 @@ static void flush_net_usage() {
   }
 }
 
+// The calls that this program asked for and did not start. Their callers get their
+// credits back. A task that never ran has the status 0, and one that waits has
+// LUA_YIELD.
+static void give_back_unstarted_calls() {
+  auto back = [](uint64_t callId) {
+    std::vector<uint8_t> rb;
+    put_u64(rb, callId);
+    rb.push_back(3);   // kL2CallNotStarted of compute_handler.cpp
+    write_frame(TAG_L2_CALL_RESULT, 0, rb.data(), rb.size());
+  };
+  for (const auto& [callId, f] : g_l2call_wait) back(callId);
+  for (const auto& rc : g_ready) {
+    auto it = g_l2call_co.find(rc.co);
+    if (it != g_l2call_co.end() && lua_status(rc.co) == 0) back(it->second);
+  }
+}
+
+// End this process. The server first gets the channel usage and the calls that did not
+// start. Then the process reads until the server closes the socket, so the server
+// reads all of it.
+[[noreturn]] static void end_process(int code) {
+  flush_net_usage();
+  give_back_unstarted_calls();
+  ::shutdown(g_sock_fd, SHUT_WR);
+  char buf[4096];
+  while (::read(g_sock_fd, buf, sizeof buf) > 0) {}
+  ::_exit(code);
+}
+
 // ces.exit() — does not return. Ends this instance from any context: the
 // process sends the channel usage that it has, then exits with status 0. The
 // server sees the IPC socket close and removes the instance at once. Files
@@ -610,8 +638,7 @@ static void flush_net_usage() {
 // the work of the program is not lost. A pcall cannot catch the exit, and no
 // code runs after it.
 int lua_ces_exit(lua_State* /*L*/) {
-  flush_net_usage();
-  ::_exit(0);
+  end_process(0);
 }
 
 // The UNIFIED event loop — ces.run() (= ces.conn.run).
