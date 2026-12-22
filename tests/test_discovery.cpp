@@ -8,6 +8,7 @@
 
 #include "test_ext_common.h"
 #include "test_compute_wait.h"
+#include "test_lua_conn_common.h"
 
 #include <ces/l2/compute_handler.h>
 #include <ces/extension_manager.h>
@@ -232,6 +233,36 @@ BOOST_AUTO_TEST_CASE(ARemovedPeerDoesNotComeBack) {
   BOOST_CHECK_MESSAGE(peerSet(a.server.get()).count(b.pub) == 0, "B is back");
   stopExt(a);
   stopExt(b);
+}
+
+// The walk through the list goes on at its place when the list is cut.
+BOOST_FIXTURE_TEST_CASE(ACutListKeepsThePlaceOfTheCrawl, LuaConnFixture) {
+  std::string src = readExtSource("discovery");
+  const size_t end = src.find("\nCES_MANIFEST = {");      // the start of the program
+  BOOST_REQUIRE(end != std::string::npos);
+  src.resize(end);
+  src += R"lua(
+
+local reg = require("registry").open(nil, 10)
+for i = 1, 10 do reg:hear("h" .. i .. ".example:1", "test") end
+for _ = 1, 4 do reg:slice(1) end
+reg:seen("h9.example:1", string.rep("k", 32), 0)
+reg:prune(9)
+ces.conn.set_listener({ hello = reg:slice(1)[1] })
+ces.run()
+)lua";
+  const std::string path = "/h/" + ownerKey.getPublicKeyHexStr() + "/registry.lua";
+  uploadScript(path, src);
+  const uint64_t pid = launchScript(path);
+  BOOST_REQUIRE(waitInstanceListening(*server, pid));
+  PlexLuaPeer peer;
+  BOOST_REQUIRE(peer.start() != 0);
+  ces::BindDigest digest{};
+  BOOST_REQUIRE(peer.bind(rpcPort, userKey, digest));
+  const std::string next = peer.attach(userKey, digest, pid).hello;
+  peer.closeStream();
+  // The cut takes one of the nine unknown addresses. When it is h5, h6 comes next.
+  BOOST_CHECK_MESSAGE(next == "h5.example:1" || next == "h6.example:1", next);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

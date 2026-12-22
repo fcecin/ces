@@ -475,10 +475,24 @@ function Registry:serialize()
   return table.concat(lines, "\n")
 end
 
--- Drop the registry to the healthiest MAX_RECORDS. No-op under the cap, so the
--- common case (a small library) keeps its natural insertion order, which the
--- crawl/pull cursors page through. Called at save time, so intake never has to
--- fight the cap mid-merge.
+-- Keep only the records of `keep` (addr -> record). The insertion order stays, and
+-- each cursor stays at its next address. Else the crawl and the pull would begin again
+-- at each save, and never come to the end of a large library.
+function Registry:keep_only(keep)
+  local order, cursor, pcursor = {}, 1, 1
+  for i, addr in ipairs(self.order) do
+    if keep[addr] then
+      order[#order + 1] = addr
+      if i < self.cursor  then cursor  = #order + 1 end
+      if i < self.pcursor then pcursor = #order + 1 end
+    end
+  end
+  self.byaddr, self.order = keep, order
+  self.cursor, self.pcursor = cursor, pcursor
+end
+
+-- Drop the registry to the healthiest MAX_RECORDS. No-op under the cap. Called at
+-- save time, so intake never has to fight the cap mid-merge.
 function Registry:prune(maxn)
   maxn = maxn or MAX_RECORDS
   if #self.order <= maxn then return end
@@ -490,12 +504,9 @@ function Registry:prune(maxn)
     if a.recip ~= b.recip then return a.recip end          -- reciprocating first
     return (a.last_seen or 0) > (b.last_seen or 0)          -- most recent first
   end)
-  local keep, order = {}, {}
-  for i = 1, maxn do
-    local r = recs[i]; keep[r.addr] = r; order[#order + 1] = r.addr
-  end
-  self.byaddr, self.order = keep, order
-  self.cursor, self.pcursor = 1, 1
+  local keep = {}
+  for i = 1, maxn do keep[recs[i].addr] = recs[i] end
+  self:keep_only(keep)
 end
 
 -- Parse the persisted file into RAM. Throws on a malformed file so load() can
@@ -553,17 +564,14 @@ local function write_exact(path, data)
   ces.file_write(path, 0, data)
 end
 
--- Forget the hosts we gave up on. Rebuilds byaddr/order without DEAD entries;
--- the cursors self-correct (slice/next_pullable wrap past the end). Called at
--- save time, so a given-up host lingers at most one flush before it's gone and
--- becomes re-learnable from a fresh sighting.
+-- Forget the hosts we gave up on. Called at save time, so a given-up host lingers at
+-- most one flush before it's gone and becomes re-learnable from a fresh sighting.
 function Registry:drop_dead()
-  local keep, order = {}, {}
-  for _, addr in ipairs(self.order) do
-    local r = self.byaddr[addr]
-    if r.state ~= M.DEAD then keep[addr] = r; order[#order + 1] = addr end
+  local keep = {}
+  for addr, r in pairs(self.byaddr) do
+    if r.state ~= M.DEAD then keep[addr] = r end
   end
-  self.byaddr, self.order = keep, order
+  self:keep_only(keep)
 end
 
 function Registry:save()
