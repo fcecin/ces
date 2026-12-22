@@ -6686,6 +6686,24 @@ void FileHandler::startupReconcile() {
          it.increment(swec)) {
       if (!it->is_regular_file(swec)) continue;
       const std::string fn = it->path().filename().string();
+      // Content with no sidecar is the rest of a SEAL or HEAD_PUT that stopped
+      // between the rename and the sidecar. Nothing can read it, and its name
+      // would stay taken (checkPathConflict).
+      const std::string name =
+          "/" + it->path().lexically_relative(dir).generic_string();
+      std::string pubHex, label;
+      minx::Hash pub{};
+      const bool isCas =
+          name.size() == 7 + 64 && name.rfind("/p/cas/", 0) == 0 &&
+          name.find_first_not_of("0123456789abcdef", 7) == std::string::npos;
+      if (isCas || parseHeadPath(name, pubHex, pub, label)) {
+        std::error_code scec;
+        if (!std::filesystem::exists(resolveSidecarPath(dir, name), scec) && !scec) {
+          LOGWARNING << "file: removed content with no sidecar" << SVAR(name);
+          std::filesystem::remove(it->path(), scec);
+        }
+        continue;
+      }
       if (fn.rfind(".cas.tmp.", 0) == 0 ||
           fn.find(".head.tmp.") != std::string::npos ||
           fn.find(".head.bak.") != std::string::npos) {

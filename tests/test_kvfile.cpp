@@ -967,4 +967,47 @@ BOOST_AUTO_TEST_CASE(TheDailyPassLetsOtherWorkRun) {
   BOOST_CHECK_EQUAL(runSync(ex, left), 0u);
 }
 
+// A crash between the rename of the content and the sidecar leaves a file with no
+// sidecar. The next boot removes it, so the same name works again.
+BOOST_AUTO_TEST_CASE(ACrashInASealOrAHeadLeavesTheNameFree) {
+  const std::string body = "sealed bytes";
+  const std::string pub = toHex(ownerKey.getPublicKeyAsHash());
+  const std::string cas = "/p/cas/" + toHex(ces::sha256(
+      reinterpret_cast<const uint8_t*>(body.data()), body.size()));
+  const std::string head = "/p/key/" + pub + "/profile";
+  for (const auto& [name, bytes] : {std::pair{cas, body}, std::pair{head, std::string("{}")}}) {
+    fs::create_directories(contentPath(name).parent_path());
+    std::ofstream(contentPath(name).string(), std::ios::binary) << bytes;
+  }
+  restartServer();
+  server->_brr(ownerKey.getPublicKeyAsHash(), 100'000'000'000ull);
+  server->_drainLogic();
+
+  CesFileClient fc;
+  fc.setServerPubkey(server->_serverKeyPair().getPublicKeyAsHash());
+  CES_REQUIRE_OK(fc.connect("localhost", rpcPort, ownerKey));
+  const std::string stage = home() + "stage.bin";
+  uint64_t bal = 0, cost = 0;
+  CES_REQUIRE_OK(fc.create(stage, body.size(), 0, 20'000'000'000ull, bal, cost));
+  CES_REQUIRE_OK(fc.write(stage, 0, b_(body), bal));
+  std::string path;
+  minx::Hash sha;
+  bool dedup = false;
+  CES_CHECK_OK(fc.sealCas(stage, path, sha, bal, dedup));
+  BOOST_CHECK_EQUAL(path, cas);
+
+  const ces::Bytes payload = b_("{\"v\":1}");
+  const uint64_t seq = static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::system_clock::now().time_since_epoch()).count());
+  const std::string canon = "CESH1|" + pub + "|profile|" + std::to_string(seq) + "|" +
+      toHex(ces::sha256(payload.data(), payload.size()));
+  bool updated = false;
+  uint64_t gotSeq = 0;
+  CES_CHECK_OK(fc.headPut(head, seq, 20'000'000'000ull, 0,
+                          ownerKey.signData(canon.data(), canon.size()), payload,
+                          updated, gotSeq, bal));
+  BOOST_CHECK(updated);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
