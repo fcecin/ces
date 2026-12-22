@@ -262,4 +262,18 @@ BOOST_AUTO_TEST_CASE(Wrap_BreaksAtSpaces) {
                     "❯ write a lua\n  program hello.lua");
 }
 
+// A wide character takes two columns: the rows and the caret count them.
+BOOST_AUTO_TEST_CASE(Footer_WideCharactersTakeTwoColumns) {
+  BOOST_CHECK_EQUAL(displayWidth("日本語 ok"), 9u);
+  BOOST_CHECK_EQUAL(displayWidth("한 \xf0\x9f\x98\x80"), 5u);   // an emoji
+  FooterState st;
+  for (int i = 0; i < 45; ++i) st.text += "日";
+  st.cursor = st.text.size();
+  Footer f = renderFooter(st, 80);
+  for (auto& l : f.lines) BOOST_CHECK_LT(displayWidth(l), 80u);
+  BOOST_CHECK_EQUAL(f.lines.size(), 6u);   // the input takes two rows
+  BOOST_CHECK_EQUAL(f.caretRow, 2u);
+  BOOST_CHECK_EQUAL(f.caretCol, 14u);      // 38 fit after the prompt in 79 columns, and 7 go on
+}
+
 BOOST_AUTO_TEST_SUITE_END()

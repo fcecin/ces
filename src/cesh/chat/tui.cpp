@@ -31,6 +31,27 @@ namespace {
 
 bool isCont(char c) { return (static_cast<unsigned char>(c) & 0xC0) == 0x80; }
 
+// Columns that the character at `i` takes on a terminal: 2 for the wide
+// characters of East Asia and emoji, 0 for a mark on the character before it.
+size_t widthAt(const std::string& s, size_t i) {
+  const auto c = static_cast<unsigned char>(s[i]);
+  const size_t more = (c & 0xE0) == 0xC0 ? 1 : (c & 0xF0) == 0xE0 ? 2 : (c & 0xF8) == 0xF0 ? 3 : 0;
+  uint32_t cp = more == 0 ? c : c & (0x3Fu >> more);
+  for (size_t k = 1; k <= more && i + k < s.size() && isCont(s[i + k]); ++k)
+    cp = (cp << 6) | (static_cast<unsigned char>(s[i + k]) & 0x3F);
+  struct Range { uint32_t first, last; };
+  static constexpr Range kMarks[] = {{0x300, 0x36F}, {0x200B, 0x200F}, {0x20D0, 0x20FF}, {0xFE00, 0xFE0F}};
+  static constexpr Range kWide[] = {
+    {0x1100, 0x115F}, {0x2E80, 0x303E}, {0x3041, 0xA4CF}, {0xAC00, 0xD7A3}, {0xF900, 0xFAFF},
+    {0xFE30, 0xFE6F}, {0xFF01, 0xFF60}, {0xFFE0, 0xFFE6}, {0x1F300, 0x1F64F}, {0x1F680, 0x1F6FF},
+    {0x1F900, 0x1F9FF}, {0x20000, 0x3FFFD}};
+  for (const Range& r : kMarks)
+    if (cp >= r.first && cp <= r.last) return 0;
+  for (const Range& r : kWide)
+    if (cp >= r.first && cp <= r.last) return 2;
+  return 1;
+}
+
 const char* kOff = "\x1b[0m";
 const char* kDim = "\x1b[2m";
 const char* kBold = "\x1b[1m";
@@ -125,17 +146,20 @@ void out(const std::string& s) {
 
 #endif
 
-// Split `s` into rows of at most `w` code points.
+// Split `s` into rows of at most `w` columns.
 std::vector<std::string> wrap(const std::string& s, size_t w) {
   std::vector<std::string> rows(1);
   size_t n = 0;
   for (size_t i = 0; i < s.size(); ++i) {
-    if (!isCont(s[i]) && n == w) {
-      rows.emplace_back();
-      n = 0;
+    if (!isCont(s[i])) {
+      const size_t cw = widthAt(s, i);
+      if (n + cw > w) {
+        rows.emplace_back();
+        n = 0;
+      }
+      n += cw;
     }
     rows.back() += s[i];
-    if (!isCont(s[i])) ++n;
   }
   return rows;
 }
@@ -152,8 +176,9 @@ std::string cut(const std::string& s, size_t w) {
       continue;
     }
     if (!isCont(s[i])) {
-      if (n + 1 >= w) break;
-      ++n;
+      const size_t cw = widthAt(s, i);
+      if (n + cw >= w) break;
+      n += cw;
     }
     o += s[i];
   }
@@ -266,7 +291,7 @@ size_t displayWidth(const std::string& s) {
       while (i < s.size() && s[i] != 'm') ++i;
       continue;
     }
-    if (!isCont(s[i])) ++n;
+    if (!isCont(s[i])) n += widthAt(s, i);
   }
   return n;
 }
@@ -291,18 +316,22 @@ Footer renderFooter(const FooterState& st, size_t cols) {
     caretCol = 0;
   } else {
     std::string shown = st.text;
+    std::string before = st.text.substr(0, std::min(st.cursor, st.text.size()));
     if (st.mode == FooterState::Mode::Secret) {
-      shown.clear();
-      for (char c : st.text)
-        if (!isCont(c)) shown += "•";
+      auto dots = [](const std::string& s) {
+        std::string o;
+        for (char c : s)
+          if (!isCont(c)) o += "•";
+        return o;
+      };
+      shown = dots(shown);
+      before = dots(before);
     }
-    size_t caretCp = 0;
-    for (size_t i = 0; i < st.cursor && i < st.text.size(); ++i)
-      if (!isCont(st.text[i])) ++caretCp;
-    const size_t promptW = displayWidth(st.prompt);
     auto rows = wrap(st.prompt + shown, inner);
-    size_t at = promptW + caretCp;
-    size_t row = at / inner, col = at % inner;
+    // The caret is where the text before it ends.
+    const auto head = wrap(st.prompt + before, inner);
+    size_t row = head.size() - 1, col = displayWidth(head.back());
+    if (col >= inner) { ++row; col = 0; }
     if (row >= rows.size()) rows.emplace_back();
     // At most 6 rows of input: keep the caret's row in view.
     size_t first = row >= 6 ? row - 5 : 0;
