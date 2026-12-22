@@ -184,6 +184,7 @@ constexpr uint8_t kIpcTagListenOff    = 0x0a;  // child → server
 constexpr uint8_t kIpcTagLog          = 0x0b;  // child → server (ces.log)
 constexpr uint8_t kIpcTagHostLog      = 0x0c;  // child → server (host C++)
 constexpr uint8_t kIpcTagNetUsage     = 0x15;  // child -> server (channel usage)
+constexpr uint8_t kIpcTagDirectConns  = 0x23;  // child -> server ([u32 open dials into the program])
 
 // Extension contract (must match cesluajitd TAG_EXT_*).
 constexpr uint8_t kIpcTagExtRegister    = 0x0d;  // child → server
@@ -521,6 +522,7 @@ struct Instance : std::enable_shared_from_this<Instance> {
   std::shared_ptr<boost::asio::steady_timer> hibernateTimer;
   uint32_t activeConnCount = 0;  // mirrored by activeConns.size()
   std::set<uint64_t> activeConns;
+  uint32_t directConns = 0;  // the open dials into the instance's own port
   // The paid calls that the program works on, from the start to the reply frame.
   // One whose caller is gone stays here, because the program goes on with it.
   std::set<uint64_t> runningCalls;
@@ -1730,6 +1732,12 @@ void handleChildFrame(std::shared_ptr<Instance> inst) {
     const char* msg = reinterpret_cast<const char*>(body.data() + kIpcHdr + 1);
     inst->lastLog.assign("[host] ").append(msg, mlen);  // host-side death diagnostic
     emitHostLog(inst->pid, inst->sourceName, level, msg, mlen);
+    return;
+  }
+  if (tag == kIpcTagDirectConns) {
+    if (inst->worker || body.size() < kIpcHdr + sizeof(uint32_t)) return;
+    inst->directConns = ces::Buffer::peek<uint32_t>(body.data() + kIpcHdr);
+    inst->lastActiveUs = getMicrosSinceEpoch();
     return;
   }
   if (tag == kIpcTagNetUsage) {
@@ -4688,8 +4696,8 @@ void idleCheckTick(ComputeHandler& H) {
   for (auto& [pid, inst] : H.instances_) {
     if (!inst->isService || inst->hibernating) continue;
     if (inst->wakePolicy != static_cast<uint8_t>(ServiceWakePolicy::WakeOnCall)) continue;
-    if (!inst->activeConns.empty() || !inst->runningCalls.empty() ||
-        busyPids.count(pid)) continue;
+    if (!inst->activeConns.empty() || inst->directConns > 0 ||
+        !inst->runningCalls.empty() || busyPids.count(pid)) continue;
 
     if (inst->idleSleepS > 0 &&
         now >= inst->lastActiveUs + uint64_t(inst->idleSleepS) * 1'000'000ULL) {

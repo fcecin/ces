@@ -17,6 +17,7 @@ constexpr uint8_t  TAG_LISTEN_OFF    = 0x0a;  // child → server
 constexpr uint8_t  TAG_LOG           = 0x0b;  // child → server (ces.log, one-way)
 constexpr uint8_t  TAG_HOST_LOG      = 0x0c;  // child → server (host C++, one-way)
 constexpr uint8_t  TAG_NET_USAGE     = 0x15;  // child -> server (channel usage, one-way)
+constexpr uint8_t  TAG_DIRECT_CONNS  = 0x23;  // child -> server ([u32 open inbound direct conns])
 
 // Extension contract (ces.extension_admin{}). REGISTER/REP/DISABLE_SELF flow child →
 // server; REQ/CONFIG flow server → child. EXT_REQ carries a corr_id the child

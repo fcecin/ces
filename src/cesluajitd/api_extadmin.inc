@@ -582,7 +582,8 @@ static void drain_io_completions(lua_State* mainL) {
 }
 
 // Send the channel usage that the endpoint's meter queued to the parent
-// (one-way TAG_NET_USAGE). Only the IPC thread may write g_sock_fd.
+// (one-way TAG_NET_USAGE), and the count of the open dials into this program when
+// it changed (TAG_DIRECT_CONNS). Only the IPC thread may write g_sock_fd.
 static void flush_net_usage() {
   for (;;) {
     NetUsageRecord r;
@@ -599,6 +600,14 @@ static void flush_net_usage() {
     put_u64(nb, r.usage.memByteSeconds);
     put_u64(nb, r.usage.ageSeconds);
     write_frame(TAG_NET_USAGE, 0, nb.data(), nb.size());
+  }
+  static uint32_t sent = 0;
+  const uint32_t open = g_luarpc_inbound.load();
+  if (open != sent) {
+    sent = open;
+    std::vector<uint8_t> b;
+    put_u32(b, open);
+    write_frame(TAG_DIRECT_CONNS, 0, b.data(), b.size());
   }
 }
 

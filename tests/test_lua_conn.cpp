@@ -967,4 +967,44 @@ BOOST_FIXTURE_TEST_CASE(AProgramThatEndsDeliversEveryQueuedWrite, SmallWindowLua
   BOOST_CHECK(!peerReadExact(peer, after, 1, std::chrono::seconds(5)));
 }
 
+// A direct dial keeps a service awake, as an ATTACH does. The service goes to
+// sleep after the connection ends.
+BOOST_FIXTURE_TEST_CASE(ADirectDialKeepsAServiceAwake, PayoutLuaConnFixture) {
+  const std::string home = "/h/" + ownerKey.getPublicKeyHexStr();
+  uploadScript(home + "/awake.lua", kEcho);
+
+  CesComputeClient cc;
+  cc.setServerPubkey(server->_serverKeyPair().getPublicKeyAsHash());
+  CES_REQUIRE_OK(cc.connect("localhost", rpcPort, ownerKey));
+  CesComputeClient::ServiceCreateParams p;
+  p.path = home + "/awake.svc";
+  p.codePath = home + "/awake.lua";
+  p.initialDeposit = 100'000'000;
+  p.tier = static_cast<uint8_t>(ServiceTier::Dedicated);
+  p.idleSleepS = 3;
+  p.autoStart = true;
+  CesComputeClient::ServiceCreateResult r;
+  CES_REQUIRE_OK(cc.serviceCreate(p, r));
+  cc.disconnect();
+  BOOST_REQUIRE_GT(r.pid, 0u);
+  BOOST_REQUIRE(waitInstanceListening(*server, r.pid));
+  const uint16_t port = server->computeHandler()->testInstanceRpcPort(r.pid);
+  BOOST_REQUIRE(port != 0);
+
+  PlexLuaPeer peer;
+  BOOST_REQUIRE(peer.start() != 0);
+  ces::BindDigest digest{};
+  BOOST_REQUIRE(peer.bind(port, userKey, digest, std::chrono::seconds(3), "/ces/luarpc/1"));
+  // Well past the idle time and the 1 s cadence of its check.
+  for (int i = 0; i < 8; ++i) {
+    std::this_thread::sleep_for(std::chrono::seconds(1));
+    BOOST_REQUIRE(peerWrite(peer, ces::Bytes(16, 'x')));
+    ces::Bytes got;
+    BOOST_REQUIRE_MESSAGE(peerReadExact(peer, got, 16, std::chrono::seconds(5)),
+                          "the service slept under a direct dial, round " << i);
+  }
+  peer.closeStream();
+  BOOST_CHECK(waitInstanceGone(*server, r.pid));
+}
+
 BOOST_AUTO_TEST_SUITE_END()

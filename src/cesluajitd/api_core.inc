@@ -129,6 +129,7 @@ struct LuaRpcConn {
   std::shared_ptr<minx::RudpStream> stream;
   std::deque<std::string> writeQ;   // RudpStream forbids overlapping writes,
   bool writing = false;             //   so we serialize: one in flight.
+  bool inbound = false;             // a dial into this program
   bool closing = false;
   bool closeAfterWrites = false;
   size_t queuedBytes = 0;           // sum of writeQ payloads; bounded by the cap
@@ -138,6 +139,20 @@ struct LuaRpcConn {
 std::map<uint64_t, std::shared_ptr<LuaRpcConn>> g_luarpc_conns;  // strand-only
 uint64_t g_luarpc_next_id = 1;                                   // strand-only
 size_t g_luarpc_held = 0;                                        // strand-only: the sum of held()
+// The open dials into this program. The server sees none of these channels, so
+// flush_net_usage reports the count. An open one keeps a service awake.
+std::atomic<uint32_t> g_luarpc_inbound{0};
+
+// Nudge the unified run() poll on the Lua thread. The endpoint threads
+// can't call into the single-threaded Lua VM, so they queue + wake; run()
+// re-enters Lua to dispatch.
+void luarpc_wake() {
+  if (g_luarpc_wakefd >= 0) {
+    uint64_t one = 1;
+    ssize_t w = ::write(g_luarpc_wakefd, &one, sizeof(one));
+    (void)w;
+  }
+}
 
 // Take a conn out of the map, and free what waits for it.
 void luarpc_forget(uint64_t id) {
@@ -148,6 +163,9 @@ void luarpc_forget(uint64_t id) {
   c->writeQ.clear();
   c->queuedBytes = 0;
   g_luarpc_conns.erase(it);
+  if (!c->inbound) return;
+  g_luarpc_inbound.fetch_sub(1);
+  luarpc_wake();
 }
 
 // Per-channel resource usage the endpoint's ChannelMeter reports (endpoint
@@ -169,14 +187,7 @@ void luarpc_push(LuaRpcEvent e) {
     std::lock_guard<std::mutex> lk(g_luarpc_mx);
     g_luarpc_inq.push_back(std::move(e));
   }
-  // Nudge the unified run() poll on the Lua thread. The endpoint threads
-  // can't call into the single-threaded Lua VM, so they queue + wake; run()
-  // re-enters Lua to dispatch.
-  if (g_luarpc_wakefd >= 0) {
-    uint64_t one = 1;
-    ssize_t w = ::write(g_luarpc_wakefd, &one, sizeof(one));
-    (void)w;
-  }
+  luarpc_wake();
 }
 
 // Endpoint strand: drain a conn's writeQ, one async_write at a time.
@@ -396,6 +407,8 @@ public:
     uint64_t id = g_luarpc_next_id++;
     auto c = std::make_shared<LuaRpcConn>();
     c->stream = std::move(stream);
+    c->inbound = true;
+    g_luarpc_inbound.fetch_add(1);
     LuaRpcEvent opened{LuaRpcEvent::Type::Opened, id, {}, {}};
     const ces::Hash& pk = bound.boundPubkey.getHash();
     std::memcpy(opened.peer.data(), pk.data(), opened.peer.size());
