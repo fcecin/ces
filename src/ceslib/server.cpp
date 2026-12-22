@@ -8456,10 +8456,14 @@ void CesServer::peerMinerLoop() {
     // Pick the neediest reachable peer: largest positive gap (target - progress).
     int bestIdx = -1;
     int64_t bestGap = 0;
+    // A peer with a higher minimum difficulty gets no work from us.
+    const uint8_t maxDiff = std::max<uint8_t>(
+      cfg_.minDiff + PEER_MINER_DIFF_MARGIN, PEER_MINER_DIFF_MAX);
 
     for (int i = 0; i < static_cast<int>(candidates.size()); ++i) {
       auto& peer = candidates[i];
       if (peer.declaredAddress.empty()) continue;
+      bool takesWork = false;
       uint8_t peerDiff = 0;   // its minimum, from the handshake below
 
       // Always probe every peer for reachability — a free connect + handshake
@@ -8508,6 +8512,7 @@ void CesServer::peerMinerLoop() {
         // handlers, no separate ces.ping needed on the discovery hot path.
         peer.rpcPort = client.getServerRpcPort();
         peerDiff = client.getMinDifficulty();
+        takesWork = client.getServerPowEngine() != 0 && peerDiff <= maxDiff;
         peer.pingFailures = 0;
         peer.lastCheckTime = minx::getSecsSinceEpoch();
 
@@ -8562,6 +8567,9 @@ void CesServer::peerMinerLoop() {
 
       // Outbound needs a valid reserve reading; inbound is self-measured.
       if (peer.outbound && peer.ourBalanceThere < 0) continue;
+      // A peer that takes no work keeps the full gap for ever. As the choice of
+      // each cycle, it would keep the work from all the others.
+      if (!takesWork) continue;
       int64_t gap = mineTarget(peer) - mineProgress(peer);
       // A peer that is not pinned gets no more than its target. When the smallest
       // solution that it takes is worth more, wait until it proved more.
@@ -8601,8 +8609,6 @@ void CesServer::peerMinerLoop() {
         if (client.connect()) {
           // Skip peers with unreasonable difficulty
           uint8_t peerDiff = client.getMinDifficulty();
-          uint8_t maxDiff = std::max<uint8_t>(
-            cfg_.minDiff + PEER_MINER_DIFF_MARGIN, PEER_MINER_DIFF_MAX);
           if (client.getServerPowEngine() == 0) {
             LOGDEBUG << "peer miner: skipping " << peer.declaredAddress
                      << " (peer has no PoW engine)";

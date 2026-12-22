@@ -1974,6 +1974,37 @@ BOOST_AUTO_TEST_CASE(APeerOfTheOperatorStays) {
   bfs::remove_all(dir, ec);
 }
 
+// A peer with no PoW engine does not keep the work from the other peers.
+BOOST_AUTO_TEST_CASE(APeerThatTakesNoWorkDoesNotBlockTheOthers) {
+  bfs::path dir = makeUniqueTempDir("ces_nowork");
+  minx::Hash priv; priv.fill(0xA6);
+  CesConfig cfg = makePeeringConfig(dir, priv);
+  cfg.peerTarget = 1'000'000;
+  cfg.peerMinerIntervalSecs = 3600;   // one cycle
+  MinedPeer noEngine(1, 0), good(1, 1);
+  auto srv = std::make_unique<CesServer>(cfg);
+  // More inbound work puts the first peer at the top of the table.
+  const auto add = [&](MinedPeer& p, uint64_t inbound) {
+    const minx::Hash key = p.kp.getPublicKeyAsHash();
+    const std::string at = "127.0.0.1:" + std::to_string(p.port);
+    srv->_upsertPeerForTest(key, at, inbound);
+    srv->_addOutboundPeer(key, at);
+  };
+  add(noEngine, 2000);
+  add(good, 1000);
+  BOOST_REQUIRE(srv->start(0) > 0);
+  srv->startPeerMiner();
+  for (int i = 0; i < 300 && srv->_peerMinerCycles() == 0; ++i)
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  BOOST_REQUIRE_EQUAL(srv->_peerMinerCycles(), 1u);
+  BOOST_CHECK_EQUAL(noEngine.infos.load(), 1);
+  BOOST_CHECK_EQUAL(good.infos.load(), 2);
+  srv->stop();
+  srv.reset();
+  boost::system::error_code ec;
+  bfs::remove_all(dir, ec);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 // Resolver::fillHost — give an advertised peer address a routable host from the
