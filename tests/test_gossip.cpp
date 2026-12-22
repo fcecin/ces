@@ -695,4 +695,54 @@ BOOST_AUTO_TEST_CASE(GossipOfTheLargestSizeReachesThePeer) {
   for (int i = 0; i < 2; ++i) servers[i]->stop();
 }
 
+// A signed gossip debits its signer at the server that it names, one time, while
+// it is new.
+BOOST_AUTO_TEST_CASE(ACopyOfAGossipDebitsNobody) {
+  blog::init();
+  auto dir = makeUniqueTempDir("ces_gossip_copy");
+  minx::Hash priv;
+  priv.fill(0x9C);
+  CesServer srv(makeGossipConfig(dir, priv, /*feeTx=*/1000));
+  BOOST_REQUIRE(srv.start(0) > 0);
+  ces::KeyPair signer, dest, otherServer;
+  srv._brr(signer.getPublicKeyAsHash(), 1'000'000);
+  srv.registerSinkTarget(dest.getPublicKeyAsHash());
+  srv._drainLogic();
+
+  const auto gossip = [&](const minx::Hash& serverKey, uint64_t time, uint8_t id) {
+    CesGossip g;
+    g.originId = signer.getPublicKeyAsHash();
+    g.serverId = Account::getMapKey(serverKey);
+    g.reqNonce = CES_NONCELESS;
+    g.authorId = g.originId;
+    g.msgId.fill(id);
+    g.dest = dest.getPublicKeyAsHash();
+    g.budget = 100'000;
+    g.time = time;
+    g.msg = {'h', 'i'};
+    return g.toBytes(signer);
+  };
+  const auto send = [&](const minx::Bytes& bytes) {
+    srv.incomingMessage(
+      minx::SockAddr(boost::asio::ip::address_v6::loopback(), 40000),
+      minx::MinxMessage{0, 0, 0, bytes});
+    srv._drainLogic();
+    return srv._balanceOf(signer.getPublicKeyAsHash());
+  };
+  const minx::Hash here = srv._serverKeyPair().getPublicKeyAsHash();
+  const uint64_t now = ces::getMicrosSinceEpoch();
+
+  // Signed for another server.
+  BOOST_CHECK_EQUAL(send(gossip(otherServer.getPublicKeyAsHash(), now, 1)), 1'000'000);
+  // Signed for this one: one time.
+  const minx::Bytes good = gossip(here, now, 2);
+  BOOST_CHECK_EQUAL(send(good), 900'000);
+  BOOST_CHECK_EQUAL(send(good), 900'000);
+  // Two hours old.
+  BOOST_CHECK_EQUAL(send(gossip(here, now - 7'200'000'000ull, 3)), 900'000);
+  srv.stop();
+  boost::system::error_code ec;
+  bfs::remove_all(dir, ec);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

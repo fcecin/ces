@@ -120,7 +120,7 @@ The server looks up the account by the first 8 bytes of the key, then checks the
 
 **Application datagrams.** A client can send an unsigned datagram to a program on the main port (`CES_APP_COMPUTE_MSG`). It needs no ticket. The server tells the program a sender: the key whose presence is at that address and port. A program can send an unsigned datagram to the presence address of a key (`ces.client_send`), and the client accepts it by its source address only. So this sender is a claim about an address only, and a program must not give a right to it.
 
-**Gossip.** Servers pass `CES_GOSSIP` messages along. Each hop signs again, so a message proves its last sender only, and its author field has no signature. A message id in a bounded cache stops repeats. Gossip uses `CES_NONCELESS`, but it checks no time, so the cutoff after a restart does not cover it (section 13).
+**Gossip.** Servers pass `CES_GOSSIP` messages along. Each hop signs again, so a message proves its last sender only, and its author field has no signature. A message id in a bounded cache stops repeats. The receiver also checks `serverId`, the time, and the signatures that it charged, as for the other `CES_NONCELESS` requests. The cutoff after a restart does not cover gossip (section 13).
 
 **Autoexec.** A server can keep a signed `CES_RUN_ASSET` request and run it at each boot, with no nonce and no time check. This is a deliberate exception to rule 3.
 
@@ -276,7 +276,7 @@ These effects reach past one channel:
 
 | Principle | What it asks | Where CES applies it |
 | --- | --- | --- |
-| Freshness | A signature is good one time: the verifier gives a challenge, or keeps the messages that it saw | The CesPlex challenge; the account nonce; the deduplication of `CES_NONCELESS` (in memory, with a cutoff after a restart); gossip has only a cache of message ids |
+| Freshness | A signature is good one time: the verifier gives a challenge, or keeps the messages that it saw | The CesPlex challenge; the account nonce; the deduplication of `CES_NONCELESS` (in memory, with a cutoff after a restart); gossip has no cutoff after a restart |
 | Name the receiver | A signed message names its receiver, so another receiver refuses it | `serverId` in each signed request; the server key in each bind, and so in each per-op verb, which signs the bind digest (section 6) |
 | Channel binding | An authentication belongs to one channel | The CesPlex challenge: a value that the server makes for one channel, and that the client signs. With no key agreement, a party in the middle can still pass a bind on. It can pass it to the same server for each client, and to another server when the client expects no key. |
 | Intended identity | The signer signs the identity that it meant, from a key that it already holds, not one that the other side announced | Each client with an expected key. A client with no expected key accepts this risk (rule 5). |
@@ -295,8 +295,8 @@ These effects reach past one channel:
 - The spent proofs of work are in memory, and the default `pow_delay` is 0, so a spent solution is good again after a restart.
 - `CesPlexChannel` logs a response that fails its signature check, and goes on (section 6).
 - MinxProxy takes an `INFO` from any source as the reply of its server, and caches its key before it checks the ticket.
-- Gossip has no `serverId` check on its path, and its author field has no signature (section 5).
-- Gossip checks no time. After a restart, or after the cache drops the message id, a copy of a signed hop debits its sender again (section 5).
+- The author field of a gossip has no signature (section 5).
+- After a restart, a copy of a signed hop that is less than one hour old debits its sender one more time (section 5).
 - Autoexec runs a stored signed request at each boot, with no nonce and no time check (section 5).
 - `HDATA` is not compared with the data of a `PROVE_WORK`, so a party on the path can change a peer advertisement (section 3).
 - Forged opens can fill the memory of a server: each one keeps a channel and a CesPlex session until the idle time ends (section 4).

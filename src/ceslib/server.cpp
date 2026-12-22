@@ -4389,6 +4389,11 @@ void CesServer::incomingMessage(const SockAddr& addr, const MinxMessage& msg) {
         LOGDEBUG << "gossip: bad signature";
         return;   // drop; see the catch below on why we do not banAddress
       }
+      if (req.serverId !=
+          Account::getMapKey(serverKeyPair_.getPublicKeyAsHash())) {
+        LOGDEBUG << "gossip: wrong serverId";
+        return;
+      }
       handleGossip(req, addr, msg);
       break;
     }
@@ -6879,6 +6884,23 @@ void CesServer::handleGossip(const CesGossip& req, const SockAddr& addr,
       sendSignedReply(addr, msg, std::move(res));
     };
 
+    // gossipSeen_ forgets. Then the time and the signature stop a copy, as for
+    // the other CES_NONCELESS requests.
+    uint64_t sigHash = 0;
+    std::memcpy(&sigHash, req.sig.data(), sizeof(sigHash));
+    if (!gossipSeen_.get(mid).has_value()) {
+      const uint64_t now = getMicrosSinceEpoch();
+      if (req.time > now + DEDUP_FUTURE_DRIFT_US ||
+          req.time + DEDUP_WINDOW_US < now) {
+        reply(CES_ERROR_WRONG_NONCE, 0);
+        return;
+      }
+      if (isDuplicateDedup(sigHash)) {
+        reply(CES_OK, 0);
+        return;
+      }
+    }
+
     // SINK: if `dest` is an entity we host (a compute program or this server),
     // the gossip is terminal. Drain the sender and credit `dest`'s account here,
     // no fan-out. Reply paid == skim so the sender mirrors only the toll (leg 1);
@@ -6930,6 +6952,7 @@ void CesServer::handleGossip(const CesGossip& req, const SockAddr& addr,
                   << VAR(toSelf);
         }
         gossipSeen_.put(mid, GossipCharge{senderPfx, skim});
+        recordDedup(sigHash);
         deliverGossipLocal(req.authorId, req.originId, req.msgId, req.dest,
                            req.msg);
         reply(CES_OK, skim);  // leg 1: sender mirrors only our skim
@@ -6974,6 +6997,7 @@ void CesServer::handleGossip(const CesGossip& req, const SockAddr& addr,
       if (s.exists()) s.debit(charge);          // leg 2
     }
     gossipSeen_.put(mid, GossipCharge{senderPfx, charge});
+    recordDedup(sigHash);
     gossipRecvCount_.fetch_add(1, std::memory_order_relaxed);
     reply(CES_OK, charge);                       // leg 1
     LOGINFO << "gossip recv" << SVAR(minx::hashToString(req.msgId))
