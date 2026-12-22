@@ -929,8 +929,8 @@ private:
 
   // Tracks whether the most recent emitted opcode was OP_TERM or
   // OP_ABORT. Used by ifThenElse to elide an unreachable merge jmp
-  // when the then-body ends in a terminator. Updated only inside
-  // emitOpcode(), so operand bytes pushed via emitVal/emitLabelRef
+  // when the then-body ends in a terminator. Set only inside emitOpcode()
+  // and cleared by place(), so operand bytes pushed via emitVal/emitLabelRef
   // never affect the flag (an operand byte that happens to equal
   // OP_TERM by coincidence cannot trigger a false positive).
   bool lastWasTerminator_ = false;

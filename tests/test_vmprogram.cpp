@@ -1429,4 +1429,25 @@ BOOST_AUTO_TEST_CASE(JfStackEmissionAndReloc) {
   BOOST_TEST(raw[3] == OP_TERM);
 }
 
+// The then-body ends with a nested ifThen whose body aborts. The end label of
+// that ifThen is reachable, so the jump over the else-body must stay.
+BOOST_AUTO_TEST_CASE(IfThenElseKeepsMergeJmpAfterNestedIf) {
+  VmProgram pgm;
+  pgm.set(Imm(16), Imm(0));
+  pgm.ifThenElse(Imm(1),
+    [](VmProgram& b){
+      b.setOutput(Imm(0xAA), 1);
+      b.ifThen(Ref(16), [](VmProgram& bb){ bb.abort(); });
+    },
+    [](VmProgram& b){ b.setOutput(Imm(0xBB), 1); });
+  pgm.term();
+
+  CesVM vm;
+  CesVMHost host;
+  auto result = vm.execute(pgm.buildBytes(), host, /*budget=*/1'000'000);
+  BOOST_REQUIRE_EQUAL(result.error, static_cast<uint64_t>(CESVM_OK));
+  BOOST_REQUIRE_EQUAL(result.output.size(), 1u);
+  BOOST_TEST(result.output[0] == 0xAAu);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

@@ -126,6 +126,7 @@ VmProgram& VmProgram::place(VmLabel l) {
     throw VmProgramError("vmprogram: label placed twice");
   }
   labels_[l.id] = code_.size();
+  lastWasTerminator_ = false;  // a jump to the label can reach what follows
   return *this;
 }
 
