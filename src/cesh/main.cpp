@@ -2651,10 +2651,12 @@ int ceshRun(int argc, char* argv[]) {
 
     // ---- handleDiskFile handler (L2 disk-backed file store) ----
     auto handleDiskFile = [&]() -> int {
-      // `put` loads its content before any request, so a bad local file
-      // costs nothing. "-" is stdin, as "-" is stdout for `get`. A terminal
-      // would wait silently for Ctrl-D, so stdin must be a pipe or a file.
+      // `put` looks at its content before any request, so a bad local file
+      // costs nothing. A normal file goes out in chunks. "-" is stdin, as "-" is
+      // stdout for `get`. A terminal would wait silently for Ctrl-D, so stdin
+      // must be a pipe or a file.
       ces::Bytes putBytes;
+      uint64_t putFileSize = 0;   // of a normal file that is not in putBytes
       if (cmd_dfp->parsed()) {
         if (df_local_arg == "-") {
           if (ces::platform::isStdinTty()) {
@@ -2672,8 +2674,14 @@ int ceshRun(int argc, char* argv[]) {
                       << "\n";
             return 1;
           }
-          putBytes.assign(std::istreambuf_iterator<char>(in),
-                          std::istreambuf_iterator<char>());
+          std::error_code ec;
+          if (std::filesystem::is_regular_file(df_local_arg, ec))
+            putFileSize = std::filesystem::file_size(df_local_arg, ec);
+          if (ec) putFileSize = 0;
+          // A pipe has no size before its end, and a file of /proc says 0.
+          if (putFileSize == 0)
+            putBytes.assign(std::istreambuf_iterator<char>(in),
+                            std::istreambuf_iterator<char>());
         }
       }
 
@@ -2697,8 +2705,17 @@ int ceshRun(int argc, char* argv[]) {
       // ---- put ----
       if (cmd_dfp->parsed()) {
         std::string remote = normalizePath(df_remote_arg);
-        const DiskPut put = putDiskFile(cc, cfc, actorKey.getPublicKeyAsHash(), remote,
-                                        putBytes, df_deposit_arg);
+        const minx::Hash signer = actorKey.getPublicKeyAsHash();
+        std::string localErr;
+        const DiskPut put = putFileSize > 0
+          ? putDiskFileFrom([&cc]() -> CesClient& { return cc; }, cfc, signer, remote,
+                            df_local_arg, df_deposit_arg, localErr)
+          : putDiskFile(cc, cfc, signer, remote, putBytes, df_deposit_arg);
+        if (!localErr.empty()) {
+          std::cerr << "Error: " << localErr
+                    << (put.changed ? "; the file on the server is not complete" : "") << "\n";
+          return 1;
+        }
         if (put.rc != CES_OK) {
           std::cerr << "Error: " << put.what << " failed: " << errorString(put.rc) << "\n";
           return 1;
@@ -2714,7 +2731,8 @@ int ceshRun(int argc, char* argv[]) {
           print_field("Price/KB", fi.pricePerKb);
           std::cout << std::endl;
         } else {
-          std::cout << "File uploaded (" << putBytes.size() << " bytes) to "
+          std::cout << "File uploaded ("
+                    << (putFileSize > 0 ? putFileSize : putBytes.size()) << " bytes) to "
                     << remote << "\n";
         }
         return 0;

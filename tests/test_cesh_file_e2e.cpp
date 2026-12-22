@@ -558,4 +558,15 @@ BOOST_AUTO_TEST_CASE(GetKeepsLinksPipesAndModes) {
   BOOST_CHECK_EQUAL(readFileStr((tempDir / "got").string()), "new content");
 }
 
+// A put does not load the file into memory: with 2 GB of address space, a file
+// of 3 GB gets as far as the server, which refuses it for its size.
+BOOST_AUTO_TEST_CASE(PutOfAFileLargerThanTheMemory) {
+  const fs::path big = tempDir / "big.img";
+  { std::ofstream create(big.string()); }
+  fs::resize_file(big, 3ull * 1024 * 1024 * 1024);
+  auto r = runShell("ulimit -v 2000000; " + cmd("file put big.img /p/big.img"));
+  BOOST_CHECK_EQUAL(r.exitCode, 1);
+  assertContains(r.out, "CES_ERROR_STORE_FULL");
+}
+
 BOOST_AUTO_TEST_SUITE_END()
