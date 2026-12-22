@@ -265,6 +265,31 @@ BOOST_AUTO_TEST_CASE(Submit_AttachmentNameIsSafeInTheHeader) {
   BOOST_CHECK(mock.data.find("\nforged") == std::string::npos);
 }
 
+// The writer of a mail puts the date and a new id in it (RFC 5322, 3.6).
+BOOST_AUTO_TEST_CASE(Submit_HasADateAndANewId) {
+  std::string ids[2];
+  for (std::string& id : ids) {
+    MockSmtp mock;
+    SmtpConfig cfg;
+    cfg.host = "127.0.0.1";
+    cfg.port = mock.port;
+    cfg.from = "relay@ces.example";
+    std::string err;
+    const bool ok = smtpSend(cfg, "u@example.com", "S", "B", nullptr, &err);
+    BOOST_CHECK_MESSAGE(ok, "smtpSend failed: " << err);
+    waitUntil([&] { return mock.completed.load(); });
+    const std::regex date(
+      "\nDate: (Sun|Mon|Tue|Wed|Thu|Fri|Sat), [0-9]{2} [A-Z][a-z]{2} 20[0-9]{2} "
+      "[0-9]{2}:[0-9]{2}:[0-9]{2} \\+0000\n");
+    const std::regex mid("\nMessage-ID: (<[0-9a-f]{32}@ces\\.example>)\n");
+    std::smatch m;
+    BOOST_CHECK(std::regex_search(mock.data, date));
+    BOOST_REQUIRE(std::regex_search(mock.data, m, mid));
+    id = m[1];
+  }
+  BOOST_CHECK_NE(ids[0], ids[1]);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 #endif  // CES_MAIL

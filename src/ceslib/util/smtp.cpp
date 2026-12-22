@@ -8,13 +8,16 @@
 #include <boost/asio.hpp>
 #include <boost/asio/ssl.hpp>
 
+#include <openssl/rand.h>
 #include <openssl/ssl.h>
 
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <cstdlib>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <thread>
 
@@ -122,6 +125,41 @@ bool cmd(Stream& s, boost::asio::streambuf& buf, const std::string& line,
   return true;
 }
 
+// The time now for the Date header (RFC 5322, 3.3), "Tue, 22 Dec 2026 10:11:12
+// +0000". The names are English in each locale, so strftime does not fit.
+std::string mailDate() {
+  namespace ch = std::chrono;
+  static const char* kDay[] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+  static const char* kMonth[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                                 "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+  const auto now = ch::floor<ch::seconds>(ch::system_clock::now());
+  const auto today = ch::floor<ch::days>(now);
+  const ch::year_month_day d{today};
+  const ch::hh_mm_ss t{now - today};
+  char buf[64];
+  std::snprintf(buf, sizeof(buf), "%s, %02u %s %04d %02d:%02d:%02d +0000",
+                kDay[ch::weekday{today}.c_encoding()], static_cast<unsigned>(d.day()),
+                kMonth[static_cast<unsigned>(d.month()) - 1], static_cast<int>(d.year()),
+                static_cast<int>(t.hours().count()), static_cast<int>(t.minutes().count()),
+                static_cast<int>(t.seconds().count()));
+  return buf;
+}
+
+// A new id for each mail: 128 random bits at the domain of `from`.
+std::string mailId(const std::string& from) {
+  unsigned char bits[16];
+  if (RAND_bytes(bits, sizeof(bits)) != 1) throw std::runtime_error("no random bytes");
+  std::string id = "<";
+  for (unsigned char b : bits) {
+    id.push_back("0123456789abcdef"[b >> 4]);
+    id.push_back("0123456789abcdef"[b & 15]);
+  }
+  const size_t at = from.rfind('@');
+  std::string domain = at == std::string::npos ? "" : from.substr(at + 1);
+  domain = domain.substr(0, domain.find_first_of("> "));
+  return id + "@" + (domain.empty() ? "ces" : domain) + ">";
+}
+
 // The text of a header. A text that is not ASCII goes out as RFC 2047 words.
 // A word has at most 45 bytes of the text, and no character is cut.
 std::string headerText(const std::string& s) {
@@ -163,6 +201,8 @@ std::string buildMessage(const SmtpConfig& cfg, const std::string& to,
     "From: " + cfg.from + "\r\n" +
     "To: " + to + "\r\n" +
     "Subject: " + headerText(subject) + "\r\n" +
+    "Date: " + mailDate() + "\r\n" +
+    "Message-ID: " + mailId(cfg.from) + "\r\n" +
     "MIME-Version: 1.0\r\n";
   const std::string textType =
     "Content-Type: text/plain; charset=utf-8\r\n"
