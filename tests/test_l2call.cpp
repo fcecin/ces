@@ -11,6 +11,7 @@
 #define BOOST_TEST_DYN_LINK
 #include "test_common.h"
 
+#include <ces/alias.h>
 #include <ces/buffer.h>
 #include <ces/cesplex/mux.h>
 #include <ces/cesvm.h>
@@ -236,6 +237,56 @@ BOOST_AUTO_TEST_CASE(UnmountedDiscriminator_RejectsSync) {
   std::this_thread::sleep_for(std::chrono::milliseconds(300));
   BOOST_CHECK_EQUAL(bal(payee()), payeeBefore);
   BOOST_CHECK_EQUAL(mock.calls.load(), 0);   // handler never invoked
+}
+
+// A gate has no principal, so it cannot start a run for later. Such a run takes
+// its budget from the account that has the gate, and nobody signed that.
+BOOST_AUTO_TEST_CASE(AForeignGateCannotStartARunForLater) {
+  mock.mode = MockL2Handler::Mode::SyncRefuse;
+  server->_brr(payee(), 10'000'000'000);
+  server->_drainLogic();
+
+  // The program of the later run only uses gas.
+  VmProgram b;
+  b.set(Imm(CESVM_CELL_GPR0), Imm(20'000));
+  VmLabel top = b.label();
+  b.place(top);
+  b.dec(Imm(CESVM_CELL_GPR0));
+  b.jt(Ref(CESVM_CELL_GPR0), top);
+  b.term();
+  minx::Hash burner;
+  burner.fill(0xB1);
+  CES_REQUIRE_OK(client->createAsset(burner, b.buildBootBlock(), 5));
+
+  // The immutable gate makes a call that pays 0, with a follow-up.
+  const auto disc = discOf(handlerName);
+  VmProgram g;
+  g.writeBytesToIo(32, disc.data(), disc.size());
+  g.writeBytesToIo(48, burner.data(), burner.size());
+  g.hostv(SYS_L2_CALL, {Imm(32), Imm(0), Imm(40), Imm(0), Imm(48),
+                        Imm(1'000'000'000), Imm(0)});
+  g.term();
+  minx::Hash gate;
+  gate.fill(0xB2);
+  CES_REQUIRE_OK(client->createAsset(gate, g.buildBootBlock(), 5,
+                                     /*private_=*/false, /*immutable=*/true));
+
+  // The payee installs it: op, trigger key, refill ceiling 0.
+  const uint16_t op = ALIAS_OP_HOOK_GATE;
+  ces::Bytes patch(sizeof(op) + KEY_SIZE + sizeof(uint64_t), 0);
+  std::memcpy(patch.data(), &op, sizeof(op));
+  std::memcpy(patch.data() + sizeof(op), gate.data(), KEY_SIZE);
+  uint32_t id = 0;
+  CES_REQUIRE_OK(server->setAlias(payee(), 0, ALIAS_OFF_OP, patch, 0, id));
+  server->_drainLogic();
+
+  const int64_t before = bal(payee());
+  int64_t left = 0;
+  CES_REQUIRE_OK(client->transfer(payee(), V, left));
+  // Time for the call, its answer, and the cron tick that starts the run.
+  std::this_thread::sleep_for(std::chrono::milliseconds(600));
+  BOOST_CHECK_EQUAL(mock.calls.load(), 0);
+  BOOST_CHECK_EQUAL(bal(payee()), before + static_cast<int64_t>(V));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

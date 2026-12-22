@@ -995,7 +995,7 @@ public:
                    uint64_t time_us) override {
     // Route through the sink so executeVmRun can undo the enqueue if the VM
     // later aborts — an aborted run must not leave a scheduled run behind.
-    if (!scheduleSink_) return CES_ERROR_DISABLED;
+    if (!scheduleSink_ || !mayRunLater()) return CES_ERROR_DISABLED;
     return scheduleSink_(assetId, budget, allowance,
                          {input, input + inputLen}, time_us);
   }
@@ -1003,7 +1003,7 @@ public:
   uint8_t scheduleAlias(uint32_t aliasId, uint64_t budget, uint64_t allowance,
                         const uint8_t* input, size_t inputLen,
                         uint64_t time_us) override {
-    if (!scheduleAliasSink_) return CES_ERROR_DISABLED;
+    if (!scheduleAliasSink_ || !mayRunLater()) return CES_ERROR_DISABLED;
     return scheduleAliasSink_(aliasId, budget, allowance,
                               {input, input + inputLen}, time_us);
   }
@@ -1055,6 +1055,7 @@ public:
               const minx::Hash& followupProgramKey,
               uint64_t followupBudget,
               uint32_t followupInputTag) override {
+    if (!mayRunLater()) return CES_ERROR_DISABLED;
     LOGTRACE << "sys_rpc host callback fired" << SVAR(host) << VAR(port)
              << VAR(followupBudget) << VAR(followupInputTag);
     PendingRpc pending;
@@ -1075,7 +1076,7 @@ public:
                  const uint8_t* blob, size_t blobLen,
                  const minx::Hash& followupKey, uint64_t followupBudget,
                  uint32_t followupTag) override {
-    if (!l2Sink_) return CES_ERROR_DISABLED;
+    if (!l2Sink_ || !mayRunLater()) return CES_ERROR_DISABLED;
     // Discriminator: first 8 bytes of sha256(built-in name), matched as a
     // flat array. peek<uint64_t> is a fixed big-endian read, so the routing
     // key is identical on any architecture.
@@ -1137,6 +1138,13 @@ private:
                         const ces::Bytes&, uint64_t)>    scheduleAliasSink_;
   std::function<void(const minx::Hash&, uint64_t)>      creditHookSink_;
   bool enableVerifySig_;
+
+  // A run for later takes its budget from the account of the caller when it
+  // starts. Nobody signs a hook run, so there it needs the consent of the
+  // account to the code: a principal. A gate and foreign code have none.
+  bool mayRunLater() const {
+    return !server_.inHook_ || programOwnerPrefix_ != HashPrefix{};
+  }
 
   void maybeSaveAccount(const HashPrefix& id) {
     if (saveAccountFn_) saveAccountFn_(id);

@@ -242,7 +242,10 @@ for pointer). That gas stays in the account until the charge at the end of
 the run, so the hook cannot give it away. GATES run as PURE PREDICATES:
 ceiling forced 0 and no principal, so a gate has no money side effect at
 all; that purity is what makes the composed sequence (out-gate + in-gate +
-transfer) atomic without any enclosing journal. The event descriptor
+transfer) atomic without any enclosing journal. A hook with no principal
+(section 5) cannot start a run for later: `SYS_SCHEDULE`,
+`SYS_SCHEDULE_ALIAS`, `SYS_RPC` and `SYS_L2_CALL` give
+`CES_ERROR_DISABLED`. The event descriptor
 arrives in io[INPUT]: counterparty pubkey (32), amount (u64 LE), account
 balance at fire time (u64 LE; pre-mutation for a gate, post for a watch).
 
