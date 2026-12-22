@@ -838,3 +838,33 @@ test('extractClientIp prefers rightmost non-loopback X-Forwarded-For over X-Real
     '198.51.100.77',
   );
 });
+
+test('a service that started a moment ago gets the request; one with no listener gets 502', async () => {
+  const { cfg, cleanup } = makeTempConfig();
+  const startedAgoMs = { boot: 100, old: 10_000 };
+  let luaCalls = 0;
+  const fakeRpc = {
+    async serviceResolve(_node, target) {
+      return {
+        exists: true, isService: true, state: 'online', acceptsConn: false, canWake: true,
+        path: `/p/${target}`, startedAtUs: (Date.now() - startedAgoMs[target]) * 1000,
+      };
+    },
+    async luaHttp() {
+      luaCalls++;
+      return { response_b64: httpResp('HTTP/1.1 200 OK', { 'Content-Length': '2' }, 'ok') };
+    },
+    async close() {},
+  };
+  const gw = createGateway(cfg, { rpc: fakeRpc, log: () => {} });
+  const { port } = await gw.listen();
+  try {
+    assert.equal((await rawHttpRequest(port, { path: '/service/boot/' })).status, 200);
+    assert.equal(luaCalls, 1);
+    assert.equal((await rawHttpRequest(port, { path: '/service/old/' })).status, 502);
+    assert.equal(luaCalls, 1);
+  } finally {
+    await gw.close();
+    cleanup();
+  }
+});

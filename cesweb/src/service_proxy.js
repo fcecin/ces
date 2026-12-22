@@ -6,6 +6,7 @@
 // and header verification, and browser security header filtering.
 
 import { renderError, sendHtml } from './pages.js';
+import { isStarting } from './resolver.js';
 
 const HTTP_METHOD_RE = /^[A-Z]{2,16}$/;
 const HTTP_TOKEN_RE = /^[!#$%&'*+\-.^_`|~0-9a-zA-Z]+$/;
@@ -907,7 +908,7 @@ export class ServiceProxy {
     if (info.state === 'hibernated' && !info.canWake) {
       return { ok: false, status: 402, kind: 'service_poor', info };
     }
-    if (info.state === 'online' && !info.acceptsConn) {
+    if (info.state === 'online' && !info.acceptsConn && !isStarting(info, this.now())) {
       return { ok: false, status: 502, kind: 'not_http', info };
     }
     return { ok: true, node: resolved.node, info };

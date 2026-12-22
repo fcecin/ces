@@ -8,6 +8,7 @@
 
 import { isUtf8 } from 'node:buffer';
 import { spawn } from 'node:child_process';
+import { isStarting } from './resolver.js';
 
 function frame(payload) {
   const buf = Buffer.isBuffer(payload) ? payload : Buffer.from(payload);
@@ -157,7 +158,7 @@ export class ProgWsManager {
     if (info.state === 'hibernated' && !info.canWake) {
       return { ok: false, status: 402, reason: 'service out of credits' };
     }
-    if (info.state === 'online' && !info.acceptsConn) {
+    if (info.state === 'online' && !info.acceptsConn && !isStarting(info, Date.now())) {
       return { ok: false, status: 502, reason: 'service does not accept connections' };
     }
 

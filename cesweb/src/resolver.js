@@ -51,6 +51,16 @@ function isServiceUsable(info) {
     (info.state === 'hibernated' && info.canWake);
 }
 
+// ATTACH_BY_NAME waits for the listener of a service that started less than 2 s ago
+// (kWakeListenTimeoutMs in compute_lua_handler.cpp).
+const START_GRACE_US = 2_000_000;
+
+// True while the program of a service is on its way to `set_listener`.
+export function isStarting(info, nowMs) {
+  return Boolean(info.isService) && info.state === 'online' && !info.acceptsConn &&
+    info.startedAtUs > 0 && nowMs * 1000 - info.startedAtUs < START_GRACE_US;
+}
+
 function stateRank(state) {
   if (state === 'online') return 3;
   if (state === 'hibernated') return 2;
@@ -190,7 +200,7 @@ export class NodeResolver {
           if (this.serviceGen === startGen) {
             if (isServiceUsable(info)) {
               this.servicePosCache.set(target, result, this.serviceTtlMs, this.now());
-            } else {
+            } else if (!isStarting(info, this.now())) {
               this.serviceNegCache.set(target, result, this.negTtlMs, this.now());
             }
           }
