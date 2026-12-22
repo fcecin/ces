@@ -85,10 +85,12 @@ end
 -- State: the observed environment, not authoritative cluster membership.
 --   view    : pubkey -> array of that node's peer pubkeys (2-hop graph)
 --   addr    : pubkey -> address (so a chosen candidate can be dialed/added)
---   heard   : pubkey -> true for peers whose pheromone I have received (a
---             confirmed speaker; only these count toward closing a cluster)
---   vouched : pubkey -> true for non-peer nodes a heard speaker flagged as
---             speakers (candidate eligibility; never recruit a non-speaker)
+--   heard   : pubkey -> ms of the last pheromone of that peer (a confirmed
+--             speaker; only these count toward closing a cluster). It goes when
+--             the peer is silent for dud_timeout_ms.
+--   named   : pubkey -> set of the speakers in the last list of that peer
+--   vouched : pubkey -> true for the nodes that a heard speaker names as
+--             speakers now (candidate eligibility; never recruit a non-speaker)
 --   added_at: pubkey -> ms timestamp for peers the clusterer ITSELF added (so it
 --             knows which peers it may reclaim, and when the settle window ends)
 --   culled  : pubkey -> true for own adds reclaimed as duds (never re-recruit)
@@ -96,7 +98,8 @@ end
 -- restart it forgets its adds and re-converges from gossip, never culling a peer
 -- it did not add this run.
 -- ---------------------------------------------------------------------------
-local view, addr, heard, vouched, added_at, culled = {}, {}, {}, {}, {}, {}
+local view, addr, heard, named, vouched = {}, {}, {}, {}, {}
+local added_at, culled = {}, {}
 
 -- Config / defaults.
 local cfg = conf.load("/s/peerclusterer.conf")
@@ -156,13 +159,13 @@ ces.peer.listen(SERVICE, function(from, payload)
   heard[from] = now_ms()   -- last-heard time: lets dud detection spot a member
                            -- that went silent, not just one that never spoke
   local list = decode_peers(payload)
-  local pubs = {}
+  local pubs, speakers = {}, {}
   for _, e in ipairs(list) do
     pubs[#pubs + 1] = e.pubkey
     addr[e.pubkey] = e.address
-    if e.speaker then vouched[e.pubkey] = true end
+    if e.speaker then speakers[e.pubkey] = true; vouched[e.pubkey] = true end
   end
-  view[from] = pubs
+  view[from], named[from] = pubs, speakers
   if first then ces.peer.send(from, SERVICE, my_frame()) end
 end)
 
@@ -201,6 +204,18 @@ local function tick()
     for k in pairs(addr)     do if not live[k] then addr[k]     = nil end end
     for k in pairs(added_at) do if not live[k] then added_at[k] = nil end end
     for k in pairs(culled)   do if not live[k] then culled[k]   = nil end end
+  end
+
+  -- A peer that is silent for the settle window is no speaker any more (find_duds has the
+  -- same rule), and a node is vouched for only while a speaker names it.
+  local now = now_ms()
+  for k, at in pairs(heard) do
+    if now - at >= opts.dud_timeout_ms then heard[k], view[k] = nil, nil end
+  end
+  for k in pairs(vouched) do vouched[k] = nil end
+  for k, speakers in pairs(named) do
+    if heard[k] then for q in pairs(speakers) do vouched[q] = true end
+    else named[k] = nil end
   end
 
   -- Reclaim duds: peers I added that, after the settle window, never became real

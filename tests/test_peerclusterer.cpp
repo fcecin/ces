@@ -23,6 +23,7 @@
 #include <ces/account.h>
 #include <ces/keys.h>
 #include <ces/server.h>
+#include <ces/extension_manager.h>
 #include <ces/l2/peer_handler.h>
 
 #include <boost/asio/ip/address.hpp>
@@ -419,6 +420,35 @@ BOOST_AUTO_TEST_CASE(ABannedPeerDoesNotBlockTheNext) {
     if (!added) std::this_thread::sleep_for(std::chrono::milliseconds(100));
   }
   BOOST_CHECK_MESSAGE(added, "node 1 only tries the banned node " << banned);
+  stopAll(nodes);
+}
+
+// A member that stops to speak loses its place, and a free server gets it.
+BOOST_AUTO_TEST_CASE(ASilentMemberIsReplaced) {
+  blog::init();
+  blog::set_level(blog::fatal);
+  const std::string childBin = ces::e2e::findBinary("cesluajitd");
+  const std::string extSrc = readSource();
+  const std::string conf =
+    "group_size = 3\nmax_peers = 50\ntick_ms = 300\ngossip_cap = 64"
+    "\npeer_credit_target = 0\ndud_timeout_ms = 3000\n";
+
+  std::vector<Node> nodes(4);
+  for (int i = 0; i < 4; ++i) startNode(nodes[i], i, childBin, extSrc, conf);
+  wait_net();
+  linkSeed(nodes, {{0, 1}, {1, 2}, {0, 2}});               // a closed group of three
+  std::this_thread::sleep_for(std::chrono::seconds(2));
+  linkSeed(nodes, {{1, 3}});                               // node 1 names node 3 to node 0
+  std::this_thread::sleep_for(std::chrono::seconds(2));
+  BOOST_REQUIRE_MESSAGE(!hasPeer(nodes[0], nodes[3]), "the group of node 0 was full");
+
+  BOOST_REQUIRE(extensionDisable(nodes[2].server.get(), "peerclusterer"));
+  bool added = false;
+  for (int t = 0; t < 150 && !added; ++t) {   // up to 15 s
+    added = hasPeer(nodes[0], nodes[3]);
+    if (!added) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
+  BOOST_CHECK_MESSAGE(added, "node 0 still counts the silent node 2");
   stopAll(nodes);
 }
 
