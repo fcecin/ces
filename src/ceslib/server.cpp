@@ -8361,7 +8361,9 @@ void CesServer::peerMinerLoop() {
     ? ":" + std::to_string(boundPort_)
     : cfg_.serverName;
 
-  while (peerMinerRunning_) {
+  // A signal ends the miner too. After one, no wait and no sleep takes time, so
+  // a new round would find no peer.
+  while (peerMinerRunning_ && ces::notInterrupted()) {
    // A background maintenance thread must never take the process down: any
    // error in a cycle is logged and the loop keeps going (next cycle retries).
    try {
@@ -8485,6 +8487,9 @@ void CesServer::peerMinerLoop() {
       cfg_.minDiff + PEER_MINER_DIFF_MARGIN, PEER_MINER_DIFF_MAX);
 
     for (int i = 0; i < static_cast<int>(candidates.size()); ++i) {
+      // A stop ends the round. No signal ends a DNS lookup, so each peer that is
+      // left could hold the stop for some seconds more.
+      if (!peerMinerRunning_ || ces::interrupted()) break;
       auto& peer = candidates[i];
       if (peer.declaredAddress.empty()) continue;
       bool takesWork = false;
@@ -8513,6 +8518,9 @@ void CesServer::peerMinerLoop() {
         client.setKey(serverKeyPair_);  // to sign + pay for the verification query
         client.start(0);
         if (!client.connect()) {
+          // The signal of a stop ends the wait for the answer. That says nothing
+          // about this peer.
+          if (ces::interrupted()) break;
           peer.reachable = false;
           peer.pingFailures++;
           peer.lastCheckTime = minx::getSecsSinceEpoch();
@@ -8545,6 +8553,7 @@ void CesServer::peerMinerLoop() {
         int64_t balance = 0;
         uint32_t nonce = 0;
         uint8_t rc = client.queryAccount(serverMapKey, balance, nonce);
+        if (ces::interrupted()) break;
         peer.ourBalanceThere = (rc == CES_OK) ? balance : -1;
 
         // Verification toll, paid once. A peer becomes `verified` only after a
@@ -8609,7 +8618,7 @@ void CesServer::peerMinerLoop() {
     // Make reachability visible before the (possibly long) mining step below.
     mergeCandidates(true);
 
-    if (bestIdx >= 0) {
+    if (bestIdx >= 0 && peerMinerRunning_ && ces::notInterrupted()) {
       auto& peer = candidates[bestIdx];
       LOGDEBUG << "peer miner: mining on " << peer.declaredAddress
                << " (" << (peer.outbound ? "outbound R=" : "inbound Hout=")

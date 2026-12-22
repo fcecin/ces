@@ -11,6 +11,7 @@
 
 #include <ces/buffer.h>
 #include <ces/clientasync.h>
+#include <ces/util/ctrlc.h>
 #include <ces/util/resolver.h>
 #include <ces/util/wallet.h>
 #include <toml++/toml.hpp>
@@ -2119,6 +2120,89 @@ BOOST_AUTO_TEST_CASE(AnOperationToASilentPeerEnds) {
   const auto [rc, paid] = f.get();
   BOOST_CHECK_EQUAL(int(rc), int(CES_ERROR_TIMEOUT));
   BOOST_CHECK_EQUAL(paid, 0u);
+}
+
+// Takes the signal away at the end of a case.
+struct ClearSignal {
+  ~ClearSignal() { ces::internal::g_interrupted = 0; }
+};
+
+// A signal in the pause of the miner ends it. There is no last round, in which
+// nobody can answer.
+BOOST_AUTO_TEST_CASE(ASignalInThePauseKeepsThePeersReachable) {
+  ClearSignal clearSignal;
+  MinedPeer peer(1, 0);
+  bfs::path dir = makeUniqueTempDir("ces_stoppause");
+  minx::Hash priv; priv.fill(0xDD);
+  CesConfig cfg = makePeeringConfig(dir, priv);
+  cfg.peerTarget = 0;
+  cfg.peerMinerIntervalSecs = 3600;
+  const minx::Hash key = peer.kp.getPublicKeyAsHash();
+  auto srv = std::make_unique<CesServer>(cfg);
+  srv->_addOutboundPeer(key, "127.0.0.1:" + std::to_string(peer.port));
+  BOOST_REQUIRE(srv->start(0) > 0);
+  srv->startPeerMiner();
+  for (int i = 0; i < 300 && srv->_peerMinerCycles() == 0; ++i)
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  BOOST_REQUIRE(srv->_isPeerReachable(key));
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));   // in its pause
+
+  ces::internal::g_interrupted = 1;
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  BOOST_CHECK_EQUAL(srv->_peerMinerCycles(), 1u);
+  BOOST_CHECK(srv->_isPeerReachable(key));
+  srv->stop();
+  srv.reset();
+  CesServer again(cfg);
+  BOOST_CHECK(again._isPeerReachable(key));
+  boost::system::error_code ec;
+  bfs::remove_all(dir, ec);
+}
+
+// The signal of a stop ends the wait for the answer of a peer. The peer stays
+// reachable, in the table and in the file, and the miner asks nobody else.
+BOOST_AUTO_TEST_CASE(ASignalDuringAProbeEndsTheMiner) {
+  ClearSignal clearSignal;
+  struct Asked : TicketCheckingPeer {
+    std::atomic<int> infos{0};
+    bool stops;
+    explicit Asked(bool s) : stops(s) {}
+    void incomingGetInfo(const minx::SockAddr&, const minx::MinxGetInfo&) override {
+      ++infos;
+      if (stops) ces::internal::g_interrupted = 1;
+    }
+  } first(true), second(false);
+  bfs::path dir = makeUniqueTempDir("ces_stopprobe");
+  minx::Hash priv; priv.fill(0xD7);
+  CesConfig cfg = makePeeringConfig(dir, priv);
+  cfg.peerTarget = 0;
+  cfg.peerMinerIntervalSecs = 3600;
+  auto srv = std::make_unique<CesServer>(cfg);
+  BOOST_REQUIRE(srv->start(0) > 0);
+  const auto add = [&](Asked& p, uint64_t inbound) {
+    const minx::Hash key = p.kp.getPublicKeyAsHash();
+    const std::string at = "127.0.0.1:" + std::to_string(p.port);
+    srv->_upsertPeerForTest(key, at, inbound);   // more work: first in the round
+    srv->_markPeerReachable(key, at);
+    return key;
+  };
+  const minx::Hash one = add(first, 2000);
+  const minx::Hash two = add(second, 1000);
+  srv->startPeerMiner();
+  for (int i = 0; i < 300 && srv->_peerMinerCycles() == 0; ++i)
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  BOOST_CHECK_EQUAL(srv->_peerMinerCycles(), 1u);
+  BOOST_CHECK_EQUAL(first.infos.load(), 1);
+  BOOST_CHECK_EQUAL(second.infos.load(), 0);
+  BOOST_CHECK(srv->_isPeerReachable(one));
+  srv->stop();
+  srv.reset();
+  CesServer again(cfg);
+  BOOST_CHECK(again._isPeerReachable(one));
+  BOOST_CHECK(again._isPeerReachable(two));
+  boost::system::error_code ec;
+  bfs::remove_all(dir, ec);
 }
 
 BOOST_AUTO_TEST_SUITE_END()
