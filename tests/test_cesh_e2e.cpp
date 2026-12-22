@@ -1376,6 +1376,20 @@ BOOST_AUTO_TEST_CASE(ServerFlagBeatsTheProxyOfTheEnvironment) {
   BOOST_CHECK_EQUAL(env.exitCode, 1);
 }
 
+// With no --allowance the server counts nothing, so cesh does not print a 0 that
+// looks like a count.
+BOOST_AUTO_TEST_CASE(ARunWithNoLimitDoesNotSayThatItSpentNothing) {
+  BOOST_REQUIRE_EQUAL(run(cmd("asset create nolimit --hexcontent 0001 --days 10")).exitCode, 0);
+  wait_net();
+  auto open = run(cmd("asset run nolimit --budget 10000000"));
+  BOOST_CHECK_EQUAL(open.exitCode, 0);
+  assertContains(open.out, "not counted");
+
+  auto capped = run(cmd("asset run nolimit --budget 10000000 --allowance 500"));
+  BOOST_CHECK_EQUAL(capped.exitCode, 0);
+  assertNotContains(capped.out, "not counted");
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 // ============================================================================

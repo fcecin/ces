@@ -513,8 +513,9 @@ int ceshRun(int argc, char* argv[]) {
                      "Gas budget in raw units (1 credit = 100000000 raw)")
     ->required();
   cmd_ar->add_option("--allowance", asset_run_allowance_arg,
-                    "Per-run cap on caller-account debits inside the VM "
-                    "(default: unlimited). Programs read this as their "
+                    "The most that the program can take from your account, in raw "
+                    "units, besides the budget (default: no limit, so it can take "
+                    "your whole balance). Programs read this as their "
                     "spend budget via io[CESVM_IO_ALLOWANCE]; e.g. "
                     "/b/dice uses it as the bet amount.");
   cmd_ar->add_option("--input", asset_run_input_arg, "Input data (hex string)");
@@ -2053,13 +2054,18 @@ int ceshRun(int argc, char* argv[]) {
                                 asset_run_nonceless,
                                 asset_run_allowance_arg);
       uint64_t allowanceUsed = cc.getLastRunAssetAllowanceUsed();
+      // The server counts the allowance only when there is a limit.
+      const std::string allowanceText =
+        asset_run_allowance_arg == std::numeric_limits<uint64_t>::max()
+          ? "not counted (no --allowance, so the program could take your whole balance)"
+          : std::to_string(allowanceUsed);
       if (rc == CES_OK) {
         print_header("Asset Executed");
         print_field("Asset", asset_id_arg);
         print_field("VM Error", std::to_string(vmError) + " (" +
                                   vmErrorString(vmError) + ")");
         print_field("Budget Used", std::to_string(budgetUsed));
-        print_field("Allowance Used", std::to_string(allowanceUsed));
+        print_field("Allowance Used", allowanceText);
         if (vmError == CESVM_BUDGET && budgetUsed == 0)
           std::cout << "Note: the gas reservation itself failed, so Budget"
                        " Used reads 0; the run needs a larger --budget.\n";
