@@ -2499,7 +2499,8 @@ void handleChildApiCall(std::shared_ptr<Instance> inst,
     std::memcpy(assetId.data(), mbody, 32);
     minx::Hash recipient{};
     std::memcpy(recipient.data(), mbody + 32, 32);
-    uint16_t days = ces::Buffer::peek<uint16_t>(mbody + 64);
+    const uint16_t days = std::min<uint16_t>(
+      ces::Buffer::peek<uint16_t>(mbody + 64), 0x0FFF);   // 12 bits in the asset
     const uint8_t* payload = mbody + kAuthHeaderLen;
     size_t payloadLen = mlen - kAuthHeaderLen;
     if (payloadLen > AUTHENTIC_ASSET_PAYLOAD_SIZE) {

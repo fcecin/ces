@@ -763,6 +763,41 @@ BOOST_AUTO_TEST_CASE(LaunchRefusesASourceThatDoesNotFitAFrame) {
   cc.disconnect();
 }
 
+// The day field of an asset has 12 bits. A mint with more days fills the field,
+// and does not wrap to a short life.
+BOOST_FIXTURE_TEST_CASE(AMintWithTooManyDaysIsCapped, TestIsTheChildFixture) {
+  server->_brr(ownerKey.getPublicKeyAsHash(), 1'000'000'000'000);
+  server->_drainLogic();
+  CesFileClient fc;
+  fc.setServerPubkey(server->_serverKeyPair().getPublicKeyAsHash());
+  CES_REQUIRE_OK(fc.connect("localhost", rpcPort, ownerKey));
+  uint64_t bal = 0;
+  CES_REQUIRE_OK(fc.deposit(ownerPath, 900'000'000'000, bal));
+  fc.disconnect();
+
+  ChildSocket child;
+  launch(child);
+  minx::Hash id{};
+  id.fill(0x51);
+  const minx::Hash player = otherKey.getPublicKeyAsHash();
+  ces::Bytes args(id.begin(), id.end());
+  args.insert(args.end(), player.begin(), player.end());
+  ces::Buffer::put<uint16_t>(args, 5000);
+  constexpr uint16_t kAuthenticAssetCreate = 0x0220;
+  const ces::Bytes ok{CES_OK};
+  BOOST_REQUIRE(child.call(1, kAuthenticAssetCreate, args) == ok);
+
+  CesClient query(testServerEp(serverPort), false);
+  query.start(0);
+  query.setKey(otherKey);
+  BOOST_REQUIRE(query.connect());
+  std::vector<AssetEntry> found;
+  CES_REQUIRE_OK(query.queryAssetSigned(id, 0, found));
+  query.stop();
+  BOOST_REQUIRE_EQUAL(found.size(), 1u);
+  BOOST_CHECK_EQUAL(assetDays(found[0].balance), 0x0FFF);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 // ---------------------------------------------------------------------------
