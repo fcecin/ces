@@ -1383,4 +1383,50 @@ ces.run()
   cc.disconnect();
 }
 
+// A micro service can sort a long list, with and without a comparison.
+BOOST_AUTO_TEST_CASE(ALongListIsSorted) {
+  ScaleServer env([](CesConfig& cfg) {
+    cfg.computeWorkerCount = 1;
+    cfg.computeMicroQuantumMs = 200;   // a slow test machine
+  });
+  env.uploadFile(env.alice, "/p/sort.lua", R"lua(
+local function list(n)
+  local t, x = {}, 12345
+  for i = 1, n do
+    x = (x * 16807) % 2147483647
+    t[i] = x
+  end
+  return t
+end
+function on_l2call(memo)
+  local n = tonumber(memo)
+  local up, down = list(n), list(n)
+  table.sort(up)
+  table.sort(down, function(a, b) return a > b end)
+  for i = 1, n do
+    if i > 1 and up[i - 1] > up[i] then return "not sorted at " .. i end
+    if up[i] ~= down[n + 1 - i] then return "lists differ at " .. i end
+  end
+  return "sorted " .. #up
+end
+ces.run()
+)lua");
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", env.rpcPort, env.alice));
+  CesComputeClient::ServiceCreateParams p;
+  p.path = "sort@alice";
+  p.codePath = "/p/sort.lua";
+  p.initialDeposit = 20'000'000;
+  p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::Manual);
+  p.autoStart = true;
+  CesComputeClient::ServiceCreateResult r;
+  CES_REQUIRE_OK(cc.serviceCreate(p, r));
+  for (const std::string n : {"4097", "5000", "4096", "2"}) {
+    ces::Bytes rep;
+    CES_REQUIRE_OK(cc.callByName("sort@alice", 0, ces::Bytes(n.begin(), n.end()), rep));
+    BOOST_CHECK_EQUAL(std::string(rep.begin(), rep.end()), "sorted " + n);
+  }
+  cc.disconnect();
+}
+
 BOOST_AUTO_TEST_SUITE_END()
