@@ -1871,6 +1871,17 @@ BOOST_AUTO_TEST_CASE(MineSaysThatTheServerTakesNothingYet) {
   rpc->err("mine", p({{"cache_only", true}}), "UNTIMELY", true);
 }
 
+// The time of a `mine` request also ends the wait for the RandomX engine.
+BOOST_AUTO_TEST_CASE(MineStopsAtItsTimeBeforeTheEngineIsReady) {
+  server->createPoWEngine(false);
+  BOOST_REQUIRE(waitUntil([&] { return server->isPoWEngineReady(); }, std::chrono::seconds(30)));
+  rpc->ok("balance", p());   // the process is up
+  const auto t0 = std::chrono::steady_clock::now();
+  const json::object r = rpc->call("mine", p({{"cache_only", true}, {"timeout_ms", 150}}));
+  BOOST_CHECK_MESSAGE(std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(900),
+                      json::serialize(r));
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 BOOST_AUTO_TEST_SUITE(LuaHttpClientTests)

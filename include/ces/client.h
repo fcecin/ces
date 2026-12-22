@@ -11,6 +11,7 @@
 #include <ces/types.h>
 
 #include <atomic>
+#include <functional>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -128,6 +129,12 @@ public:
   // CES_ERROR_TIMEOUT BULK_COUNT_UNKNOWN; on other errors 0.
   uint8_t bulkTransfer(const std::vector<BulkTransferItem>& transfers,
                        int64_t& newOriginBal, uint8_t& successfulCount);
+
+  // Make the RandomX engine for the key of the server ready, as mine() does
+  // first. The full dataset takes a minute or more on a slow computer. False when
+  // the server does not answer, at Ctrl+C, or when `goOn` gives false. Over UDP the
+  // engine starts in its own thread and goes on, so a later call waits less.
+  bool preparePoWEngine(const std::function<bool()>& goOn = {});
 
   /**
    * Mine a PoW solution.

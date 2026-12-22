@@ -25,7 +25,7 @@ static constexpr uint64_t SECS_PER_MIN = 60;
 
 // Polling interval while waiting for the RandomX VM/dataset to finish
 // initializing before `mine()` can call `proveWork()`.
-static constexpr int POW_INIT_POLL_MS = 1000;
+static constexpr int POW_INIT_POLL_MS = 100;
 
 // Normalize to v4-mapped IPv6, the form inbound sender addresses take on the
 // dual-stack v6 socket, so the fence can compare addresses directly.
@@ -578,20 +578,26 @@ uint8_t CesClient::bulkTransfer(const std::vector<BulkTransferItem>& transfers,
   return CES_ERROR_TIMEOUT;
 }
 
+bool CesClient::preparePoWEngine(const std::function<bool()>& goOn) {
+  if (!ensureServerTicket()) {
+    LOGDEBUG << "mine can't refresh ticket / info";
+    return false;
+  }
+  transport_->createPoWEngine(serverKey_);
+  while (!transport_->checkPoWEngine(serverKey_)) {
+    if ((goOn && !goOn()) || !ces::sleep(POW_INIT_POLL_MS))
+      return false;
+  }
+  return true;
+}
+
 std::optional<minx::MinxProveWork>
 CesClient::mine(const uint8_t extraDifficulty,
                 const std::map<std::string, std::string>& appData,
                 int numThreads, uint64_t startNonce, uint64_t maxIters) {
   LOGTRACE << "mine";
-  if (!ensureServerTicket()) {
-    LOGDEBUG << "mine can't refresh ticket / info";
+  if (!preparePoWEngine())
     return {};
-  }
-  transport_->createPoWEngine(serverKey_);
-  while (!transport_->checkPoWEngine(serverKey_)) {
-    if (!ces::sleep(POW_INIT_POLL_MS))
-      return {};
-  }
 
   // Serialize app data and compute hdata = SHA256(serialized)
   minx::Hash hdata = {};

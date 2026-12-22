@@ -212,6 +212,11 @@ json::object mine(Session& s, Params& p) {
   uint64_t shares = 0, credit = 0;
   bool submitted = false;
   std::string stopped;
+  auto goOn = [&] { return !stopMining && s.left() > Clock::duration::zero(); };
+  // The first request of a session builds the dataset. When its time is over, the
+  // build goes on, and the next request finds it.
+  if (!cc.preparePoWEngine(goOn))
+    stopped = stopMining ? "SHUTDOWN" : goOn() ? "UNREACHABLE" : "TIMEOUT";
   while (shares < count && stopped.empty()) {
     MineResult r;
     try {
