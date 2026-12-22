@@ -2106,11 +2106,11 @@ void CesServer::checkAutoSnapshot() {
   uint64_t now = minx::getSecsSinceEpoch();
   if (now - lastSnapshotTime_ < SNAPSHOT_COOLDOWN_SECS)
     return;
-  uint64_t accSize = accounts_->getEventsFileSize();
-  uint64_t astSize = assets_->getEventsFileSize();
-  if (accSize >= cfg_.maxLogBytes || astSize >= cfg_.maxLogBytes) {
-    LOGINFO << "auto-snapshot: event log size limit reached"
-            << VAR(accSize) << VAR(astSize)
+  const uint64_t largest =
+    std::max({accounts_->getEventsFileSize(), assets_->getEventsFileSize(),
+              aliases_->getEventsFileSize(), keyNames_->getEventsFileSize()});
+  if (largest >= cfg_.maxLogBytes) {
+    LOGINFO << "auto-snapshot: event log size limit reached" << VAR(largest)
             << VAL("maxLogBytes", cfg_.maxLogBytes);
     postLogic( [this]() {
       doSnapshot("auto (event log size)");
@@ -8666,6 +8666,7 @@ bool CesServer::executeScheduledRun(ScheduledRun& run) {
   executeVmRun(vreq);
 
   tpsInc();
+  checkAutoSnapshot();
   return true;
 }
 

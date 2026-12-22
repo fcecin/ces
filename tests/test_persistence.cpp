@@ -2106,4 +2106,37 @@ BOOST_AUTO_TEST_CASE(AKeyNameSurvivesACrashWithALargeFlushValue) {
   fs::remove_all(pDir, ec);
 }
 
+// The size limit of the event log holds for the log of each table.
+BOOST_AUTO_TEST_CASE(ALargeAliasLogStartsASnapshot) {
+  fs::path pDir = makeUniqueTempDir("ces_alias_log");
+  minx::Hash sPriv;
+  sPriv.fill(0xEE);
+  CesConfig cfg = makeTestConfig(pDir, sPriv, 0);
+  cfg.maxLogBytes = 20'000;
+  const auto hasSnapshot = [&]() {
+    for (fs::directory_iterator it(pDir / "aliases"), end; it != end; ++it)
+      if (it->path().extension() == ".snapshot") return true;
+    return false;
+  };
+  {
+    CesServer srv(cfg);
+    BOOST_REQUIRE(srv.start(0) > 0);
+    KeyPair user;
+    const minx::Hash uk = user.getPublicKeyAsHash();
+    srv._brr(uk, 10'000'000'000);
+    srv._drainLogic();
+    uint32_t id = 0;
+    for (uint8_t i = 0; i < 40; ++i) {
+      CES_REQUIRE_OK(srv.setAlias(uk, 0, ALIAS_OFF_CONTENT, ces::Bytes{i}, 0, id));
+      srv._drainLogic();   // a snapshot runs on the strand before the next write
+    }
+    for (int i = 0; i < 100 && !hasSnapshot(); ++i)   // its child writes the file
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    BOOST_CHECK(hasSnapshot());
+    srv.stop();
+  }
+  boost::system::error_code ec;
+  fs::remove_all(pDir, ec);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
