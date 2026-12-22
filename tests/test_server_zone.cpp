@@ -18,9 +18,11 @@
 #include "test_common.h"
 
 #include <ces/l2/file_client.h>
+#include <ces/l2/file_handler.h>
 #include <ces/cesplex/mux.h>
 #include <ces/server.h>
 
+#include <array>
 #include <chrono>
 #include <cstring>
 #include <fstream>
@@ -291,6 +293,41 @@ BOOST_AUTO_TEST_CASE(ServerZoneLazyMintsSidecarForDroppedFile) {
   CES_REQUIRE_OK(fc->read("/s/dropped.lua", 0, si.size, data, h));
   std::string got(data.begin(), data.end());
   BOOST_CHECK_EQUAL(got, body);
+}
+
+// A new version that the operator copies over a file in /s/ is served in full
+// with no restart, and it has a new time, also with the same length. The program
+// account of the file stays. With no new version the time stays too.
+BOOST_AUTO_TEST_CASE(ServerZoneServesAReplacedFile) {
+  const std::string name = "/s/page.html";
+  const fs::path content =
+      fs::path(server->_config().cesFileStoreDir) / "s" / "page.html";
+  fs::create_directories(content.parent_path());
+  auto fc = connectClient(otherKey);
+  CesFileClient::StatInfo si;
+  std::array<uint8_t, 32> first{}, now{};
+  uint64_t last = 0;
+  for (const std::string& body : {std::string("version 1"), std::string("version 2 is much longer"),
+                                  std::string("v3"), std::string("v4")}) {
+    BOOST_TEST_CONTEXT(body) {
+      // The clock of the file system is a little behind.
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      std::ofstream(content.string(), std::ios::binary | std::ios::trunc) << body;
+      CES_REQUIRE_OK(fc->stat(name, si));
+      BOOST_CHECK_EQUAL(si.size, body.size());
+      BOOST_CHECK_GT(si.modifiedUs, last);
+      last = si.modifiedUs;
+      ces::Bytes data;
+      minx::Hash h;
+      CES_REQUIRE_OK(fc->read(name, 0, static_cast<uint32_t>(body.size()), data, h));
+      BOOST_CHECK_EQUAL(std::string(data.begin(), data.end()), body);
+      CES_REQUIRE_OK(fc->stat(name, si));
+      BOOST_CHECK_EQUAL(si.modifiedUs, last);
+      BOOST_REQUIRE(server->fileHandler()->readProgramPubkey(name, now));
+      if (body == "version 1") first = now;
+      BOOST_CHECK(now == first);
+    }
+  }
 }
 
 BOOST_AUTO_TEST_SUITE_END()

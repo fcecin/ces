@@ -1423,6 +1423,20 @@ static bool topUpProgramAccountToCap(CesServer* server, const Sidecar& sc) {
   return false;
 }
 
+// True when the sidecar of a flat /s/ file does not describe its content, because
+// another version was copied over it. The content has another size, or it was
+// written after the sidecar. `writtenUs` gets the write time.
+bool serverZoneContentIsNew(const std::filesystem::path& cPath,
+                            const Sidecar& sc, uint64_t& writtenUs) {
+  writtenUs = 0;
+  struct stat st{};
+  if (::stat(cPath.c_str(), &st) != 0) return false;
+  writtenUs = static_cast<uint64_t>(st.st_mtim.tv_sec) * 1'000'000ull +
+              static_cast<uint64_t>(st.st_mtim.tv_nsec) / 1000ull;
+  return static_cast<uint64_t>(st.st_size) != sc.size ||
+         writtenUs > sc.modified_us;
+}
+
 // Reconcile one /s/ file: ensure it has a valid server-owned sidecar (minting a
 // fresh program keypair on first sight, preserving an existing one across
 // reboots, rewriting a stale one) and top up its program account. Pure disk
@@ -1461,7 +1475,9 @@ bool reconcileOneServerZoneFile(CesServer* server, const std::string& dir,
     std::memcpy(programPrivkey.data(), kp.getPrivateKey().data(), 32);
   }
 
-  bool sidecarOk = haveExisting &&
+  uint64_t writtenUs = 0;
+  const bool contentIsNew = serverZoneContentIsNew(cPath, existing, writtenUs);
+  bool sidecarOk = haveExisting && !contentIsNew &&
     existing.size == size &&
     existing.owner_pubkey == serverPk &&
     existing.name == name &&
@@ -1479,7 +1495,9 @@ bool reconcileOneServerZoneFile(CesServer* server, const std::string& dir,
     s.size = size;
     s.created_us = haveExisting && existing.created_us > 0
       ? existing.created_us : getMicrosSinceEpoch();
-    s.modified_us = getMicrosSinceEpoch();
+    // Not before the write time, or a file from the future gets a new sidecar
+    // at each access.
+    s.modified_us = std::max(getMicrosSinceEpoch(), writtenUs);
     s.last_rent_us = s.modified_us;
     if (!writeSidecar(sPath, s)) {
       LOGWARNING << "/s/ sidecar write failed" << SVAR(name);
@@ -1498,7 +1516,8 @@ bool reconcileOneServerZoneFile(CesServer* server, const std::string& dir,
 // Fetch a file's sidecar by name. For the /s/ zone, if the sidecar is missing
 // but the content file is present (the operator dropped it on disk without a
 // signed CREATE), mint it on the fly via the same reconcile the boot scan runs
-// -- so "cp into /s/ and use it" works without a restart. The generated /s/
+// -- so "cp into /s/ and use it" works without a restart. A new version that was
+// copied over the old one gets the same. The generated /s/
 // catalog and the bundled welcome site are static server content whose sidecars
 // are seeded elsewhere; they are never auto-minted a program account. MUST run
 // off logicStrand_ (the lazy mint may top up the program account via a sync
@@ -1506,11 +1525,15 @@ bool reconcileOneServerZoneFile(CesServer* server, const std::string& dir,
 bool loadSidecar(CesServer* server, const std::string& dir,
                  const std::string& name, Sidecar& sc) {
   auto sPath = resolveSidecarPath(dir, name);
-  if (readSidecar(sPath, sc)) return true;
-  if (!isServerZone(name)) return false;
-  if (name == kServerIndexName || isBuiltinSitePath(name)) return false;
-  if (!server) return false;
-  return reconcileOneServerZoneFile(server, dir, name, sc);
+  const bool have = readSidecar(sPath, sc);
+  if (!server || !isServerZone(name)) return have;
+  if (name == kServerIndexName || isBuiltinSitePath(name)) return have;
+  uint64_t writtenUs = 0;
+  if (have && (sc.type != kFileTypeFlat ||
+               !serverZoneContentIsNew(resolveContentPath(dir, name), sc, writtenUs)))
+    return true;
+  // When the new sidecar cannot be written, the old one is still in `sc`.
+  return reconcileOneServerZoneFile(server, dir, name, sc) || have;
 }
 
 // Remove a metered file from the disk and the indexes, and notify. The caller
