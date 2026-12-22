@@ -118,7 +118,8 @@ asio::awaitable<void> exchange(Stream& s, const ThinkHttpsBackend::Impl& im,
   while (!p.is_done()) {
     p.get().body().data = tmp;
     p.get().body().size = sizeof(tmp);
-    auto [ec, n] = co_await http::async_read(
+    // async_read waits until tmp is full, and each event must go on at once.
+    auto [ec, n] = co_await http::async_read_some(
         s, buf, p, asio::as_tuple(asio::use_awaitable));
     if (ec == http::error::need_buffer) ec = {};
     if (ec) throw boost::system::system_error(ec);

@@ -1147,6 +1147,7 @@ struct FakeChatServer {
                boost::asio::ip::address_v4::loopback(), 0)};
   std::vector<std::string> parts;
   int gapMs = 0;
+  std::function<void(size_t)> beforePart;   // runs before part i goes out
   std::atomic<int> requests{0};
   std::atomic<bool> stopping{false};
   std::mutex mu;
@@ -1191,7 +1192,9 @@ struct FakeChatServer {
           "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
           "Transfer-Encoding: chunked\r\n\r\n";
       asio::write(s, asio::buffer(resp), ec);
-      for (const auto& p : parts) {
+      for (size_t i = 0; i < parts.size(); ++i) {
+        const std::string& p = parts[i];
+        if (beforePart) beforePart(i);
         if (gapMs > 0)
           std::this_thread::sleep_for(std::chrono::milliseconds(gapMs));
         char hex[16];
@@ -1345,6 +1348,27 @@ BOOST_AUTO_TEST_CASE(Https_StopWhileStreaming) {
   const auto took = std::chrono::steady_clock::now() - t0;
   BOOST_CHECK_NE(o.status, CES_OK);
   BOOST_CHECK(took < std::chrono::seconds(3));
+}
+
+// A piece of the reply reaches the reader when it comes. The server holds its
+// last event until the reader has the text of an earlier one.
+BOOST_AUTO_TEST_CASE(Https_APieceDoesNotWaitForTheNextOnes) {
+  FakeChatServer srv;
+  srv.parts = sseEvents(kSse);
+  std::atomic<bool> got{false}, early{false};
+  srv.beforePart = [&](size_t i) {
+    if (i + 1 == srv.parts.size())
+      early = waitUntil([&] { return got.load(); }, std::chrono::seconds(5));
+  };
+  srv.start();
+  auto b = makeBackend(srv);
+  std::atomic<bool> stop{false};
+  ThinkOutcome o = b.run({"hi"}, 10, stop, [&](std::string_view) {
+    got = true;
+    return true;
+  });
+  CES_CHECK_OK(o.status);
+  BOOST_CHECK(early.load());
 }
 
 BOOST_AUTO_TEST_SUITE_END()
