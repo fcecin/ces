@@ -5919,7 +5919,9 @@ void CesServer::dailyTaskTick(const boost::system::error_code& ec) {
           return false;   // id-generator cell, never billed
         HashPrefix ownerPfx = pair.second.getOwner();
         ActiveAccount owner = accounts_.get(ownerPfx);
-        if (!owner.exists()) {
+        // The cell died with its account: the account is gone, or a new one at
+        // the same key does not link to this cell.
+        if (!owner.exists() || owner.data().getAliasId() != pair.first) {
           ++aliasReclaimed;
           return true;
         }

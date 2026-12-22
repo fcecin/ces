@@ -494,4 +494,28 @@ BOOST_FIXTURE_TEST_CASE(NoEditorIsNotTheZeroAccount, AliasFixture) {
   BOOST_CHECK_EQUAL(out.getContent()[1], static_cast<uint8_t>('w'));
 }
 
+// An account that reached 0 and came back has no alias. The old cell died with
+// the first account: the daily pass removes it, and nobody pays for it.
+BOOST_FIXTURE_TEST_CASE(OldCellOfAnEmptiedAccountIsReclaimed, AliasRentFixture) {
+  KeyPair a, b;
+  fund(a.getPublicKeyAsHash(), 116'000);
+  fund(b.getPublicKeyAsHash(), 1'000'000);
+  uint32_t id = 0;
+  CES_CHECK_OK(setAlias(a.getPublicKeyAsHash(), ces::ALIAS_OP_STRING, str("x"), id));
+  BOOST_REQUIRE_EQUAL(bal(a.getPublicKeyAsHash()), 100'000);
+
+  int64_t out = 0;
+  CES_REQUIRE_OK(server->transfer(a.getPublicKeyAsHash(), b.getPublicKeyAsHash(), 100'000,
+                                  CesServer::TransferMode::Safe, 0, 0, out));
+  server->_drainLogic();
+  BOOST_REQUIRE(!server->_accountExists(a.getPublicKeyAsHash()));
+
+  fund(a.getPublicKeyAsHash(), 1'000'000);
+  server->_runDailyMaintenance();
+  server->_drainLogic();
+  BOOST_CHECK_EQUAL(bal(a.getPublicKeyAsHash()), 999'000);   // account rent only
+  ces::Alias cell;
+  BOOST_CHECK(!server->queryAlias(id, cell));
+}
+
 BOOST_AUTO_TEST_SUITE_END()
