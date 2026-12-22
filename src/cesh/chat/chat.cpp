@@ -66,28 +66,74 @@ std::string cap(const std::string& s, size_t n) {
 // value is not a command word. (`-s` is a flag on `keys list` and takes a
 // value on `man`: see isFlag.)
 const std::set<std::string> kFlags = {
-  "-c", "--cache-only", "--extsign", "--hex", "--immutable", "--nonceless", "--off", "--open",
-  "--owner-pays", "-p", "--parse-only", "--private", "--public", "-q", "--quiet", "--secp",
-  "--secrets", "--trace", "-v", "--verbose", "--wait", "-h", "--help", "--help-all", "--version"};
+  "-c", "--cache-only", "--chat", "--extsign", "--hex", "--immutable", "--no-restart",
+  "--nonceless", "--off", "--open", "--owner-pays", "-p", "--parse-only", "--pin", "--private",
+  "--public", "-q", "--quiet", "--raw", "--restart", "--secp", "--secrets", "--start", "--trace",
+  "--unpin", "-v", "--verbose", "--wait", "--yolo", "-h", "--help", "--help-all", "--version"};
 
 bool isFlag(const std::string& a, const std::vector<std::string>& wordsSoFar) {
   if (a == "-s") return !wordsSoFar.empty() && wordsSoFar[0] == "keys";
   return kFlags.count(a) > 0;
 }
 
-std::vector<std::string> commandWords(const std::vector<std::string>& args) {
+// What each argument is, as cesh (CLI11) reads it. The next argument of an
+// option that takes a value is the value, also `--help` in `--in --help`.
+enum class Part { Word, Option, Value };
+
+std::vector<Part> partsOf(const std::vector<std::string>& args) {
+  std::vector<Part> parts;
   std::vector<std::string> words;
   for (size_t i = 0; i < args.size(); ++i) {
     const std::string& a = args[i];
-    if (a.empty() || a[0] != '-') {
+    if (a.size() < 2 || a[0] != '-' || std::isdigit(static_cast<unsigned char>(a[1]))) {
       words.push_back(a);
+      parts.push_back(Part::Word);
       continue;
     }
-    // An option's value is not a command word: `file put --deposit 5 a b`
-    // uploads a, and `transfer -a @1 x 5` signs with @1.
-    if (a.find('=') == std::string::npos && !isFlag(a, words)) ++i;
+    parts.push_back(Part::Option);
+    if (a.find('=') == std::string::npos && !isFlag(a, words) && i + 1 < args.size()) {
+      parts.push_back(Part::Value);
+      ++i;
+    }
   }
+  return parts;
+}
+
+std::vector<std::string> commandWords(const std::vector<std::string>& args) {
+  const std::vector<Part> parts = partsOf(args);
+  std::vector<std::string> words;
+  // An option's value is not a command word: `file put --deposit 5 a b`
+  // uploads a, and `transfer -a @1 x 5` signs with @1.
+  for (size_t i = 0; i < args.size(); ++i)
+    if (parts[i] == Part::Word) words.push_back(args[i]);
   return words;
+}
+
+// `-x`, `--name` or `--name=value`. cesh reads the other forms in its own way:
+// `-a@1` and `-qc` are two things, and `--log=` takes the next argument.
+bool plainOption(const std::string& a) {
+  if (a[1] != '-') return a.size() == 2;
+  const size_t eq = a.find('=');
+  const std::string name = a.substr(2, eq == std::string::npos ? eq : eq - 2);
+  return !name.empty() && name[0] != '-' && eq != a.size() - 1 &&
+         name.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-") == std::string::npos;
+}
+
+// The first argument that cesh can read in another way than partsOf, or "".
+// `-r x` takes x only when x is no command, and `keys.export` is `keys export`.
+std::string unclear(const std::vector<std::string>& args) {
+  const std::vector<Part> parts = partsOf(args);
+  bool command = false;
+  for (size_t i = 0; i < args.size(); ++i) {
+    const std::string& a = args[i];
+    if (parts[i] == Part::Word) {
+      if (!command && a.find('.') != std::string::npos) return a;
+      command = true;
+    } else if (parts[i] == Part::Option && (!plainOption(a) || a == "-r" || a == "--wallet")) {
+      return a;
+    }
+  }
+  return "";
 }
 
 // `keys list -s` and `--secrets` print private keys too.
@@ -166,25 +212,23 @@ std::string outsideScratch(const std::vector<std::string>& args, const std::stri
   // `dial --line`. (`think --in file:...` still names a file, and is checked.)
   const bool thinkWords = !words.empty() && words[0] == "think";
   bool pastCommand = false;
+  const std::vector<Part> parts = partsOf(args);
   for (size_t i = 0; i < args.size(); ++i) {
-    if (keysSave && args[i] == "-w") { ++i; continue; }
-    if (args[i] == "--line") { ++i; continue; }
-    if (args[i].rfind("--line=", 0) == 0) continue;
-    // A word of the prompt: not after an option that takes a value (that is
-    // the option's value, as in `--in file:x`, and is checked).
-    const bool optionValue = i > 0 && !args[i - 1].empty() && args[i - 1][0] == '-' &&
-                             args[i - 1].find('=') == std::string::npos &&
-                             !isFlag(args[i - 1], {});
-    if (thinkWords && !optionValue && !args[i].empty() && args[i][0] != '-') {
+    const bool option = parts[i] == Part::Option;
+    if (option && keysSave && args[i] == "-w") { ++i; continue; }
+    if (option && args[i] == "--line") { ++i; continue; }
+    if (option && args[i].rfind("--line=", 0) == 0) continue;
+    // A word of the prompt. (The value of an option, as in `--in file:x`, is checked.)
+    if (thinkWords && parts[i] == Part::Word) {
       if (pastCommand) continue;
       if (args[i] == "think") { pastCommand = true; continue; }
     }
     std::string p = args[i];
-    if (p.rfind("--", 0) == 0) {
+    if (option && p.rfind("--", 0) == 0) {
       auto eq = p.find('=');
       if (eq == std::string::npos) continue;   // its value is the next argument
       p = p.substr(eq + 1);
-    } else if (!p.empty() && p[0] == '-') {
+    } else if (option) {
       continue;                                 // a short option; its value comes next
     }
     if (p.rfind("file:", 0) == 0) p = p.substr(5);
@@ -263,9 +307,12 @@ Kind classify(const std::vector<std::string>& args, std::string* why) {
     if (why) *why = w;
     return Kind::Refused;
   };
+  // The value of an option is no request for help (`dial 8 --line --help`).
+  const std::vector<Part> parts = partsOf(args);
   bool help = false;
-  for (auto& a : args)
-    if (a == "-h" || a == "--help" || a == "--help-all") help = true;
+  for (size_t i = 0; i < args.size(); ++i)
+    help = help || (parts[i] == Part::Option &&
+                    (args[i] == "-h" || args[i] == "--help" || args[i] == "--help-all"));
   std::vector<std::string> words = commandWords(args);
   if (words.empty()) return help ? Kind::Read : refuse("no command");
 
@@ -283,7 +330,9 @@ Kind classify(const std::vector<std::string>& args, std::string* why) {
     // The plain dial streams stdin and stdout until the program closes; the
     // chat has neither. `dial <pid> --line <text>` is one exchange.
     bool line = false;
-    for (auto& a : args) line = line || a == "--line" || a.rfind("--line=", 0) == 0;
+    for (size_t i = 0; i < args.size(); ++i)
+      line = line || (parts[i] == Part::Option &&
+                      (args[i] == "--line" || args[i].rfind("--line=", 0) == 0));
     if (!line) return refuse("a plain dial is an interactive stream; use dial <pid> --line <text>");
   }
   if (help) return Kind::Read;
@@ -870,6 +919,11 @@ std::string Chat::runLine(const std::string& raw, const std::string& body) {
   }
   std::vector<std::string> args;
   if (!splitLine(line, args) || args.empty()) return head + "not run; the line does not parse\n\n";
+  // The chat decides by the words of the line. A line that cesh can read in
+  // another way does not run.
+  if (const std::string bad = unclear(args); !bad.empty())
+    return head + "not run; the chat does not take `" + bad + "`. Write each option and its value "
+                  "as two words, as in `transfer x 5 -a @1`, with no `--` and no `-r`.\n\n";
   {
     // The scratch is the only local place: no command names a file elsewhere
     // (the wallet, the notes, any other file).

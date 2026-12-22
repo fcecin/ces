@@ -31,6 +31,8 @@
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <regex>
+#include <sstream>
 #include <thread>
 
 using namespace ces::chat;
@@ -486,6 +488,9 @@ BOOST_AUTO_TEST_CASE(Scratch_IsTheOnlyLocalPlace) {
   BOOST_CHECK(!out("file put ../CESH_WALLET notes.txt").empty());             // .. out of scratch
   BOOST_CHECK(!out("think --in file:../memory.md").empty());
   BOOST_CHECK(!out("compute call 3 --out=/tmp/x").empty());
+  // A --line that is the value of another option hides nothing.
+  BOOST_CHECK(!out("compute call 8 0 --log --line --in=file:../CESH_WALLET --in --help").empty());
+  BOOST_CHECK(!out("file put --log --line ../CESH_WALLET /p/x").empty());
   BOOST_CHECK(!out("file put /etc/passwd p").empty());
   BOOST_CHECK(!out("file put ~/notes.txt n").empty());
   BOOST_CHECK(!out("-r /other/wallet query @0").empty());
@@ -1149,6 +1154,66 @@ BOOST_AUTO_TEST_CASE(Socket_EventEscaping) {
   BOOST_CHECK(escapeEvent("one\ntwo").find('\n') == std::string::npos);
 }
 
+// Compare the flags that the chat knows with the help of `cesh <cmd>` and of
+// each command under it: a flag takes no value.
+size_t checkFlags(const std::vector<std::string>& cmd) {
+  static const std::regex heading("^([A-Z][A-Z ]*):$");
+  static const std::regex sub("^  ([a-z][a-z0-9-]*)( .*)?$");
+  static const std::regex option("^(  (-[A-Za-z]), {5}| {10})(--[a-z0-9-]+)( [A-Z])?.*$");
+  std::vector<std::string> args = cmd;
+  args.push_back("--help");
+  std::istringstream in(ceshCapture(args).out);
+  std::string line, section;
+  std::smatch m;
+  size_t seen = 0;
+  while (std::getline(in, line)) {
+    if (std::regex_match(line, m, heading)) {
+      section = m[1];
+    } else if (section == "SUBCOMMANDS" && std::regex_match(line, m, sub)) {
+      std::vector<std::string> next = cmd;
+      next.push_back(m[1]);
+      seen += checkFlags(next);
+    } else if (section == "OPTIONS" && std::regex_match(line, m, option)) {
+      for (const std::string name : {m[2].str(), m[3].str()}) {
+        if (name.empty()) continue;
+        std::vector<std::string> with = cmd;
+        with.insert(with.end(), {name, "next"});
+        const bool flag = commandWords(with).size() > cmd.size();
+        BOOST_CHECK_MESSAGE(flag == !m[4].matched,
+                            name << " of `cesh " << (cmd.empty() ? "" : cmd[0]) << "`");
+        ++seen;
+      }
+    }
+  }
+  return seen;
+}
+
+// A flag that the chat does not know hides the word after it.
+BOOST_AUTO_TEST_CASE(Flags_AreTheFlagsOfCesh) { BOOST_CHECK_GT(checkFlags({}), 100u); }
+
+// The chat reads a line as cesh does. The value of an option is no request for
+// help, and a line that hides its command does not run.
+BOOST_AUTO_TEST_CASE(Turn_NoLineHidesAnAction) {
+  BOOST_CHECK(kindOf("file get -5 notes.txt") == Kind::Action);   // -5 is a word
+  BOOST_CHECK(kindOf("transfer fabi 5 --log --help") == Kind::Action);
+  BOOST_CHECK(kindOf("compute call 8 5 --in --help") == Kind::Action);
+  BOOST_CHECK(kindOf("dial 8 --line --help") == Kind::Action);
+  BOOST_CHECK(kindOf("dial 8 --log --line") == Kind::Refused);
+  BOOST_CHECK(kindOf("compute service create --start --help") == Kind::Read);
+
+  for (const char* line : {"-r transfer man 500", "-a@1 transfer man 500", "-qc transfer man 500",
+                           "--log= query transfer man 500", "-- transfer man 500",
+                           "file get -a@1 /p/x notes.txt", "-r keys export", "keys.export"}) {
+    Script s;
+    s.replies = {Say("", {line}), "ok"};
+    s.answers = {true};
+    Chat chat(testOptions(), s.hooks(), Memory());
+    chat.turn("go");
+    BOOST_CHECK_MESSAGE(commandsRun(s) == 0, line);
+    BOOST_CHECK_MESSAGE(has(chat.transcript(), "the chat does not take"), line);
+  }
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 #ifndef CES_CLIENT_ONLY
@@ -1434,6 +1499,19 @@ BOOST_AUTO_TEST_CASE(Think_ChatRefusesABadRequest) {
   BOOST_CHECK_MESSAGE(has(r.out, "--chat takes no --file"), r.out);
   std::lock_guard<std::mutex> lk(backend->mu);
   BOOST_CHECK(backend->prompts.empty());
+}
+
+// A reply cannot send credits without a yes. The stdin of the chat ends after
+// the first line, so the question gets no answer.
+BOOST_AUTO_TEST_CASE(Chat_AHelpAsAValueIsStillAnAction) {
+  ces::KeyPair dest;
+  const std::string to = dest.getPublicKeyHexStr();
+  backend->replies = {{"", {"transfer " + to + " 100000000 --open --log --help"}}, {"Done.", {}}};
+  auto r = ces::e2e::runShell("printf 'hi\\n' | " + ceshPrefix() + " chat --memory " +
+                                  (dir / "m.md").string(), 60);
+  BOOST_CHECK_MESSAGE(has(r.out, "Send 1 credit from @0 to "), r.out);   // the chat asked
+  auto q = ces::e2e::runShell(ceshPrefix() + " query " + to, 30);
+  BOOST_CHECK_MESSAGE(has(q.out, "none (this key has no account"), q.out);
 }
 
 BOOST_AUTO_TEST_SUITE_END()
