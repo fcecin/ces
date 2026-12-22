@@ -3858,4 +3858,40 @@ BOOST_FIXTURE_TEST_CASE(AProgramWithTheBytesOfAnAccountSpendsNobody, CesFixture)
   BOOST_CHECK_EQUAL(server->_balanceOf(me), before);
 }
 
+// A refused create or fund gives no day of rent, so the rent comes back. The gas
+// and the query fee stay, as the wire op charges for a refusal.
+BOOST_AUTO_TEST_CASE(RefusedCreateAndFundPayNoRent) {
+  struct RefusingHost : FeeMeasureHost {
+    uint8_t createAsset(const minx::Hash&, const AssetData&, uint16_t) override {
+      return CES_ERROR_ASSET_EXISTS;
+    }
+    uint8_t createAssetManaged(const minx::Hash&, const AssetData&,
+                               uint16_t) override {
+      return CES_ERROR_ASSET_EXISTS;
+    }
+    uint8_t createAssetRange(const minx::Hash&, uint32_t, uint16_t) override {
+      return CES_ERROR_BAD_INPUT;
+    }
+    uint8_t fundAsset(const minx::Hash&, uint16_t) override {
+      return CES_ERROR_ASSET_NOT_FOUND;
+    }
+  };
+  auto used = [](uint8_t syscall, uint8_t a, uint8_t b, uint8_t c) {
+    CesVM vm;
+    RefusingHost host;
+    ces::Bytes code = {OP_SET, sv(3), sv(syscall), OP_SET, sv(4), sv(a),
+                       OP_SET, sv(5), sv(b),       OP_SET, sv(6), sv(c),
+                       OP_HOST, OP_TERM};
+    auto r = vm.execute(code, host, /*budget=*/1'000'000, /*gasMult=*/1);
+    BOOST_REQUIRE_EQUAL(r.error, static_cast<uint64_t>(CESVM_OK));
+    return r.budgetUsed;
+  };
+  const uint64_t gas = 6 * CESVM_COST_PER_OP + CESVM_COST_PER_SYSCALL;
+  BOOST_CHECK_EQUAL(used(SYS_CREATE_ASSET, 16, 24, 10), gas + 1000u);
+  BOOST_CHECK_EQUAL(used(SYS_CREATE_ASSET_MANAGED, 16, 24, 10), gas + 1000u);
+  BOOST_CHECK_EQUAL(used(SYS_CREATE_ASSET_RANDOM, 24, 10, 16), gas + 1000u);
+  BOOST_CHECK_EQUAL(used(SYS_CREATE_ASSET_RANGE, 1, 10, 16), gas + 1000u);
+  BOOST_CHECK_EQUAL(used(SYS_FUND_ASSET, 16, 10, 0), gas + 2000u);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

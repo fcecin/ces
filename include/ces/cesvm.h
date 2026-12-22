@@ -1120,6 +1120,9 @@ private:
   // for protocol fees (feeTx, feeQuery, etc.) which are denominated in
   // credits already, not in gas units. Same halt semantics as bill().
   bool billCredits(uint64_t raw);
+  // Give back a rent that billCredits took, when the host refused the asset.
+  // The query fee stays, because the wire op charges for a refusal too.
+  void giveBackRent(const CesVMHost& host, uint64_t rent);
 
   // The per-op base cost, billed once per instruction by both cores.
   // With CESVM_OPT_BILL_HOIST the COST_PER_OP * gasMult product (and its

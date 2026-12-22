@@ -1135,6 +1135,11 @@ bool CesVM::billCredits(uint64_t raw) {
   return true;
 }
 
+void CesVM::giveBackRent(const CesVMHost& host, uint64_t rent) {
+  budgetUsed_ -= rent - std::min(rent, host.feeQuery);
+  io_[CESVM_IO_BUDGET_REMAINING] = budget_ - budgetUsed_;
+}
+
 bool CesVM::billMul(uint64_t a, uint64_t b) {
   // Overflow-safe bill(a * b). Covers the case where attacker bytecode
   // supplies huge `a` (e.g. OP_MOV cnt) to make a*b wrap to a small
@@ -1278,12 +1283,16 @@ void CesVM::hostCall(CesVMHost& host) {
     // not user spending — bill from budget. Prepaid days run through
     // the attenuation helper so deep funding can't lock in a low rate.
     uint32_t totalDays = 2u + assetDays(days);
-    if (!billCredits(computePrepayCost(host.feeAssetRaw, host.assetRentMultBp, totalDays, 0))) return;
+    const uint64_t rent =
+      computePrepayCost(host.feeAssetRaw, host.assetRentMultBp, totalDays, 0);
+    if (!billCredits(rent)) return;
     minx::Hash newKey;
     for (auto& b : newKey) b = static_cast<uint8_t>(rng_());
     S() = host.createAsset(newKey, content, days);
     if (S() == CES_OK)
       writeIoBytes(io_[6], newKey.data(), newKey.size());
+    else
+      giveBackRent(host, rent);
     break;
   }
 
@@ -1316,6 +1325,7 @@ void CesVM::hostCall(CesVMHost& host) {
     }
     S() = rc;
     if (rc == CES_OK) writeIoBytes(io_[6], firstKey.data(), firstKey.size());
+    else giveBackRent(host, cost);
     break;
   }
 
@@ -1477,13 +1487,14 @@ void CesVM::hostCall(CesVMHost& host) {
     uint16_t days = static_cast<uint16_t>(io_[5]);
     // Read existing days off the asset to drive correct attenuation.
     HashPrefix _o; AssetData _c; uint16_t _bal = 0; uint32_t _p = 0;
-    uint32_t held = host.readAsset(key, _o, _c, _bal, _p)
-                      ? assetDays(_bal) : 0u;
+    const bool exists = host.readAsset(key, _o, _c, _bal, _p);
+    uint32_t held = exists ? assetDays(_bal) : 0u;
     // The day field caps at 0x0FFF, and VmHost::fundAsset clamps the grant
     // to it -- so bill only for the days actually granted, not the full
     // request (mirrors the wire fundAsset fix; otherwise funding a near-cap
     // asset overcharges for days it never receives).
-    uint32_t granted = std::min<uint32_t>(0x0FFF, held + days) - held;
+    uint32_t granted =
+      exists ? std::min<uint32_t>(0x0FFF, held + days) - held : 0u;
     if (!billCredits(host.feeTx + computePrepayCost(host.feeAssetRaw,
                                              host.assetRentMultBp,
                                              granted, held))) return;
@@ -1603,8 +1614,11 @@ void CesVM::hostCall(CesVMHost& host) {
     readIoBytes(io_[5], content.data(), CESVM_CODE_BLOCK);
     if (term_) return;
     uint16_t days = static_cast<uint16_t>(io_[6]);
-    if (!billCredits(computePrepayCost(host.feeAssetRaw, host.assetRentMultBp, 2u + assetDays(days), 0))) return;
+    const uint64_t rent = computePrepayCost(host.feeAssetRaw, host.assetRentMultBp,
+                                            2u + assetDays(days), 0);
+    if (!billCredits(rent)) return;
     S() = host.createAsset(key, content, days);
+    if (S() != CES_OK) giveBackRent(host, rent);
     break;
   }
 
@@ -1717,8 +1731,11 @@ void CesVM::hostCall(CesVMHost& host) {
     readIoBytes(io_[5], content.data(), CESVM_CODE_BLOCK);
     if (term_) return;
     uint16_t days = static_cast<uint16_t>(io_[6]);
-    if (!billCredits(computePrepayCost(host.feeAssetRaw, host.assetRentMultBp, 2u + assetDays(days), 0))) return;
+    const uint64_t rent = computePrepayCost(host.feeAssetRaw, host.assetRentMultBp,
+                                            2u + assetDays(days), 0);
+    if (!billCredits(rent)) return;
     S() = host.createAssetManaged(key, content, days);
+    if (S() != CES_OK) giveBackRent(host, rent);
     break;
   }
 
