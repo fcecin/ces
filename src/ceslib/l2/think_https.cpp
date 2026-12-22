@@ -109,11 +109,9 @@ asio::awaitable<void> exchange(Stream& s, const ThinkHttpsBackend::Impl& im,
     co_return;
   }
 
-  // From here the backend did work that it can bill. When the reader
-  // stops taking text (its client left), the loop still reads to the usage
-  // report, so the call is billed by usage. Only `stop` (shutdown) or the
-  // timeout ends it early.
-  c.out.billing = ThinkOutcome::kEstimate;
+  // The 200 is no work yet, because an API with a queue sends it at once. From the
+  // first chunk on, the backend did work that it can bill. When the client leaves,
+  // the loop still reads to the usage report. Only `stop` or the timeout ends it early.
   bool bad = false;
   while (!p.is_done()) {
     p.get().body().data = tmp;
@@ -124,7 +122,9 @@ asio::awaitable<void> exchange(Stream& s, const ThinkHttpsBackend::Impl& im,
     if (ec == http::error::need_buffer) ec = {};
     // A failed read can have bytes too.
     size_t got = sizeof(tmp) - p.get().body().size;
-    if (!c.parser.feed(std::string_view(tmp, got), *c.onText)) {
+    const bool good = c.parser.feed(std::string_view(tmp, got), *c.onText);
+    if (c.parser.started()) c.out.billing = ThinkOutcome::kEstimate;
+    if (!good) {
       bad = true;
       break;
     }

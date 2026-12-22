@@ -472,6 +472,7 @@ bool ThinkSseParser::event(std::string_view data,
   }
   auto c = o.find("choices");
   if (c == o.end() || !c->value().is_array()) return true;
+  if (!c->value().as_array().empty()) started_ = true;
   for (const json::value& ch : c->value().as_array()) {
     if (!ch.is_object()) continue;
     const json::value* fr = ch.as_object().if_contains("finish_reason");

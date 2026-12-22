@@ -160,6 +160,9 @@ class ThinkSseParser {
   bool feed(std::string_view bytes,
             const std::function<bool(std::string_view)>& onText);
   bool done() const { return done_; }         // "[DONE]" seen
+  // The model started: a chunk of the reply came. A comment (": keep-alive")
+  // or an error is no start.
+  bool started() const { return started_; }
   bool stopped() const { return stopped_; }   // onText returned false
   // Bytes of reply text and of reasoning text seen, forwarded or not. For
   // the billing estimate when the stream has no usage report.
@@ -186,6 +189,7 @@ class ThinkSseParser {
   std::string finishReason_;
   uint64_t toolBytes_ = 0;
   bool done_ = false;
+  bool started_ = false;
   bool stopped_ = false;
   bool hasUsage_ = false;
   uint64_t textBytes_ = 0;

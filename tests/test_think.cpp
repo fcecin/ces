@@ -1393,5 +1393,37 @@ BOOST_AUTO_TEST_CASE(Https_ABrokenStreamCountsItsReasoning) {
   BOOST_CHECK_EQUAL(o.outBytes, 9u);   // 7 bytes of reasoning and 2 of text
 }
 
+// An API with a queue answers 200 at once and sends comments until the model
+// starts. A call that ends before the first chunk is no work.
+BOOST_AUTO_TEST_CASE(Https_AQueueIsNoWork) {
+  auto run = [](std::vector<std::string> parts, int gapMs, int timeoutSecs) {
+    FakeChatServer srv;
+    srv.parts = std::move(parts);
+    srv.gapMs = gapMs;
+    srv.start();
+    ThinkHttpsConfig c;
+    c.baseUrl = srv.url();
+    c.model = "m";
+    c.timeout = std::chrono::seconds(timeoutSecs);
+    ThinkHttpsBackend b(c);
+    std::atomic<bool> stop{false};
+    return b.run({"hi"}, 10, stop, [](std::string_view) { return true; });
+  };
+  const std::string wait = ": keep-alive\n\n";
+
+  // The API closes the stream, or the time is over, while the call waits.
+  ThinkOutcome o = run({wait, wait}, 0, 20);
+  BOOST_CHECK_NE(o.status, CES_OK);
+  BOOST_CHECK_EQUAL(o.billing, ThinkOutcome::kNone);
+  o = run(std::vector<std::string>(10, wait), 200, 1);
+  BOOST_CHECK_EQUAL(o.status, CES_ERROR_TIMEOUT);
+  BOOST_CHECK_EQUAL(o.billing, ThinkOutcome::kNone);
+
+  // The first chunk of a reply is work.
+  o = run({wait, sseEvents(kSse)[0]}, 0, 20);
+  BOOST_CHECK_NE(o.status, CES_OK);
+  BOOST_CHECK_EQUAL(o.billing, ThinkOutcome::kEstimate);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 #endif  // CES_THINK
