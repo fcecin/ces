@@ -1603,8 +1603,6 @@ uint16_t CesServer::start(uint16_t serverPort) {
   // sits at their well-known asset keys. Posted after topUp so the
   // server account exists (these programs run as owner = server).
   postLogic( [this]() { deployBuiltinVmPrograms(); });
-  // Run autoexec cron assets on boot (async, on the strand)
-  postLogic( [this]() { runAutoexec(); });
   // Start settlement worker (async cross-transfer delivery)
   if (settlementIO_.stopped())
     settlementIO_.restart();
@@ -1877,6 +1875,11 @@ uint16_t CesServer::start(uint16_t serverPort) {
       boost::asio::post(rpcTaskIO_, [scheduleTick]() { (*scheduleTick)(); });
     }
   }
+
+  // Run the autoexec programs of this boot (async, on the strand). Last, so
+  // that they find the rpc port and the mounted built-ins (SYS_RPC,
+  // SYS_L2_CALL).
+  postLogic( [this]() { runAutoexec(); });
 
   LOGDEBUG << "server started";
   return boundPort;

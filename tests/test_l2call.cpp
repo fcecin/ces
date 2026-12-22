@@ -12,6 +12,7 @@
 #include "test_common.h"
 
 #include <ces/alias.h>
+#include <ces/autoexec.h>
 #include <ces/buffer.h>
 #include <ces/cesplex/mux.h>
 #include <ces/cesvm.h>
@@ -317,6 +318,66 @@ BOOST_AUTO_TEST_CASE(QueueFull_RejectsSync) {
   std::this_thread::sleep_for(std::chrono::milliseconds(300));
   BOOST_CHECK_EQUAL(bal(payee()), payeeBefore);
   BOOST_CHECK_EQUAL(mock.calls.load(), 0);
+}
+
+BOOST_AUTO_TEST_SUITE_END()
+
+BOOST_AUTO_TEST_SUITE(L2CallAtBootTests)
+
+// A program that runs at the start of the server finds the mounted built-ins,
+// as it does when a person runs it later.
+BOOST_AUTO_TEST_CASE(ABootProgramFindsTheBuiltins) {
+  fs::path dir = makeUniqueTempDir("ces_l2call_boot");
+  minx::Hash priv;
+  priv.fill(0xEE);
+  CesConfig cfg = makeTestConfig(dir, priv, 0);
+  cfg.rpcAutoPort = true;
+  cfg.cesFileStoreMaxBytes = 1 << 20;
+  cfg.cesplexMounts["/ces/file/1"] = "builtin:file";
+
+  KeyPair user;
+  const minx::Hash uk = user.getPublicKeyAsHash();
+  const HashPrefix up = Account::getMapKey(uk);
+  minx::Hash progKey, resultKey;
+  progKey.fill(0x5A);
+  resultKey.fill(0x5B);
+
+  // Call the built-in for 0 credits, and store S in byte 0 of the asset.
+  VmProgram pgm;
+  const Region content = pgm.allocAt(64, 27);
+  const auto disc = discOf("builtin:file");
+  pgm.writeBytesToIo(32, disc.data(), disc.size());
+  pgm.writeBytesToIo(56, resultKey.data(), resultKey.size());
+  pgm.hostv(SYS_L2_CALL, {Imm(32), Imm(0), Imm(40), Imm(0), Imm(48), Imm(0), Imm(0)});
+  pgm.stbInCell(content, 0, Ref(CESVM_CELL_S));
+  pgm.sysUpdateAsset({.keyPtr = Imm(56), .contentPtr = content});
+  pgm.term();
+
+  {
+    CesServer srv(cfg);
+    BOOST_REQUIRE(srv.start(0) > 0);
+    srv._brr(uk, 10'000'000'000);
+    srv._drainLogic();
+    AssetData unset;
+    unset.fill(0xFF);
+    CES_REQUIRE_OK(srv.createAsset(uk, up, progKey, pgm.buildBootBlock(), 30, 0));
+    CES_REQUIRE_OK(srv.createAsset(uk, up, resultKey, unset, 30, 0));
+    const auto boot = buildAutoexecContent(
+      progKey, 100'000'000, {}, user,
+      Account::getMapKey(srv._serverKeyPair().getPublicKeyAsHash()));
+    BOOST_REQUIRE(boot.has_value());
+    CES_REQUIRE_OK(srv.createAsset(uk, up, buildAutoexecKey(up), *boot, 30, 0));
+    srv.stop();
+  }
+  {
+    CesServer srv(cfg);
+    BOOST_REQUIRE(srv.start(0) > 0);
+    srv._drainLogic();
+    CES_CHECK_RC_EQ(srv._adminQueryAsset(resultKey).content[0], CES_OK);
+    srv.stop();
+  }
+  boost::system::error_code ec;
+  fs::remove_all(dir, ec);
 }
 
 BOOST_AUTO_TEST_SUITE_END()
