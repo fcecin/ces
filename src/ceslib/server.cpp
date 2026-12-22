@@ -848,6 +848,8 @@ public:
       it->second, caller_, programOwnerPrefix_, this->selfAssetKey);
     if (authRc != CES_OK) return authRc;
     maybeSaveAsset(key);
+    if (newOwner != it->second.getOwnerId())
+      it->second.setBalance(clearOwnerPays(it->second.getBalance()));
     it->second.setOwnerId(newOwner);
     it->second.setPrice(price);
     return CES_OK;
@@ -898,6 +900,8 @@ public:
       it->second, caller_, programOwnerPrefix_, this->selfAssetKey);
     if (authRc != CES_OK) return authRc;
     maybeSaveAsset(key);
+    if (newOwner != it->second.getOwnerId())
+      it->second.setBalance(clearOwnerPays(it->second.getBalance()));
     it->second.setOwnerId(newOwner);
     it->second.setPrice(0);
     return CES_OK;
@@ -3017,6 +3021,8 @@ uint8_t CesServer::updateAsset(const minx::Hash& originKey,
   origin.debit(updateFee);
   accounts_.checkFlush();
 
+  if (newOwnerId != asset.getOwnerId() && isAssetOwnerPays(asset.getBalance()))
+    asset.setBalance(clearOwnerPays(asset.getBalance()));
   asset.updateFull(newOwnerId, content, price);
 
   assets_.checkFlush(updateFee);
@@ -3057,6 +3063,8 @@ uint8_t CesServer::updateAssetMeta(const minx::Hash& originKey,
   origin.debit(updateFee);
   accounts_.checkFlush();
 
+  if (newOwnerId != asset.getOwnerId() && isAssetOwnerPays(asset.getBalance()))
+    asset.setBalance(clearOwnerPays(asset.getBalance()));
   asset.setPrice(price);
   asset.setOwner(newOwnerId);
 
@@ -3581,6 +3589,8 @@ uint8_t CesServer::giveAsset(const minx::Hash& originKey,
   origin.debit(giveFee);
   accounts_.checkFlush();
 
+  if (newOwnerId != asset.getOwnerId() && isAssetOwnerPays(asset.getBalance()))
+    asset.setBalance(clearOwnerPays(asset.getBalance()));
   asset.transferOwnership(newOwnerId);
 
   assets_.checkFlush(giveFee);

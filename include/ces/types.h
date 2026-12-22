@@ -453,6 +453,11 @@ inline uint16_t assetBalance(uint16_t days, bool priv,
     (ownerPays ? 0x1000 : 0) |
     (days & 0x0FFF));
 }
+// The bit spends the credits of the owner, so it does not go with an asset to
+// an owner who signed nothing.
+inline uint16_t clearOwnerPays(uint16_t balance) {
+  return static_cast<uint16_t>(balance & ~0x1000);
+}
 
 // ---- Price conversion utilities ----
 // Asset prices are stored as uint32_t; real cost = storedPrice * PRICE_UNIT.

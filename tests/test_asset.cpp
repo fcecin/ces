@@ -985,4 +985,36 @@ BOOST_FIXTURE_TEST_CASE(DaysOverTheFieldAreCapped, CesFixture) {
   BOOST_CHECK_EQUAL(raw(first), 0x0FFF);
 }
 
+// The owner-pays bit spends the credits of the owner. A receiver of a gift
+// signed nothing, so the bit does not go with the gift. A buyer signs.
+BOOST_FIXTURE_TEST_CASE(AGiftDoesNotBillItsReceiver, AutoFundFixture) {
+  KeyPair giver, receiver, buyer;
+  const minx::Hash gk = giver.getPublicKeyAsHash(), rk = receiver.getPublicKeyAsHash(),
+                   bk = buyer.getPublicKeyAsHash();
+  const HashPrefix gPfx = Account::getMapKey(gk), rPfx = Account::getMapKey(rk);
+  fund(gk, 1'000'000);
+  fund(rk, 1'000'000);
+  fund(bk, 1'000'000'000);
+
+  const minx::Hash gift = makeHash("AUTOFUND_GIFT"), updated = makeHash("AUTOFUND_UPDATE"),
+                   sold = makeHash("AUTOFUND_SOLD");
+  for (const minx::Hash& aid : {gift, updated, sold})
+    CES_REQUIRE_OK(create(gPfx, aid, /*days=*/0, /*ownerPays=*/true));
+  CES_REQUIRE_OK(server->giveAsset(gk, gift, rPfx, 0));
+  CES_REQUIRE_OK(server->updateAssetMeta(gk, updated, rPfx, 0, 0));
+  CES_REQUIRE_OK(server->updateAssetMeta(gk, sold, gPfx, /*price=*/1, 0));
+  BOOST_CHECK(isAssetOwnerPays(qa(sold).balance));   // the same owner keeps it
+  CES_REQUIRE_OK(server->buyAsset(bk, sold, PRICE_UNIT, 0));
+  server->_drainLogic();
+  BOOST_CHECK(!isAssetOwnerPays(qa(gift).balance));
+  BOOST_CHECK(!isAssetOwnerPays(qa(updated).balance));
+  BOOST_CHECK(isAssetOwnerPays(qa(sold).balance));
+
+  for (int i = 0; i < 3; ++i) {
+    server->_runDailyMaintenance();
+    server->_drainLogic();
+  }
+  BOOST_CHECK_EQUAL(bal(rk), 1'000'000);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
