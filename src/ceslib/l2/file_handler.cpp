@@ -5655,12 +5655,32 @@ bool hashOpenFlatFileOffThread(FILE* fp, uint64_t offset, uint64_t want,
   return true;
 }
 
+// Moves when the bytes of a flat file change. The modified_us of the sidecar also
+// moves with a deposit, a sale, a new price and the bill of a program.
+struct ContentStamp {
+  uint64_t inode = 0;
+  uint64_t size = 0;
+  int64_t sec = 0;
+  int64_t nsec = 0;
+  bool operator==(const ContentStamp&) const = default;
+};
+
+bool readContentStamp(const std::filesystem::path& cPath, ContentStamp& out) {
+  struct stat st{};
+  if (::stat(cPath.c_str(), &st) != 0) return false;
+  out = {static_cast<uint64_t>(st.st_ino), static_cast<uint64_t>(st.st_size),
+         static_cast<int64_t>(st.st_mtim.tv_sec),
+         static_cast<int64_t>(st.st_mtim.tv_nsec)};
+  return true;
+}
+
 struct AuditOpenSnapshot {
   bool isKv = false;
   uint8_t origType = kFileTypeFlat;
   uint64_t size = 0;
   uint64_t modifiedUs = 0;
   uint64_t kvMutationGen = 0;
+  ContentStamp stamp;   // of a flat file
   std::array<uint8_t, 32> ownerPubkey{};
   std::array<uint8_t, 32> programPubkey{};
   std::string ownerHex;
@@ -5746,6 +5766,7 @@ bool FileHandler::auditReadPublicFile(
 
         if (sc.size > kAuditHashCap || offset > sc.size) return false;
         snap->size = sc.size;
+        if (!readContentStamp(cPath, snap->stamp)) return false;
         FILE* raw = std::fopen(cPath.string().c_str(), "rb");
         if (!raw) return false;
         snap->fp = std::shared_ptr<FILE>(raw, [](FILE* f) {
@@ -5810,17 +5831,18 @@ bool FileHandler::auditReadPublicFile(
   }
   snap->fp.reset();
 
-  const uint64_t expMod = snap->modifiedUs;
-  const uint64_t expSize = snap->size;
+  const ContentStamp expStamp = snap->stamp;
   const std::array<uint8_t, 32> expOwner = snap->ownerPubkey;
   const std::array<uint8_t, 32> expProg = snap->programPubkey;
   const bool unchanged = runSerializedOnRpcTask(
       server_, stopped_,
-      [dir, name, expMod, expSize, expOwner, expProg]() -> bool {
+      [dir, name, expStamp, expOwner, expProg]() -> bool {
         Sidecar sc2{};
         if (!readSidecar(resolveSidecarPath(dir, name), sc2)) return false;
+        ContentStamp now;
         return !sc2.quarantined && sc2.type == kFileTypeFlat &&
-               sc2.modified_us == expMod && sc2.size == expSize &&
+               readContentStamp(resolveContentPath(dir, name), now) &&
+               now == expStamp &&
                sc2.owner_pubkey == expOwner && sc2.program_pubkey == expProg;
       });
   if (!unchanged) return false;
@@ -5879,8 +5901,8 @@ bool FileHandler::quarantineFileIfMatch(const std::string& name,
   if (dir.empty()) return false;
 
   // Snapshot metadata + open flat FD on rpcTaskIO_, hash off-thread, then
-  // atomically verify sidecar (modified_us, size, owner) and quarantine on
-  // rpcTaskIO_.
+  // atomically verify the file (its content stamp and its owner) and quarantine
+  // on rpcTaskIO_.
   auto snap = std::make_shared<AuditOpenSnapshot>();
   const bool prepared = runSerializedOnRpcTask(
       server_, stopped_,
@@ -5905,6 +5927,7 @@ bool FileHandler::quarantineFileIfMatch(const std::string& name,
         }
         if (sc.size > kAuditHashCap) return false;
         auto cPath = resolveContentPath(dir, name);
+        if (!readContentStamp(cPath, snap->stamp)) return false;
         FILE* raw = std::fopen(cPath.string().c_str(), "rb");
         if (!raw) return false;
         snap->fp = std::shared_ptr<FILE>(raw, [](FILE* f) {
@@ -5926,8 +5949,7 @@ bool FileHandler::quarantineFileIfMatch(const std::string& name,
     if (!ok || curSha != expectedSha256Hex) return false;
   }
 
-  const uint64_t expMod = snap->modifiedUs;
-  const uint64_t expSize = snap->size;
+  const ContentStamp expStamp = snap->stamp;
   const uint64_t expKvGen = snap->kvMutationGen;
   const std::array<uint8_t, 32> expOwner = snap->ownerPubkey;
   const std::array<uint8_t, 32> expProg = snap->programPubkey;
@@ -5936,15 +5958,19 @@ bool FileHandler::quarantineFileIfMatch(const std::string& name,
   return runSerializedOnRpcTask(
       server_, stopped_,
       [this, dir, name, expectedOwnerHex, expectedSha256Hex, reason, category,
-       expMod, expSize, expKvGen, expOwner, expProg, isKv, expType]() -> bool {
+       expStamp, expKvGen, expOwner, expProg, isKv, expType]() -> bool {
         SealPathGuard pathGuard(this, name, /*acquire=*/false);
         if (!pathGuard.tryAcquireWait(8, 25)) return false;
         auto sPath = resolveSidecarPath(dir, name);
         Sidecar sc{};
         if (!readSidecar(sPath, sc) || sc.quarantined) return false;
         if (sc.type != expType || sc.owner_pubkey != expOwner ||
-            sc.program_pubkey != expProg || sc.modified_us != expMod ||
-            sc.size != expSize) {
+            sc.program_pubkey != expProg) {
+          return false;
+        }
+        ContentStamp now;
+        if (!isKv && (!readContentStamp(resolveContentPath(dir, name), now) ||
+                      !(now == expStamp))) {
           return false;
         }
         if (isKv && kv_) {
@@ -6107,6 +6133,7 @@ bool FileHandler::adminDeleteFileIfMatch(const std::string& name,
         }
         if (sc.size > kAuditHashCap) return false;
         auto cPath = resolveContentPath(dir, name);
+        if (!readContentStamp(cPath, snap->stamp)) return false;
         FILE* raw = std::fopen(cPath.string().c_str(), "rb");
         if (!raw) return false;
         snap->fp = std::shared_ptr<FILE>(raw, [](FILE* f) {
@@ -6128,8 +6155,7 @@ bool FileHandler::adminDeleteFileIfMatch(const std::string& name,
     if (!ok || curSha != expectedSha256Hex) return false;
   }
 
-  const uint64_t expMod = snap->modifiedUs;
-  const uint64_t expSize = snap->size;
+  const ContentStamp expStamp = snap->stamp;
   const uint64_t expKvGen = snap->kvMutationGen;
   const std::array<uint8_t, 32> expOwner = snap->ownerPubkey;
   const std::array<uint8_t, 32> expProg = snap->programPubkey;
@@ -6137,15 +6163,19 @@ bool FileHandler::adminDeleteFileIfMatch(const std::string& name,
   const uint8_t expType = snap->origType;
   return runSerializedOnRpcTask(
       server_, stopped_,
-      [this, dir, name, expectedOwnerHex, expectedSha256Hex, expMod, expSize,
+      [this, dir, name, expectedOwnerHex, expectedSha256Hex, expStamp,
        expKvGen, expOwner, expProg, isKv, expType]() -> bool {
         auto sPath = resolveSidecarPath(dir, name);
         auto cPath = resolveContentPath(dir, name);
         Sidecar sc{};
         if (!readSidecar(sPath, sc) || sc.quarantined) return false;
         if (sc.type != expType || sc.owner_pubkey != expOwner ||
-            sc.program_pubkey != expProg || sc.modified_us != expMod ||
-            sc.size != expSize) {
+            sc.program_pubkey != expProg) {
+          return false;
+        }
+        ContentStamp now;
+        if (!isKv && (!readContentStamp(resolveContentPath(dir, name), now) ||
+                      !(now == expStamp))) {
           return false;
         }
         if (isKv && kv_) {

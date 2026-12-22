@@ -4856,4 +4856,54 @@ BOOST_AUTO_TEST_CASE(AnAuditLeavesThePathsThatTheOperatorAllows) {
 }
 #endif
 
+// A payment into a file is no change of its bytes, so it does not stop the
+// action of a verdict. The deposits come while the server computes the hash.
+BOOST_AUTO_TEST_CASE(APaymentDoesNotStopAQuarantine) {
+  AuditFixture fx;
+  const std::string path = "/p/popular.bin";
+  constexpr size_t kSize = 8 * 1024 * 1024;   // some milliseconds to hash
+  {
+    CesFileClient fc;
+    fc.setServerPubkey(fx.server->_serverKeyPair().getPublicKeyAsHash());
+    CES_REQUIRE_OK(fc.connect("localhost", fx.rpcPort, fx.bobKey));
+    uint64_t balance = 0, cost = 0;
+    CES_REQUIRE_OK(fc.create(path, kSize, 0, 1'000'000'000ULL, balance, cost));
+    fc.disconnect();
+  }
+  // CREATE makes a file of zero bytes. Their hash is the one of the verdict.
+  const ces::Bytes zeros(kSize, 0);
+  const minx::Hash sha = ces::sha256(zeros.data(), zeros.size());
+
+  FileExecReq pay;
+  pay.verb = 0x05;   // DEPOSIT
+  pay.name = path;
+  pay.payByAccount = true;
+  const minx::Hash alice = fx.aliceKey.getPublicKeyAsHash();
+  std::memcpy(pay.payerAccount.data(), alice.data(), 32);
+  pay.ownerPubkey = pay.payerAccount;
+  pay.amount = 1;
+  auto deposit = [&] {
+    auto ex = fx.server->_rpcTaskIOExecutor();
+    auto done = std::make_shared<std::promise<uint8_t>>();
+    auto fut = done->get_future();
+    boost::asio::post(ex, [&fx, &pay, ex, done] {
+      fx.server->fileHandler()->exec(
+          pay, [done](FileExecResp r) { done->set_value(r.status); }, ex);
+    });
+    return fut.get();
+  };
+  CES_REQUIRE_OK(deposit());
+
+  std::atomic<bool> stop{false};
+  std::thread friends([&] { while (!stop) deposit(); });
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  const bool hidden = fx.server->fileHandler()->quarantineFileIfMatch(
+      path, fx.bobKey.getPublicKeyHexStr(), toHex(sha.data(), sha.size()),
+      "forbidden", "policy");
+  stop = true;
+  friends.join();
+  BOOST_CHECK(hidden);
+  BOOST_CHECK(fx.isQuarantined(path));
+}
+
 BOOST_AUTO_TEST_SUITE_END()
