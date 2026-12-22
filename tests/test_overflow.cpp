@@ -656,4 +656,36 @@ BOOST_FIXTURE_TEST_CASE(ASaleDoesNotChangeAPaymentAccount, OverflowFixture) {
   BOOST_CHECK_EQUAL(circ(), before);
 }
 
+// The ledger finds an account by 8 bytes of its key. A program that pays a key
+// does not pay the account of another key with the same 8 bytes.
+BOOST_FIXTURE_TEST_CASE(AProgramDoesNotPayAnotherKey, OverflowFixture) {
+  KeyPair owner, paula;
+  const minx::Hash ok = owner.getPublicKeyAsHash(), pk = paula.getPublicKeyAsHash();
+  const HashPrefix ownerPfx = Account::getMapKey(ok);
+  minx::Hash madeUp = pk;
+  madeUp[31] ^= 0x01;                      // the same first 8 bytes
+  fund(ok, 1'000'000'000);
+  CES_REQUIRE_OK(xfer(ok, madeUp, 10));    // opens the account of the other key
+  CES_CHECK_RC_EQ(xfer(ok, pk, 1000), CES_ERROR_WRONG_TARGET_ACCOUNT);
+
+  const auto pay = [&](uint8_t id, const minx::Hash& dest) {
+    minx::Hash progId;
+    progId.fill(id);
+    CES_REQUIRE_OK(server->createAsset(ok, ownerPfx, progId,
+                                       buildOwnerPaysProgram(dest, 1000), /*days=*/100, 0));
+    server->_drainLogic();
+    BOOST_CHECK(server->_executeScheduledRunSync(ownerPfx, progId, 10'000'000,
+                                                 std::numeric_limits<uint64_t>::max(), {}));
+    server->_drainLogic();
+  };
+  pay(0xD1, pk);
+  BOOST_CHECK_EQUAL(bal(madeUp), 10);
+
+  // The 8 bytes with zeros for the rest still name the account.
+  minx::Hash prefixOnly{};
+  std::copy(pk.begin(), pk.begin() + 8, prefixOnly.begin());
+  pay(0xD2, prefixOnly);
+  BOOST_CHECK_EQUAL(bal(madeUp), 1010);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

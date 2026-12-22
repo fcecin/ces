@@ -1179,12 +1179,19 @@ private:
     int64_t bal = (it != server_.accounts_->end()) ? it->second.getBalance() : 0;
     return creditError(bal, amount);
   }
-  // A transfer to a key with no account makes one, up to max_accounts.
+  // A transfer to a key with no account makes one, up to max_accounts. An account
+  // with the same 8 bytes and another key is not the target. A program that has
+  // only the 8 bytes (the owner of SYS_READ_ASSET) gives zeros for the rest.
   uint8_t checkCredit(const minx::Hash& key, uint64_t amount) {
     const HashPrefix prefix = Account::getMapKey(key);
-    if (server_.accounts_->getObjects().size() >= server_.cfg_.maxAcc &&
-        server_.accounts_->find(prefix) == server_.accounts_->end())
-      return CES_ERROR_INTERNAL;
+    auto it = server_.accounts_->find(prefix);
+    if (it == server_.accounts_->end()) {
+      if (server_.accounts_->getObjects().size() >= server_.cfg_.maxAcc)
+        return CES_ERROR_INTERNAL;
+    } else if (getHashTail(key) != HashTail{} &&
+               it->second.getKey(prefix) != key) {
+      return CES_ERROR_WRONG_TARGET_ACCOUNT;
+    }
     return checkCredit(prefix, amount);
   }
 
