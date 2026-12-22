@@ -240,7 +240,11 @@ int RpcServer::resolveOrigin(const QString& origin) {
   if (!autoApprove_) {
     if (blocked_.contains(origin)) return -1;
     QMessageBox box(QMessageBox::Question, "Wallet Access Request",
-      QString("%1\n\nwants wallet access.\nA new account will be created for this app.\n\nAllow?")
+      QString("%1\n\nwants wallet access.\nA new account will be created for "
+              "this app. The app can spend all that is in this account.\n"
+              "To start, the account gets 1 credit from one of your accounts, "
+              "if one of them has 2 credits or more.\n\n"
+              "Allow?")
         .arg(origin),
       QMessageBox::Yes | QMessageBox::No);
     box.setTextFormat(Qt::PlainText);

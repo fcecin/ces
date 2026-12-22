@@ -4504,7 +4504,8 @@ int main(int argc, char* argv[]) {
                 << "Options:\n"
                 << "  --datadir <path>  Override config/wallet directory\n"
                 << "  --rpcport <port>  Override RPC port (default 21008)\n"
-                << "  --autoapprove     Auto-approve all RPC origin requests\n"
+                << "  --autoapprove     Accept each web site with no question. Each new\n"
+                << "                    site also gets 1 credit from your accounts\n"
                 << "  --no-daemon       Stay attached to the terminal\n"
                 << "  --help, -h        Show this help and exit\n";
       return 0;
