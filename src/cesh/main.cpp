@@ -64,6 +64,17 @@ static void appendInToken(ces::Bytes& out, const std::string& s) {
   }
 }
 
+// Write `data` to the local file `path`. On a failure, say so and return false.
+static bool writeLocalFile(const std::string& path, const ces::Bytes& data) {
+  std::ofstream ofs(path, std::ios::binary);
+  ofs.write(reinterpret_cast<const char*>(data.data()),
+            static_cast<std::streamsize>(data.size()));
+  ofs.close();
+  if (ofs) return true;
+  std::cerr << "Error: cannot write " << path << "\n";
+  return false;
+}
+
 #ifdef CES_HYLE
 // Client-side hyle verbs. Isolated in the shell, guarded by the --hyle build; the CES client
 // engine (ceslib) never links hyle. Defines HyleCli + runHyle() in an anonymous namespace.
@@ -2226,13 +2237,7 @@ int ceshRun(int argc, char* argv[]) {
       bool mismatch = false;
       uint8_t rc = ramfileGet(cc, fkey, fileData, &header, &mismatch);
       if (rc == CES_OK) {
-        std::ofstream ofs(file_path_arg, std::ios::binary);
-        if (!ofs) {
-          std::cerr << "Error: cannot write " << file_path_arg << "\n";
-          return 1;
-        }
-        ofs.write(reinterpret_cast<const char*>(fileData.data()),
-                  fileData.size());
+        if (!writeLocalFile(file_path_arg, fileData)) return 1;
         print_header("File Downloaded");
         print_field("Key", file_key_arg);
         print_field("Size", std::to_string(fileData.size()) + " bytes");
@@ -2299,8 +2304,7 @@ int ceshRun(int argc, char* argv[]) {
         return 1;
       }
       if (!file_outfile_arg.empty()) {
-        std::ofstream ofs(file_outfile_arg, std::ios::binary);
-        ofs.write(reinterpret_cast<const char*>(got.data()), got.size());
+        if (!writeLocalFile(file_outfile_arg, got)) return 1;
         print_header("File Read");
         print_field("Bytes", got.size());
         print_field("Output", file_outfile_arg);
@@ -2942,8 +2946,13 @@ int ceshRun(int argc, char* argv[]) {
         // Reply is data: --out to a file (binary-safe), --hex as a hex string,
         // else raw to stdout (same convention as `file read`).
         if (!compute_out_arg.empty()) {
-          std::ofstream ofs(compute_out_arg, std::ios::binary);
-          ofs.write(reinterpret_cast<const char*>(reply.data()), reply.size());
+          if (!writeLocalFile(compute_out_arg, reply)) {
+            // The call is paid, so do not lose its reply.
+            ces::platform::setStdoutBinary();
+            std::cout.write(reinterpret_cast<const char*>(reply.data()),
+                            static_cast<std::streamsize>(reply.size()));
+            return 1;
+          }
           if (!g_quiet) {
             print_header("Compute Call");
             print_field("Target",   compute_call_target_arg);

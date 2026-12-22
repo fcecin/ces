@@ -237,4 +237,14 @@ BOOST_AUTO_TEST_CASE(CallCtrlCHangsUp) {
   client.stop();
 }
 
+// A reply that cannot go to its file fails the command, and is not lost.
+BOOST_AUTO_TEST_CASE(CallReplyToAFileThatCannotBeWritten) {
+  uint64_t pid = launchEcho("echo_nofile.lua");
+  const std::string outPath = (tempDir / "no_such_dir" / "reply.bin").string();
+  RunResult r = ceshCall(std::to_string(pid) + " 0 --in text:hi --out " + outPath);
+  BOOST_CHECK_EQUAL(r.exitCode, 1);
+  assertContains(r.out, "cannot write", "diagnostic");
+  assertContains(r.out, "pong:hi", "the paid reply");
+}
+
 BOOST_AUTO_TEST_SUITE_END()
