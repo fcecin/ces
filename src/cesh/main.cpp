@@ -485,7 +485,8 @@ int ceshRun(int argc, char* argv[]) {
   cmd_aop->add_flag("--off", asset_owner_pays_off, "Clear the bit (default: set it on)");
 
   auto* cmd_af =
-    cmd_asset->add_subcommand("fast", "Fast content-only update");
+    cmd_asset->add_subcommand("fast", "Fast content-only update (in memory: a "
+                                      "restart before the next snapshot loses it)");
   cmd_af->add_option("id", asset_id_arg, "Asset ID or name")->required();
   cmd_af->add_option("--content", asset_content_arg, "Content (text string)");
   cmd_af->add_option("--hexcontent", asset_hexcontent_arg, "Content (hex bytes)");
@@ -3596,7 +3597,7 @@ int ceshRun(int argc, char* argv[]) {
         print_field("Program", autoexec_program_arg);
         print_field("Budget", autoexec_budget_arg);
         print_field("Autoexec Key", keyHex);
-        std::cout << "\nTo disable: cesh asset fast " << keyHex
+        std::cout << "\nTo disable: cesh asset update " << keyHex
                   << " --hexcontent 00\n";
         std::cout << "Success.\n";
       } else {

@@ -1406,6 +1406,26 @@ BOOST_AUTO_TEST_CASE(ServerKeyPinsTheMainPort) {
   BOOST_CHECK_EQUAL(run(cmd("--server-key " + right + pay)).exitCode, 0);
 }
 
+// The command that cesh prints to disable an autoexec must be the durable
+// update: a fast update is gone after a restart, when the autoexec runs.
+BOOST_AUTO_TEST_CASE(AutoexecDisableCommandIsDurable) {
+  auto r = run(cmd("asset create autoexec_off --hexcontent 01 --days 30"));
+  BOOST_REQUIRE_EQUAL(r.exitCode, 0);
+  wait_net();
+  auto r2 = run(cmd("autoexec install autoexec_off --budget 10000000"));
+  BOOST_REQUIRE_EQUAL(r2.exitCode, 0);
+
+  const std::string mark = "To disable: cesh ";
+  const auto at = r2.out.find(mark);
+  BOOST_REQUIRE(at != std::string::npos);
+  const auto from = at + mark.size();
+  const std::string off = r2.out.substr(from, r2.out.find('\n', from) - from);
+  wait_net();
+  auto r3 = run(cmd(off));
+  BOOST_CHECK_EQUAL(r3.exitCode, 0);
+  assertContains(r3.out, "Asset Updated");
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 // ============================================================================
