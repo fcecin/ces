@@ -127,11 +127,10 @@ struct CesPlexHost {
 // Graceful-close timeout for server-initiated channel teardown across
 // every CesPlex handler. Plumbed into RudpStream::shutdown(timeout) at
 // each handler's "we're done with this channel" site: the in-flight
-// reply finishes draining into Rudp's sendBuf, then HS_CLOSE fires
-// (or after this deadline elapses, whichever comes first). 0 here
-// would equal closeChannel() — i.e. RST — which loses any final
-// bytes the user hasn't ACKed yet. 3s is generous for a healthy wire
-// and reclaims fast on a dead one.
+// reply finishes draining into Rudp's sendBuf, then HS_CLOSE fires (or
+// after 3 s in which the peer acks nothing). 0 here would equal
+// closeChannel(), an RST, which loses any final bytes the user has not
+// ACKed yet.
 inline constexpr auto kRudpStreamCloseTimeout = std::chrono::seconds(3);
 
 // -----------------------------------------------------------------------
