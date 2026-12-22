@@ -435,6 +435,7 @@ struct WorkerProc : std::enable_shared_from_this<WorkerProc> {
 
   uint64_t rssBytes = 0;
   uint64_t lastStatsMonoUs = 0;
+  uint64_t allocMax = 0;   // the worker refuses a start above it (0 = no limit)
   std::string runStatePath;
   std::atomic<uint64_t>* activeInstShm = nullptr;
   std::set<uint64_t> isolates;
@@ -3893,6 +3894,7 @@ std::shared_ptr<WorkerProc> spawnWorkerProc(ComputeHandler& H) {
     workerAllocMax = std::max<uint64_t>(
         64ULL * 1024 * 1024, H.effectiveMemBudgetBytes_ / std::max<uint32_t>(1u, targetW));
   }
+  w->allocMax = workerAllocMax;
   pid_t ospid = spawnWorkerBinary(H.resolvedWorkerBinary_, w->socketPath,
                                   cfg.cesComputeUser, workerAllocMax);
   if (ospid <= 0) {
@@ -3952,6 +3954,17 @@ std::shared_ptr<WorkerProc> spawnWorkerProc(ComputeHandler& H) {
   return w;
 }
 
+// True when the worker has room for one more isolate, by its last report. The
+// same rule as in handle_spawn of cesluaworkerd.
+bool workerHasRoom(const ComputeHandler& H, const WorkerProc& w) {
+  if (w.allocMax == 0) return true;
+  uint64_t live = 0;
+  for (uint64_t pid : w.isolates)
+    if (auto it = H.instances_.find(pid); it != H.instances_.end())
+      live += it->second->rssBytes;
+  return live + 256ULL * 1024 <= w.allocMax;
+}
+
 void pickOrSpawnWorker(ComputeHandler& H,
                        std::function<void(std::shared_ptr<WorkerProc>)> cb) {
   if (H.stopped_.load() || H.resolvedWorkerBinary_.empty()) {
@@ -3961,14 +3974,18 @@ void pickOrSpawnWorker(ComputeHandler& H,
   const auto& cfg = H.server_->_config();
   uint32_t targetWorkers = computeTargetWorkers(cfg);
 
-  std::shared_ptr<WorkerProc> best;
+  // `full` is the choice when no worker has room and no more can start.
+  std::shared_ptr<WorkerProc> best, full;
   size_t bestLoad = std::numeric_limits<size_t>::max();
+  size_t fullLoad = bestLoad;
   for (const auto& w : H.workers_) {
     if (!w || w->dead) continue;
     size_t load = w->isolates.size() + w->pendingSpawns.size() + w->onReady.size();
-    if (load < bestLoad) {
-      bestLoad = load;
-      best = w;
+    const bool room = workerHasRoom(H, *w);
+    size_t& least = room ? bestLoad : fullLoad;
+    if (load < least) {
+      least = load;
+      (room ? best : full) = w;
     }
   }
 
@@ -3977,13 +3994,15 @@ void pickOrSpawnWorker(ComputeHandler& H,
   // auto mode, spawn 1 shard per 32 active micro isolates so tiny workloads stay
   // at 1 OS worker process while 1K+ workloads spread evenly across shards.
   const size_t scaleThreshold = (cfg.computeWorkerCount > 0) ? 1u : 32u;
-  if (!best || (H.workers_.size() < targetWorkers && bestLoad >= scaleThreshold)) {
+  const bool canGrow = H.workers_.size() < targetWorkers;
+  if ((!best && !full) || (canGrow && (!best || bestLoad >= scaleThreshold))) {
     auto fresh = spawnWorkerProc(H);
     if (fresh) {
       fresh->onReady.push_back(std::move(cb));
       return;
     }
   }
+  if (!best) best = full;
   if (!best) {
     cb(nullptr);
     return;

@@ -1956,4 +1956,51 @@ BOOST_AUTO_TEST_CASE(ASmallMemMaxDoesNotStopADedicatedService) {
   cc.disconnect();
 }
 
+// A worker whose memory share is full takes no more services. The next one goes
+// to a new worker, also when the full one has only a few.
+BOOST_AUTO_TEST_CASE(AFullWorkerSendsTheNextServiceToAnother) {
+  constexpr uint64_t kMiB = 1024 * 1024;
+  ScaleServer env([&](CesConfig& cfg) {
+    cfg.computeMaxInstances = 16;
+    cfg.computeWorkerCount = 0;             // automatic, two workers or more
+    cfg.computeMemBudget = 128 * kMiB;      // a share is 64 MiB, the lowest one
+    cfg.computeMicroMemMax = 32 * kMiB;
+  });
+  env.uploadFile(env.alice, "/p/fat.lua", R"lua(
+local t = {}
+for i = 1, 24 do t[i] = string.rep(string.char(64 + i), 1024 * 1024) end
+function on_l2call() return tostring(#t) end
+ces.run()
+)lua");
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", env.rpcPort, env.alice));
+  auto start = [&](int i) {
+    CesComputeClient::ServiceCreateParams p;
+    p.path = "fat" + std::to_string(i) + "@alice";
+    p.codePath = "/p/fat.lua";
+    p.initialDeposit = 1'000'000'000;
+    p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::Manual);   // never sleeps
+    p.autoStart = true;
+    CesComputeClient::ServiceCreateResult r;
+    return cc.serviceCreate(p, r);
+  };
+  for (int i = 0; i < 3; ++i) CES_REQUIRE_OK(start(i));
+
+  ComputeHandler* h = env.server->computeHandler();
+  BOOST_REQUIRE_EQUAL(h->workerProcessCount(), 1u);
+  // The reports of the worker give the memory of each service.
+  BOOST_REQUIRE(waitUntil([&] {
+    uint64_t sum = 0;
+    for (const auto& s : h->snapshot()) sum += s.rssBytes;
+    return sum > 64 * kMiB;
+  }, std::chrono::seconds(10)));
+
+  CES_CHECK_OK(start(3));
+  BOOST_CHECK_EQUAL(h->workerProcessCount(), 2u);
+  ces::Bytes rep;
+  CES_CHECK_OK(cc.callByName("fat3@alice", 0, {}, rep));
+  BOOST_CHECK_EQUAL(std::string(rep.begin(), rep.end()), "24");
+  cc.disconnect();
+}
+
 BOOST_AUTO_TEST_SUITE_END()
