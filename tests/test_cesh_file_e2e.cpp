@@ -9,9 +9,12 @@
 
 #define BOOST_TEST_DYN_LINK
 #include "test_e2e_common.h"
+#include "disk_file.h"
 
 #include <ces/cesplex/mux.h>
+#include <ces/l2/file_client.h>
 #include <ces/server.h>
+#include <ces/util/ctrlc.h>
 
 #include <fstream>
 #include <regex>

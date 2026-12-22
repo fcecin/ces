@@ -10,6 +10,7 @@
 #include "test_common.h"
 
 #include <ces/client.h>
+#include <ces/protocol.h>
 
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/ip/udp.hpp>
@@ -92,6 +93,80 @@ BOOST_AUTO_TEST_CASE(DefaultClient_HasSmallRecvRing) {
   const size_t after = rss();
   const size_t grew = after > before ? after - before : 0;
   BOOST_CHECK_LT(grew, kClients * 4 * 1024 * 1024);
+}
+
+// A MINX server that the test controls. It wants a ticket for each packet, also from
+// loopback, as a server does for a client on another host.
+struct StrictServer : minx::MinxListener {
+  ces::KeyPair kp;
+  const uint8_t difficulty;
+  std::atomic<int> works{0};   // the proofs of work that came in
+  asio::io_context netIO, taskIO;
+  asio::executor_work_guard<asio::io_context::executor_type>
+    netWork{netIO.get_executor()}, taskWork{taskIO.get_executor()};
+  std::unique_ptr<minx::Minx> minx;
+  std::thread netTh, taskTh;
+  uint16_t port = 0;
+
+  explicit StrictServer(uint8_t diff) : difficulty(diff) {
+    minx = std::make_unique<minx::Minx>(
+      this, minx::MinxConfig{.instanceName = "strict",
+                             .spamThreshold = minx::MinxConfig::MAX_SPAM_THRESHOLD,
+                             .trustLoopback = false});
+    port = minx->openSocket(minx::SockAddr(asio::ip::address_v6::any(), 0),
+                            netIO, taskIO);
+    netTh = std::thread([this] { netIO.run(); });
+    taskTh = std::thread([this] { taskIO.run(); });
+  }
+  ~StrictServer() {
+    minx->closeSocket();
+    netWork.reset();
+    taskWork.reset();
+    netIO.stop();
+    taskIO.stop();
+    netTh.join();
+    taskTh.join();
+  }
+
+  void incomingGetInfo(const minx::SockAddr& addr,
+                       const minx::MinxGetInfo& msg) override {
+    minx::Bytes data(8);   // a client wants 7 bytes or more
+    data[7] = 1;           // there is a PoW engine
+    minx->sendInfo(addr, minx::MinxInfo{msg.version, minx->generatePassword(),
+                                        msg.gpassword, difficulty,
+                                        kp.getPublicKeyAsHash(), std::move(data)});
+  }
+  // Take a proof of work and send no receipt, as a server does in its pow_delay.
+  bool delegateProveWork(const minx::SockAddr&, const minx::MinxProveWork&) override {
+    ++works;
+    return false;
+  }
+  void incomingMessage(const minx::SockAddr& addr,
+                       const minx::MinxMessage& msg) override {
+    CesUnsignedQuerySolution req;
+    try { req.fromBytes(msg.data); } catch (...) { return; }
+    const CesUnsignedQuerySolutionResult res{
+      req.solution, static_cast<uint8_t>(minx::MINX_SOLUTION_UNSPENT)};
+    minx->sendMessage(addr, minx::MinxMessage{msg.version, minx->generatePassword(),
+                                              msg.gpassword, res.toBytes()});
+  }
+};
+
+// Two searches for one key do not start at the same nonce. In the same second, the
+// second one would find the solution of the first one again.
+BOOST_AUTO_TEST_CASE(TwoSearchesStartAtDifferentNonces) {
+  blog::init();
+  blog::set_level(blog::fatal);
+  StrictServer server(/*diff=*/0);
+  CesClient c(testServerEp(server.port), /*useDataset=*/false);
+  BOOST_REQUIRE(c.start(0));
+  c.setKey(KeyPair());
+  BOOST_REQUIRE(c.connect());
+  const auto a = c.mine(0, {}, 1, 0, 1);   // one hash
+  const auto b = c.mine(0, {}, 1, 0, 1);
+  BOOST_REQUIRE(a && b);
+  BOOST_CHECK_NE(a->nonce, b->nonce);
+  c.stop();
 }
 
 BOOST_AUTO_TEST_SUITE_END()

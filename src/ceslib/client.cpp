@@ -592,6 +592,9 @@ CesClient::mine(const uint8_t extraDifficulty,
 
   int targetDiff = serverMinDiff_ + extraDifficulty;
   auto myPubKey = keyPair_.getPublicKeyAsHash();
+  // A search from the same nonce in the same second finds the solution that was
+  // just sent, so each search starts at a random nonce.
+  startNonce += transport_->generatePassword() >> 2;
   auto result = transport_->proveWork(myPubKey, hdata, serverKey_, targetDiff,
                                        numThreads, startNonce, maxIters);
 
