@@ -285,6 +285,8 @@ uint8_t validateCesFileName(const std::string& name) {
     size_t len = i - start;
     if (len == 0) return CES_ERROR_BAD_NAME; // empty component
     if (len > 255) return CES_ERROR_BAD_NAME; // filesystem limit
+    // The last part also names the sidecar, which adds its suffix.
+    if (i == n && len > 255 - sidecarSuffixLen) return CES_ERROR_BAD_NAME;
     // Reject any component starting with '.' - one check covers ".", "..",
     // and dotfiles, blocking traversal and hidden entries.
     if (name[start] == '.') return CES_ERROR_BAD_NAME;
@@ -988,8 +990,9 @@ bool writeSidecar(const std::filesystem::path& path, const Sidecar& s) {
   }
 
   static std::atomic<uint64_t> tmpSeq{1};
-  std::filesystem::path tmp = path;
-  tmp += ".tmp." + std::to_string(tmpSeq.fetch_add(1, std::memory_order_relaxed));
+  // Its own short name: a long file name has no place for a second suffix.
+  const std::filesystem::path tmp = path.parent_path() /
+      (".sidecar.tmp." + std::to_string(tmpSeq.fetch_add(1, std::memory_order_relaxed)));
   bool written = false;
   {
     std::ofstream f(tmp, std::ios::binary | std::ios::trunc);

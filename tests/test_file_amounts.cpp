@@ -267,4 +267,30 @@ BOOST_AUTO_TEST_CASE(AProgramThatCannotPayItsOwnChange) {
   }
 }
 
+// The sidecar of a file has the name of the file and 13 bytes more, so the last
+// part of a path has at most 242 bytes. CREATE refuses a longer one before it
+// takes credits. The parts before it are directories, and can have 255.
+BOOST_AUTO_TEST_CASE(ALongNameTakesNoDeposit) {
+  auto credits = [&] {
+    return server->_l2ProgramAccountBalanceSync(owner.getPublicKeyAsHash());
+  };
+  uint64_t a = 0, b = 0;
+  for (size_t len : {243u, 255u}) {
+    BOOST_TEST_CONTEXT(len) {
+      const int64_t before = credits();
+      BOOST_CHECK_EQUAL(mine.create(home + std::string(len, 'n'), 1, 0, 1'000'000'000, a, b),
+                        CES_ERROR_BAD_NAME);
+      BOOST_CHECK_GT(credits(), before - 100'000'000);
+    }
+  }
+  for (size_t len : {229u, 237u, 242u}) {
+    BOOST_TEST_CONTEXT(len) {
+      const std::string name = home + std::string(len, 'n');
+      CES_REQUIRE_OK(mine.create(name, 1, 0, 100'000'000, a, b));
+      BOOST_CHECK_LE(balanceOf(name), 100'000'000u);
+    }
+  }
+  CES_CHECK_OK(mine.create(home + std::string(255, 'd') + "/x", 1, 0, 100'000'000, a, b));
+}
+
 BOOST_AUTO_TEST_SUITE_END()
