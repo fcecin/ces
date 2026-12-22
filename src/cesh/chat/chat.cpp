@@ -467,7 +467,10 @@ bool Memory::load() {
   notes_.clear();
   if (path_.empty()) return true;
   std::ifstream f(path_);
-  if (!f) return true;   // no file yet: no notes
+  if (!f) {   // no file yet: no notes. A file that does not open is an error.
+    std::error_code ec;
+    return !std::filesystem::exists(path_, ec) && !ec;
+  }
   std::string line;
   while (std::getline(f, line)) {
     if (line.rfind("- ", 0) != 0) continue;
@@ -782,6 +785,7 @@ std::string Chat::runMemory(const std::vector<std::string>& args, const std::str
     std::string text = trim(rest.substr(colon + 1));
     if (!confirm("Save the note \"" + name + ": " + text + "\"?"))
       return declined(head, "not saved");
+    if (!memory_.refresh()) return head + "not saved; the note file could not be read\n\n";
     memory_.set(name, text);
     if (!memory_.save()) return head + "the note file could not be written\n\n";
     ok_ = true;
@@ -789,9 +793,11 @@ std::string Chat::runMemory(const std::vector<std::string>& args, const std::str
   }
   if (args.size() < 2) return head + "write `forget <name>`\n\n";
   std::string name = trim(line.substr(line.find("forget") + 6));
+  if (!memory_.refresh()) return head + "the note file could not be read\n\n";
   if (!memory_.notes().count(name)) return head + "no note named " + name + "\n\n";
   if (!confirm("Forget the note \"" + name + "\"?"))
     return declined(head, "kept");
+  if (!memory_.refresh()) return head + "the note file could not be read\n\n";
   memory_.erase(name);
   if (!memory_.save()) return head + "the note file could not be written\n\n";
   ok_ = true;

@@ -1323,6 +1323,34 @@ BOOST_AUTO_TEST_CASE(Keys_AKeyOnTheUsersLineIsNotKept) {
   }
 }
 
+// Two chats share the note file. A note that one saves does not erase the note
+// that the other one saved.
+BOOST_AUTO_TEST_CASE(Turn_TwoChatsKeepEachOthersNotes) {
+  auto dir = makeUniqueTempDir("chatmem4");
+  const std::string path = (dir / "m.md").string();
+  Script a, b;
+  a.replies = {Say("", {"remember ana: a1d9"})};
+  b.replies = {Say("", {"remember bob: 77aa"})};
+  a.answers = b.answers = {true};
+  Memory ma(path), mb(path);
+  BOOST_REQUIRE(ma.load() && mb.load());
+  Chat first(testOptions(), a.hooks(), ma), second(testOptions(), b.hooks(), mb);
+  first.turn("remember ana");
+  second.turn("remember bob");
+
+  Memory m(path);
+  BOOST_REQUIRE(m.load());
+  BOOST_CHECK_EQUAL(m.notes().count("ana"), 1u);
+  BOOST_CHECK_EQUAL(m.notes().count("bob"), 1u);
+
+#ifndef _WIN32
+  // A file that is there and does not open is an error, and not "no notes".
+  const std::string loop = (dir / "loop").string();
+  std::filesystem::create_symlink("loop", loop);
+  BOOST_CHECK(!Memory(loop).load());
+#endif
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 #ifndef CES_CLIENT_ONLY

@@ -83,6 +83,9 @@ class Memory {
 public:
   explicit Memory(std::string path = "");
   bool load();                       // false only when the file exists and cannot be read
+  // Take the notes that are in the file now: another chat can have changed
+  // them. With no file name, the notes stay as they are. False as for load().
+  bool refresh() { return path_.empty() || load(); }
   bool save() const;
   void set(const std::string& name, const std::string& text);
   bool erase(const std::string& name);
