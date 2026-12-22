@@ -14,6 +14,10 @@
 #include <ces/util/fileperm.h>
 #include <ces/util/wallet.h>
 
+#include <minx/minx.h>
+
+#include <boost/asio/executor_work_guard.hpp>
+#include <boost/asio/io_context.hpp>
 #include <boost/test/unit_test.hpp>
 
 #include <atomic>
@@ -21,6 +25,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -30,6 +35,54 @@ namespace sfs = std::filesystem;
 using ces::test_util::TempDirGuard;
 
 BOOST_AUTO_TEST_SUITE(CeshPortableTests)
+
+namespace {
+// A server that answers the free hello, and nothing else.
+struct HelloServer : minx::MinxListener {
+  ces::KeyPair kp;
+  boost::asio::io_context netIO, taskIO;
+  boost::asio::executor_work_guard<boost::asio::io_context::executor_type>
+    netWork{netIO.get_executor()}, taskWork{taskIO.get_executor()};
+  std::unique_ptr<minx::Minx> minx;
+  std::thread netTh, taskTh;
+  uint16_t port = 0;
+
+  HelloServer() {
+    minx = std::make_unique<minx::Minx>(
+      this, minx::MinxConfig{.instanceName = "hello",
+                             .spamThreshold = minx::MinxConfig::MAX_SPAM_THRESHOLD,
+                             .trustLoopback = true});
+    port = minx->openSocket(minx::SockAddr(boost::asio::ip::address_v6::any(), 0),
+                            netIO, taskIO);
+    netTh = std::thread([this] { netIO.run(); });
+    taskTh = std::thread([this] { taskIO.run(); });
+  }
+  ~HelloServer() {
+    minx->closeSocket();
+    netWork.reset();
+    taskWork.reset();
+    netIO.stop();
+    taskIO.stop();
+    netTh.join();
+    taskTh.join();
+  }
+  void incomingGetInfo(const minx::SockAddr& addr, const minx::MinxGetInfo& msg) override {
+    minx::Bytes data(8);
+    minx->sendInfo(addr, minx::MinxInfo{msg.version, minx->generatePassword(), msg.gpassword, 1,
+                                        kp.getPublicKeyAsHash(), std::move(data)});
+  }
+};
+} // namespace
+
+// A command that opens a socket writes no log to stdout: a program that reads
+// `cesh -q`, and cesh chat, take stdout as data.
+BOOST_AUTO_TEST_CASE(Cesh_AQuietCommandLogsNothingOnStdout) {
+  HelloServer hello;
+  CeshResult r = ceshCapture(
+    {"-q", "--server", "localhost:" + std::to_string(hello.port), "ping"});
+  BOOST_CHECK_EQUAL(r.code, 0);
+  BOOST_CHECK_MESSAGE(!r.out.empty() && r.out.front() == '{', r.out);
+}
 
 BOOST_AUTO_TEST_CASE(Cesh_VersionAndKeysRoundTrip) {
   TempDirGuard tmp("cesh_port_keys");
