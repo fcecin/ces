@@ -3374,8 +3374,11 @@ struct StepBudget {
   bool exhausted() const { return resumes >= kMaxResumesPerStep || time_up(); }
 };
 
-void drain_think(Isolate* iso) {
-  while (!iso->think_q.empty() && !iso->dead) {
+// Runs on_piece until the budget of the turn is used, and at least one time. The
+// next pieces wait for the next turn, so the other isolates get theirs.
+void drain_think(Isolate* iso, StepBudget& step) {
+  bool took = false;
+  while (!iso->think_q.empty() && !iso->dead && !(took && step.exhausted())) {
     Frame f = std::move(iso->think_q.front());
     iso->think_q.pop_front();
     auto it = iso->think_calls.find(f.corr_id);
@@ -3386,6 +3389,8 @@ void drain_think(Isolate* iso) {
     int cb = it->second.cb;
     if (cb == LUA_NOREF) continue;
     uint16_t corrCopy = f.corr_id;
+    took = true;
+    ++step.resumes;
     protected_run(iso, [&](lua_State* L) {
       lua_rawgeti(L, LUA_REGISTRYINDEX, cb);
       lua_pushlstring(L, b, f.body.size());
@@ -3412,8 +3417,12 @@ void drain_think(Isolate* iso) {
 void drain_io_completions(Isolate* iso, StepBudget& step) {
   bool took = false;
   while (!iso->io_ready.empty() && !iso->dead && !(took && step.exhausted())) {
-    drain_think(iso);
-    if (iso->dead) return;
+    // The pieces of a ces.think call go to its on_piece before its reply.
+    if (!iso->think_q.empty() &&
+        iso->think_calls.count(iso->io_ready.front().corr_id)) {
+      drain_think(iso, step);
+      if (iso->dead || !iso->think_q.empty()) return;
+    }
     Frame f = std::move(iso->io_ready.front());
     iso->io_ready.pop_front();
     auto it = iso->io_waiters.find(f.corr_id);
@@ -3723,7 +3732,7 @@ void step_isolate(Isolate* iso) {
   uint64_t now = wall_now_us();
   fire_due_timers(iso, now, step);
   drain_chan_timeouts(iso, now, step);
-  drain_think(iso);
+  drain_think(iso, step);
   drain_io_completions(iso, step);
   drain_inbox(iso, step);
   drain_conn_advance(iso, step);

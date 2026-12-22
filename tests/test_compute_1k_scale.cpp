@@ -18,6 +18,8 @@
 #include <ces/l2/compute_handler.h>
 #include <ces/l2/file_client.h>
 #include <ces/l2/file_handler.h>
+#include <ces/l2/think_backend.h>
+#include <ces/l2/think_handler.h>
 #include <ces/server.h>
 #include <ces/webadmin.h>
 
@@ -1603,6 +1605,90 @@ ces.run()
   BOOST_CHECK_EQUAL(std::string(rep.begin(), rep.end()), "40");
   CES_REQUIRE_OK(cc.callByName("pieces@alice", 0, {}, rep));
   BOOST_CHECK_EQUAL(std::string(rep.begin(), rep.end()), "1024000");
+  cc.disconnect();
+}
+
+namespace {
+// A reply of 100 pieces that come at once.
+struct ManyPieces : ThinkBackend {
+  ThinkOutcome run(const ThinkInput&, uint32_t, const std::atomic<bool>&,
+                   const std::function<bool(std::string_view)>& onText) override {
+    ThinkOutcome o;
+    o.status = CES_OK;
+    for (int i = 0; i < 100; ++i)
+      if (!onText("x")) o.status = CES_ERROR_INTERNAL;
+    o.billing = ThinkOutcome::kUsage;
+    o.usage = ThinkUsage{10, 0, 100};
+    return o;
+  }
+};
+}  // namespace
+
+// The on_piece calls of one service share the time of its turn. Another service of
+// the worker answers meanwhile, and the reply still comes after its pieces.
+BOOST_AUTO_TEST_CASE(ASlowOnPieceDoesNotStopTheWorker) {
+  ScaleServer env([](CesConfig& cfg) {
+    cfg.computeMaxInstances = 8;
+    cfg.computeWorkerCount = 1;
+    cfg.cesplexMounts["/ces/think/1"] = "builtin:think";
+    cfg.thinkFeeIn = cfg.thinkFeeCachedIn = cfg.thinkFeeOut = 1'000'000;
+    cfg.thinkMaxOutTokens = 1000;
+  });
+  BOOST_REQUIRE(env.server->thinkHandler() != nullptr);
+  env.server->thinkHandler()->_testSetBackend(std::make_shared<ManyPieces>());
+  env.uploadFile(env.alice, "/p/calm.lua",
+                 "function on_l2call() return 'ok' end\nces.run()\n");
+  env.uploadFile(env.alice, "/p/teller.lua", R"lua(
+function on_l2call()
+  local n = 0
+  local reply = ces.think("hi", function()
+    n = n + 1
+    local t = ces.now()
+    while ces.now() - t < 30000 do end        -- 30 ms for each piece
+  end)
+  return n .. ":" .. #(reply or "")
+end
+ces.run()
+)lua");
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", env.rpcPort, env.alice));
+  for (const std::string name : {"calm", "teller"}) {
+    CesComputeClient::ServiceCreateParams p;
+    p.path = name + "@alice";
+    p.codePath = "/p/" + name + ".lua";
+    p.initialDeposit = 20'000'000;
+    p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::Manual);
+    p.autoStart = true;
+    CesComputeClient::ServiceCreateResult r;
+    CES_REQUIRE_OK(cc.serviceCreate(p, r));
+    BOOST_REQUIRE(env.server->computeHandler()->testInstanceOnWorker(r.pid));
+  }
+  BOOST_REQUIRE_EQUAL(env.server->computeHandler()->workerProcessCount(), 1u);
+
+  std::atomic<bool> done{false};
+  std::string told;
+  std::thread caller([&] {
+    CesComputeClient c;
+    ces::Bytes rep;
+    if (c.connect("127.0.0.1", env.rpcPort, env.visitor) == CES_OK &&
+        c.callByName("teller@alice", 0, {}, rep) == CES_OK)
+      told.assign(rep.begin(), rep.end());
+    c.disconnect();
+    done = true;
+  });
+  long long slowest = 0;
+  while (!done) {
+    const auto t0 = std::chrono::steady_clock::now();
+    ces::Bytes rep;
+    CES_CHECK_OK(cc.callByName("calm@alice", 0, {}, rep));
+    slowest = std::max<long long>(slowest,
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count());
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  caller.join();
+  BOOST_CHECK_EQUAL(told, "100:100");
+  BOOST_CHECK_LT(slowest, 1500);
   cc.disconnect();
 }
 
