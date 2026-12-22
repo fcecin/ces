@@ -91,9 +91,10 @@ public:
 
   // ---- Labels ----
 
-  // Get/set label for a key at index.
+  // Get/set label for a key at index. A label is one line: a line break in it
+  // becomes a space.
   const std::string& label(int index) const { return labels_.at(index); }
-  void setLabel(int index, const std::string& label) { labels_.at(index) = label; }
+  void setLabel(int index, const std::string& label);
 
   // Find first key index with the given label, or -1 if not found.
   int findByLabel(const std::string& label) const;

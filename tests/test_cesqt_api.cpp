@@ -322,4 +322,39 @@ BOOST_AUTO_TEST_CASE(UnknownMethod) {
   BOOST_CHECK(resp.find("Method not found") != std::string::npos);
 }
 
+// A wallet file with a line that cannot be read stays as it is, also when a new
+// site calls. cesqt used the keys before that line, and saved only those.
+BOOST_AUTO_TEST_CASE(AWalletThatDoesNotLoadIsNotWrittenOver) {
+  const fs::path dir = tempDir / "badwallet";
+  fs::create_directories(dir);
+  KeyPair a, b, c;
+  const std::string text =
+    "00" + a.getPrivateKeyHexStr() + "\n" +
+    "00" + b.getPrivateKeyHexStr() + "\tshop\n" +   // a tab, not a space
+    "00" + c.getPrivateKeyHexStr() + " savings\n";
+  {
+    std::ofstream w((dir / "wallet").string());
+    w << text;
+    std::ofstream cfg((dir / "config.json").string());
+    cfg << "{\"currentServer\":\"localhost:" << serverPort << "\"}";
+  }
+
+  const uint16_t port = static_cast<uint16_t>(rpcPort + 1000);
+  auto r = run("QT_QPA_PLATFORM=offscreen " + cesqtBin + " --datadir " + dir.string() +
+               " --rpcport " + std::to_string(port) + " --autoapprove --no-daemon > " +
+               (tempDir / "badwallet.log").string() + " 2>&1 & echo $!");
+  const pid_t pid = std::stoi(r.out);
+  // A new site makes a key, and cesqt saves its wallet.
+  for (int i = 0; i < 15; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    if (rpcCall(port, "https://new.example", "ping").find("pong") != std::string::npos)
+      break;
+  }
+  kill(pid, SIGKILL);
+
+  std::ifstream in((dir / "wallet").string());
+  const std::string now{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+  BOOST_CHECK_MESSAGE(now == text, "the wallet file was written over");
+}
+
 BOOST_AUTO_TEST_SUITE_END()

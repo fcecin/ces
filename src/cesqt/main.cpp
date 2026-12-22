@@ -4544,6 +4544,27 @@ int main(int argc, char* argv[]) {
     return 1;
   }
 
+  // A wallet file that does not load in full must not be used. The next save
+  // would write only the keys that did load, and the others would be gone.
+  try {
+    const std::filesystem::path walletFile = (lockDir + "/wallet").toStdString();
+    if (std::filesystem::exists(walletFile))
+      ces::Wallet().loadFromFile(walletFile);
+  } catch (const std::exception& e) {
+    const QString text =
+      QString("cesqt cannot read its wallet file:\n%1/wallet\n\n%2\n\n"
+              "The file was not changed. Repair the line, or move the file "
+              "away, and start cesqt again.")
+        .arg(lockDir, QString::fromUtf8(e.what()));
+    // Inside the event loop, so that SIGTERM ends the program here too.
+    QTimer::singleShot(0, &app, [&] {
+      std::cerr << "cesqt cannot read its wallet file.\n";
+      QMessageBox::critical(nullptr, "CES Wallet", text);
+      app.exit(1);
+    });
+    return app.exec();
+  }
+
   MainWindow window(QString::fromStdString(dataDirOverride), rpcPortOverride,
                     autoApprove);
 

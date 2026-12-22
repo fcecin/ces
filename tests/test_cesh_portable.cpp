@@ -288,4 +288,24 @@ BOOST_AUTO_TEST_CASE(Wallet_RemoveKeyKeepsTheOtherLabels) {
   BOOST_CHECK_THROW(w.removeKey(-1), std::out_of_range);
 }
 
+// The wallet file has one key on each line. A line break in a label must not
+// make a line of its own, because no wallet with such a line loads in full.
+BOOST_AUTO_TEST_CASE(Wallet_ALabelStaysOnTheLineOfItsKey) {
+  TempDirGuard tmp("cesh_port_label");
+  const sfs::path wp = tmp.path / "wallet.txt";
+  ces::Wallet w;
+  w.generate(1, ces::KeyAlgo::ED25519, "first\nkey");
+  w.generate(1, ces::KeyAlgo::ED25519);
+  w.generate(1, ces::KeyAlgo::ED25519, "third");
+  w.setLabel(1, "second\nkey");
+  w.saveToFile(wp);
+
+  ces::Wallet back;
+  BOOST_REQUIRE_NO_THROW(back.loadFromFile(wp));
+  BOOST_REQUIRE_EQUAL(back.size(), 3);
+  BOOST_CHECK_EQUAL(back.label(0), "first key");
+  BOOST_CHECK_EQUAL(back.label(1), "second key");
+  BOOST_CHECK_EQUAL(back.label(2), "third");
+}
+
 BOOST_AUTO_TEST_SUITE_END()

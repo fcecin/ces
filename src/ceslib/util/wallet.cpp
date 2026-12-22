@@ -193,6 +193,17 @@ KeyPair Wallet::resolveActor(const std::string& actorArg) const {
   throw std::runtime_error("No keys in wallet. Use 'keys gen' first");
 }
 
+// The file has one key on each line, with its label behind it.
+static std::string oneLine(std::string label) {
+  std::replace(label.begin(), label.end(), '\n', ' ');
+  std::replace(label.begin(), label.end(), '\r', ' ');
+  return label;
+}
+
+void Wallet::setLabel(int index, const std::string& label) {
+  labels_.at(index) = oneLine(label);
+}
+
 int Wallet::findByLabel(const std::string& label) const {
   for (size_t i = 0; i < labels_.size(); ++i)
     if (labels_[i] == label)
@@ -214,7 +225,7 @@ void Wallet::addKeyUnique(const std::string& key, const std::string& label) {
   }
   if (std::find(keys_.begin(), keys_.end(), key) == keys_.end()) {
     keys_.push_back(key);
-    labels_.push_back(label);
+    labels_.push_back(oneLine(label));
   }
 }
 
