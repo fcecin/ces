@@ -190,11 +190,15 @@ static uint8_t createChunk(CesClient& client, const minx::Hash& key,
 // chunk → last chunk) to `outKeys`. Chunk keys are random uint256 values
 // with retry-on-collision. Returns CES_OK or the underlying error.
 //
+// A chain that the account cannot finish is lost, with all that was paid. So it
+// ends after two chunks when the credits do not reach for the chain and for the
+// `assetsAfter` that the caller creates next.
 static uint8_t createChunkChain(CesClient& client,
                                 const uint8_t* data, size_t totalLen,
                                 uint16_t days,
                                 const minx::Hash& terminalNextKey,
-                                std::vector<minx::Hash>& outKeys) {
+                                std::vector<minx::Hash>& outKeys,
+                                size_t assetsAfter) {
   const size_t count =
     (totalLen + RAMFILE_CHUNK_DATA_SIZE - 1) / RAMFILE_CHUNK_DATA_SIZE;
   if (count == 0) return CES_OK;
@@ -202,6 +206,14 @@ static uint8_t createChunkChain(CesClient& client,
   std::mt19937_64 rng(std::random_device{}());
   minx::Hash nextKey = terminalNextKey;
   const size_t firstAppendIdx = outKeys.size();
+
+  // The price follows the load of the server, so only a paid chunk shows it. Two
+  // chunks must agree: another debit of the account can fall between two looks.
+  uint32_t nonce = 0;
+  int64_t credits = 0;
+  bool look = count > 2 &&
+              client.queryAccount(client.getMyId(), credits, nonce) == CES_OK;
+  int tooFew = 0;
 
   for (size_t ri = 0; ri < count; ++ri) {
     const size_t i = count - 1 - ri;
@@ -222,6 +234,16 @@ static uint8_t createChunkChain(CesClient& client,
 
     nextKey = chunkKey;
     outKeys.push_back(chunkKey);
+
+    int64_t left = 0;
+    if (look && ri < 2 &&
+        (look = client.queryAccount(client.getMyId(), left, nonce) == CES_OK)) {
+      const int64_t price = credits - left;
+      const auto toPay = static_cast<int64_t>(count - 1 - ri + assetsAfter);
+      if (price > 0 && left / price < toPay && ++tooFew == 2)
+        return CES_ERROR_INSUFFICIENT_BALANCE;
+      credits = left;
+    }
   }
 
   // We pushed backward — flip the newly-added range to forward order.
@@ -244,7 +266,8 @@ uint8_t ramfilePut(CesClient& client, const minx::Hash& headKey,
 
   // Create the chunk chain (backward, so each chunk knows its successor).
   std::vector<minx::Hash> chunkKeys;
-  rc = createChunkChain(client, data, dataLen, days, minx::Hash{}, chunkKeys);
+  rc = createChunkChain(client, data, dataLen, days, minx::Hash{}, chunkKeys,
+                        /*assetsAfter=*/1);
   if (rc != CES_OK) return rc;
 
   const size_t numChunks = chunkKeys.size();
@@ -614,7 +637,7 @@ uint8_t ramfileResize(CesClient& client, std::vector<minx::Hash>& keys,
 
       std::vector<minx::Hash> newKeys;
       rc = createChunkChain(client, zeros.data(), zeros.size(),
-                            days, minx::Hash{}, newKeys);
+                            days, minx::Hash{}, newKeys, /*assetsAfter=*/0);
       if (rc != CES_OK) return rc;
       if (newKeys.empty()) return CES_ERROR_INTERNAL;
 

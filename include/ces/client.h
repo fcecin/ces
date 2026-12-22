@@ -283,6 +283,10 @@ public:
   int8_t getServerPowEngine() const { return serverPowEngine_; }
   const minx::Hash& getServerKey() const { return serverKey_; }
   HashPrefix getServerId() const { return Account::getMapKey(serverKey_); }
+  // The account of the key that signs.
+  HashPrefix getMyId() const {
+    return Account::getMapKey(keyPair_.getPublicKeyAsHash());
+  }
 
   void incomingInfo(const minx::SockAddr& addr,
                     const minx::MinxInfo& msg) override;

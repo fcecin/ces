@@ -746,4 +746,26 @@ BOOST_FIXTURE_TEST_CASE(PutSurvivesAGap, CesFixture) {
   BOOST_CHECK(got == data);
 }
 
+// A file that the account cannot pay for stops after two chunks. It does not
+// take all the credits and leave no file.
+BOOST_FIXTURE_TEST_CASE(PutThatCannotBePaidKeepsTheCredits, CesFixture) {
+  const int64_t chunk = 32 * static_cast<int64_t>(BASE_FEE_ASSET);
+  int64_t before = 0, after = 0;
+  uint32_t nonce = 0;
+  CES_REQUIRE_OK(client->queryAccount(getMyId(), before, nonce));
+
+  minx::Hash key; key.fill(0); key[0] = 0xDA;
+  ces::Bytes tooLong(200 * RAMFILE_CHUNK_DATA_SIZE, 0x11);
+  CES_CHECK_RC_EQ(ramfilePut(*client, key, tooLong.data(), tooLong.size(), 30),
+                  CES_ERROR_INSUFFICIENT_BALANCE);
+  CES_REQUIRE_OK(client->queryAccount(getMyId(), after, nonce));
+  BOOST_CHECK_EQUAL(after, before - 2 * chunk);
+
+  // The largest file that the rest can pay for is not refused: 119 chunks and
+  // the head.
+  BOOST_REQUIRE_EQUAL(after / chunk, 120);
+  ces::Bytes fits(119 * RAMFILE_CHUNK_DATA_SIZE, 0x22);
+  CES_CHECK_OK(ramfilePut(*client, key, fits.data(), fits.size(), 30));
+}
+
 BOOST_AUTO_TEST_SUITE_END()
