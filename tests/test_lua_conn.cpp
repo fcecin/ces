@@ -844,4 +844,50 @@ ces.run()
   ask.closeStream();
 }
 
+struct SmallBudgetLuaConnFixture : LuaConnFixture {
+  SmallBudgetLuaConnFixture()
+      : LuaConnFixture([](CesConfig& c) { c.computeMemBudget = 512ull * 1024 * 1024; }) {}
+};
+
+// A visitor that reads nothing does not make the server keep all that a program
+// writes. Its connection ends, the program hears of it, and the others stay.
+BOOST_FIXTURE_TEST_CASE(AVisitorThatReadsNothingIsDropped, SmallBudgetLuaConnFixture) {
+  const std::string home = "/h/" + ownerKey.getPublicKeyHexStr() + "/";
+  const std::string scriptPath = home + "flood.lua", logPath = home + "flood.log";
+  uploadScript(scriptPath,
+    "local logp, mb = '" + logPath + "', string.rep('x', 1048576)\n"
+    "ces.file_create(logp, 1024, 0, 5000000, 'text/plain')\n"
+    "ces.conn.set_listener({\n"
+    "  on_data = function(conn, data)\n"
+    "    if data ~= 'flood' then conn:write(data) return end\n"
+    "    for _ = 1, 100 do conn:write(mb) end\n"
+    "  end,\n"
+    "  on_close = function() ces.file_append(logp, 'closed') end,\n"
+    "})\n"
+    "ces.run()\n");
+  const uint64_t instId = launchScript(scriptPath);
+  BOOST_REQUIRE(instId > 0);
+  BOOST_REQUIRE(waitInstanceListening(*server, instId));
+
+  PlexLuaPeer deaf, other;
+  ces::BindDigest d1{}, d2{};
+  BOOST_REQUIRE(deaf.start() != 0);
+  BOOST_REQUIRE(other.start() != 0);
+  BOOST_REQUIRE(deaf.bind(rpcPort, userKey, d1));
+  BOOST_REQUIRE(other.bind(rpcPort, userKey, d2));
+  CES_REQUIRE_RC_EQ(deaf.attach(userKey, d1, instId).status, CES_OK);
+  CES_REQUIRE_RC_EQ(other.attach(userKey, d2, instId).status, CES_OK);
+
+  // `deaf` asks for 100 MB and takes none of it.
+  BOOST_REQUIRE(peerWrite(deaf, ces::Bytes{'f', 'l', 'o', 'o', 'd'}));
+  const auto log = pollFileContent(*this, logPath, 1024 + 6);
+  BOOST_REQUIRE_GE(log.size(), 1024u + 6u);
+  BOOST_CHECK_EQUAL(std::string(log.end() - 6, log.end()), "closed");
+
+  BOOST_REQUIRE(peerWrite(other, ces::Bytes{'p', 'i', 'n', 'g'}));
+  ces::Bytes got;
+  BOOST_REQUIRE(peerReadExact(other, got, 4, kTestWaitLimit));
+  BOOST_CHECK_EQUAL(std::string(got.begin(), got.end()), "ping");
+}
+
 BOOST_AUTO_TEST_SUITE_END()

@@ -6769,6 +6769,11 @@ uint8_t ComputeHandler::cesplexL2Call(const L2CallRequest& req,
   inst->lastActiveUs = getMicrosSinceEpoch();
   // A caller that hung up before this gets its credits back, and nothing runs.
   if (req.caller && !server_->channelAlive(*req.caller)) return CES_ERROR_CONNECTION_LOST;
+  // The memo of a caller that hangs up stays in the queue of the program.
+  if (inst->outboxBytes > kMaxOutboxBytes) {
+    report(req.callId, L2CallOutcome::Busy, minx::Hash{}, ces::Bytes{});
+    return CES_OK;
+  }
   // Frame body: [u64 callId][u64 value][32 payer][u32 payloadLen][payload].
   ces::Bytes b;
   ces::Buffer::put<uint64_t>(b, req.callId);

@@ -28,6 +28,7 @@
 #include <boost/asio/read.hpp>
 #include <boost/asio/write.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cstring>
 #include <deque>
@@ -55,6 +56,8 @@ constexpr std::size_t kMaxWaitingBytes = 64 * 1024;
 constexpr std::size_t kPieceOverhead   = 256;
 // The same for the answers that the user does not take.
 constexpr std::size_t kMaxUnreadBytes  = 1024 * 1024;
+// The least that may wait for all users together (see maxUnreadTotal).
+constexpr uint64_t    kMinUnreadTotal  = 64ull * 1024 * 1024;
 
 // CONN_CLOSED reason codes pushed to the child. Best-effort; the
 // program treats any nonzero value as "unexpected end."
@@ -100,6 +103,7 @@ void LuaHandler::teardownConn(std::shared_ptr<LuaConnCtx> ctx, uint8_t reason,
                               bool notifyChild) {
   if (ctx->closed) return;
   ctx->closed = true;
+  dropQueue(*ctx);
   if (ctx->attached && notifyChild && !ctx->closeAfterWrites) {
     if (ComputeHandler* h = server_->computeHandler())
       h->sendConnClosed(ctx->pid, ctx->connId, reason);
@@ -129,9 +133,10 @@ void LuaHandler::kickConnWrite(std::shared_ptr<LuaConnCtx> ctx) {
     *stream, boost::asio::buffer(*head),
     [this, ctx, head](const boost::system::error_code& ec, std::size_t) {
       ctx->writing = false;
-      if (!ctx->writeQueue.empty()) {
+      if (!ctx->writeQueue.empty()) {   // dropQueue empties it
         ctx->writeQueue.pop_front();
         ctx->unread -= head->size() + kPieceOverhead;
+        unreadTotal_ -= head->size() + kPieceOverhead;
       }
       if (ec) {
         teardownConn(ctx, kCloseReasonInternal, ctx->attached);
@@ -490,6 +495,7 @@ void LuaHandler::stop() {
   // supervisor's own teardown does that via onInstanceDying as it kills each.
   for (auto& [_, ctx] : conns_) {
     ctx->closed = true;
+    dropQueue(*ctx);
     if (ctx->stream) {
       ctx->stream->shutdown(kRudpStreamCloseTimeout);
       ctx->stream.reset();
@@ -506,7 +512,43 @@ void LuaHandler::handleConnDataOut(uint64_t pid, uint64_t connId,
   if (ctx->closed || ctx->closeAfterWrites || !ctx->stream || len == 0) return;
   ctx->writeQueue.push_back(std::make_shared<ces::Bytes>(data, data + len));
   ctx->unread += len + kPieceOverhead;
+  unreadTotal_ += len + kPieceOverhead;
   kickConnWrite(ctx);
+  while (unreadTotal_ > maxUnreadTotal() && dropSlowestReader()) {}
+}
+
+uint64_t LuaHandler::maxUnreadTotal() const {
+  const ComputeHandler* h = server_->computeHandler();
+  return std::max(kMinUnreadTotal, h ? h->effectiveMemBudgetBytes() / 8 : 0);
+}
+
+void LuaHandler::dropQueue(LuaConnCtx& ctx) {
+  unreadTotal_ -= ctx.unread;
+  ctx.unread = 0;
+  ctx.writeQueue.clear();
+}
+
+bool LuaHandler::dropSlowestReader() {
+  std::shared_ptr<LuaConnCtx> worst;
+  std::size_t worstSum = 0;
+  for (auto it = conns_.begin(); it != conns_.end();) {   // the pids are in order
+    const uint64_t pid = it->first.first;
+    std::shared_ptr<LuaConnCtx> most;
+    std::size_t sum = 0;
+    for (; it != conns_.end() && it->first.first == pid; ++it) {
+      sum += it->second->unread;
+      if (!most || it->second->unread > most->unread) most = it->second;
+    }
+    if (sum > worstSum) { worstSum = sum; worst = most; }
+  }
+  if (!worst) return false;
+  LOGDEBUG << "builtin:lua slow reader dropped" << VAR(worst->pid)
+           << VAR(worst->connId) << VAR(worst->unread);
+  // A graceful close waits for the write in flight, and that one never ends.
+  auto stream = worst->stream;
+  teardownConn(worst, kCloseReasonInternal, /*notifyChild=*/true);
+  if (stream) stream->close();
+  return true;
 }
 
 void LuaHandler::handleConnClose(uint64_t pid, uint64_t connId) {
@@ -524,6 +566,7 @@ void LuaHandler::onInstanceDying(uint64_t pid) {
     if (it->first.first != pid) { ++it; continue; }
     auto ctx = it->second;
     ctx->closed = true;
+    dropQueue(*ctx);
     if (ctx->stream) {
       ctx->stream->shutdown(kRudpStreamCloseTimeout);
       ctx->stream.reset();

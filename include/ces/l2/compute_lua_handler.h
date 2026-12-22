@@ -66,9 +66,17 @@ private:
   void dataReadLoop(std::shared_ptr<LuaConnCtx> ctx);
   // Read the user again when less waits for the program and for the user.
   void resumeRead(std::shared_ptr<LuaConnCtx> ctx);
+  // What may wait for all users together: an eighth of the memory budget of the
+  // programs. A program writes as fast as it can, and a user can read nothing.
+  uint64_t maxUnreadTotal() const;
+  void dropQueue(LuaConnCtx& ctx);
+  // End the connection with the most waiting bytes, of the program that has the
+  // most of them. False when nothing waits.
+  bool dropSlowestReader();
 
   CesServer* server_;
   std::map<ConnKey, std::shared_ptr<LuaConnCtx>> conns_;
+  uint64_t unreadTotal_ = 0;   // the sum of LuaConnCtx::unread
 };
 
 } // namespace ces
