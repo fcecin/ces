@@ -58,13 +58,33 @@ if ssh -o BatchMode=yes "$HOST" "grep -Eq '^[[:space:]]*nodes[[:space:]]*=' /opt
 fi
 
 rsync -avz "$HERE/cesweb.service" "$HOST:/etc/systemd/system/cesweb.service"
-rsync -avz "$TMP/Caddyfile" "$HOST:/etc/caddy/Caddyfile.cesweb.tmp"
+rsync -avz "$TMP/Caddyfile" "$HOST:/etc/caddy/cesweb.caddy.new"
 
 echo "==> hardening permissions, validating Caddyfile, restarting services"
 ssh -o BatchMode=yes "$HOST" '
   set -e
-  caddy validate --config /etc/caddy/Caddyfile.cesweb.tmp
-  mv -f /etc/caddy/Caddyfile.cesweb.tmp /etc/caddy/Caddyfile
+  # The Caddyfile can have other sites, and the operator can edit ours. So the gateway
+  # has its own file, and an existing one stays.
+  cd /etc/caddy
+  rm -f Caddyfile.before-cesweb
+  [ ! -f Caddyfile ] || cp -p Caddyfile Caddyfile.before-cesweb
+  made=
+  if [ ! -f cesweb.caddy ]; then
+    made=1
+    if head -1 Caddyfile 2>/dev/null | grep -q "^# Caddyfile for cesweb"; then
+      mv Caddyfile cesweb.caddy   # from an older deploy
+    else
+      mv cesweb.caddy.new cesweb.caddy
+    fi
+  fi
+  rm -f cesweb.caddy.new
+  grep -qsxF "import /etc/caddy/cesweb.caddy" Caddyfile ||
+    printf "\nimport /etc/caddy/cesweb.caddy\n" >> Caddyfile
+  caddy validate --config /etc/caddy/Caddyfile || {
+    mv -f Caddyfile.before-cesweb Caddyfile 2>/dev/null || rm -f Caddyfile
+    [ -z "$made" ] || rm -f cesweb.caddy
+    exit 1
+  }
 
   chown -R root:root /opt/cesweb
   chmod 0755 /opt/cesweb

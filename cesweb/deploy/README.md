@@ -38,8 +38,10 @@ HOST=root@server DOMAIN=ces.pubcom.org bash deploy.sh
 SKIP_BUILD=0 BUILD_FLAGS="--think --agent" HOST=root@server DOMAIN=ces.pubcom.org bash deploy.sh
 ```
 
-`deploy.sh` preserves an existing `/opt/cesweb/cesweb.toml` and verifies
-`http://127.0.0.1:8088/healthz` after restart.
+`deploy.sh` preserves an existing `/opt/cesweb/cesweb.toml` and an existing
+`/etc/caddy/cesweb.caddy`, and verifies `http://127.0.0.1:8088/healthz` after
+restart. It adds one `import` line to `/etc/caddy/Caddyfile`, so other sites of
+the host stay.
 
 ## Clear cache
 
