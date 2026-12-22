@@ -102,6 +102,15 @@ void print_header(const std::string& title) {
   std::cout << "\n=== " << title << " ===\n";
 }
 
+// After data on stdout: false, with a message, when the disk did not take all of
+// it. A small output fails only here, at the flush.
+bool dataWritten() {
+  std::cout.flush();
+  if (std::cout) return true;
+  std::cerr << "Error: cannot write the output\n";
+  return false;
+}
+
 // The same host:port, with the host in any case.
 bool sameEndpoint(const std::string& a, const std::string& b) {
   return std::equal(a.begin(), a.end(), b.begin(), b.end(), [](char x, char y) {
@@ -2332,9 +2341,11 @@ int ceshRun(int argc, char* argv[]) {
         print_field("Output", file_outfile_arg);
       } else if (file_hex_output) {
         std::cout << ces::bytesToHex(got) << "\n";
+        if (!dataWritten()) return 1;
       } else {
         ces::platform::setStdoutBinary();
         std::cout.write(reinterpret_cast<const char*>(got.data()), got.size());
+        if (!dataWritten()) return 1;
       }
 
     } else if (cmd_fw->parsed()) {
@@ -2643,10 +2654,7 @@ int ceshRun(int argc, char* argv[]) {
                     << (got.rc != CES_OK ? std::string(": ") + errorString(got.rc) : "") << "\n";
           return 1;
         }
-        if (toStdout) {
-          std::cout.flush();
-          return 0;
-        }
+        if (toStdout) return dataWritten() ? 0 : 1;
 
         print_header("File Downloaded");
         print_field("Remote", remote);
@@ -2984,10 +2992,12 @@ int ceshRun(int argc, char* argv[]) {
           }
         } else if (compute_hex_output) {
           std::cout << ces::bytesToHex(reply) << "\n";
+          if (!dataWritten()) return 1;
         } else {
           ces::platform::setStdoutBinary();
           std::cout.write(reinterpret_cast<const char*>(reply.data()),
                           static_cast<std::streamsize>(reply.size()));
+          if (!dataWritten()) return 1;
         }
         return 0;
       }
@@ -3505,7 +3515,7 @@ int ceshRun(int argc, char* argv[]) {
           std::cerr << "the file's balance cannot pay the append; fund it with "
                        "cesh file deposit " << think_file_arg << " <amount>\n";
       }
-      return 0;
+      return dataWritten() ? 0 : 1;
     };
 
     // ---- handleAutoexec handler ----

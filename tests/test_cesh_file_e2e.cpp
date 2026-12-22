@@ -523,4 +523,14 @@ BOOST_AUTO_TEST_CASE(PutIntoTheOwnPrivateZone) {
   BOOST_CHECK_EQUAL(onServer(), "a longer third version");
 }
 
+// /dev/full takes no byte, as a full disk. A small file fails only at the flush.
+BOOST_AUTO_TEST_CASE(GetToAFullDiskFails) {
+  if (!fs::exists("/dev/full")) return;   // not on this system
+  auto local = writeTempFile(tempDir, "small.bin", "paid content");
+  BOOST_REQUIRE_EQUAL(runShell(cmd("file put " + local + " /p/small.bin")).exitCode, 0);
+  auto r = runShell(cmd("file get /p/small.bin") + " > /dev/full");
+  BOOST_CHECK_EQUAL(r.exitCode, 1);
+  assertContains(r.out, "cannot write the output");
+}
+
 BOOST_AUTO_TEST_SUITE_END()
