@@ -89,16 +89,27 @@ AssetData buildRamfileChunk(const uint8_t* data, size_t dataLen,
   return d;
 }
 
+// Read one asset of a file. The unsigned query answers CES_OK with zeros for an
+// asset that does not exist. A live asset has an owner or prepaid days.
+static uint8_t fetchAsset(CesClient& client, const minx::Hash& key,
+                          AssetData& outContent) {
+  HashPrefix owner{};
+  uint16_t balance = 0;
+  uint32_t price = 0;
+  uint8_t rc = client.queryAsset(key, owner, outContent, balance, price);
+  if (rc != CES_OK) return rc;
+  if (owner == HashPrefix{} && assetDays(balance) == 0)
+    return CES_ERROR_ASSET_NOT_FOUND;
+  return CES_OK;
+}
+
 // Fetch the head asset at `headKey`, parse the file header, and return it.
 // Returns CES_OK on success, CES_ERROR_INTERNAL if the content is not a valid
 // file header, or the underlying query error code.
 static uint8_t readHead(CesClient& client, const minx::Hash& headKey,
                         RamfileHeader& outHeader, AssetData* outRawContent = nullptr) {
-  HashPrefix owner;
   AssetData content;
-  uint16_t balance = 0;
-  uint32_t price = 0;
-  uint8_t rc = client.queryAsset(headKey, owner, content, balance, price);
+  uint8_t rc = fetchAsset(client, headKey, content);
   if (rc != CES_OK) return rc;
   outHeader = parseRamfileHeader(content);
   if (!outHeader.valid) return CES_ERROR_INTERNAL;
@@ -229,11 +240,8 @@ uint8_t ramfileGet(CesClient& client, const minx::Hash& headKey,
 
   while (!isZeroHash(nextKey) && outData.size() < header.fileSize) {
     if (!visited.insert(nextKey).second) return CES_ERROR_INTERNAL; // cycle
-    HashPrefix chunkOwner;
     AssetData chunkContent;
-    uint16_t chunkBalance = 0;
-    uint32_t chunkPrice = 0;
-    rc = client.queryAsset(nextKey, chunkOwner, chunkContent, chunkBalance, chunkPrice);
+    rc = fetchAsset(client, nextKey, chunkContent);
     if (rc != CES_OK) return rc;
 
     // Extract payload
@@ -245,6 +253,8 @@ uint8_t ramfileGet(CesClient& client, const minx::Hash& headKey,
     // Follow next pointer
     std::memcpy(nextKey.data(), &chunkContent[RAMFILE_NEXT_OFFSET], RAMFILE_NEXT_SIZE);
   }
+
+  if (outData.size() < header.fileSize) return CES_ERROR_INTERNAL; // short chain
 
   // Verify hash
   if (hashMismatch) {
@@ -276,11 +286,8 @@ uint8_t ramfileFund(CesClient& client, const minx::Hash& headKey, uint16_t days)
     if (rc != CES_OK) return rc;
 
     // Read chunk to follow chain
-    HashPrefix chunkOwner;
     AssetData chunkContent;
-    uint16_t chunkBalance = 0;
-    uint32_t chunkPrice = 0;
-    rc = client.queryAsset(nextKey, chunkOwner, chunkContent, chunkBalance, chunkPrice);
+    rc = fetchAsset(client, nextKey, chunkContent);
     if (rc != CES_OK) return rc;
 
     std::memcpy(nextKey.data(), &chunkContent[RAMFILE_NEXT_OFFSET], RAMFILE_NEXT_SIZE);
@@ -306,11 +313,8 @@ uint8_t ramfileScan(CesClient& client, const minx::Hash& headKey,
     if (!visited.insert(nextKey).second) return CES_ERROR_INTERNAL; // cycle
     outKeys.push_back(nextKey);
 
-    HashPrefix chunkOwner;
     AssetData chunkContent;
-    uint16_t chunkBalance = 0;
-    uint32_t chunkPrice = 0;
-    rc = client.queryAsset(nextKey, chunkOwner, chunkContent, chunkBalance, chunkPrice);
+    rc = fetchAsset(client, nextKey, chunkContent);
     if (rc != CES_OK) return rc;
 
     std::memcpy(nextKey.data(), &chunkContent[RAMFILE_NEXT_OFFSET], RAMFILE_NEXT_SIZE);
@@ -401,7 +405,6 @@ uint8_t ramfileRead(CesClient& client, const std::vector<minx::Hash>& keys,
   RamfileHeader header;
   uint8_t rc = readHead(client, keys[0], header);
   if (rc != CES_OK) return rc;
-  HashPrefix owner;  // used below for chunk queries
 
   if (offset >= header.fileSize) return CES_OK; // past end
   uint64_t available = header.fileSize - offset;
@@ -417,8 +420,7 @@ uint8_t ramfileRead(CesClient& client, const std::vector<minx::Hash>& keys,
   uint64_t remaining = length;
   while (remaining > 0 && chunkKeyIdx < keys.size()) {
     AssetData chunkContent;
-    uint16_t cd = 0; uint32_t cp = 0;
-    rc = client.queryAsset(keys[chunkKeyIdx], owner, chunkContent, cd, cp);
+    rc = fetchAsset(client, keys[chunkKeyIdx], chunkContent);
     if (rc != CES_OK) return rc;
 
     size_t chunkDataAvail = RAMFILE_CHUNK_DATA_SIZE - startByte;
@@ -479,12 +481,8 @@ uint8_t ramfileWrite(CesClient& client, const std::vector<minx::Hash>& keys,
   uint8_t writeErr = CES_OK;
 
   while (written < dataLen && chunkKeyIdx < keys.size()) {
-    HashPrefix chunkOwner;
     AssetData chunkContent;
-    uint16_t cd = 0;
-    uint32_t cp = 0;
-    rc = client.queryAsset(keys[chunkKeyIdx], chunkOwner, chunkContent,
-                           cd, cp);
+    rc = fetchAsset(client, keys[chunkKeyIdx], chunkContent);
     if (rc != CES_OK) { writeErr = rc; break; }
 
     size_t space = RAMFILE_CHUNK_DATA_SIZE - startByte;
@@ -565,11 +563,8 @@ uint8_t ramfileResize(CesClient& client, std::vector<minx::Hash>& keys,
       if (keys.size() == 1) {
         header.firstChunk = newKeys.front();
       } else {
-        HashPrefix owner;
         AssetData tailContent;
-        uint16_t cd = 0;
-        uint32_t cp = 0;
-        rc = client.queryAsset(keys.back(), owner, tailContent, cd, cp);
+        rc = fetchAsset(client, keys.back(), tailContent);
         if (rc != CES_OK) return rc;
         std::memcpy(&tailContent[RAMFILE_NEXT_OFFSET],
                     newKeys.front().data(), RAMFILE_NEXT_SIZE);

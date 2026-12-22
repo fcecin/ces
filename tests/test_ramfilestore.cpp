@@ -630,4 +630,31 @@ BOOST_FIXTURE_TEST_CASE(ReadScanSkipsMalformedLines, CesFixture) {
   BOOST_CHECK(keys[1] == e2);
 }
 
+// A chunk whose rent ended is an error. It is not 178 zero bytes and the end of
+// the file, and rehash does not give the damaged file a good hash.
+BOOST_FIXTURE_TEST_CASE(ExpiredChunkIsAnError, CesFixture) {
+  ces::Bytes data(178, 0xAA);
+  minx::Hash key; key.fill(0); key[0] = 0xCE;
+  CES_REQUIRE_OK(ramfilePut(*client, key, data.data(), data.size(), 30));
+  std::vector<minx::Hash> keys;
+  CES_REQUIRE_OK(ramfileScan(*client, key, keys));
+
+  // Two more chunks, with one day of rent.
+  CES_REQUIRE_OK(ramfileResize(*client, keys, 500, 1));
+  ces::Bytes more(322, 0xBB);
+  CES_REQUIRE_OK(ramfileWrite(*client, keys, 178, more.data(), more.size()));
+
+  server->_runDailyMaintenance();
+  server->_runDailyMaintenance();
+  server->_drainLogic();
+
+  ces::Bytes got;
+  CES_CHECK_RC_EQ(ramfileGet(*client, key, got), CES_ERROR_ASSET_NOT_FOUND);
+  CES_CHECK_RC_EQ(ramfileRead(*client, keys, 178, 100, got),
+                  CES_ERROR_ASSET_NOT_FOUND);
+  std::vector<minx::Hash> again;
+  CES_CHECK_RC_EQ(ramfileScan(*client, key, again), CES_ERROR_ASSET_NOT_FOUND);
+  CES_CHECK_RC_EQ(ramfileRehash(*client, key), CES_ERROR_ASSET_NOT_FOUND);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
