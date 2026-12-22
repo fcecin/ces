@@ -257,13 +257,22 @@ public:
       minx_->setExtensionHandler(std::move(stdExt).build());
     }
 
-    boundPort_ = minx_->openSocket(
-        boost::asio::ip::address_v6::any(), 0, netIO_, taskIO_);
+    std::string why;
+    try {
+      boundPort_ = minx_->openSocket(
+          boost::asio::ip::address_v6::any(), 0, netIO_, taskIO_);
+    } catch (const std::exception& e) {   // no free descriptor, or no IPv6
+      boundPort_ = 0;
+      why = std::string(": ") + e.what();
+    }
     if (boundPort_ == 0) {
       rudp_.reset();
       minx_.reset();
       rudpListener_.setMinx(nullptr);
-      return "failed to open local UDP socket";
+      // The work guards of `minx_` were the only work, so their end stopped both.
+      netIO_.restart();
+      taskIO_.restart();
+      return "failed to open local UDP socket" + why;
     }
 
     netGuard_ = std::make_unique<WorkGuard>(netIO_.get_executor());

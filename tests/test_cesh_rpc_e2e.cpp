@@ -8,6 +8,7 @@
 #include "test_compute_wait.h"
 #include "test_e2e_common.h"
 #include "disk_file.h"
+#include "rpc/lua_http.h"
 
 #include <ces/account.h>
 #include <ces/buffer.h>
@@ -31,6 +32,7 @@
 #include <chrono>
 #include <csignal>
 #include <fstream>
+#include <future>
 #include <map>
 #include <mutex>
 #include <set>
@@ -40,6 +42,7 @@
 
 #include <fcntl.h>
 #include <poll.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -1817,6 +1820,47 @@ BOOST_AUTO_TEST_CASE(MineSaysThatTheServerTakesNothingYet) {
   start(port);
   server->createPoWEngine(false);
   rpc->err("mine", p({{"cache_only", true}}), "UNTIMELY", true);
+}
+
+BOOST_AUTO_TEST_SUITE_END()
+
+BOOST_AUTO_TEST_SUITE(LuaHttpClientTests)
+
+// A start that failed leaves nothing half made, so the next request starts again.
+BOOST_AUTO_TEST_CASE(AStartThatFailedCanBeRepeated) {
+  // On the heap: before the fix a thread stays in exchange() for ever.
+  auto client = std::make_shared<ces::rpc::LuaHttpClient>();
+  rlimit old{};
+  BOOST_REQUIRE_EQUAL(::getrlimit(RLIMIT_NOFILE, &old), 0);
+  const int lowest = ::dup(0);   // the lowest free descriptor
+  BOOST_REQUIRE_GE(lowest, 0);
+  ::close(lowest);
+  const rlimit none{static_cast<rlim_t>(lowest), old.rlim_max};
+  BOOST_REQUIRE_EQUAL(::setrlimit(RLIMIT_NOFILE, &none), 0);
+  std::string err;
+  try {
+    err = client->ensureStarted("::1", 9);
+  } catch (const std::exception& e) {
+    err = e.what();
+  }
+  BOOST_REQUIRE_EQUAL(::setrlimit(RLIMIT_NOFILE, &old), 0);
+  BOOST_CHECK(!err.empty());
+
+  // Nothing answers at that port, so the request ends at its bind deadline.
+  BOOST_CHECK_EQUAL(client->ensureStarted("::1", 9), "");
+  auto done = std::make_shared<std::promise<bool>>();
+  auto fut = done->get_future();
+  std::thread([client, done] {
+    ces::rpc::LuaHttpRequest req;
+    req.target = "x@y";
+    const auto now = std::chrono::steady_clock::now();
+    req.bindDeadline = now + std::chrono::milliseconds(300);
+    req.deadline = now + std::chrono::milliseconds(600);
+    done->set_value(client->exchange(KeyPair(), std::nullopt, req).bindFailed);
+    client->close();
+  }).detach();
+  BOOST_REQUIRE(fut.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+  BOOST_CHECK(fut.get());
 }
 
 BOOST_AUTO_TEST_SUITE_END()
