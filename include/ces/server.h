@@ -1365,7 +1365,9 @@ public:
   // peerTarget and can cross-transfer through. Persists immediately so it
   // survives restart even if the miner hasn't ticked yet.
   // `pinned`: the operator chose this peer. False for a peer that an extension found.
-  void _addOutboundPeer(const minx::Hash& ckey, const std::string& address,
+  // Returns false when nothing was added: the peer is banned, or a new one has no
+  // host:port address.
+  bool _addOutboundPeer(const minx::Hash& ckey, const std::string& address,
                         bool pinned = true);
   // Remove a peer entirely. Returns true if an entry was erased.
   bool _removePeer(const minx::Hash& ckey);

@@ -2449,8 +2449,9 @@ void handleChildApiCall(std::shared_ptr<Instance> inst,
     minx::Hash ckey{};
     std::memcpy(ckey.data(), mbody, 32);
     std::string address(reinterpret_cast<const char*>(mbody + 32), mlen - 32);
-    server->_addOutboundPeer(ckey, address, /*pinned=*/false);
-    sendApiReply(inst, corr_id, kApiStatusOk);
+    // Denied when the server does not take the peer (it is banned).
+    const bool added = server->_addOutboundPeer(ckey, address, /*pinned=*/false);
+    sendApiReply(inst, corr_id, added ? kApiStatusOk : kApiStatusDenied);
     return;
   }
 

@@ -7755,19 +7755,23 @@ std::vector<CesServer::PeerInfo> CesServer::_peerSnapshot() {
   return out;
 }
 
-void CesServer::_addOutboundPeer(const minx::Hash& ckey,
+bool CesServer::_addOutboundPeer(const minx::Hash& ckey,
                                  const std::string& address, bool pinned) {
   upsertPeer(ckey, address, 0);  // locks peerTableMutex_ internally
+  bool added = false;
   {
     std::lock_guard lock(peerTableMutex_);
     for (auto& p : peerTable_) {
       if (p.ckey == ckey) {
+        if (p.bannedUntil != 0 && minx::getSecsSinceEpoch() < p.bannedUntil) break;
         p.outbound = true;
         if (pinned) p.pinned = true;
+        added = true;
         break;
       }
     }
   }
+  if (!added) return false;
   // Persist now so a dashboard-added peer survives restart even if the
   // miner (which also persists each cycle) hasn't ticked yet.
   savePeerData();
@@ -7775,6 +7779,7 @@ void CesServer::_addOutboundPeer(const minx::Hash& ckey,
   // Start the probe/mine thread if it wasn't running — so the new peer gets
   // its reachability checked right away, even at target 0.
   ensurePeerMinerStarted();
+  return true;
 }
 
 bool CesServer::_removePeer(const minx::Hash& ckey) {

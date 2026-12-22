@@ -1268,7 +1268,10 @@ void WebAdminSession::route(const std::string& method, const std::string& path,
                       hexOfHash(info.serverKey) +
                       " — check the key; not added") + "}";
         }
-        server._addOutboundPeer(key, address);
+        if (!server._addOutboundPeer(key, address))
+          return std::string("{\"error\":") +
+                 jstr("this peer is banned at the moment, or the address is not host:port"
+                      " — not added") + "}";
         return std::string(
           "{\"ok\":true,\"message\":\"key verified — peer added\"}");
       });

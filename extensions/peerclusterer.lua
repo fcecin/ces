@@ -233,6 +233,9 @@ local function tick()
         stat.adds = stat.adds + 1
         stat.last = "add(score=" .. tostring(move.score) .. ")"
       else
+        -- The host refuses it. Leave it out like a dud, or it stays the best candidate
+        -- and no other one gets a turn.
+        culled[move.target] = true
         stat.last = "add-failed"
       end
     else

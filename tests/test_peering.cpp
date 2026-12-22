@@ -2412,6 +2412,27 @@ BOOST_AUTO_TEST_CASE(GossipsInARowAllLeave) {
   BOOST_CHECK_EQUAL(peer.ops.load(), 3);
 }
 
+// A banned peer is not added again, and the caller is told.
+BOOST_AUTO_TEST_CASE(ABannedPeerIsNotAddedAgain) {
+  bfs::path dir = makeUniqueTempDir("ces_ban_add");
+  minx::Hash priv; priv.fill(0xD7);
+  auto srv = std::make_unique<CesServer>(makePeeringConfig(dir, priv));
+  minx::Hash bad; bad.fill(0x51);
+  minx::Hash good; good.fill(0x52);
+  srv->_upsertPeerForTest(bad, "10.0.2.1:5000", 100);
+  srv->banPeer(bad);
+
+  BOOST_CHECK(!srv->_addOutboundPeer(bad, "10.0.2.1:5000"));
+  BOOST_CHECK(!srv->_addOutboundPeer(minx::Hash{}, "no port"));
+  BOOST_CHECK(srv->_addOutboundPeer(good, "10.0.2.2:5000"));
+  for (const auto& p : srv->_peerSnapshot())
+    BOOST_CHECK_EQUAL(p.outbound, p.ckey == good);
+  BOOST_CHECK_EQUAL(srv->_peerSnapshot().size(), 2u);
+  srv.reset();
+  boost::system::error_code ec;
+  bfs::remove_all(dir, ec);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 // Resolver::fillHost — give an advertised peer address a routable host from the

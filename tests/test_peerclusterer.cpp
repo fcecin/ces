@@ -397,4 +397,29 @@ BOOST_AUTO_TEST_CASE(AnInboundServerCanJoin) {
   stopAll(nodes);
 }
 
+// A banned peer does not take the turn of the next candidate for ever.
+BOOST_AUTO_TEST_CASE(ABannedPeerDoesNotBlockTheNext) {
+  blog::init();
+  blog::set_level(blog::fatal);
+  const std::string childBin = ces::e2e::findBinary("cesluajitd");
+  const std::string extSrc = readSource();
+
+  std::vector<Node> nodes(4);
+  for (int i = 0; i < 4; ++i) startNode(nodes[i], i, childBin, extSrc, confFor(4));
+  wait_net();
+  const int banned = nodes[2].pub < nodes[3].pub ? 2 : 3;
+  const int other = 5 - banned;
+  nodes[1].server->_testAddPeerWithRpc(nodes[banned].pub, "127.0.0.1:1", kV6Lo, 1);
+  nodes[1].server->banPeer(nodes[banned].pub);
+  linkSeed(nodes, {{0, 1}, {0, 2}, {0, 3}});
+
+  bool added = false;
+  for (int t = 0; t < 150 && !added; ++t) {   // up to 15 s
+    added = hasPeer(nodes[1], nodes[other]);
+    if (!added) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
+  BOOST_CHECK_MESSAGE(added, "node 1 only tries the banned node " << banned);
+  stopAll(nodes);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
