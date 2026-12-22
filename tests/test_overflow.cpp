@@ -511,4 +511,18 @@ BOOST_FIXTURE_TEST_CASE(NetworkBillBeyondInt64NeverMints, OverflowFixture) {
   BOOST_TEST(circ() == circBefore);
 }
 
+// A scheduled run whose program is gone at its time is skipped, and takes nothing.
+BOOST_FIXTURE_TEST_CASE(ScheduledRunOfAProgramThatIsGone, OverflowFixture) {
+  KeyPair caller;
+  const minx::Hash k = caller.getPublicKeyAsHash();
+  fund(k, 1'000'000'000);
+  const int64_t before = bal(k), circBefore = circ();
+  minx::Hash gone; gone.fill(0xBD);
+  BOOST_CHECK(server->_executeScheduledRunSync(
+    Account::getMapKey(k), gone, 100'000'000,
+    std::numeric_limits<uint64_t>::max(), {}));
+  BOOST_CHECK_EQUAL(bal(k), before);
+  BOOST_CHECK_EQUAL(circ(), circBefore);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

@@ -8614,17 +8614,11 @@ bool CesServer::executeScheduledRun(ScheduledRun& run) {
   // account and invalidate the accessor.
   minx::Hash callerKey = origin.data().getKey(run.callerPrefix);
 
-  // Reserve the full budget upfront; unused is refunded inside executeVmRun.
-  // A prepaid run (future-time wire CES_RUN_ASSET) was already debited at
-  // submission — don't double-charge it.
-  if (!run.prepaid) {
-    if (!balanceCovers(origin.balance(), run.budget))
-      return false;
-    origin.debit(run.budget);
-    accounts_.checkFlush();
-  }
+  if (!run.prepaid && !balanceCovers(origin.balance(), run.budget))
+    return false;
 
   // Load program: an asset (aliasId == 0) or an alias's inline code area.
+  // Before the debit: a run whose program is gone takes nothing.
   VmRunRequest vreq;
   if (run.aliasId != 0) {
     auto al = aliases_.get(run.aliasId);
@@ -8649,6 +8643,14 @@ bool CesServer::executeScheduledRun(ScheduledRun& run) {
     // shares it). A distinct AUTOEXEC kind would need a flag on the run
     // record. A SYS_L2_CALL resolution followup carries INVOKE_L2_RETURN.
     vreq.invokeKind         = run.invokeKind;
+  }
+
+  // Reserve the full budget upfront; unused is refunded inside executeVmRun.
+  // A prepaid run (future-time wire CES_RUN_ASSET) was already debited at
+  // submission, so it does not pay two times.
+  if (!run.prepaid) {
+    origin.debit(run.budget);
+    accounts_.checkFlush();
   }
 
   // Same transactional core as the wire path: a scheduled run is now atomic
