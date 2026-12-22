@@ -21,6 +21,7 @@
 
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -514,6 +515,7 @@ public:
   // DEPOSIT, WITHDRAW, SET_PRICE, DELETE, APPEND, RESIZE, GC, quarantine)
   // and reserved-zone (/p/cas/, /p/key/) READ/STAT rent-advance writes.
   std::mutex sealMutex_;
+  std::condition_variable sealCv_;
   std::unordered_set<std::string> sealingPaths_;
   std::unique_ptr<FileKvCache> kv_;
 

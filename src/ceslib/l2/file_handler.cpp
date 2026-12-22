@@ -740,17 +740,24 @@ struct SealPathGuard {
   }
   bool tryAcquireWait(int attempts = 4, int sleepMs = 25) {
     if (locked || !fh) return locked;
-    for (int i = 0; i < attempts; ++i) {
-      if (tryLockOnce()) return true;
-      if (i + 1 < attempts)
-        std::this_thread::sleep_for(std::chrono::milliseconds(sleepMs));
+    std::unique_lock<std::mutex> lk(fh->sealMutex_);
+    const int waitMs = std::max(0, (attempts - 1) * sleepMs);
+    if (!fh->sealCv_.wait_for(lk, std::chrono::milliseconds(waitMs), [&] {
+          return fh->sealingPaths_.count(path) == 0;
+        })) {
+      return false;
     }
-    return false;
+    fh->sealingPaths_.insert(path);
+    locked = true;
+    return true;
   }
   ~SealPathGuard() {
     if (locked && fh) {
-      std::lock_guard<std::mutex> lk(fh->sealMutex_);
-      fh->sealingPaths_.erase(path);
+      {
+        std::lock_guard<std::mutex> lk(fh->sealMutex_);
+        fh->sealingPaths_.erase(path);
+      }
+      fh->sealCv_.notify_all();
     }
   }
   SealPathGuard(const SealPathGuard&) = delete;
@@ -6365,6 +6372,7 @@ void FileHandler::startupReconcile() {
   std::unordered_map<std::string, std::string> pathToProg;
   std::unordered_map<std::string, std::string> pathToOwner;
   std::unordered_map<std::string, std::map<std::string, ServiceMeta>> svcByOwner;
+  std::unordered_set<std::string> preserveBakPrefixes;
   walkFileStore(dir, [&](const std::filesystem::path& sp,
                          const std::filesystem::path& cp, Sidecar& s) {
     // Evict any pre-upgrade squatted/unsealed files under /p/cas/ or /p/key/
@@ -6407,6 +6415,10 @@ void FileHandler::startupReconcile() {
               std::filesystem::rename(it->path(), cp, rnec);
               if (!rnec) break;
             }
+          }
+          std::error_code postEc;
+          if (!std::filesystem::is_regular_file(cp, postEc)) {
+            preserveBakPrefixes.insert((cp.parent_path() / bakPrefix).string());
           }
         }
         std::ifstream cf(cp, std::ios::binary);
@@ -6509,6 +6521,12 @@ void FileHandler::startupReconcile() {
       if (fn.rfind(".cas.tmp.", 0) == 0 ||
           fn.find(".head.tmp.") != std::string::npos ||
           fn.find(".head.bak.") != std::string::npos) {
+        const std::string fullStr = it->path().string();
+        bool keepBak = false;
+        for (const auto& pfx : preserveBakPrefixes) {
+          if (fullStr.rfind(pfx, 0) == 0) { keepBak = true; break; }
+        }
+        if (keepBak) continue;
         std::error_code rmec;
         std::filesystem::remove(it->path(), rmec);
       }
