@@ -798,6 +798,43 @@ BOOST_FIXTURE_TEST_CASE(AMintWithTooManyDaysIsCapped, TestIsTheChildFixture) {
   BOOST_CHECK_EQUAL(assetDays(found[0].balance), 0x0FFF);
 }
 
+// A kv store is a directory and no program. LAUNCH refuses it, also when its
+// account has credits, and it leaves no socket behind.
+BOOST_AUTO_TEST_CASE(LaunchRefusesAStoreWithCredits) {
+  const std::string kv = "/h/" + ownerKey.getPublicKeyHexStr() + "/x.kv";
+  const minx::Hash owner = ownerKey.getPublicKeyAsHash();
+  FileExecReq r;
+  r.verb = 0x0b;   // KV_CREATE
+  r.name = kv;
+  r.sourceName = "/s/none";   // no bill
+  std::memcpy(r.ownerPubkey.data(), owner.data(), 32);
+  r.payByAccount = true;
+  r.payerAccount = r.ownerPubkey;
+  std::promise<uint8_t> made;
+  server->fileHandler()->exec(
+    r, [&](FileExecResp resp) { made.set_value(resp.status); },
+    server->_rpcTaskIOExecutor());
+  CES_REQUIRE_OK(made.get_future().get());
+
+  std::array<uint8_t, 32> prog{};
+  BOOST_REQUIRE(server->fileHandler()->readProgramPubkey(kv, prog));
+  minx::Hash pk{};
+  std::memcpy(pk.data(), prog.data(), 32);
+  server->_brr(pk, 1'000'000);
+  server->_drainLogic();
+
+  CesComputeClient cc;
+  cc.setServerPubkey(server->_serverKeyPair().getPublicKeyAsHash());
+  CES_REQUIRE_OK(cc.connect("localhost", rpcPort, ownerKey));
+  uint64_t pid = 0, startedAt = 0;
+  CES_CHECK_RC_EQ(cc.launch(kv, pid, startedAt), CES_ERROR_BAD_INPUT);
+  size_t sockets = 0;
+  for (const auto& e : fs::directory_iterator(tempDir / "cescompute"))
+    if (e.path().extension() == ".sock") ++sockets;
+  BOOST_CHECK_EQUAL(sockets, 0u);
+  cc.disconnect();
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 // ---------------------------------------------------------------------------

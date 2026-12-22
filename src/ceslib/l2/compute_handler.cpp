@@ -3148,15 +3148,9 @@ void allocateAndSpawnInstance(
   inst->upfrontDeposit = upfront;
   inst->internalLaunch = internal;
 
-  int lfd = createListenSocket(inst->socketPath);
-  if (lfd < 0) {
-    LOGWARNING << "socket create failed" << VAR(lfd);
-    done(0);
-    return;
-  }
-
-  // Slurp the Lua source before spawning — for Compute Services use the
-  // already SHA-256-verified preloaded code bytes from service_code_path.
+  // Slurp the Lua source before the socket exists, because a read can throw.
+  // For Compute Services use the already SHA-256-verified preloaded code
+  // bytes from service_code_path.
   ces::Bytes srcBytes;
   if (svcOpts && !svcOpts->preloadedSrc.empty()) {
     srcBytes = svcOpts->preloadedSrc;
@@ -3169,8 +3163,14 @@ void allocateAndSpawnInstance(
   }
   if (srcBytes.empty()) {
     LOGWARNING << "source read failed" << SVAR(inst->codePath);
-    ::close(lfd);
     teardownInstance(*inst);
+    done(0);
+    return;
+  }
+
+  int lfd = createListenSocket(inst->socketPath);
+  if (lfd < 0) {
+    LOGWARNING << "socket create failed" << VAR(lfd);
     done(0);
     return;
   }
