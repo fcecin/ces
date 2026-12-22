@@ -1971,6 +1971,9 @@ void WebAdminSession::respond(int status, const std::string& contentType,
          "Content-Length: " + std::to_string(body.size()) + "\r\n" +
          "Connection: close\r\n" +
          "Cache-Control: no-store\r\n" +
+         // A click in a frame on another site is a click in this page, with this
+         // page's own Origin. So no page may show it in a frame.
+         "X-Frame-Options: DENY\r\n" +
          "\r\n" + body;
   auto self = shared_from_this();
   boost::asio::async_write(socket_, boost::asio::buffer(*out),

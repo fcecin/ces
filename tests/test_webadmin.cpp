@@ -672,4 +672,10 @@ BOOST_AUTO_TEST_CASE(ApplyFeesSendsOnlyWhatChanged) {
   BOOST_CHECK(!has(page, "$('#fee_'+f[1]).value||'0'"));
 }
 
+// Another site cannot show the dashboard in a frame and get the clicks of the
+// operator.
+BOOST_AUTO_TEST_CASE(NoFrameForTheDashboard) {
+  BOOST_CHECK(has(httpReq(port, "GET", "/").raw, "\r\nX-Frame-Options: DENY\r\n"));
+}
+
 BOOST_AUTO_TEST_SUITE_END()
