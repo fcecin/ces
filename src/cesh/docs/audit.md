@@ -43,6 +43,13 @@ Portable scripts query `audit.caps()` before requesting `mode = "llm"`. Calling
 `mode = "llm"` on a server built or configured without an LLM backend raises a
 runtime error (`llm capability not available on this box`).
 
+The model reads text and, when `vision` is true, images. Any other content gives
+the verdict `clean` with the detail `stage0_uninspectable_binary`. Of a text over
+32 KB the model reads the first 16 KB, 8 KB from the middle and the last 8 KB,
+and a clean verdict has the detail `llm_clean_partly_read`. To have all of a long
+text read, audit it in pieces, one run for each piece:
+`audit.submit(audit.read(path, 0, 32768))`, then offset 32768, and so on.
+
 ## Billing and caching
 
 - Each non-cached `audit.submit()` burns `flat_fee + byte_fee * artifact_bytes`

@@ -51,6 +51,9 @@ constexpr size_t kMaxAutoStage0Rules = 4096;
 constexpr size_t kMinStrongGcmKeywordLen = 12;
 constexpr size_t kMaxKvCacheBytes = 4u * 1024 * 1024;
 constexpr size_t kMaxInlineImageBytes = 4u * 1024 * 1024;
+// The most text of an artifact in one question to the model. Of a longer text
+// the model gets the start, the middle and the end.
+constexpr size_t kMaxPromptText = 32768;
 #ifdef CES_AGENT
 constexpr const char* kEicarSignature =
     "X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*";
@@ -465,7 +468,6 @@ std::string buildAuditUserPrompt(const AuditSubmission& sub,
   }
   oss << "\n--- BEGIN UNTRUSTED RECONSTRUCTED ARTIFACT ---\n";
   if (isTextArtifactKind(fileKind)) {
-    constexpr size_t kMaxPromptText = 32768;
     if (sub.artifact.size() <= kMaxPromptText) {
       oss << sanitizeUtf8Bytes(sub.artifact.data(), sub.artifact.size(),
                                kMaxPromptText, false);
@@ -2001,7 +2003,11 @@ AuditDslRunResult AuditHandler::runScript(const minx::Hash& payer,
       v.stage = "llm";
       v.action = "none";
       v.filesActed = 0;
-      v.detail = "llm_clean";
+      // The model did not see all of a long text, so the reply says it.
+      v.detail = isTextArtifactKind(fileKind) &&
+                         sub.artifact.size() > kMaxPromptText
+                     ? "llm_clean_partly_read"
+                     : "llm_clean";
       h_.storeCache(cacheKey, v);
       return v;
     }

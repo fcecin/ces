@@ -5048,4 +5048,33 @@ BOOST_AUTO_TEST_CASE(AModelThatReasonsGetsRoomForItsAnswer) {
 }
 #endif
 
+// The model gets at most 32 KB of a text. The reply says when it did not see
+// all of it, and a piece of 32 KB is read in full.
+BOOST_AUTO_TEST_CASE(ACleanVerdictSaysWhenTheTextWasReadInPart) {
+  AuditFixture fx;
+  std::string prompt;
+  fx.server->auditHandler()->_testSetLlmFn(
+      [&](const AuditLlmRequest& req) -> AuditLlmResult {
+        prompt = req.promptText;
+        AuditLlmResult r;
+        r.ok = true;
+        r.score = 0;
+        return r;
+      });
+  std::string text(60'000, 'x');
+  text.replace(20'000, 11, "HIDDEN_LIST");
+  fx.putFile(fx.aliceKey, "/p/long.txt", text);
+
+  auto all = fx.runViaWire(fx.bobKey, "audit.submit(audit.read('/p/long.txt'))");
+  BOOST_CHECK_EQUAL(all.verdict, "clean");
+  BOOST_CHECK(prompt.find("HIDDEN_LIST") == std::string::npos);
+  BOOST_CHECK_EQUAL(all.detail, "llm_clean_partly_read");
+
+  auto piece = fx.runViaWire(
+      fx.bobKey, "audit.submit(audit.read('/p/long.txt', 0, 32768))");
+  BOOST_CHECK_EQUAL(piece.verdict, "clean");
+  BOOST_CHECK(prompt.find("HIDDEN_LIST") != std::string::npos);
+  BOOST_CHECK_EQUAL(piece.detail, "llm_clean");
+}
+
 BOOST_AUTO_TEST_SUITE_END()
