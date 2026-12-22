@@ -109,6 +109,9 @@ void printConnectFailed(const std::string& service, uint8_t rc) {
               << " service; use a server that runs it\n";
   else if (rc == CES_ERROR_UNREACHABLE)
     std::cerr << "no server answered at that address\n";
+  else if (rc == CES_ERROR_INTERNAL)
+    std::cerr << "the server at the rpc port has another key than expected, or its"
+                 " answer is not valid; nothing was done\n";
 }
 
 // Strip ASCII C0/DEL and UTF-8 C1 (U+0080..U+009F, including 8-bit CSI U+009B)
@@ -2545,12 +2548,13 @@ int ceshRun(int argc, char* argv[]) {
 
       auto normalizePath = remotePath;
 
+      // Before the connect, so that the bind refuses a server with another key.
+      if (hasServerPk) cfc.setServerPubkey(serverPk);
       uint8_t rc = cfc.connect(host, rpcPort_arg, actorKey);
       if (rc != CES_OK) {
         printConnectFailed("file-store", rc);
         return 1;
       }
-      if (hasServerPk) cfc.setServerPubkey(serverPk);
 
       // ---- put ----
       if (cmd_dfp->parsed()) {
@@ -2776,12 +2780,12 @@ int ceshRun(int argc, char* argv[]) {
 
       auto normalizePath = remotePath;
 
+      if (hasServerPk) cc2.setServerPubkey(serverPk);
       uint8_t rc = cc2.connect(host, rpcPort_arg, actorKey);
       if (rc != CES_OK) {
         printConnectFailed("compute", rc);
         return 1;
       }
-      if (hasServerPk) cc2.setServerPubkey(serverPk);
 
       if (cmd_clau->parsed()) {
         std::string remote = normalizePath(compute_path_arg);
@@ -3323,12 +3327,12 @@ int ceshRun(int argc, char* argv[]) {
       if (!resolveL2Target("mail", tgt)) return 1;
       auto& [host, serverPk, hasServerPk] = tgt;
 
+      if (hasServerPk) mc.setServerPubkey(serverPk);
       uint8_t rc = mc.connect(host, rpcPort_arg, actorKey);
       if (rc != CES_OK) {
         printConnectFailed("mail", rc);
         return 1;
       }
-      if (hasServerPk) mc.setServerPubkey(serverPk);
 
       if (cmd_msend->parsed()) {
         uint8_t src = mc.send(mail_to_arg, mail_subject_arg, mail_body_data,
@@ -3398,12 +3402,12 @@ int ceshRun(int argc, char* argv[]) {
         }
       }
 
+      if (hasServerPk) tc.setServerPubkey(serverPk);
       uint8_t rc = tc.connect(host, rpcPort_arg, actorKey);
       if (rc != CES_OK) {
         printConnectFailed("think", rc);
         return 1;
       }
-      if (hasServerPk) tc.setServerPubkey(serverPk);
 
       std::string reply;
       uint64_t charged = 0;

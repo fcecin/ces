@@ -415,4 +415,21 @@ BOOST_AUTO_TEST_CASE(SealCasAndTargetDeposit) {
   BOOST_CHECK_LE(bal2, bal1);
 }
 
+// The server key pins the bind: with the key of another server, cesh signs
+// nothing, and no file is made.
+BOOST_AUTO_TEST_CASE(AnotherServerKeyStopsThePut) {
+  auto local = writeTempFile(tempDir, "pinned.txt", "for one server only");
+  const std::string put = "file put " + local + " /p/pinned.txt --deposit 5000000";
+
+  auto wrong = runShell(cmd("--server-key " + secondPubHex() + " " + put));
+  BOOST_CHECK_EQUAL(wrong.exitCode, 1);
+  assertContains(wrong.out, "another key");
+  auto none = runShell(cmd("file stat /p/pinned.txt"));
+  BOOST_CHECK_NE(none.exitCode, 0);
+  assertContains(none.out, "CES_ERROR_FILE_NOT_FOUND");
+
+  const std::string right = server->_serverKeyPair().getPublicKeyHexStr();
+  BOOST_CHECK_EQUAL(runShell(cmd("--server-key " + right + " " + put)).exitCode, 0);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
