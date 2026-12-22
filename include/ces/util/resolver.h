@@ -47,6 +47,10 @@ public:
   // address unchanged. A dual-stack socket reports v4 senders v4-mapped.
   static boost::asio::ip::address unmapV4(const boost::asio::ip::address& a);
 
+  // "[::1]" gives "::1", because the system resolver takes no brackets. Any
+  // other host is unchanged.
+  static std::string unbracket(const std::string& host);
+
   // True if `hp` is "host:port": a host of DNS-name, IPv4 or bracketed IPv6
   // characters and a decimal port in 1..65535.
   static bool isHostPort(const std::string& hp);

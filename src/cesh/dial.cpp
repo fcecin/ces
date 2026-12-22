@@ -12,6 +12,7 @@
 #include <ces/cesplex/wire.h>
 #include <ces/buffer.h>
 #include <ces/types.h>
+#include <ces/util/resolver.h>
 
 #include <minx/blog.h>
 #include <minx/minx.h>
@@ -153,7 +154,7 @@ bool resolvePeer(const std::string& host, uint16_t port,
   boost::asio::io_context ioc;
   boost::asio::ip::udp::resolver res(ioc);
   boost::system::error_code ec;
-  auto results = res.resolve(host, std::to_string(port), ec);
+  auto results = res.resolve(ces::Resolver::unbracket(host), std::to_string(port), ec);
   if (ec || results.empty()) {
     err = "resolve(" + host + "): " +
           (ec ? ec.message() : std::string("no results"));

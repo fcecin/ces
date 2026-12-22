@@ -15,6 +15,7 @@
 #include <ces/ramfilestore.h>         // ces::sha256
 #include <ces/types.h>
 #include <ces/util/helpers.h>         // runGuardedThread
+#include <ces/util/resolver.h>
 
 #include <minx/blog.h>
 #include <minx/minx.h>
@@ -1035,7 +1036,7 @@ public:
     boost::asio::io_context ioc;
     boost::asio::ip::udp::resolver res(ioc);
     boost::asio::ip::address addr;
-    auto results = res.resolve(host, std::to_string(rpcPort), ec);
+    auto results = res.resolve(Resolver::unbracket(host), std::to_string(rpcPort), ec);
     if (ec || results.empty()) {
       LOGWARNING << "cesplexclient: resolve failed"
                  << SVAR(host) << SVAR(ec.message());

@@ -17,8 +17,7 @@ namespace {
 
 // Split "host:port" on the LAST ':' so unbracketed IPv6 literals with
 // embedded colons are handled as the caller intends when they omit
-// brackets. Callers that need strict IPv6-literal handling should pass
-// bracketed syntax ("[::1]:80") and strip brackets before calling.
+// brackets. doResolve takes the brackets off a bracketed one ("[::1]:80").
 std::pair<std::string, std::string> splitHostPort(const std::string& hp) {
   auto pos = hp.find_last_of(':');
   if (pos == std::string::npos)
@@ -27,11 +26,11 @@ std::pair<std::string, std::string> splitHostPort(const std::string& hp) {
 }
 
 // Thin wrapper around a one-shot asio resolver. Throws on empty result.
-template <typename Resolver>
+template <typename AsioResolver>
 auto doResolve(const std::string& host, const std::string& port) {
   boost::asio::io_context ioc;
-  Resolver res(ioc);
-  auto results = res.resolve(host, port);
+  AsioResolver res(ioc);
+  auto results = res.resolve(Resolver::unbracket(host), port);
   if (results.empty())
     throw std::runtime_error("Host unresolved: " + host + ":" + port);
   return results;
@@ -79,6 +78,12 @@ Resolver::unmapV4(const boost::asio::ip::address& a) {
     return boost::asio::ip::make_address_v4(boost::asio::ip::v4_mapped,
                                             a.to_v6());
   return a;
+}
+
+std::string Resolver::unbracket(const std::string& host) {
+  if (host.size() > 2 && host.front() == '[' && host.back() == ']')
+    return host.substr(1, host.size() - 2);
+  return host;
 }
 
 bool Resolver::isHostPort(const std::string& hp) {

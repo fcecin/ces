@@ -1584,4 +1584,17 @@ BOOST_AUTO_TEST_CASE(LeavesMalformedUntouched) {
     "41001");
 }
 
+// The address that fillHost makes for an IPv6 peer resolves.
+BOOST_AUTO_TEST_CASE(ResolvesABracketedIpv6Address) {
+  const boost::asio::ip::udp::endpoint want(
+    boost::asio::ip::make_address("::1"), 41001);
+  BOOST_CHECK_EQUAL(ces::Resolver::resolveUdp("[::1]:41001"), want);
+  BOOST_CHECK_EQUAL(ces::Resolver::resolveUdp("[::1]", 41001), want);
+  BOOST_CHECK_EQUAL(
+    ces::Resolver::resolveUdp(ces::Resolver::fillHost(
+      ":41001", boost::asio::ip::make_address("::1"))),
+    want);
+  BOOST_CHECK_EQUAL(ces::Resolver::resolveUdp("::1:41001"), want);   // as before
+}
+
 BOOST_AUTO_TEST_SUITE_END()
