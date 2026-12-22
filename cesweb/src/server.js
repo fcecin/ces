@@ -425,7 +425,7 @@ export function createGateway(config, deps = {}) {
     } finally {
       if (!handedOff) {
         if (prep && typeof prep.finishWake === 'function') {
-          prep.finishWake(false, 'upgrade aborted before handoff');
+          prep.finishWake(false, 'upgrade aborted before handoff', { left: true });
         }
         if (reservation) reservation.release();
       }

@@ -615,6 +615,13 @@ export class ServiceProxy {
     const cutoff = nowMs - this.wakeWindowMs;
     st.times = st.times.filter((t) => t > cutoff);
     st.times.push(nowMs);
+    return nowMs;
+  }
+
+  _dropWakeAttempt(key, atMs) {
+    const times = this.wakeState.get(key)?.times;
+    const i = times ? times.lastIndexOf(atMs) : -1;
+    if (i >= 0) times.splice(i, 1);
   }
 
   _recordWakeFailure(key) {
@@ -641,7 +648,7 @@ export class ServiceProxy {
 
     const cooldown = this._checkWakeCooldown(key);
     if (!cooldown.ok) return Promise.resolve(cooldown);
-    this._recordWakeAttempt(key);
+    const attemptMs = this._recordWakeAttempt(key);
 
     const invalidate = () => {
       this.resolver.invalidateService(target);
@@ -713,12 +720,15 @@ export class ServiceProxy {
             }, this.deferredWakeTimeoutMs);
             if (timer.unref) timer.unref();
 
-            const finishWake = (ok, reason) => {
+            // `left`: the visitor of the leader went away. That says nothing about the
+            // service, so the others go on and the attempt does not count.
+            const finishWake = (ok, reason, { left = false } = {}) => {
               if (settled) return;
               settled = true;
               clearTimeout(timer);
               invalidate();
-              if (ok) {
+              if (left) this._dropWakeAttempt(key, attemptMs);
+              if (ok || left) {
                 finishShared({ ok: true, wokeByAttach: true, leaderResult: null });
               } else {
                 this._recordWakeFailure(key);

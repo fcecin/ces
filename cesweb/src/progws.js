@@ -266,7 +266,7 @@ export class ProgWsManager {
     if (!dial.rpcPort || !dial.node || !dial.dialTarget) {
       const prep = await this.prepareTarget(s.target.route || s.target);
       if (s.down) {
-        if (prep.finishWake) prep.finishWake(false, 'client closed before dial');
+        if (prep.finishWake) prep.finishWake(false, 'client closed before dial', { left: true });
         return;
       }
       if (!prep.ok) return this._teardown(s, prep.reason, true);
@@ -423,7 +423,7 @@ export class ProgWsManager {
     if (s.finishWake) {
       const fn = s.finishWake;
       s.finishWake = null;
-      fn(false, reason);
+      fn(false, reason, { left: true });
     }
     if (s.timer) clearInterval(s.timer);
     if (s.child) {

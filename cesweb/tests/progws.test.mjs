@@ -473,3 +473,50 @@ test('an upgrade that never opens gives its slot back: bad handshake and a clien
     cleanup();
   }
 });
+
+test('a visitor that leaves during the start of a service does not block it for the others', async () => {
+  const { cfg, dir, cleanup } = makeTemp();
+  const fakeDial = createFakeDialScript(dir, 'echo');
+  let state = 'hibernated';
+  let releaseStart;
+  const startGate = new Promise((r) => { releaseStart = r; });
+  const fakeRpc = {
+    async ping() { return { status: 'ok', rpcPort: 53831, serverPublicKey: 'bb'.repeat(32) }; },
+    async serviceResolve() {
+      return { exists: true, isService: true, state, canWake: true, acceptsConn: state === 'online', path: '/p/chat' };
+    },
+    async serviceStart() { await startGate; throw new RpcError('NOT_OWNER', 'not owner', true); },
+    async luaHttp() {
+      state = 'online';
+      return { response_b64: Buffer.from('HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok').toString('base64') };
+    },
+    async close() {},
+  };
+  const resolver = new NodeResolver({ node: cfg.node, rpc: fakeRpc });
+  const serviceProxy = new ServiceProxy({ config: cfg, resolver, rpc: fakeRpc });
+  const progWs = new ProgWsManager({ cesh: fakeDial, resolver, serviceProxy, log: () => {} });
+  const gw = createGateway(cfg, { rpc: fakeRpc, resolver, serviceProxy, progWs, log: () => {} });
+  const { port } = await gw.listen();
+  const pause = () => new Promise((r) => setTimeout(r, 40));
+  try {
+    const sock = net.connect(port, '127.0.0.1');
+    sock.on('error', () => {});
+    sock.write(
+      'GET /service/chat/ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n' +
+      'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n',
+    );
+    await pause();
+    sock.resetAndDestroy();
+    await pause();
+    releaseStart();
+    await pause();
+    assert.equal(serviceProxy.wakeState.get(`${cfg.node}\0/p/chat`)?.times.length ?? 0, 0,
+      'a start that did not happen must not count');
+
+    const res = await fetch(`http://127.0.0.1:${port}/service/chat/`);
+    assert.equal(res.status, 200, 'the next visitor must be able to start the service');
+  } finally {
+    await gw.close();
+    cleanup();
+  }
+});
