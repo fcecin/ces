@@ -780,6 +780,29 @@ BOOST_AUTO_TEST_CASE(Stage0ExtractorsLruAndParsers) {
   auto bRes = inspectZipArchive(bombZip);
   BOOST_CHECK(bRes.suspiciousBomb);
 
+  // 200 KB of one colour shrink 1000 times. That is no bomb.
+  auto blankZip = makeStoredZip("blank.tga", std::string(200, '\0'), 200u * 1024);
+  auto blRes = inspectZipArchive(blankZip);
+  BOOST_CHECK(blRes.ok);
+  BOOST_CHECK(!blRes.suspiciousBomb);
+  {
+    std::string zeros(1024 * 1024, '\0');
+    std::string gzStr;
+    CryptoPP::Gzip gz(new CryptoPP::StringSink(gzStr));
+    gz.Put(reinterpret_cast<const uint8_t*>(zeros.data()), zeros.size());
+    gz.MessageEnd();
+    ces::Bytes gzBytes(gzStr.begin(), gzStr.end());
+    ces::Bytes out;
+    bool bomb = true;
+    bool trunc = true;
+    BOOST_CHECK(decompressGzipBounded(gzBytes, out, bomb, 4u * 1024 * 1024, &trunc));
+    BOOST_CHECK(!bomb);
+    BOOST_CHECK_EQUAL(out.size(), zeros.size());
+    // Past the limit, the ratio makes it a bomb.
+    BOOST_CHECK(!decompressGzipBounded(gzBytes, out, bomb, 512u * 1024, &trunc));
+    BOOST_CHECK(bomb);
+  }
+
   // ZIP EOCD comment spoofing: appending a fake PK\x05\x06 signature inside the
   // ZIP comment must NOT trick inspectZipArchive into skipping real entries.
   {

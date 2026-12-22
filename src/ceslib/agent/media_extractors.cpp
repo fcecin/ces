@@ -304,12 +304,9 @@ struct BoundedBytesSink : CryptoPP::Bufferless<CryptoPP::Sink> {
               bool) override {
     if (length == 0) return 0;
     const size_t nextSz = out.size() + length;
-    if (nextSz > 65536 && nextSz / std::max<size_t>(inLen, 1) > 100) {
-      bomb = true;
-      throw std::overflow_error("decompression bomb");
-    }
     if (nextSz > maxOut) {
-      truncated = true;
+      // Too much to look at: a bomb, or only a large file.
+      (nextSz / std::max<size_t>(inLen, 1) > 100 ? bomb : truncated) = true;
       throw std::overflow_error("decompression size cap");
     }
     out.insert(out.end(), inString, inString + length);
@@ -721,6 +718,25 @@ ArchiveInspectResult inspectZipArchive(const ces::Bytes& zipBytes,
   if (cdEnd > sz) return res;
 
   res.ok = true;
+  // A blank picture shrinks 1000 times and harms nobody. So the ratio counts
+  // for the archive as a whole, and for one entry only when it is huge (below).
+  constexpr uint32_t kHugeEntryBytes = 256u * 1024 * 1024;
+  uint64_t sumComp = 0, sumUncomp = 0;
+  uint64_t at = cdOff;
+  for (uint16_t idx = 0; idx < cdEntries && at + 46 <= cdEnd; ++idx) {
+    const uint8_t* h = zipBytes.data() + at;
+    if (readLe32(h) != 0x02014b50u) break;
+    sumComp += readLe32(h + 20);
+    sumUncomp += readLe32(h + 24);
+    at += 46ULL + readLe16(h + 28) + readLe16(h + 30) + readLe16(h + 32);
+  }
+  if (sumUncomp > maxEntryBytes &&
+      sumUncomp / std::max<uint64_t>(sumComp, 1) > 100) {
+    res.suspiciousBomb = true;
+    res.bombReason = "Suspicious zip-bomb compression ratio of the archive";
+    return res;
+  }
+
   uint64_t pos = cdOff;
   size_t totalOut = 0;
 
@@ -746,7 +762,7 @@ ArchiveInspectResult inspectZipArchive(const ces::Bytes& zipBytes,
 
     if (entryName.empty() || entryName.back() == '/') continue;
 
-    if (uncompSize > 65536 &&
+    if (uncompSize > kHugeEntryBytes &&
         uncompSize / std::max<uint32_t>(compSize, 1) > 100) {
       res.suspiciousBomb = true;
       res.bombReason = "Suspicious zip-bomb compression ratio in entry " + entryName;
