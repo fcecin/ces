@@ -308,6 +308,10 @@ int main(int argc, char* argv[]) {
       return 1;
     }
   }
+  // A child goes into its directory before it confines itself, so a relative
+  // path would name another place there.
+  scratchRoot = fs::absolute(scratchRoot, ec).string();
+  if (!homesRoot.empty()) homesRoot = fs::absolute(homesRoot, ec).string();
   const uint64_t homeMax = std::max<uint64_t>(homeMb, 1) << 20;
 
   int lsn = ::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);

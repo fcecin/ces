@@ -591,6 +591,22 @@ BOOST_AUTO_TEST_CASE(ManyAtOnce) {
   BOOST_CHECK_EQUAL(ok.load(), 8);
 }
 
+// A relative --homes works as an absolute one: the child can write in its home.
+BOOST_AUTO_TEST_CASE(RelativeHomes) {
+  // Deeper than the current directory: else the ".." steps of the path reach the
+  // root also from inside the home, and the path is good there too.
+  fs::path homes = tempDir;
+  const fs::path here = fs::current_path();
+  for (auto it = here.begin(); it != here.end(); ++it) homes /= "d";
+  fs::create_directories(homes);
+  Daemon h = start({"--homes", fs::relative(homes).string()}, "rel");
+  KeyPair a;
+  auto gen = request(h.sock, {wallet(a), {"keys", "gen", "-w", "kept.txt"}});
+  BOOST_CHECK_MESSAGE(gen.reply == "exit 0", gen.reply + gen.out + gen.err);
+  BOOST_CHECK(fs::exists(homes / a.getPublicKeyHexStr() / "kept.txt"));
+  stop(h);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 #endif  // CES_CESHD
