@@ -5353,9 +5353,13 @@ void CesServer::incomingInfo(const SockAddr& addr, const MinxInfo& /* msg */) {
 }
 
 bool CesServer::delegateProveWork(const SockAddr& addr,
-                                  const MinxProveWork& /* msg */) {
+                                  const MinxProveWork& msg) {
   checkPause();
   if (!receiving_ || !running_)
+    return false;
+  // MINX bans the address block of a wrong solution, so the ticket must show
+  // that the sender is there.
+  if (msg.spassword != named(msg.spassword, addr))
     return false;
   // No PoW engine (no_pow_engine): drop at the door. Queued submissions
   // could never be verified and would sit in pending_pows forever.

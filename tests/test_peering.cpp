@@ -1456,6 +1456,44 @@ BOOST_FIXTURE_TEST_CASE(AnUnsignedAnswerGoesWhereItsTicketWent, CesFixture) {
   BOOST_CHECK_EQUAL(answers(peer, mine), 0u);
 }
 
+// MINX bans the address block of a wrong proof of work. So the server takes one only
+// with a ticket that went to its source address, also from a verified peer and from
+// loopback, where MINX asks for no ticket.
+BOOST_FIXTURE_TEST_CASE(AProofOfWorkNeedsTheTicketOfItsAddress, CesFixture) {
+  server->createPoWEngine(false);
+  boost::asio::io_context io;
+  boost::asio::ip::udp::socket s(
+    io, minx::SockAddr(boost::asio::ip::address_v6::loopback(), 0));
+  const minx::SockAddr me = s.local_endpoint();
+  const minx::SockAddr peer(boost::asio::ip::make_address("10.20.30.50"), 7000);
+  minx::Hash k; k.fill(0x48);
+  server->_testAddPeerWithRpc(k, "10.20.30.50:7000", peer.address(), 0);
+  BOOST_REQUIRE(server->_setPeerVerifiedForTest(k, true));
+
+  // The ticket of the INFO that the server sends to `me`.
+  s.non_blocking(true);
+  server->incomingGetInfo(me, minx::MinxGetInfo{{0, 7, {}}});
+  uint64_t mine = 0;
+  for (int i = 0; i < 1500 && mine == 0; ++i) {
+    uint8_t in[2048];
+    boost::system::error_code ec;
+    if (s.receive(boost::asio::buffer(in), 0, ec) >= 10 && !ec)
+      mine = ces::Buffer::peek<uint64_t>(in + 2);
+    else
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  BOOST_REQUIRE_NE(mine, 0u);
+
+  const auto takes = [&](const minx::SockAddr& from, uint64_t ticket) {
+    return server->delegateProveWork(
+      from, minx::MinxProveWork{0, 1, ticket, {}, {}, 0, 0, {}, {}});
+  };
+  BOOST_CHECK(takes(me, mine));
+  BOOST_CHECK(!takes(minx::SockAddr(me.address(), me.port() ^ 1), mine));
+  BOOST_CHECK(!takes(peer, mine));
+  BOOST_CHECK(!takes(peer, 0));
+}
+
 // A verified peer passes the spam filter, also when its block has no budget left.
 BOOST_FIXTURE_TEST_CASE(AVerifiedPeerPassesTheSpamFilter, CesFixture) {
   blog::set_level(blog::fatal);

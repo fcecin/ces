@@ -53,7 +53,7 @@ A MINX message is one UDP datagram. MINX does not divide a message. The `DATA` f
 
 The MINX specification lets an implementation tie a ticket to the address that it went to, or not. The reference implementation does not: it keeps its tickets in one set (`Minx::allocatePassword`, `Minx::spendPassword`). So a party can get a ticket at its own address, and spend it in a packet with another source address. A ticket proves that the sender got a packet from this node, not that the sender is at the source address of its packet.
 
-The application picks the value of a ticket. A CES server picks it on the main port so that the ticket names its address. One half is random. The other half is a keyed hash of that half and of the address and port that the ticket goes to, and the key is random at boot (`CesServer::named`). The server gives an unsigned reply only when the ticket of the query names the source of the query. It asks this of connected and loopback addresses too. So two servers cannot answer each other without end, and an unsigned reply does not go to a forged address. A client whose address changes asks with a ticket of its old address, gets no reply, and gets a new ticket.
+The application picks the value of a ticket. A CES server picks it on the main port so that the ticket names its address. One half is random. The other half is a keyed hash of that half and of the address and port that the ticket goes to, and the key is random at boot (`CesServer::named`). The server gives an unsigned reply only when the ticket of the query names the source of the query. It takes a proof of work only with such a ticket too, because MINX bans the address block of a wrong one. It asks this of connected and loopback addresses too. So two servers cannot answer each other without end, and an unsigned reply does not go to a forged address. A client whose address changes asks with a ticket of its old address, gets no reply, and gets a new ticket.
 
 **First contact.** An `INIT` or a `GET_INFO` carries no ticket. A node must not ban its source, because the source can be forged. The reply is small: an `INFO` for a `GET_INFO`, and in CES an empty `MESSAGE` for an `INIT`. Each reply carries a ticket.
 
@@ -247,7 +247,6 @@ The CES wire has no encryption: MINX, RUDP, the requests on the main port and Ce
 | --- | --- | --- |
 | Off the path | Make a server send small replies to a forged address. The spam filter limits `INFO` and the empty `MESSAGE`. No limit for each address block applies to `HS_ACCEPT`. | Send on a RUDP channel; get a server hello or channel data sent to another address; guess a live channel id |
 | Off the path, with a ticket from its own address | Make the server answer one signed request to a forged address, for each ticket | Make the server send an unsigned reply to a forged address |
-| Off the path, with a ticket from its own address | Ban the address block of another address on the main port, with a bad proof of work | — |
 | Off the path | Fill the spam budget of an address block with about 200,000 forged `GET_INFO` packets. The server then drops the first contacts, the requests and the proofs of work of that block for one to two hours. | — |
 | On the path, reading only | Read each channel and each request | Use a signature at another server or on another channel |
 | On the path, reading and sending | Change the bytes of a raw pipe that it sees, which the program takes as commands of the bound key. End that channel. Change an unsigned reply. For each client, answer in place of the server with the challenge of a channel that it opened at that same server. The server then binds that channel to the client's key (section 6). For a client with no expected key, do the same with the hello of another server, and relay the bind and the per-op verbs there (rule 5) | Use a signature at another server, or open a channel as another key at another server, if the client expects a key |
@@ -259,7 +258,6 @@ The CES wire has no encryption: MINX, RUDP, the requests on the main port and Ce
 | A server | Bill and pay as it likes, in its own ledger | Change another server's ledger |
 
 These effects reach past one channel:
-- a bad proof of work with a forged address bans an address block on the main port;
 - forged first contacts fill the spam budget of an address block;
 - bytes on a raw pipe to a program are commands of the bound key, and their effect can outlast the channel;
 - a copy of an old signed request moves the presence of its key;
@@ -280,7 +278,7 @@ These effects reach past one channel:
 ## 13. Open items
 
 - `SYS_RPC` speaks as the server, for each program on it. Which identity it should show is a design question.
-- A MINX ticket is not tied to an address in the reference implementation. So a bad proof of work with a forged source address bans the block of that address (section 3).
+- A MINX ticket is not tied to an address in the reference implementation. A CES server ties its own tickets (section 3). Another MINX node does not.
 - A ban ends only when later bans rotate the table, so on a quiet port it does not end (section 3).
 - Forged first contacts can fill the spam budget of an address block (section 11).
 - The spent proofs of work are in memory, and the default `pow_delay` is 0, so a spent solution is good again after a restart.
