@@ -64,9 +64,8 @@ if(_qt_disc_qmake_path)
 endif()
 
 # --- 5: glob well-known online-installer roots ------------------------------
-# `~/Qt/<version>/<platform>/bin/qmake6` and friends. Version dirs sort
-# lexically as MAJOR.MINOR.PATCH, which is monotonic enough for our purposes
-# (6.10.2 > 6.9.5 > 6.6.0). Reverse the sort to prefer the newest.
+# `~/Qt/<version>/<platform>/bin/qmake6` and friends. A natural sort compares the
+# numbers (6.10.2 > 6.9.5 > 6.6.0). Reverse it to prefer the newest.
 set(_qt_disc_roots
   "$ENV{HOME}/Qt"
   "/opt/Qt"
@@ -84,8 +83,8 @@ foreach(_root IN LISTS _qt_disc_roots)
 endforeach()
 if(_qt_disc_candidates)
   list(REMOVE_DUPLICATES _qt_disc_candidates)
-  # Sort lexically; reverse so the highest-versioned path comes first.
-  list(SORT _qt_disc_candidates)
+  # Reverse, so the path with the highest version comes first.
+  list(SORT _qt_disc_candidates COMPARE NATURAL)
   list(REVERSE _qt_disc_candidates)
   list(GET _qt_disc_candidates 0 _qt_disc_best)
   _qt_disc_try_qmake("${_qt_disc_best}" "Qt online installer")
