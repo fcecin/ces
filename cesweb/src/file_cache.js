@@ -440,6 +440,9 @@ export class FileCache {
   // Returns true if response was sent, or false if the blob vanished/changed
   // before writeHead (allowing caller to re-fetch cleanly before sending headers).
   serveEntry(req, res, entry, { trusted = false } = {}) {
+    // The visitor can leave while the file comes from the server. `close` was then
+    // emitted already, so nothing would close the fd below.
+    if (res.destroyed) return true;
     const method = (req.method || 'GET').toUpperCase();
 
     // Open and fstat synchronously BEFORE writeHead so revalidation or eviction

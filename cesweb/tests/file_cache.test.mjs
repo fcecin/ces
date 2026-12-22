@@ -445,3 +445,48 @@ test('single-node 404 wording and unreachable backend 502 handling', async () =>
     cleanup();
   }
 });
+
+test('a visitor that leaves during a cold fetch leaves no open file behind', async () => {
+  const { cfg, dir, cleanup } = makeTemp();
+  const body = Buffer.alloc(200 * 1024, 7);
+  let releaseFetch;
+  const fetchGate = new Promise((r) => { releaseFetch = r; });
+  const fakeRpc = {
+    async fileStat(_node, p) {
+      return { remote: p, size: body.length, pricePerKb: 0, modifiedUs: 1000000 };
+    },
+    async fileGet(_node, params) {
+      await fetchGate;
+      fs.writeFileSync(params.out_path, body);
+      return { remote: params.path, size: body.length, pricePerKb: 0, modifiedUs: 1000000 };
+    },
+    async close() {},
+  };
+  const gw = createGateway(cfg, { rpc: fakeRpc, log: () => {} });
+  const { port } = await gw.listen();
+  const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+  const openInCache = () => fs.readdirSync('/proc/self/fd').filter((n) => {
+    try { return fs.readlinkSync(`/proc/self/fd/${n}`).startsWith(dir); } catch { return false; }
+  }).length;
+  try {
+    const reqs = Array.from({ length: 5 }, () => {
+      const r = http.get({ host: '127.0.0.1', port, path: '/p/photo.bin' });
+      r.on('error', () => {});
+      return r;
+    });
+    await pause(80);
+    for (const r of reqs) r.destroy();
+    await pause(80);
+    releaseFetch();
+    await pause(200);
+    assert.equal(openInCache(), 0, 'each request that left must not keep the file open');
+
+    // A visitor who stays still gets the file.
+    const ok = await reqHttp(port, { path: '/p/photo.bin' });
+    assert.equal(ok.status, 200);
+    assert.equal(ok.body.length, body.length);
+  } finally {
+    await gw.close();
+    cleanup();
+  }
+});
