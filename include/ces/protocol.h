@@ -491,8 +491,12 @@ struct CesQueryAccount {
       throw std::runtime_error("too many items");
     CES_WRITE_FIELDS(buf, CES_QUERY_ACCOUNT_FIELDS)
   }
-  void readPayload(minx::ConstBuffer& buf){CES_READ_FIELDS(
-    buf, CES_QUERY_ACCOUNT_FIELDS)} CES_INJECT_SIGNED_METHODS(CES_QUERY_ACCOUNT)
+  void readPayload(minx::ConstBuffer& buf) {
+    CES_READ_FIELDS(buf, CES_QUERY_ACCOUNT_FIELDS)
+    if (items >= MAX_ITEMS)
+      throw std::runtime_error("too many items");
+  }
+  CES_INJECT_SIGNED_METHODS(CES_QUERY_ACCOUNT)
 };
 
 // --- ACCOUNT ENTRY & RESULT (Dynamic Size) ---
@@ -833,8 +837,12 @@ struct CesQueryAsset {
       throw std::runtime_error("too many items");
     CES_WRITE_FIELDS(buf, CES_QUERY_ASSET_FIELDS)
   }
-  void readPayload(minx::ConstBuffer& buf){CES_READ_FIELDS(
-    buf, CES_QUERY_ASSET_FIELDS)} CES_INJECT_SIGNED_METHODS(CES_QUERY_ASSET)
+  void readPayload(minx::ConstBuffer& buf) {
+    CES_READ_FIELDS(buf, CES_QUERY_ASSET_FIELDS)
+    if (items >= MAX_ITEMS)
+      throw std::runtime_error("too many items");
+  }
+  CES_INJECT_SIGNED_METHODS(CES_QUERY_ASSET)
 };
 
 // --- ASSET ENTRY & RESULT (Dynamic Size) ---

@@ -787,4 +787,37 @@ BOOST_AUTO_TEST_CASE(AMadeUpKeyGetsNoMinedCredits) {
   BOOST_CHECK_GT(server->_balanceOf(ok), 0);
 }
 
+// The reader of a page request refuses what its writer refuses. So the server
+// drops the packet as malformed, and it never reaches the thread of the ledger.
+BOOST_AUTO_TEST_CASE(APageThatIsTooLargeIsMalformed) {
+  // toBytes refuses such a request. `items` is the last field, so change the
+  // last byte of the body of a good request, and sign it again.
+  const auto withItems = [&](auto req, uint8_t items) {
+    minx::Bytes bytes = req.toBytes(clientKey);
+    const size_t body = bytes.size() - sizeof(Signature);
+    bytes[body - 1] = static_cast<char>(items);
+    const Signature sig = clientKey.signData(bytes.data(), body);
+    std::memcpy(bytes.data() + body, sig.data(), sig.size());
+    return bytes;
+  };
+  const HashPrefix srv =
+    Account::getMapKey(server->_serverKeyPair().getPublicKeyAsHash());
+
+  CesQueryAccount account{};
+  account.originId = clientKey.getPublicKeyAsHash();
+  account.serverId = srv;
+  account.reqNonce = 1;
+  CesQueryAccount readAccount{};
+  BOOST_CHECK_NO_THROW(readAccount.fromBytes(withItems(account, 23)));
+  BOOST_CHECK_THROW(readAccount.fromBytes(withItems(account, 24)), std::runtime_error);
+
+  CesQueryAsset asset{};
+  asset.originId = clientKey.getPublicKeyAsHash();
+  asset.serverId = srv;
+  asset.reqNonce = 1;
+  CesQueryAsset readAsset{};
+  BOOST_CHECK_NO_THROW(readAsset.fromBytes(withItems(asset, 3)));
+  BOOST_CHECK_THROW(readAsset.fromBytes(withItems(asset, 4)), std::runtime_error);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
