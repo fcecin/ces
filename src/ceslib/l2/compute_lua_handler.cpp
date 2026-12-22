@@ -365,7 +365,9 @@ void LuaHandler::readAttachVerb(std::shared_ptr<LuaConnCtx> ctx) {
                       if (wakeFee == 0) return CES_OK;
                       uint8_t feeRc = CES_OK;
                       server_->_l2Transact([&](ces::LedgerTxn& t) {
-                        if (t.isReplay(sigHash)) { feeRc = CES_OK; return; }
+                        // A channel has one ATTACH, so this is not the copy of an
+                        // honest one. It must not wake a service for no fee.
+                        if (t.isReplay(sigHash)) { feeRc = CES_ERROR_WRONG_NONCE; return; }
                         feeRc = t.signerSpend(signerHash, wakeFee, CES_NONCELESS, errFee);
                         if (feeRc == CES_OK) {
                           t.recordDedup(sigHash);

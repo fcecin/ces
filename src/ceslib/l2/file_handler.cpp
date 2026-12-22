@@ -2240,9 +2240,9 @@ void dispatchWrite(std::shared_ptr<ReqCtx> ctx, ces::Bytes pre) {
 struct ReadOutcome { uint8_t status; ces::Bytes data; };
 
 // READ core: three-cost model in one transaction. Signer pays feeQuery + IO +
-// price; the price portion credits the file's program account for a non-owner,
-// non-duplicate read. The disk read runs off-strand; a duplicate re-reads the
-// unchanged bytes without re-crediting.
+// price; the price portion credits the file's program account for a non-owner
+// read. The disk read runs off-strand. A copy of a request pays nothing and gets
+// no data: a signer can make each READ look like a copy (sigDedupHash).
 ReadOutcome readCore(CesServer* server, const std::string& name,
                      uint64_t offset, uint32_t length, const minx::Hash& caller,
                      const L2Billing& bill, bool ownPrivate = false,
@@ -2286,7 +2286,8 @@ ReadOutcome readCore(CesServer* server, const std::string& name,
   server->_l2Transact([&](ces::LedgerTxn& t) {
     L2ChargeResult c = bill(t, cost);
     if (c.rc != CES_OK) { status = c.rc; return; }
-    if (c.paid && !c.duplicate && readPrice > 0) {     // owner already excluded (readPrice==0)
+    if (c.duplicate) { status = CES_ERROR_WRONG_NONCE; return; }
+    if (c.paid && readPrice > 0) {     // owner already excluded (readPrice==0)
       t.credit(prog, static_cast<int64_t>(readPrice));
       credited = true;
     }
@@ -2637,8 +2638,8 @@ struct StatOutcome {
 };
 
 // STAT core: read-only metadata + program-account balance, charged feeQuery.
-// loadSidecar lazy-mints a dropped /s/ file on first stat. A duplicate replay
-// just re-reads (read-only).
+// loadSidecar lazy-mints a dropped /s/ file on first stat. A copy is refused, as
+// for READ.
 StatOutcome statCore(CesServer* server, const std::string& name,
                      const L2Billing& bill, const minx::Hash* privateOwner = nullptr) {
   uint8_t rc = validateCesFileName(name);
@@ -2678,7 +2679,8 @@ StatOutcome statCore(CesServer* server, const std::string& name,
   server->_l2Transact([&](ces::LedgerTxn& t) {
     L2ChargeResult c = bill(t, cfg.feeQuery);
     if (c.rc != CES_OK) { status = c.rc; return; }
-    bal = static_cast<uint64_t>(t.balance(prog));   // read-only, dup-safe
+    if (c.duplicate) { status = CES_ERROR_WRONG_NONCE; return; }
+    bal = static_cast<uint64_t>(t.balance(prog));
     status = CES_OK;
   });
   if (status != CES_OK) return { status, {}, 0, 0, 0, 0, 0 };

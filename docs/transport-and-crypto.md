@@ -165,7 +165,7 @@ The bind reply covers the status, `client_sha256`, the server time, the server k
 
 **Per-op signatures.** After the bind, each file, compute, think and mail verb is `[u8 verb][u32 len][preamble][65 sig]`. The signature covers `SHA-256(verb || preamble || client_sha256)`, with the `client_sha256` of the bind of the channel. That digest covers the protocol name, the client time, the client key, the server key and the challenge. The preamble starts with an 8-byte per-op salt, so two equal operations sign differently, and then an account nonce, or `CES_NONCELESS`. The C++ clients send `CES_NONCELESS` in each verb, and a verb carries no time.
 
-A copy of a verb fails on each other channel and at each other server, because the bind digest differs. This is also true when a dishonest server gives its channel the challenge of a channel at another server: the server keys differ, so the bind digests differ. On the same channel, a copy with an account nonce fails if the operation has a fee. A copy with `CES_NONCELESS` gets `CES_OK` for 65 to 130 minutes: the server does not do a change again, but it does a read again, with no fee. After that time, the copy is a new operation. A copy of a `LAUNCH`, a `CALL` or a `CALL_BY_NAME` of `/ces/compute/1` gets `CES_ERROR_WRONG_NONCE` for the same time.
+A copy of a verb fails on each other channel and at each other server, because the bind digest differs. This is also true when a dishonest server gives its channel the challenge of a channel at another server: the server keys differ, so the bind digests differ. On the same channel, a copy with an account nonce fails if the operation has a fee. A copy with `CES_NONCELESS` gets `CES_OK` for 65 to 130 minutes: the server does not do a change again, but it does a read of `/ces/compute/1` again, with no fee. After that time, the copy is a new operation. A copy of a `READ` or a `STAT` of `/ces/file/1`, and of a `LAUNCH`, a `CALL` or a `CALL_BY_NAME` of `/ces/compute/1`, gets `CES_ERROR_WRONG_NONCE` for the same time.
 
 A client with no expected key signs for the server key in the hello. A server that such a client dials can send the hello of another server and relay the bind there. Then it can relay the per-op verbs too. That is the cost of rule 5, as for the bind.
 
@@ -290,7 +290,7 @@ These effects reach past one channel:
 - After a restart, a copy of a signed hop that is less than one hour old debits its sender one more time (section 5).
 - Autoexec runs a stored signed request at each boot, with no nonce and no time check (section 5).
 - `HDATA` is not compared with the data of a `PROVE_WORK`, so a party on the path can change a peer advertisement (section 3).
-- A copy of a `CES_NONCELESS` read runs again with no fee, for 65 to 130 minutes (section 6).
+- A copy of a `CES_NONCELESS` read of `/ces/compute/1` runs again with no fee, for 65 to 130 minutes (section 6).
 - The table from address to key of the presence has no size limit (section 5).
 - `cesh dial` and the fc bridge do not check the signature of the `ATTACH` response (section 6).
 - A direct channel between two instances of one program bills the file balance of the program in place of its account, because the report tells the direction by `payer == self`.

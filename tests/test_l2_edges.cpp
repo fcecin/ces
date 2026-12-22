@@ -191,4 +191,45 @@ BOOST_FIXTURE_TEST_CASE(WireResizeGrowsAndShrinks, L2EdgeFixture) {
   fc.disconnect();
 }
 
+constexpr uint8_t kVerbRead = 0x03;
+
+// A copy of a READ pays nothing, so it gets nothing. The signer chooses the bytes
+// that the server knows a copy by, so each READ could look like one.
+BOOST_FIXTURE_TEST_CASE(ACopyOfAReadGetsNoData, L2EdgeFixture) {
+  const std::string path = base + "book.txt";
+  CesFileClient fc;
+  connect(fc);
+  uint64_t fb = 0, cost = 0, price = 0;
+  CES_REQUIRE_OK(fc.create(path, 64, 0, 1'000'000'000ull, fb, cost));
+  CES_REQUIRE_OK(fc.setPrice(path, 5'000'000, price));
+
+  KeyPair reader;
+  server->_brr(reader.getPublicKeyAsHash(), 10'000'000'000ll);
+  server->_drainLogic();
+  CesPlexClient cpc;
+  cpc.setServerPubkey(server->_serverKeyPair().getPublicKeyAsHash());
+  CES_REQUIRE_OK(cpc.connect("localhost", rpcPort, "/ces/file/1", reader));
+  ces::Bytes pre;
+  ces::Buffer::put<uint32_t>(pre, CES_NONCELESS);
+  ces::Buffer::put<uint64_t>(pre, /*offset=*/0);
+  ces::Buffer::put<uint32_t>(pre, /*length=*/64);
+  ces::Buffer::put<uint16_t>(pre, static_cast<uint16_t>(path.size()));
+  pre.insert(pre.end(), path.begin(), path.end());
+  const auto env = cpc.buildEnvelope(kVerbRead, pre);
+  auto read = [&](ces::Bytes& body) {
+    ces::Bytes resp;
+    return cpc.driveVerb(kVerbRead, env, /*fixedPre=*/8 + 32, nullptr,
+                         [](const ces::Bytes& p) { return ces::Buffer::peek<uint64_t>(p.data()); },
+                         {}, resp, body);
+  };
+
+  ces::Bytes first, copy;
+  CES_REQUIRE_OK(read(first));
+  BOOST_CHECK_EQUAL(first.size(), 64u);
+  CES_CHECK_RC_EQ(read(copy), CES_ERROR_WRONG_NONCE);
+  BOOST_CHECK(copy.empty());
+  cpc.disconnect();
+  fc.disconnect();
+}
+
 BOOST_AUTO_TEST_SUITE_END()
