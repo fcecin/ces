@@ -189,6 +189,20 @@ local function checks()
   a:forget(c2)
   eq(a.seen[2], nil, 'forget')
 
+  -- A viewer that did not get a frame gets the whole screen at the next ship.
+  local c4 = conn(4)
+  a:ship(c4)
+  a:write(1, 3, 'lost')
+  c4.write = function() return nil, 'tx_backpressure' end
+  local sent, why = a:ship(c4)
+  eq(sent, nil, 'a refused frame')
+  eq(why, 'tx_backpressure', 'and its reason')
+  c4.write, c4.last = c1.write, ''
+  a:ship(c4)
+  eq(c4.last:byte(1), 1, 'a mode, so the viewer starts again')
+  eq(c4.last:find('l\0\0\0', 1, true) ~= nil, true, 'the cells of the lost frame')
+  a:forget(c4)
+
   local function le32(n)
     return string.char(n % 256, math.floor(n / 256) % 256, math.floor(n / 65536) % 256,
                        math.floor(n / 16777216) % 256)

@@ -220,6 +220,9 @@ constexpr size_t   kMaxL2CallQFrames      = 256;
 constexpr size_t   kMaxL2CallBytes        = 512u * 1024u;
 constexpr size_t   kL2CallOverheadBytes   = 1024u;
 constexpr size_t   kMaxTxBytesPerIsolate  = 2u * 1024u * 1024u;
+// A host call may go past that by as much again. So a program that just wrote 2 MB
+// to its connections can still save its state, and two tasks can save 1 MB each.
+constexpr size_t   kMaxTxBytesWithCalls   = 2u * kMaxTxBytesPerIsolate;
 constexpr size_t   kMaxPatternSubject     = 256u * 1024u;
 constexpr size_t   kMaxPatternLen         = 256u;
 constexpr size_t   kMaxPatternQuantifiers = 6u;
@@ -573,8 +576,8 @@ struct Worker {
       auto it = isolates.find(inst_id);
       if (it != isolates.end()) {
         iso = it->second.get();
-        if (!isMandatoryReply &&
-            iso->tx_queued_bytes + wireLen > kMaxTxBytesPerIsolate) {
+        const size_t cap = tag == TAG_API_CALL ? kMaxTxBytesWithCalls : kMaxTxBytesPerIsolate;
+        if (!isMandatoryReply && iso->tx_queued_bytes + wireLen > cap) {
           return false;
         }
       }

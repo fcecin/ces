@@ -2319,4 +2319,39 @@ BOOST_AUTO_TEST_CASE(ASlowCompileDoesNotStopTheWorker) {
   cc.disconnect();
 }
 
+// Three tasks of a micro service can save 900 KB each at the same moment.
+BOOST_AUTO_TEST_CASE(LargeSavesAtTheSameMomentAllArrive) {
+  ScaleServer env([](CesConfig& cfg) { cfg.computeWorkerCount = 1; });
+  env.uploadFile(env.alice, "/p/saver.lua", R"lua(
+function on_l2call()
+  local v, done, bad = string.rep("x", 900000), 0, {}
+  for i = 1, 3 do
+    ces.spawn(function()
+      local ok, err = ces.kv:put("k" .. i, v, 1000)
+      if not ok then bad[#bad + 1] = tostring(err) end
+      done = done + 1
+    end)
+  end
+  while done < 3 do ces.sleep(5) end
+  return #bad == 0 and "all saved" or table.concat(bad, ",")
+end
+ces.run()
+)lua");
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", env.rpcPort, env.alice));
+  CesComputeClient::ServiceCreateParams p;
+  p.path = "saver@alice";
+  p.codePath = "/p/saver.lua";
+  p.initialDeposit = 1'000'000'000;
+  p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::Manual);
+  p.autoStart = true;
+  CesComputeClient::ServiceCreateResult r;
+  CES_REQUIRE_OK(cc.serviceCreate(p, r));
+  BOOST_REQUIRE(env.server->computeHandler()->testInstanceOnWorker(r.pid));
+  ces::Bytes rep;
+  CES_REQUIRE_OK(cc.callByName("saver@alice", 0, {}, rep));
+  BOOST_CHECK_EQUAL(std::string(rep.begin(), rep.end()), "all saved");
+  cc.disconnect();
+}
+
 BOOST_AUTO_TEST_SUITE_END()

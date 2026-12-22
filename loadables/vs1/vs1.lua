@@ -141,7 +141,7 @@ end
 
 function vs1:ship(conn)
   local seen, out, runs = self.seen[conn.id], {}, {}
-  if not seen or conn.vs1 ~= self then
+  if not seen or seen.lost or conn.vs1 ~= self then
     seen = {ver = {}, cells = {}, conn = conn}
     self.seen[conn.id], conn.vs1 = seen, self
     out[1] = msg(1, char(1) .. u16(self.cols) .. u16(self.rows))
@@ -168,8 +168,11 @@ function vs1:ship(conn)
     end
   end
   if #runs > 0 then out[#out + 1] = msg(2, table.concat(runs)) end
-  if #out > 0 then return conn:write(table.concat(out)) end
-  return true
+  if #out == 0 then return true end
+  local ok, err = conn:write(table.concat(out))
+  -- The viewer did not get this frame, so its next one has the whole screen.
+  seen.lost = not ok
+  return ok, err
 end
 
 function vs1:forget(conn) self.seen[conn.id] = nil end
