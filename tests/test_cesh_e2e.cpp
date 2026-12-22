@@ -1335,6 +1335,20 @@ BOOST_AUTO_TEST_CASE(GossipHelpGivesTheRealUnit) {
   assertNotContains(r.out, "whole credits");
 }
 
+// A payment with no reply can have taken place, and cesh says so.
+BOOST_AUTO_TEST_CASE(APaymentWithNoReplyIsNotCalledRefused) {
+  auto nobody = makeUnfunded();
+  auto r = run(cmdW(nobody.walletHex, "--tries 1 transfer " + fundedPubHex() + " 1000"));
+  BOOST_CHECK_EQUAL(r.exitCode, 1);
+  assertContains(r.out, "CES_ERROR_TIMEOUT");
+  assertContains(r.out, "can have taken place");
+
+  // A refusal is a refusal.
+  auto refused = run(cmd("transfer " + nobody.pubHex + " 1000"));
+  assertContains(refused.out, "CES_ERROR_TARGET_NOT_FOUND");
+  assertNotContains(refused.out, "can have taken place");
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 // ============================================================================

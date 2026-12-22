@@ -43,9 +43,9 @@ These are the common codes.
 | `CES_ERROR_QUEUE_FULL` | The server is busy, a program holds too many calls, or a call on the same file is in progress | Try again later |
 | `CES_ERROR_PROTO_REJECTED` | The server does not run that service, for example a file store or compute | Use a server that runs it |
 | `CES_ERROR_UNREACHABLE` | No server answered at that address | Check the address and the port, then try again |
-| `CES_ERROR_CONNECTION_LOST` | The connection to the server closed during the command | Try again |
-| `CES_ERROR_TIMEOUT` | No reply in time. A server also gives no reply to most signed commands of a key that has no account there | Look at your balance there with `query`. With no account, get credits sent to your key, with `--open`. Else try again |
+| `CES_ERROR_CONNECTION_LOST` | The connection to the server closed during the command. The server can have done it | After a command that pays (a deposit, a call), look at the balance first. Else try again |
+| `CES_ERROR_TIMEOUT` | No reply in time. The server can have done the command, because the reply can be lost. A server also gives no reply to most signed commands of a key that has no account there | Look at your balance there with `query`. With no account, get credits sent to your key, with `--open`. After a payment, send it again only if the balance did not change. Else try again |
 | `CES_ERROR_UNKNOWN_PEER` | The destination server is not a peer of this server | Use a server that peers with it |
 | `CES_ERROR_KEYNAME_TAKEN` | Another key has that name | Choose another name |
 | `CES_ERROR_KEYNAME_NOT_FOUND` | No key has that name | Check the name |
-| `CES_ERROR_INTERNAL` | A fault in the server, or a reply that cesh cannot read | Try again; tell the operator if it stays |
+| `CES_ERROR_INTERNAL` | A fault in the server, a reply that cesh cannot read, or Ctrl+C during the wait | After a payment, look at the balance first. Else try again; tell the operator if it stays |

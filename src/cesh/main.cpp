@@ -125,6 +125,15 @@ void printConnectFailed(const std::string& service, uint8_t rc) {
                  " answer is not valid; nothing was done\n";
 }
 
+// A payment that got no reply can have taken place: the reply can be lost, or
+// the user stopped the wait. The word "failed" does not say it.
+void printOutcomeUnknown(uint8_t rc, const std::string& signer) {
+  if (rc != CES_ERROR_TIMEOUT && !(rc == CES_ERROR_INTERNAL && interrupted()))
+    return;
+  std::cerr << "Hint: no reply came, so the payment can have taken place. Look at the "
+               "balance before you send it again: cesh query " << signer << "\n";
+}
+
 // Strip ASCII C0/DEL and UTF-8 C1 (U+0080..U+009F, including 8-bit CSI U+009B)
 // control characters before printing remote-controlled strings to a terminal.
 std::string termSafe(const std::string& s) {
@@ -3565,6 +3574,7 @@ int ceshRun(int argc, char* argv[]) {
         std::cout << "Success.\n";
       } else {
         std::cerr << "Transfer Failed: " << errorString(rc) << "\n";
+        printOutcomeUnknown(rc, actorKey.getPublicKeyHexStr());
         if (rc == CES_ERROR_TARGET_NOT_FOUND && !transfer_open)
           std::cerr << "Hint: the destination key has no account on this server. Add --open "
                        "to make it (the transfer then also pays the account fee).\n";
@@ -3587,6 +3597,7 @@ int ceshRun(int argc, char* argv[]) {
         std::cout << "Success.\n";
       } else {
         std::cerr << "Payment Failed: " << errorString(rc) << "\n";
+        printOutcomeUnknown(rc, actorKey.getPublicKeyHexStr());
         return 1;
       }
     }
@@ -3606,6 +3617,7 @@ int ceshRun(int argc, char* argv[]) {
         std::cout << "Success.\n";
       } else {
         std::cerr << "Cross-Transfer Failed: " << errorString(rc) << "\n";
+        printOutcomeUnknown(rc, actorKey.getPublicKeyHexStr());
         if (rc == CES_ERROR_UNKNOWN_PEER) {
           if (sameEndpoint(cross_server_arg, server_arg))
             std::cerr << cross_server_arg << " is the server that this command"
