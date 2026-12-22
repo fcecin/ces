@@ -19,6 +19,8 @@ cesh think --chat [--in <request>] [-v]
   of it from the model's cache, and the reply), and the server's limits (the
   model's window in tokens, the largest prompt in bytes, the longest reply
   in tokens). An older server sends no tokens and no limits.
+- A reply that reaches the longest reply of the server is cut there. stderr
+  says so, also with no `-v`.
 - `--file <path>`: a conversation file in the store. The server sends the
   model the content of the file and then the new text. After the reply, it
   appends the new text and the reply to the file. The signer must own the

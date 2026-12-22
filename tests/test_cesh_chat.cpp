@@ -1508,6 +1508,7 @@ struct SeqBackend : ces::ThinkBackend {
   std::mutex mu;
   std::vector<std::string> prompts;
   std::vector<bool> chats;         // which calls were chat requests
+  uint64_t outTokens = 10;         // of the usage report
 
   ces::ThinkOutcome run(const ces::ThinkInput& input, uint32_t,
                         const std::atomic<bool>&,
@@ -1535,7 +1536,7 @@ struct SeqBackend : ces::ThinkBackend {
     if (!reply.first.empty()) onText(reply.first);
     o.status = ces::CES_OK;
     o.billing = ces::ThinkOutcome::kUsage;
-    o.usage = ces::ThinkUsage{100, 0, 10};
+    o.usage = ces::ThinkUsage{100, 0, outTokens};
     return o;
   }
 };
@@ -1611,6 +1612,24 @@ BOOST_AUTO_TEST_CASE(Chat_RunsAReadAndAnswers) {
   BOOST_CHECK(!has(backend->prompts[0], privHex.substr(0, 6) + "..."));
   BOOST_CHECK(!has(backend->prompts[0], key.getPrivateKeyHexStr().substr(0, 16)));
   BOOST_CHECK(has(backend->prompts[1], "RESULT of `query @0`: exit 0"));
+}
+
+// A reply that reached the longest reply of the server can end in the middle.
+// cesh says so on stderr, and stdout gets the reply only.
+BOOST_AUTO_TEST_CASE(Think_SaysThatTheReplyIsCut) {
+  backend->replies = {{"Once upon a", {}}};
+  const std::string err = (dir / "err.txt").string();
+  auto run = [&] {
+    auto r = ces::e2e::runShell(ceshPrefix() + " think tell me a story 2>" + err, 60);
+    BOOST_CHECK_EQUAL(r.exitCode, 0);
+    BOOST_CHECK_EQUAL(r.out, "Once upon a\n");
+    std::ifstream f(err);
+    return std::string(std::istreambuf_iterator<char>(f), {});
+  };
+  backend->outTokens = 1000;   // think_max_out_tokens of this server
+  BOOST_CHECK(has(run(), "the reply is cut"));
+  backend->outTokens = 999;
+  BOOST_CHECK(!has(run(), "the reply is cut"));
 }
 
 // Ctrl+C ends a chat that waits for the user's next line. ceslib's SIGINT

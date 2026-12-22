@@ -3618,8 +3618,7 @@ int ceshRun(int argc, char* argv[]) {
                         std::cout << piece << std::flush;
                         endsInNewline = piece.back() == '\n';
                       },
-                      reply, charged, think_file_arg, &appendError,
-                      think_verbose_arg ? &report : nullptr);
+                      reply, charged, think_file_arg, &appendError, &report);
         if (!endsInNewline) std::cout << "\n";
       }
       std::cout << std::flush;
@@ -3652,6 +3651,13 @@ int ceshRun(int argc, char* argv[]) {
                     << report.maxInputBytes << " bytes, output "
                     << report.maxOutTokens << " tokens\n";
       }
+      // A reply that reached the longest reply of the server can end in the
+      // middle, or be empty when the model used its tokens to reason. (The JSON
+      // of a chat request has finish_reason.)
+      if (!think_chat_arg && report.usageKnown && report.maxOutTokens > 0 &&
+          report.usage.outputTokens >= report.maxOutTokens)
+        std::cerr << "the reply is cut: it reached the longest reply of this server ("
+                  << report.maxOutTokens << " tokens)\n";
       if (!think_file_arg.empty() && appendError != CES_OK) {
         std::cerr << "file not updated: " << errorString(appendError) << "\n";
         if (appendError == CES_ERROR_INSUFFICIENT_BALANCE)
