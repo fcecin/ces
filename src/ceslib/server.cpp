@@ -766,7 +766,7 @@ public:
     Asset newAsset(caller_, content,
                    assetBalance(static_cast<uint16_t>(storeDays), priv,
                                 /*aowned=*/false, immut,
-                                isAssetOwnerPays(days)), 0);
+                                isAssetOwnerPays(days) && mayBillCaller()), 0);
     newAsset.setForeign(caller_ != programOwnerPrefix_);
     server_.assets_->getObjects().emplace(key, newAsset);
     return CES_OK;
@@ -813,7 +813,8 @@ public:
     uint32_t storeDays = 1u + assetDays(days);
     if (storeDays > 0x0FFF) storeDays = 0x0FFF;
     auto bal = assetBalance(static_cast<uint16_t>(storeDays), priv,
-                            /*aowned=*/false, immut, isAssetOwnerPays(days));
+                            /*aowned=*/false, immut,
+                            isAssetOwnerPays(days) && mayBillCaller());
     for (uint32_t i = 0; i < n; ++i) {
       rangeSetCellIndex(key, i);
       maybeSaveAsset(key);
@@ -1134,6 +1135,10 @@ private:
   void maybeSaveAsset(const minx::Hash& key) {
     if (saveAssetFn_) saveAssetFn_(key);
   }
+
+  // Owner-pays spends the credits of the caller after the run, outside its
+  // budget and its allowance. So only a program of the caller can set it.
+  bool mayBillCaller() const { return programOwnerPrefix_ == caller_; }
 
   // Returns CES_ERROR_BALANCE_OVERFLOW if crediting `amount` onto the account
   // at `prefix` (or a fresh 0-balance account) would exceed the int48 cap.

@@ -1,5 +1,7 @@
 #include "test_common.h"
 
+#include <ces/util/vmprogram.h>
+
 BOOST_FIXTURE_TEST_SUITE(AssetTests, CesFixture)
 
 BOOST_AUTO_TEST_CASE(Test06_CreateAndQueryAsset) {
@@ -1015,6 +1017,40 @@ BOOST_FIXTURE_TEST_CASE(AGiftDoesNotBillItsReceiver, AutoFundFixture) {
     server->_drainLogic();
   }
   BOOST_CHECK_EQUAL(bal(rk), 1'000'000);
+}
+
+// The owner-pays flag spends the credits of the owner after the run. A program
+// of another account cannot set it for the person who runs it. The person's own
+// program can.
+BOOST_FIXTURE_TEST_CASE(AProgramCannotMakeItsCallerPayRent, AutoFundFixture) {
+  KeyPair author, caller;
+  const minx::Hash ak = author.getPublicKeyAsHash(), ck = caller.getPublicKeyAsHash();
+  fund(ak, 100'000'000);
+  fund(ck, 100'000'000);
+  const auto assetMadeBy = [&](const minx::Hash& programOwner, uint8_t id) {
+    minx::Hash art, prog;
+    art.fill(id);
+    prog.fill(static_cast<uint8_t>(id + 1));
+    VmProgram p;
+    Region key = p.allocHash(), content = p.allocContent();
+    p.writeBytesToIo(key.cell, art.data(), 32);
+    p.sysCreateAsset({.keyPtr = key, .contentPtr = content,
+                      .days = Imm(assetBalance(0, false, false, false, /*ownerPays=*/true))});
+    p.term();
+    CES_REQUIRE_OK(server->createAsset(programOwner, Account::getMapKey(programOwner), prog,
+                                       p.buildBootBlock(), /*days=*/5, 0));
+    server->_drainLogic();
+    BOOST_REQUIRE(server->_executeScheduledRunSync(Account::getMapKey(ck), prog, 1'000'000,
+                                                   /*allowance=*/0, {}));
+    server->_drainLogic();
+    return qa(art);
+  };
+  const auto foreign = assetMadeBy(ak, 0x51);
+  BOOST_REQUIRE(foreign.exists);
+  BOOST_CHECK(!isAssetOwnerPays(foreign.balance));
+  const auto own = assetMadeBy(ck, 0x53);
+  BOOST_REQUIRE(own.exists);
+  BOOST_CHECK(isAssetOwnerPays(own.balance));
 }
 
 BOOST_AUTO_TEST_SUITE_END()
