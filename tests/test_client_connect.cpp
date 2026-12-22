@@ -169,4 +169,29 @@ BOOST_AUTO_TEST_CASE(TwoSearchesStartAtDifferentNonces) {
   c.stop();
 }
 
+// A server that sends no receipt spent the ticket of the solution. The question for
+// the state of the solution needs a new one.
+BOOST_AUTO_TEST_CASE(ASolutionWithNoReceiptGetsItsState) {
+  blog::init();
+  blog::set_level(blog::fatal);
+  StrictServer server(/*diff=*/1);
+  CesClient c(testServerEp(server.port), /*useDataset=*/false);
+  BOOST_REQUIRE(c.start(0));
+  const KeyPair key;
+  c.setKey(key);
+  c.setRetryIntervalMs(200);
+  BOOST_REQUIRE(c.connect());
+
+  minx::Hash solution;
+  solution.fill(0x11);
+  const minx::MinxProveWork work{0, 0, 0, key.getPublicKeyAsHash(), {},
+                                 minx::getSecsSinceEpoch(), 1, solution, {}};
+  minx::Hash who;
+  uint64_t credit = 0, at = 0;
+  BOOST_CHECK_EQUAL(c.proveWork(work, who, credit, at),
+                    static_cast<int>(minx::MINX_SOLUTION_UNSPENT));
+  BOOST_CHECK_EQUAL(server.works.load(), 1);   // the ticket was good one time
+  c.stop();
+}
+
 BOOST_AUTO_TEST_SUITE_END()

@@ -263,7 +263,9 @@ int CesClient::proveWork(const minx::MinxProveWork& msg,
 
   LOGTRACE << "proveWork failed to get a receipt; querying PoW status...";
 
-  if (!ensureServerTicket()) {
+  // The server spent our ticket on the solution, and only an answer gives a new
+  // one. With the used ticket it drops the query.
+  if (!getInfo()) {
     LOGTRACE << "proveWork can't get a server ticket for queryPoW";
     return minx::MINX_SOLUTION_UNKNOWN;
   }
