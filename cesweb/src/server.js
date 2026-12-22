@@ -2,6 +2,7 @@
 // src/server.js - cesweb v2 HTTP and WebSocket gateway.
 
 import http from 'node:http';
+import net from 'node:net';
 import { pathToFileURL } from 'node:url';
 import { WebSocketServer } from 'ws';
 import { generateConfigToml, loadConfig, usageText } from './config.js';
@@ -14,23 +15,38 @@ import { RpcPool } from './rpc.js';
 import { isLoopback, ServiceProxy } from './service_proxy.js';
 import { parseUrl } from './url.js';
 
-// Trust rightmost non-loopback X-Forwarded-For hop (Caddy native) before
-// falling back to X-Real-IP, and only when the direct TCP peer is loopback.
+// One line with IPv6 has a /64 or more. So the limits count the network, and not
+// each of its addresses.
+function limitKey(addr) {
+  if (!net.isIPv6(addr)) return addr;
+  const v4 = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(addr);
+  if (v4) return v4[1];
+  const [head, tail] = addr.split('::');
+  const left = head ? head.split(':') : [];
+  const right = tail ? tail.split(':') : [];
+  const gap = tail === undefined ? 0 : Math.max(0, 8 - left.length - right.length);
+  const groups = [...left, ...Array(gap).fill('0'), ...right];
+  return `${groups.slice(0, 4).map((g) => parseInt(g, 16).toString(16)).join(':')}::/64`;
+}
+
+// The visitor, as the limits count one. Trust rightmost non-loopback
+// X-Forwarded-For hop (Caddy native) before falling back to X-Real-IP, and only
+// when the direct TCP peer is loopback.
 export function extractClientIp(req) {
   const remote = req.socket?.remoteAddress || 'unknown';
-  if (!isLoopback(remote)) return remote;
+  if (!isLoopback(remote)) return limitKey(remote);
 
   const xff = req.headers['x-forwarded-for'];
   if (xff && typeof xff === 'string') {
     const hops = xff.split(',').map((s) => s.trim()).filter(Boolean);
     for (let i = hops.length - 1; i >= 0; i--) {
-      if (!isLoopback(hops[i])) return hops[i];
+      if (!isLoopback(hops[i])) return limitKey(hops[i]);
     }
     if (hops.length) return hops[hops.length - 1];
   }
   const realIp = req.headers['x-real-ip'];
   if (realIp && typeof realIp === 'string' && realIp.trim()) {
-    return realIp.trim();
+    return limitKey(realIp.trim());
   }
   return remote;
 }

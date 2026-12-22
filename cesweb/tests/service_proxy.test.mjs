@@ -837,6 +837,16 @@ test('extractClientIp prefers rightmost non-loopback X-Forwarded-For over X-Real
     }),
     '198.51.100.77',
   );
+
+  const via = (xff) => extractClientIp({
+    socket: { remoteAddress: '127.0.0.1' }, headers: { 'x-forwarded-for': xff },
+  });
+  assert.equal(via('2001:db8:1:2:aaaa::1'), via('2001:db8:1:2:bbbb:cccc:dddd:eeee'), 'one /64 is one visitor');
+  assert.equal(via('2001:db8:1:2::1'), via('2001:0DB8:0001:0002::9'), 'the spelling does not matter');
+  assert.notEqual(via('2001:db8:1:2::1'), via('2001:db8:1:3::1'));
+  assert.notEqual(via('2001:db8::1'), via('2001:db8:0:1::1'));
+  assert.equal(via('::ffff:198.51.100.9'), '198.51.100.9');
+  assert.equal(via('198.51.100.9'), '198.51.100.9');
 });
 
 test('a service that started a moment ago gets the request; one with no listener gets 502', async () => {
