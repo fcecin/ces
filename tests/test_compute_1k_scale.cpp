@@ -2218,4 +2218,52 @@ ces.run()
   cc.disconnect();
 }
 
+// A micro service can go through a store whose entries take more memory than it has.
+BOOST_AUTO_TEST_CASE(ARangeFitsTheMemoryOfAnIsolate) {
+  ScaleServer env([](CesConfig& cfg) {
+    cfg.computeWorkerCount = 1;
+    cfg.computeMicroMemMax = 512 * 1024;
+  });
+  env.uploadFile(env.alice, "/p/scores.lua", R"lua(
+function on_l2call(memo)
+  if memo == "fill" then
+    for i = 1, 2500 do
+      local ok, err = ces.kv:put(string.format("p%05d", i), tostring(i * 7919), 1000)
+      if not ok then return "error " .. tostring(err) end
+    end
+    return "filled"
+  end
+  local n, sum, lo = 0, 0, ""
+  repeat
+    local entries, hi = ces.kv:range(lo, "")
+    if not entries then return "error " .. tostring(hi) end
+    for _, e in ipairs(entries) do n, sum = n + 1, sum + tonumber(e.value) end
+    lo = hi
+  until hi == ""
+  return n .. ":" .. string.format("%.0f", sum)
+end
+ces.run()
+)lua");
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", env.rpcPort, env.alice));
+  CesComputeClient::ServiceCreateParams p;
+  p.path = "scores@alice";
+  p.codePath = "/p/scores.lua";
+  p.initialDeposit = 1'000'000'000;
+  p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::Manual);
+  p.autoStart = true;
+  CesComputeClient::ServiceCreateResult r;
+  CES_REQUIRE_OK(cc.serviceCreate(p, r));
+  BOOST_REQUIRE(env.server->computeHandler()->testInstanceOnWorker(r.pid));
+  auto ask = [&](const std::string& memo) {
+    ces::Bytes rep;
+    CES_REQUIRE_OK(cc.callByName("scores@alice", 0, ces::Bytes(memo.begin(), memo.end()), rep));
+    return std::string(rep.begin(), rep.end());
+  };
+  BOOST_REQUIRE_EQUAL(ask("fill"), "filled");
+  // 7919 times the sum of 1 to 2500.
+  BOOST_CHECK_EQUAL(ask("all"), "2500:24756773750");
+  cc.disconnect();
+}
+
 BOOST_AUTO_TEST_SUITE_END()

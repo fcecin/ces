@@ -3535,15 +3535,16 @@ KvIterOutcome kvIterCore(CesServer* server, const std::string& name,
 }
 
 // Ordered range scan: return sorted (key, value) pairs in [lo, hi) up to a byte
-// budget, with the effective upper bound covered. lo empty = start of store;
-// hi empty = end of store. effectiveHi == hi means the whole range was
+// budget and a number of entries (0 = no limit), with the effective upper bound
+// covered. lo empty = start of store; hi empty = end of store. effectiveHi == hi means the whole range was
 // delivered; effectiveHi < hi is the next undelivered key (resume point), so
 // the caller continues with range(effectiveHi, hi). At least one in-range pair
 // is always returned so a lone oversized value cannot stall a scan. Read-only,
 // unbilled at the kv layer (the channel meters the bytes).
 KvRangeOutcome kvRangeCore(CesServer* server, const std::string& name,
                            const ces::Bytes& lo, const ces::Bytes& hi,
-                           uint64_t maxBytes, const minx::Hash& caller) {
+                           uint64_t maxBytes, uint32_t maxEntries,
+                           const minx::Hash& caller) {
   const auto& cfg = server->_config();
   Sidecar sc{};
   uint8_t rc = kvReadGate(server, name, caller, sc);
@@ -3568,7 +3569,9 @@ KvRangeOutcome kvRangeCore(CesServer* server, const std::string& name,
     KvCell c{};
     if (!kvCellParse(it->second, c)) continue;
     uint64_t entryBytes = it->first.size() + c.userLen;
-    if (!out.keys.empty() && used + entryBytes > maxBytes) {
+    const bool full = used + entryBytes > maxBytes ||
+                      (maxEntries > 0 && out.keys.size() >= maxEntries);
+    if (!out.keys.empty() && full) {
       out.effectiveHi = fromLogkvBytes(it->first);  // truncated: resume here
       return out;
     }
@@ -4163,7 +4166,7 @@ void execKvRange(CesServer* server, FileExecReq req,
   execWithSource(server, req, cb, cbEx,
     [&](L2Billing, minx::Hash, bool) -> FileExecResp {
       KvRangeOutcome out = kvRangeCore(server, req.name, req.rangeLo,
-                                       req.rangeHi, req.amount,
+                                       req.rangeHi, req.amount, req.maxEntries,
                                        hashOf(req.ownerPubkey));
       FileExecResp r; r.status = out.status;
       r.keys = std::move(out.keys); r.values = std::move(out.values);

@@ -512,6 +512,8 @@ struct Instance : std::enable_shared_from_this<Instance> {
   // Non-null when this instance runs as a lightweight isolate inside a shared
   // cesluaworkerd shard process (ospid == -1, peer == nullptr).
   std::shared_ptr<WorkerProc> worker;
+  // The heap ceiling that its isolate got at the start (memMax can change).
+  uint64_t heapMax = 0;
   bool workerAlreadyExited = false;
   bool hibernating = false;
   bool hibernateAllowRewake = false;
@@ -2827,6 +2829,13 @@ void handleChildApiCall(std::shared_ptr<Instance> inst,
       constexpr uint64_t kIpcKvRangeMaxBytes = 1024ULL * 1024;
       if (req.amount == 0 || req.amount > kIpcKvRangeMaxBytes)
         req.amount = kIpcKvRangeMaxBytes;
+      // An entry takes some 200 bytes of the Lua heap besides its key and value.
+      // A part takes at most a quarter of the heap of an isolate.
+      if (inst->worker) {
+        const uint64_t share = inst->heapMax / 4;
+        req.amount = std::min(req.amount, share);
+        req.maxEntries = static_cast<uint32_t>(share / 200);
+      }
       if (!parseName(mbody, mlen, off, req.name)) {
         sendApiReply(inst, corr_id, kApiStatusInternal); return;
       }
@@ -4143,6 +4152,7 @@ void allocateAndSpawnOnWorker(
           constexpr uint64_t kMinIsolateMem = 256ULL * 1024;
           isoMemMax = std::clamp<uint64_t>(inst->memMax, kMinIsolateMem, microCap);
         }
+        inst->heapMax = isoMemMax;
         uint32_t quantumMs = cfg2.computeMicroQuantumMs > 0
                                  ? cfg2.computeMicroQuantumMs
                                  : DEFAULT_COMPUTE_MICRO_QUANTUM_MS;
