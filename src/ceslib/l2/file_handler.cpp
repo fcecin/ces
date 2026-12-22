@@ -366,6 +366,18 @@ std::filesystem::path resolveSidecarPath(const std::string& dir,
   return p;
 }
 
+// True when a parent of `name` is the directory of a kv store or a service. Such a
+// directory has a sidecar next to it, and all files in it belong to logkv: it
+// takes the snapshot with the highest number for the store.
+bool insideKvStore(const std::string& dir, const std::string& name) {
+  std::error_code ec;
+  for (size_t at = name.find('/', 1); at != std::string::npos;
+       at = name.find('/', at + 1))
+    if (std::filesystem::exists(resolveSidecarPath(dir, name.substr(0, at)), ec))
+      return true;
+  return false;
+}
+
 std::filesystem::path storeMetaPath(const std::string& dir) {
   return std::filesystem::path(dir) / kStoreMetaName;
 }
@@ -599,12 +611,14 @@ inline logkv::Bytes kvCellBuild(uint64_t balance, uint64_t lastChargedUs,
 
 // Verify that a CES name doesn't collide with an existing path.
 // Specifically: every prefix of the name's directory chain must
-// either not exist, or exist as a directory (not a file); and the
-// name itself must not collide with an existing directory.
+// either not exist, or exist as a directory (not a file, and not the
+// directory of a kv store); and the name itself must not collide with
+// an existing directory.
 uint8_t checkPathConflict(const std::string& dir,
                           const std::string& name,
                           bool createMode) {
   namespace fs = std::filesystem;
+  if (insideKvStore(dir, name)) return CES_ERROR_PATH_CONFLICT;
   fs::path full = resolveContentPath(dir, name);
   // Check intermediate parents.
   fs::path cur = dir;

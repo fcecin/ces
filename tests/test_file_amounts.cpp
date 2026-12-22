@@ -369,4 +369,25 @@ BOOST_AUTO_TEST_CASE(ANameThatIsNotUtf8) {
   BOOST_CHECK_LE(balanceOf(good), 100'000'000u);
 }
 
+// The directory of a kv store belongs to logkv. Nobody makes a file or another
+// store in it, so nobody can replace its data.
+BOOST_AUTO_TEST_CASE(NobodyMakesAFileInsideAStore) {
+  const std::string source = home + "src.lua", kv = "/p/board.kv";
+  make(source);
+  FileExecReq r = req(kKvCreate, kv, owner);
+  r.sourceName = source;
+  CES_REQUIRE_OK(exec(r));
+  uint64_t a = 0, b = 0;
+  for (const char* file : {"/18446744073709551615.snapshot", "/99999999999999999999.snapshot",
+                           "/notes.txt", "/deeper/notes.txt"}) {
+    BOOST_TEST_CONTEXT(file) {
+      CES_CHECK_RC_EQ(theirs.create(kv + file, 1, 0, 1'000'000, a, b), CES_ERROR_PATH_CONFLICT);
+    }
+  }
+  r = req(kKvCreate, kv + "/inner.kv", owner);
+  r.sourceName = source;
+  CES_CHECK_RC_EQ(exec(r), CES_ERROR_PATH_CONFLICT);
+  CES_CHECK_OK(theirs.create("/p/board.kv.txt", 1, 0, 1'000'000, a, b));   // a neighbor is no child
+}
+
 BOOST_AUTO_TEST_SUITE_END()
