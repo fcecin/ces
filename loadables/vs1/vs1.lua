@@ -214,6 +214,8 @@ local function release(self, conn, mine, key, time)
   mine[key] = nil
   local held = math.max(0, time - h.t0)
   local due = 1 + (held > self.delay and math.ceil((held - self.delay) / self.rate) or 0)
+  -- The viewer chooses `time`, so a key up gives at most 10 s of missing steps.
+  due = math.min(due, h.given + math.ceil(10000 / self.rate))
   for _ = h.given + 1, due do self.step(conn, key) end
 end
 

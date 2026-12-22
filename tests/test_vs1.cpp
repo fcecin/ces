@@ -302,6 +302,11 @@ local function checks()
   advance(1000)
   eq(#steps, 1, 'a repeat with no down makes no step')
   eq(#sleepers, 0, 'nothing runs at the end')
+
+  steps = {}
+  keys:feed(c3, ev('down', 'h', 0))
+  keys:feed(c3, ev('up', 'h', 4294967295))
+  eq(#steps, 201, 'a clock that jumps gives one step and at most 10 s of them')
   ces = real
 
   -- The sandbox has no collectgarbage, so many screens make the collector run.
