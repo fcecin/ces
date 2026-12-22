@@ -26,7 +26,10 @@
 #include <boost/asio/executor_work_guard.hpp>
 #include <toml++/toml.hpp>
 
+#include <sys/resource.h>
+
 #include <chrono>
+#include <csignal>
 #include <cstring>
 #include <fstream>
 #include <optional>
@@ -904,6 +907,31 @@ BOOST_AUTO_TEST_CASE(ABrokenLogStaysUntilItsSnapshotIsThere) {
   CES_REQUIRE_OK(rp.status);
   BOOST_REQUIRE(rp.found);
   BOOST_CHECK_EQUAL(s_(rp.value), "v");
+}
+
+// A disk that gets full can take a part of a write. That PUT fails. The values
+// that come after it, when there is space again, are there after a restart.
+BOOST_AUTO_TEST_CASE(AFullDiskDoesNotCutTheLaterValues) {
+  const std::string name = home() + "torn.kv";
+  createStore(name);
+  CES_REQUIRE_OK(put(name, "a", "before", 1'000'000'000'000ull));
+  const fs::path log = contentPath(name) / "00000000000000000000.events";
+  std::signal(SIGXFSZ, SIG_IGN);
+  rlimit old{};
+  ::getrlimit(RLIMIT_FSIZE, &old);
+  rlimit cut = old;
+  cut.rlim_cur = fs::file_size(log) + 10;
+  ::setrlimit(RLIMIT_FSIZE, &cut);
+  const uint8_t rc = put(name, "b", std::string(100, 'x'), 1'000'000'000'000ull);
+  ::setrlimit(RLIMIT_FSIZE, &old);
+  CES_CHECK_RC_EQ(rc, CES_ERROR_INTERNAL);
+
+  CES_REQUIRE_OK(put(name, "c", "after", 1'000'000'000'000ull));
+  restartServer();
+  for (const char* k : {"a", "c"}) {
+    auto r = req(KV_GET, name); r.key = b_(k);
+    BOOST_CHECK_MESSAGE(exec(r).found, k);
+  }
 }
 
 BOOST_AUTO_TEST_SUITE_END()
