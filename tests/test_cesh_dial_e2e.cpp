@@ -931,4 +931,24 @@ BOOST_AUTO_TEST_CASE(ADialTakesLittleMemory) {
   killScript(pid);
 }
 
+// A signal ends a dial also while it connects, and in the normal way, so that it
+// closes its channel. This server never answers.
+BOOST_AUTO_TEST_CASE(ASignalEndsADialThatConnects) {
+  boost::asio::io_context io;
+  boost::asio::ip::udp::socket silent(
+    io, boost::asio::ip::udp::endpoint(boost::asio::ip::address_v6::any(), 0));
+  DialChild ch = spawnCeshDial(ces::e2e::findCeshBinary(), ownerWalletInline(ownerKey),
+                               silent.local_endpoint().port(), 1, /*verbose=*/false);
+  // The first packet says that the dial runs, with its signal handler.
+  pollfd p{silent.native_handle(), POLLIN, 0};
+  BOOST_REQUIRE_EQUAL(::poll(&p, 1, 10'000), 1);
+
+  ::kill(ch.pid, SIGTERM);
+  int status = 0;
+  BOOST_REQUIRE_MESSAGE(waitForExit(ch.pid, status, std::chrono::seconds(4)),
+                        "the dial forgot the signal");
+  ch.pid = -1;
+  BOOST_CHECK(WIFEXITED(status));
+}
+
 BOOST_AUTO_TEST_SUITE_END()

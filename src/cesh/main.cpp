@@ -1655,8 +1655,7 @@ int ceshRun(int argc, char* argv[]) {
   if (!ces::platform::isStdioCaptured() &&
       !cmd_ccall->parsed() && !cmd_dfg->parsed() &&
       (cmd_mine->parsed() || cmd_dfile->parsed() || cmd_compute->parsed() ||
-       cmd_mail->parsed() || cmd_think->parsed() || cmd_audit->parsed() ||
-       cmd_dial->parsed())) {
+       cmd_mail->parsed() || cmd_think->parsed() || cmd_audit->parsed())) {
     std::signal(SIGINT, SIG_DFL);
     std::signal(SIGTERM, SIG_DFL);
   }

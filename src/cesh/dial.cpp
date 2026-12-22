@@ -12,6 +12,7 @@
 #include <ces/cesplex/wire.h>
 #include <ces/buffer.h>
 #include <ces/types.h>
+#include <ces/util/ctrlc.h>
 #include <ces/util/resolver.h>
 
 #include <minx/blog.h>
@@ -93,6 +94,19 @@ uint64_t nowMicros() {
   return static_cast<uint64_t>(
     std::chrono::duration_cast<std::chrono::microseconds>(
       std::chrono::system_clock::now().time_since_epoch()).count());
+}
+
+// Wait for `fut`, at most `limit`. SIGINT and SIGTERM end the wait too, so the
+// dial closes its channel and ends. Until the pump takes the signals, the
+// handler of util/ctrlc only sets a flag.
+template <typename T>
+bool waitReady(std::future<T>& fut, std::chrono::steady_clock::duration limit) {
+  const auto end = std::chrono::steady_clock::now() + limit;
+  while (!ces::interrupted() && std::chrono::steady_clock::now() < end) {
+    if (fut.wait_for(std::chrono::milliseconds(20)) == std::future_status::ready)
+      return true;
+  }
+  return false;
 }
 
 // --extsign control-channel helpers: line-based on fd 0/1, read byte-by-byte so
@@ -294,7 +308,7 @@ public:
                                                 : bindErrorText(err));
         });
     });
-    if (fut.wait_for(kBindTimeout) != std::future_status::ready)
+    if (!waitReady(fut, kBindTimeout))
       return "no hello from the server";
     std::string err = fut.get();
     if (err.empty()) hello = *helloOut;
@@ -460,7 +474,7 @@ public:
               });
           });
       });
-    if (fut.wait_for(kAttachTimeout) != std::future_status::ready)
+    if (!waitReady(fut, kAttachTimeout))
       return "attach timeout";
     std::string err = fut.get();
     if (err.empty()) {
@@ -481,6 +495,9 @@ public:
 
     auto signals = std::make_shared<boost::asio::signal_set>(
       taskIO_, SIGINT, SIGTERM);
+    // A signal that came before this line only set the flag. The destructor
+    // closes the channel.
+    if (ces::interrupted()) return 143;
 
     auto setExit = [exitCode, exitSet](int code) {
       bool expected = false;
@@ -861,7 +878,7 @@ private:
                           digest});
         });
       });
-    if (fut.wait_for(kBindTimeout) != std::future_status::ready)
+    if (!waitReady(fut, kBindTimeout))
       return "bind handshake timeout";
     auto [err, digest] = fut.get();
     if (err.empty()) {
