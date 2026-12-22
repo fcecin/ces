@@ -146,8 +146,10 @@ local function do_start()
     if n >= 200 then n = 0; spark_push(tonumber(ces.hyle.height()) or 0) end
   end)
 
-  ces.log("hylenet: started '" .. ces.hyle.chain_id() .. "' with " .. #V .. " validators")
-  return "started '" .. ces.hyle.chain_id() .. "'"
+  local role = "follower (this server is not in `validators`)"
+  for _, v in ipairs(V) do if v == ces.owner_pubkey() then role = "validator" end end
+  ces.log("hylenet: started '" .. ces.hyle.chain_id() .. "' with " .. #V .. " validators, as " .. role)
+  return "started '" .. ces.hyle.chain_id() .. "' as " .. role
 end
 
 local autostarted = false
@@ -198,8 +200,10 @@ function cmds.config()
     c.sudo_ttl_secs, c.member_cap, c.member_floor, c.max_value_bytes)
 end
 
+-- The validator is this CES server. ces.hyle.self() knows it only while the chain runs, and the
+-- operators need it before that, for the `validators` setting.
 cmds["self"] = function()
-  return "ok " .. hex(ces.hyle.self())
+  return "ok " .. hex(ces.owner_pubkey())
 end
 
 function cmds.height()
@@ -387,9 +391,9 @@ local function build_panel()
       end
 
       body[#body + 1] = mene.stack({ gap = 4 },
-        mene.text({ tone = "muted" }, "validator pubkey (this program; also its CES account)"),
+        mene.text({ tone = "muted" }, "validator pubkey (the key of this CES server)"),
         mene.text({ copy = true, tone = "code" },
-          ces.program_pubkey and hex(ces.program_pubkey()) or "?"))
+          hex(ces.owner_pubkey())))
 
       body[#body + 1] = mene.row({ gap = 8 },
         mene.button({ on = "start", kind = "primary",

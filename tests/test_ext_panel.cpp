@@ -400,7 +400,7 @@ BOOST_AUTO_TEST_CASE(NoPanelIsCleanlyUnavailable) {
 // frame. Catches integration breakage the synthetic-source tests cannot (real
 // bundles, real registration path, real view code).
 BOOST_AUTO_TEST_CASE(ShippedExtensionPanelsRender) {
-  const char* names[] = {"dice", "discovery", "hylesolo",
+  const char* names[] = {"dice", "discovery", "hylesolo", "hylenet",
                          "peerfunder", "peerclusterer", "coalition"};
   int idx = 10;
   for (const char* name : names) {
@@ -538,6 +538,18 @@ BOOST_AUTO_TEST_CASE(SavingTheHylenetFormKeepsTheRulesOfTheChain) {
   BOOST_TEST(text.find("member_cap = 50") != std::string::npos);
   BOOST_TEST(text.find("member_floor = 3") != std::string::npos);
   BOOST_TEST(text.find("max_state_bytes = 50000000") != std::string::npos);
+  stopExt(n);
+}
+
+// The validator of hylenet is the CES server, so the panel shows the key of the server. Operators
+// copy it into the `validators` setting of each node.
+BOOST_AUTO_TEST_CASE(TheHylenetPanelShowsTheKeyOfTheServer) {
+  ExtNode n;
+  startPanelNode(n, 8, "hylenet", readExtSource("hylenet"));
+  std::string frame;
+  BOOST_REQUIRE(waitPanel(n.server.get(), "hylenet", frame));
+  const std::string key = n.server->_serverKeyPair().getPublicKeyHexStr();
+  BOOST_TEST(frame.find(key) != std::string::npos);
   stopExt(n);
 }
 
