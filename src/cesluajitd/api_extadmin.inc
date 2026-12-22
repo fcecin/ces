@@ -655,6 +655,12 @@ int lua_ces_run(lua_State* L) {
       g_conn_q.pop_front();
       if (!dispatch_conn_frame(L, std::move(qf))) return 0;
     }
+    // In the order of their arrival: a later config must win.
+    while (!g_ext_q.empty()) {
+      Frame qf = std::move(g_ext_q.front());
+      g_ext_q.pop_front();
+      if (!dispatch_ext_frame(L, std::move(qf))) return 0;
+    }
     for (;;) {
       LuaRpcEvent e;
       {
@@ -703,7 +709,8 @@ int lua_ces_run(lua_State* L) {
     // the frames of others into these queues.
     bool workPending = !g_ready.empty() || !g_conn_advance.empty() ||
                        !g_luarpc_advance.empty() || !g_io_ready.empty() ||
-                       !g_conn_q.empty() || !g_think_q.empty() ||
+                       !g_conn_q.empty() || !g_ext_q.empty() ||
+                       !g_think_q.empty() ||
                        gossip_ready() || !g_peer_q.empty() ||
                        !g_l2call_q.empty() || !g_l2call_go_q.empty();
     int pollMs = workPending ? 0 : next_timer_timeout_ms();
@@ -732,13 +739,8 @@ int lua_ces_run(lua_State* L) {
     if (pfds[0].revents & POLLIN) {
       Frame f;
       if (!read_frame(f)) return 0;
-      if (f.tag == TAG_EXT_REQ || f.tag == TAG_EXT_CONFIG ||
-          f.tag == TAG_EXT_UI_WATCH) {
-        if (!dispatch_ext_frame(L, std::move(f))) return 0;
-      } else {
-        // The top of the loop takes it, after the older frames of its queue.
-        route_to_queue(std::move(f));
-      }
+      // The top of the loop takes it, after the older frames of its queue.
+      route_to_queue(std::move(f));
     }
   }
 }

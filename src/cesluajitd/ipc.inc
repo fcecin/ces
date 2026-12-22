@@ -138,6 +138,7 @@ bool gossip_ready() { return !g_gossip_q.empty() && g_gossip_co.size() < kMaxGos
 std::deque<Frame> g_peer_q;      // pending PEER_MSG_IN frames (drained by run())
 std::deque<Frame> g_l2call_q;    // pending L2_CALL_IN frames (drained by run())
 std::deque<Frame> g_think_q;     // pending THINK_PIECE frames (drain_think)
+std::deque<Frame> g_ext_q;       // pending EXT_* frames (drained by run())
 
 // The ces.think calls in flight (api_think.inc). Here so send_api_call can
 // see their ids.
@@ -372,6 +373,8 @@ void route_to_queue(Frame f) {
   else if (f.tag == TAG_L2_CALL_IN) g_l2call_q.push_back(std::move(f));
   else if (f.tag == TAG_L2_CALL_GO) g_l2call_go_q.push_back(std::move(f));
   else if (f.tag == TAG_THINK_PIECE) g_think_q.push_back(std::move(f));
+  else if (f.tag == TAG_EXT_REQ || f.tag == TAG_EXT_CONFIG ||
+           f.tag == TAG_EXT_UI_WATCH) g_ext_q.push_back(std::move(f));
   // Ignore other tags (BOOTSTRAP is only at startup).
 }
 

@@ -85,7 +85,8 @@ ces.run()
 // startExtNode deploys from the extensions/ catalog; panel tests deploy inline
 // sources instead, so this mirrors it with the source passed directly.
 void startPanelNode(ExtNode& n, int idx, const std::string& name,
-                    const std::string& source, uint16_t computePorts = 0) {
+                    const std::string& source, uint16_t computePorts = 0,
+                    const std::string& conf = "") {
   n.dir = makeUniqueTempDir("extpanel_" + std::to_string(idx));
   minx::Hash priv;
   priv.fill(static_cast<uint8_t>(0x61 + idx));
@@ -114,6 +115,8 @@ void startPanelNode(ExtNode& n, int idx, const std::string& name,
   cfg.cesComputeWorkDir = (n.dir / "cescompute").string();
   cfg.extensions = { name };
   writeFile(fs::path(cfg.cesFileStoreDir) / "s" / (name + ".lua"), source);
+  if (!conf.empty())
+    writeFile(fs::path(cfg.cesFileStoreDir) / "s" / (name + ".conf"), conf);
 
   n.server = std::make_unique<CesServer>(cfg);
   n.mainPort = n.server->start(0);
@@ -453,6 +456,29 @@ BOOST_AUTO_TEST_CASE(ACallbackDoesNotShareAClientWithATask) {
     return r == "nil:busy";
   }, std::chrono::seconds(15), std::chrono::milliseconds(100));
   BOOST_CHECK_MESSAGE(busy, "status got " << r);
+  stopExt(n);
+}
+
+// The config that the server sends at the registration reaches on_config, also
+// when the main chunk makes a host call right after it.
+BOOST_AUTO_TEST_CASE(TheSavedConfigSurvivesAHostCall) {
+  const std::string src = R"LUA(
+    local pace = "default"
+    ces.extension_admin{
+      status = function() return { pace = pace } end,
+      on_config = function(c) pace = c.pace end,
+    }
+    ces.server_info()        -- blocks, and reads the config before its reply
+    ces.run()
+  )LUA";
+  ExtNode n;
+  startPanelNode(n, 6, "keepconf", src, 0, "pace = 777\n");
+  std::vector<std::pair<std::string, std::string>> kv;
+  BOOST_REQUIRE(waitUntil([&] {
+    kv.clear();
+    return extensionStatus(n.server.get(), "keepconf", kv) && !kv.empty();
+  }));
+  BOOST_CHECK_EQUAL(kv[0].second, "777");
   stopExt(n);
 }
 
