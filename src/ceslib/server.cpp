@@ -9438,6 +9438,7 @@ void CesServer::runAutoexec() {
   // Key layout: [8 zero bytes][8 CRON_MAGIC BE][16 rest]
   size_t found = 0, executed = 0;
   std::vector<minx::Hash> toDelete; // collect dead autoexec assets
+  std::set<Signature> ran;          // the packets of this start
 
   for (auto& [key, asset] : assets_->getObjects()) {
     // Check key pattern: first 8 bytes zero, next 8 bytes = magic.
@@ -9478,6 +9479,17 @@ void CesServer::runAutoexec() {
       HashPrefix myId = Account::getMapKey(serverKeyPair_.getPublicKeyAsHash());
       if (req.serverId != myId) {
         LOGTRACE << "autoexec: wrong serverId, deleting";
+        toDelete.push_back(key);
+        continue;
+      }
+
+      // The packet is public, so anyone can put a copy in an asset. Run it only
+      // from an asset of its signer, one time, and only if it was signed for
+      // autoexec (a run on the wire carries the next nonce of its account).
+      if (req.reqNonce != CES_NONCELESS || isAssetOwned(asset.getBalance()) ||
+          asset.getOwnerId() != Account::getMapKey(req.originId) ||
+          !ran.insert(req.sig).second) {
+        LOGTRACE << "autoexec: not installed by its signer, deleting";
         toDelete.push_back(key);
         continue;
       }

@@ -2421,6 +2421,55 @@ BOOST_FIXTURE_TEST_CASE(AutoexecAsset, CesFixture) {
   }
 }
 
+// A packet is public. A copy in an asset of somebody else does not run, and a
+// packet that was signed for the wire does not run at the start.
+BOOST_FIXTURE_TEST_CASE(AutoexecRunsOnlyWhatItsSignerInstalled, CesFixture) {
+  minx::Hash counter;
+  counter.fill(0);
+  counter[0] = 0xF0; counter[1] = 0xC7;
+  VmProgram p;
+  Region key = p.allocHash();
+  Region buf = p.allocContent();
+  p.copySelfKeyTo(key);
+  p.readAndUpdateAsset(key, buf, [buf](VmProgram& b) {
+    b.ldbFromCell(buf, 209);
+    b.inc(Imm(CESVM_CELL_R));
+    b.stbInCell(buf, 209, Ref(CESVM_CELL_R));
+  });
+  p.term();
+  BOOST_REQUIRE_EQUAL(client->createAsset(counter, p.buildBootBlock(), 30), CES_OK);
+
+  auto content = buildAutoexecContent(counter, 1'000'000'000, {}, clientKey,
+                                      client->getServerId());
+  BOOST_REQUIRE(content);
+  BOOST_REQUIRE_EQUAL(client->createAsset(buildAutoexecKey(getMyId()), *content, 30), CES_OK);
+
+  // Another account installs a copy of it, and a packet that the client signed
+  // for the wire.
+  KeyPair other;
+  const HashPrefix otherPfx = Account::getMapKey(other.getPublicKeyAsHash());
+  server->_brr(other.getPublicKeyAsHash(), 10'000'000'000);
+  server->_drainLogic();
+  CES_REQUIRE_OK(server->createAsset(other.getPublicKeyAsHash(), otherPfx,
+                                     buildAutoexecKey(getMyId()), *content, 30, 0));
+  CesRunAsset wire;
+  wire.originId = clientKey.getPublicKeyAsHash();
+  wire.serverId = client->getServerId();
+  wire.reqNonce = 7;
+  wire.assetId = counter;
+  wire.budget = 1'000'000'000;
+  const minx::Bytes packet = wire.toBytes(clientKey);
+  AssetData wireContent{};
+  ces::Buffer::poke<uint16_t>(wireContent.data(), static_cast<uint16_t>(packet.size()));
+  std::memcpy(&wireContent[2], packet.data(), packet.size());
+  CES_REQUIRE_OK(server->createAsset(other.getPublicKeyAsHash(), otherPfx,
+                                     buildAutoexecKey(getMyId()), wireContent, 30, 0));
+
+  server->_runAutoexecSync();
+  server->_drainLogic();
+  BOOST_CHECK_EQUAL(int(server->_adminQueryAsset(counter).content[209]), 1);
+}
+
 BOOST_AUTO_TEST_CASE(AutoexecContentInputCap) {
   // The whole signed run-request lives in one 210-byte asset cell, so input
   // that overflows it must be rejected, not silently truncated.
