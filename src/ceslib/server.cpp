@@ -2171,14 +2171,6 @@ void CesServer::dispatchSigned(const SockAddr& addr, const MinxMessage& msg,
     return;
   }
 
-  // Track client presence for push (send())
-  HashPrefix kp = Account::getMapKey(keyField);
-  presence_.put(kp, addr);
-  {
-    std::lock_guard lk(presenceReverseMutex_);
-    presenceReverse_[addr] = kp;
-  }
-
   Hash key = keyField; // copy before req is moved
   postLogic(
     [this, addr, msg, req = std::move(req), key,
@@ -2187,8 +2179,26 @@ void CesServer::dispatchSigned(const SockAddr& addr, const MinxMessage& msg,
       ActiveAccount acc = accounts_.get(prefix);
       if (!acc.exists() || acc.data().getKey(prefix) != key)
         return;
+      const uint32_t nonce = acc.nonce();
       fn(req, prefix, addr, msg);
+      // A copy of an old request, or a refused one, does not move the nonce.
+      const ActiveAccount after = accounts_.get(prefix);
+      if (!after.exists() || after.nonce() != nonce)
+        notePresence(prefix, addr);
     });
+}
+
+void CesServer::notePresence(const HashPrefix& key, const SockAddr& addr) {
+  const auto old = presence_.get(key);
+  presence_.put(key, addr);
+  std::lock_guard lk(presenceReverseMutex_);
+  // One address for each key: forget the one that it had.
+  if (old && *old != addr) {
+    auto it = presenceReverse_.find(*old);
+    if (it != presenceReverse_.end() && it->second == key)
+      presenceReverse_.erase(it);
+  }
+  presenceReverse_[addr] = key;
 }
 
 CesServer::NoncelessResult CesServer::resolveNonceless(
@@ -4984,6 +4994,7 @@ void CesServer::handleRunAsset(const CesRunAsset& req,
   // vmError) is part of the same committed run and a retry must dedup to it.
   if (req.reqNonce == CES_NONCELESS)
     recordDedup(sigHash);
+  notePresence(originPrefix, addr);   // the program can push to its caller
 
   // --- Scheduled execution? ---
   if (req.time > 0 && req.reqNonce != CES_NONCELESS) {
@@ -5102,6 +5113,7 @@ void CesServer::handleRunAlias(const CesRunAlias& req,
 
   if (req.reqNonce == CES_NONCELESS)
     recordDedup(sigHash);
+  notePresence(originPrefix, addr);   // the program can push to its caller
 
   // --- Scheduled execution? ---
   if (req.time > 0 && req.reqNonce != CES_NONCELESS) {
@@ -8030,9 +8042,7 @@ bool CesServer::_executeScheduledRunSync(const HashPrefix& callerPrefix,
 
 void CesServer::_primePresence(const HashPrefix& prefix,
                                const minx::SockAddr& addr) {
-  presence_.put(prefix, addr);
-  std::lock_guard lk(presenceReverseMutex_);
-  presenceReverse_[addr] = prefix;
+  notePresence(prefix, addr);
 }
 
 void CesServer::loadPeerData() {

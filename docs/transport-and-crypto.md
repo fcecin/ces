@@ -116,7 +116,7 @@ The server looks up the account by the first 8 bytes of the key, then checks the
 
 **Unsigned queries.** Seven queries have no signature, and their replies have none: `CES_UNSIGNED_QUERY_ACCOUNT`, `CES_UNSIGNED_QUERY_SOLUTION`, `CES_UNSIGNED_QUERY_ASSET`, `CES_QUERY_PEER_INFO`, `CES_QUERY_ALIAS`, `CES_QUERY_KEYNAME` and `CES_QUERY_KEYNAME_BY_NAME`. A party on the path can change these replies. So a name that such a reply gives is not proof of a key.
 
-**Presence.** The server keeps a table from each key to the address of its last signed request. It writes that table before it checks the nonce, and before it checks that the account exists. So a copy of an old signed request from another address moves the presence of that key there. The table from address to key has no size limit.
+**Presence.** The server keeps a table from each key to the address of its last signed request. It writes that table when it applied the request. So a copy of an old request, or a request that it refuses, does not move the presence of a key.
 
 **Application datagrams.** A client can send an unsigned datagram to a program on the main port (`CES_APP_COMPUTE_MSG`). It needs no ticket. The server tells the program a sender: the key whose presence is at that address and port. A program can send an unsigned datagram to the presence address of a key (`ces.client_send`), and the client accepts it by its source address only. So this sender is a claim about an address only, and a program must not give a right to it.
 
@@ -293,7 +293,6 @@ These effects reach past one channel:
 - A ban ends only when later bans rotate the table, so on a quiet port it does not end (section 3).
 - Forged first contacts can fill the spam budget of an address block (section 11).
 - The spent proofs of work are in memory, and the default `pow_delay` is 0, so a spent solution is good again after a restart.
-- The server writes the presence of a key before it checks the nonce of the request (section 5).
 - `CesPlexChannel` logs a response that fails its signature check, and goes on (section 6).
 - MinxProxy takes an `INFO` from any source as the reply of its server, and caches its key before it checks the ticket.
 - Gossip has no `serverId` check on its path, and its author field has no signature (section 5).

@@ -714,4 +714,60 @@ BOOST_AUTO_TEST_CASE(Test_Burn) {
   server->_drainLogic();
 }
 
+// Only a request that the server applies sets the address of its key. A refused
+// request, a key with no account and a copy of an old request leave nothing.
+BOOST_AUTO_TEST_CASE(OnlyAnAppliedRequestSetsThePresence) {
+  const auto at = [](uint16_t port) {
+    return minx::SockAddr(boost::asio::ip::address_v6::loopback(), port);
+  };
+  const auto send = [&](const minx::Bytes& bytes, uint16_t port) {
+    server->incomingMessage(at(port), minx::MinxMessage{0, 0, 0, bytes});
+    server->_drainLogic();
+  };
+  const HashPrefix srv = Account::getMapKey(server->_serverKeyPair().getPublicKeyAsHash());
+  KeyPair bob, nobody;
+  const HashPrefix bobPfx = Account::getMapKey(bob.getPublicKeyAsHash());
+  server->_brr(bob.getPublicKeyAsHash(), 1'000'000'000);
+  server->_drainLogic();
+
+  // The offset 0 of an alias is refused with no fee.
+  const auto refused = [&](KeyPair& key) {
+    CesSetAlias req;
+    req.originId = key.getPublicKeyAsHash();
+    req.serverId = srv;
+    req.reqNonce = 1;
+    req.aliasId = 0;
+    req.offset = 0;
+    req.bytes = ces::Bytes(1, 'x');
+    return req.toBytes(key);
+  };
+  const size_t before = server->_presenceReverseSize();
+  const minx::Bytes free1 = refused(bob), free2 = refused(nobody);
+  for (uint16_t port = 20000; port < 20050; ++port) {
+    send(free1, port);
+    send(free2, port + 1000);
+  }
+  BOOST_CHECK_EQUAL(server->_presenceReverseSize(), before);
+
+  // A good request sets the address. A copy from another one does not move it.
+  CesQueryAccount query;
+  query.originId = bob.getPublicKeyAsHash();
+  query.serverId = srv;
+  query.reqNonce = 1;
+  query.queryId = bobPfx;
+  query.items = 0;
+  const minx::Bytes good = query.toBytes(bob);
+  send(good, 22000);
+  BOOST_REQUIRE(server->_presenceOf(bobPfx) == at(22000));
+  send(good, 22001);
+  BOOST_CHECK(server->_presenceOf(bobPfx) == at(22000));
+
+  // A new request moves it, and the old address is forgotten.
+  const size_t one = server->_presenceReverseSize();
+  query.reqNonce = 2;
+  send(query.toBytes(bob), 22002);
+  BOOST_CHECK(server->_presenceOf(bobPfx) == at(22002));
+  BOOST_CHECK_EQUAL(server->_presenceReverseSize(), one);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

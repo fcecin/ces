@@ -1219,6 +1219,13 @@ public:
   // receive unsolicited APPLICATION pushes (e.g. from a running
   // compute program) can bypass authentication with this.
   void _primePresence(const HashPrefix& prefix, const minx::SockAddr& addr);
+  std::optional<minx::SockAddr> _presenceOf(const HashPrefix& key) const {
+    return presence_.get(key);
+  }
+  size_t _presenceReverseSize() {
+    std::lock_guard lk(presenceReverseMutex_);
+    return presenceReverse_.size();
+  }
 
   // Test hook: observe the UDP port the SYS_RPC Minx instance ended up
   // bound to. Non-zero after start() when cfg_.rpcPort was non-zero.
@@ -2321,7 +2328,7 @@ private:
                               uint64_t invokeKind = INVOKE_SCHEDULED);
 
   // Presence cache: tracks last known address of authenticated clients
-  // for unsolicited push (send()). Updated on every dispatchSigned.
+  // for unsolicited push (send()). Updated by each signed op that applies.
   BucketCache<HashPrefix, SockAddr> presence_;
 
   // Gossip dedup record: who we charged for a msgId and how much (leg 2). A
@@ -2352,6 +2359,8 @@ private:
   // presence_.get(prefix) == addr before trusting the result.
   std::mutex presenceReverseMutex_;
   std::map<SockAddr, HashPrefix> presenceReverse_;
+  // The server applied a signed request of `key` that came from `addr`.
+  void notePresence(const HashPrefix& key, const SockAddr& addr);
 
   struct PendingReply {
     minx::SockAddr addr;
