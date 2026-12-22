@@ -12,10 +12,8 @@
 //   - memory-byte-seconds     (RUDP buffer residency in RAM)
 //   - channel age in seconds  (the "channel is open" duration)
 //
-// Known coverage gap: a channel that opens and closes within one tick
-// window (<= 60s) never participates in a tick, so its age usage is
-// never reported. Sub-tick channels are effectively a free tier; closing
-// this would require flushing a partial tick on close.
+// A channel is reported once more when it closes, so one that is shorter than
+// a tick pays too.
 //
 // All public methods (track / snapshot / _runTick) post onto the
 // io_context they were constructed with — typically rpcTaskIO_, the

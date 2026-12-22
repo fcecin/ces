@@ -18,7 +18,7 @@ The parts:
 ## 1. The rules
 
 1. **Two kinds of proof.** The transport proves an address: a party can receive packets at that address. A signature proves an identity: the owner of a key acts and pays. The transport proves no identity. No signature covers a transport value, and no key gets a right from one. The meter counts transport bytes, so a party that can send on a channel can make its bill larger.
-2. **An unproven address gets small replies only.** An `HS_OPEN` of 35 bytes gets an `HS_ACCEPT` and one empty `CHANNEL` packet, of 35 bytes each. A `GET_INFO` gets an `INFO`. An `INIT` gets an empty `MESSAGE`. These replies go to the claimed address, so only a party at that address can continue. After that, the opener speaks first. The RUDP accept and the CesPlex bind follow this rule. MINX tickets follow it in part, because the reference implementation does not tie a ticket to an address (section 3).
+2. **An unproven address gets small replies only.** An `HS_OPEN` of 41 bytes gets an `HS_ACCEPT` of 49 bytes. A `GET_INFO` gets an `INFO`. An `INIT` gets an empty `MESSAGE`. These replies go to the claimed address, so only a party at that address can continue. After that, the opener speaks first. The RUDP accept and the CesPlex bind follow this rule. MINX tickets follow it in part, because the reference implementation does not tie a ticket to an address (section 3).
 3. **Each signed request names its receiver and is fresh.** A request on the main port and a CesPlex bind name the server that they are for. They also carry an account nonce, a time that the server deduplicates, or a challenge that the server picked for one channel. So a copy of them fails at each other server and on each other channel. A per-op verb on a bound channel signs the digest of its bind, so it names its server and its channel too (section 6). Section 13 lists the exceptions.
 4. **No encryption on the CES wire.** A party on the path can read each channel. A party that can read a channel and send packets with the address of one end can also change what the channel carries. That damage has two limits: what the program at the other end lets the bound key do while the channel is open, and the credit of that key at that server. Section 11 lists the effects that reach past one channel. The design treats an attack on a channel as a sign that the channel has value: an attacker spends effort only on traffic that is worth it.
 5. **No key means trust in the key of the connection.** A client that gives no expected server key signs for the key that the server announces. That is the choice of the caller, and the risk falls on the caller's own key. It is trust on first use (TOFU) only where the client keeps the key, as `CesPlexChannel` does for the life of the object.
@@ -61,7 +61,7 @@ The application picks the value of a ticket. A CES server picks it on the main p
 
 **Spam filter.** A count-min sketch counts packets for each address block, in two tables of one hour each. MINX counts each `INIT` and `GET_INFO` from an address that is not connected, and drops them above the threshold. CES sets the threshold to the highest value (65,535) and counts 1 of 512 other packets. CES also counts each `MESSAGE` and each `PROVE_WORK`, and drops them for a block above the threshold.
 
-**IP bans.** A strong abuse signal bans the address block of the source: a /24 for IPv4, a /56 for IPv6. A failed proof of work and the strong RUDP abuse signals (section 4) are such signals. Each port has its own `Minx` object and its own ban tables: a bad proof of work bans a block on the main port, and a forged token bans it on the rpc port. A trusted loopback address is never banned. A ban does not stop the packets of a connected address, but MINX drops the proofs of work of a banned block. The rpc port has no connected addresses, so a ban there also stops a verified peer.
+**IP bans.** A strong abuse signal bans the address block of the source: a /24 for IPv4, a /56 for IPv6. A failed proof of work and the strong RUDP abuse signals (section 4) are such signals. Each port has its own `Minx` object and its own ban tables: a bad proof of work bans a block on the main port, and a peer that sends past its receive window bans its block on the rpc port. A trusted loopback address is never banned. A ban does not stop the packets of a connected address, but MINX drops the proofs of work of a banned block. The rpc port has no connected addresses, so a ban there also stops a verified peer.
 
 A ban stays for one hour or more. IPv4 and IPv6 each have a ban table. A table rotates only when a new ban arrives in it, and a ban ends at the second rotation after it. On a port that gets no other ban, a ban does not end. A table also rotates when it holds 1,000,000 blocks, so a flood of bans can end a ban early. The ticket table works the same way.
 
@@ -75,7 +75,7 @@ RUDP gives reliable, ordered channels. A channel is `(peer address and port, 32-
 
 **Handshake.** The opener sends `HS_OPEN` with a random 64-bit nonce. The accepting side answers `HS_ACCEPT` with its own random nonce. The session token is the XOR of the two nonces. `HS_ACCEPT` goes to the address that `HS_OPEN` claims, so only a party at that address learns the token. Each `CHANNEL` packet and each `HS_CLOSE` carries the token in clear. A packet with a wrong token is dropped. This is the MINX ticket rule, applied to one channel, and here the token is tied to the address of the channel.
 
-An `HS_OPEN` needs no token. An `HS_OPEN` with another nonce, on a live channel, ends that session and starts a new one.
+An `HS_OPEN` needs no token. An `HS_OPEN` with another nonce, on a live channel, changes nothing by itself. The first `CHANNEL` packet with the new token ends the old session and starts the new one.
 
 **What the token is.** The token names one incarnation of a channel, and it keeps off-path parties out. It is not a credential:
 - each `CHANNEL` packet carries it in clear;
@@ -84,9 +84,7 @@ An `HS_OPEN` needs no token. An `HS_OPEN` with another nonce, on a live channel,
 
 So no signature in CES covers the RUDP token.
 
-**The accepting side.** RUDP makes a channel ESTABLISHED on the `HS_OPEN` alone, in the same call that sends `HS_ACCEPT`. Its next pulse sends one empty `CHANNEL` packet. Data that the accepting side writes goes out at once, to an address that has not sent one valid `CHANNEL` packet, and RUDP sends unacked data again in each pulse until the channel idles out. So a protocol on RUDP must let the opener speak first. CesPlex does (section 6).
-
-An `HS_OPEN` proves no address, but the accepting side keeps a channel, and CesPlex keeps a session, for it until the idle time ends. The limit of 8 channels is for each address and port, and no limit applies for each address block. So a party off the path can fill the memory of a server with forged opens.
+**The accepting side.** An `HS_OPEN` makes no channel. RUDP keeps a small record of it, for 5 to 10 s, in a table of at most 2,048 records, and answers with `HS_ACCEPT`. The first `CHANNEL` packet with the token proves the address of the opener. RUDP makes the channel then, and CesPlex makes its session. So the accepting side sends no data to an address that is not proven. New records push out old ones when the table is full.
 
 **Integrity.** Each RUDP packet has a CRC32C trailer. It catches corruption, not tampering.
 
@@ -97,7 +95,7 @@ An `HS_OPEN` proves no address, but the accepting side keeps a channel, and CesP
 - The CES rpc port allows 8 channels for each address and port (`max_channels_per_peer` in the `[rpc_rudp]` table).
 - A channel with no traffic for 60 s closes (`DEFAULT_RPC_RUDP_CHANNEL_IDLE_SECS`). A persistent channel is exempt.
 
-**Abuse signals.** A forged token on a `CHANNEL` or `HS_CLOSE` packet, and a reorder buffer overflow, are strong signals: MINX bans the address block of the source. A CRC failure, a stray packet and a truncated packet are soft signals: they feed the spam filter. `CesPlexClient`, `cesh dial` and the fc bridge build their `Rudp` with no `Minx`, so they do not ban. A server and a program endpoint build it with a `Minx`. A program endpoint also dials out on that `Rudp`, so it can ban the block of a server that it dials.
+**Abuse signals.** A peer that holds the token and sends past the receive window is a strong signal: MINX bans the address block of the source. A wrong token, a CRC failure, a stray packet and a truncated packet are soft signals: they feed the spam filter. `CesPlexClient`, `cesh dial` and the fc bridge build their `Rudp` with no `Minx`, so they do not ban. A server and a program endpoint build it with a `Minx`. A program endpoint also dials out on that `Rudp`, so it can ban the block of a server that it dials.
 
 **Closing.** `HS_CLOSE` carries the token. A graceful close waits until the send buffer drains. A `RudpStream::shutdown` before the channel is ESTABLISHED waits for ESTABLISHED when bytes went to RUDP before it, so that they go out first. With no bytes, it closes at once.
 
@@ -249,14 +247,12 @@ The page signs for the server key that cesweb reports, and it has no field for a
 
 | Party | Can | Cannot |
 | --- | --- | --- |
-| Off the path | Make a server send small replies to a forged address. The spam filter limits `INFO` and the empty `MESSAGE`. No limit for each address block applies to `HS_ACCEPT` and the empty `CHANNEL` packet. | Send on a RUDP channel; get a server hello or channel data sent to another address; guess a live channel id |
-| Off the path | Fill the memory of a server with forged opens, each kept until the idle time ends | — |
+| Off the path | Make a server send small replies to a forged address. The spam filter limits `INFO` and the empty `MESSAGE`. No limit for each address block applies to `HS_ACCEPT`. | Send on a RUDP channel; get a server hello or channel data sent to another address; guess a live channel id |
 | Off the path, with a ticket from its own address | Make the server answer one signed request to a forged address, for each ticket | Make the server send an unsigned reply to a forged address |
 | Off the path, with a ticket from its own address | Ban the address block of another address on the main port, with a bad proof of work | — |
 | Off the path | Fill the spam budget of an address block with about 200,000 forged `GET_INFO` packets. The server then drops the first contacts, the requests and the proofs of work of that block for one to two hours. | — |
 | On the path, reading only | Read each channel and each request | Use a signature at another server or on another channel |
 | On the path, reading and sending | Change the bytes of a raw pipe that it sees, which the program takes as commands of the bound key. End that channel. Change an unsigned reply. For each client, answer in place of the server with the challenge of a channel that it opened at that same server. The server then binds that channel to the client's key (section 6). For a client with no expected key, do the same with the hello of another server, and relay the bind and the per-op verbs there (rule 5) | Use a signature at another server, or open a channel as another key at another server, if the client expects a key |
-| On the path, reading and sending | Ban the address block of one end on the rpc port, with one packet that has a wrong token | — |
 | On the path, reading and sending | Move the presence of a key, with a copy of its old signed request | Spend for that key |
 | A server that a client dials | Read and answer the channel. If the client expects no key: relay the bind and the per-op verbs to another server (rule 5) | Use the client's bind or per-op verbs elsewhere, if the client expects a key |
 | A gateway (cesweb, MinxProxy) | All that it relays: read, change, choose the server key. cesweb: get the private key of a person, if it serves a changed page. | — |
@@ -265,7 +261,6 @@ The page signs for the server key that cesweb reports, and it has no field for a
 | A server | Bill and pay as it likes, in its own ledger | Change another server's ledger |
 
 These effects reach past one channel:
-- a packet with a wrong token bans an address block on the rpc port;
 - a bad proof of work with a forged address bans an address block on the main port;
 - forged first contacts fill the spam budget of an address block;
 - bytes on a raw pipe to a program are commands of the bound key, and their effect can outlast the channel;
@@ -287,9 +282,7 @@ These effects reach past one channel:
 ## 13. Open items
 
 - `SYS_RPC` speaks as the server, for each program on it. Which identity it should show is a design question.
-- RUDP does not stop an accepting side that writes first. Each protocol on it must let the opener speak first.
 - A MINX ticket is not tied to an address in the reference implementation. So a bad proof of work with a forged source address bans the block of that address (section 3).
-- A packet with a wrong token bans the address block that it claims, on the rpc port (section 11).
 - A ban ends only when later bans rotate the table, so on a quiet port it does not end (section 3).
 - Forged first contacts can fill the spam budget of an address block (section 11).
 - The spent proofs of work are in memory, and the default `pow_delay` is 0, so a spent solution is good again after a restart.
@@ -299,7 +292,6 @@ These effects reach past one channel:
 - After a restart, a copy of a signed hop that is less than one hour old debits its sender one more time (section 5).
 - Autoexec runs a stored signed request at each boot, with no nonce and no time check (section 5).
 - `HDATA` is not compared with the data of a `PROVE_WORK`, so a party on the path can change a peer advertisement (section 3).
-- Forged opens can fill the memory of a server: each one keeps a channel and a CesPlex session until the idle time ends (section 4).
 - A copy of a `CES_NONCELESS` read runs again with no fee, for 65 to 130 minutes (section 6).
 - The table from address to key of the presence has no size limit (section 5).
 - `cesh dial` and the fc bridge do not check the signature of the `ATTACH` response (section 6).
