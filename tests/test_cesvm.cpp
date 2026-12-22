@@ -4133,4 +4133,58 @@ BOOST_AUTO_TEST_CASE(SyscallVerifySigTakesTheWholeMessage) {
   BOOST_CHECK_EQUAL(host.seen, 2000u);
 }
 
+// A run that queues itself for time 0 gets one turn in each tick, and the other
+// runs that are due get theirs.
+BOOST_FIXTURE_TEST_CASE(ARunForTheNextTickWaitsForIt, CesFixture) {
+  const uint64_t kNoCap = std::numeric_limits<uint64_t>::max();
+  // Input: the key to pay (cells 0..3), and 1 in cell 4 to run again.
+  VmProgram p;
+  p.sysTransfer({.destKeyPtr = Imm(CESVM_IO_INPUT), .amount = Imm(1)});
+  p.ifThen(Ref(CESVM_IO_INPUT + 4), [&](VmProgram& b) {
+    b.sysSchedule({.assetKeyPtr = Imm(CESVM_IO_SELF_KEY), .budget = Imm(1'000'000),
+                   .childAllowance = Imm(kNoCap), .inputPtr = Imm(CESVM_IO_INPUT),
+                   .inputLen = Imm(40), .timeUs = Imm(0)});
+  });
+  p.term();
+  minx::Hash payer; payer.fill(0x73);
+  CES_REQUIRE_OK(client->createAsset(payer, p.buildBootBlock(), 30));
+
+  // Queues the program in its input (cells 0..3) for 50 ms later, with the
+  // input in cells 4..8.
+  VmProgram s;
+  s.time();
+  s.add(Ref(CESVM_CELL_R), Imm(50'000));
+  s.set(Imm(40), Ref(CESVM_CELL_R));
+  s.sysSchedule({.assetKeyPtr = Imm(CESVM_IO_INPUT), .budget = Imm(1'000'000),
+                 .childAllowance = Imm(kNoCap), .inputPtr = Imm(CESVM_IO_INPUT + 4),
+                 .inputLen = Imm(40), .timeUs = Ref(40)});
+  s.term();
+  minx::Hash later; later.fill(0x74);
+  CES_REQUIRE_OK(client->createAsset(later, s.buildBootBlock(), 30));
+
+  const minx::Hash chain = KeyPair().getPublicKeyAsHash();
+  const minx::Hash other = KeyPair().getPublicKeyAsHash();
+  server->_brr(chain, 1000);
+  server->_brr(other, 1000);
+  server->_drainLogic();
+  const auto input = [](const minx::Hash& dest, uint64_t again) {
+    ces::Bytes in(dest.begin(), dest.end());
+    ces::Buffer::putLE<uint64_t>(in, again);
+    return in;
+  };
+  ces::Bytes forLater(payer.begin(), payer.end());
+  const ces::Bytes pay = input(other, 0);
+  forLater.insert(forLater.end(), pay.begin(), pay.end());
+  BOOST_REQUIRE(server->_executeScheduledRunSync(getMyId(), later, 1'000'000, kNoCap,
+                                                 forLater));
+  BOOST_REQUIRE(server->_executeScheduledRunSync(getMyId(), payer, 1'000'000, kNoCap,
+                                                 input(chain, 1)));
+
+  ces::sleep(600);   // about 6 ticks
+  server->_drainLogic();
+  BOOST_CHECK_GE(server->_balanceOf(chain), 1000 + 2);
+  BOOST_CHECK_LE(server->_balanceOf(chain), 1000 + 50);
+  BOOST_CHECK_EQUAL(server->_balanceOf(other), 1000 + 1);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

@@ -8866,14 +8866,18 @@ void CesServer::cronTick(const boost::system::error_code& ec) {
   uint64_t now = getMicrosSinceEpoch();
   uint64_t deadline = now + CesConfig::CRON_TICK_DEADLINE_MS * 1000;
 
-  while (!scheduledRuns_.empty()) {
-    auto it = scheduledRuns_.begin();
-    if (it->first.timeUs > now) break; // not expired yet
+  // A run that is queued during this tick waits for the next one, also when its
+  // time is over. Otherwise a program that queues itself for "now" uses the
+  // whole tick, and no other entry gets its turn.
+  const uint64_t seqEnd = scheduledSeq_;
+  for (auto it = scheduledRuns_.begin();
+       it != scheduledRuns_.end() && it->first.timeUs <= now;) {
+    if (it->first.seq >= seqEnd) { ++it; continue; }
 
     LOGTRACE << "cronTick: executing entry"
              << VAR(it->first.timeUs) << VAR(now);
     auto run = std::move(it->second);
-    scheduledRuns_.erase(it);
+    it = scheduledRuns_.erase(it);
     // Swallow any exception that escapes executeScheduledRun (host
     // lambda throwing, logkv serialization error, std::bad_alloc, etc.).
     // The scheduledRuns_ entry has already been erased above, so the
