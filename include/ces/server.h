@@ -2624,6 +2624,13 @@ private:
     uint64_t lastDecayTime = 0; // unix seconds; decay clock, reset on each grief increment
   };
 
+  // The order in which the peer file and the peer miner keep peers when there
+  // are more than max_peers: the operator's own peers, then the most inbound PoW.
+  static bool keepPeerFirst(const PeerEntry& a, const PeerEntry& b) {
+    if (a.outbound != b.outbound) return a.outbound;
+    return a.totalInboundPoW > b.totalInboundPoW;
+  }
+
   std::mutex peerTableMutex_;
   std::vector<PeerEntry> peerTable_;
   void upsertPeer(const minx::Hash& ckey, const std::string& address,

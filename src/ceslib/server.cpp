@@ -8181,10 +8181,7 @@ void CesServer::savePeerData() {
   sorted.erase(std::remove_if(sorted.begin(), sorted.end(),
     [&](const PeerEntry& p) { return p.bannedUntil != 0 && nowSecs < p.bannedUntil; }),
     sorted.end());
-  // Sort by totalInboundPoW descending, take top 100
-  std::sort(sorted.begin(), sorted.end(), [](const PeerEntry& a, const PeerEntry& b) {
-    return a.totalInboundPoW > b.totalInboundPoW;
-  });
+  std::sort(sorted.begin(), sorted.end(), keepPeerFirst);
   if (sorted.size() > maxPersistedPeers()) sorted.resize(maxPersistedPeers());
 
   try {
@@ -8286,16 +8283,13 @@ void CesServer::peerMinerLoop() {
       }
     }
 
-    // Snapshot top 100 peers by totalInboundPoW for this round
+    // The peers of this round: at most max_peers, in the order of keepPeerFirst.
     std::vector<PeerEntry> candidates;
     {
       std::lock_guard lock(peerTableMutex_);
       candidates = peerTable_;
     }
-    std::sort(candidates.begin(), candidates.end(),
-      [](const PeerEntry& a, const PeerEntry& b) {
-        return a.totalInboundPoW > b.totalInboundPoW;
-      });
+    std::sort(candidates.begin(), candidates.end(), keepPeerFirst);
     if (candidates.size() > maxPersistedPeers()) candidates.resize(maxPersistedPeers());
 
     // Two disjoint mining modes, selected by peer.outbound:

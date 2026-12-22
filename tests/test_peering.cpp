@@ -1657,6 +1657,32 @@ BOOST_AUTO_TEST_CASE(SettlementFollowsTheEndpointOfThePeer) {
   CES_CHECK_OK(f.get());
 }
 
+// An outbound peer of the operator stays in the peer file when more than
+// max_peers inbound miners have more PoW.
+BOOST_AUTO_TEST_CASE(OutboundPeersAreKeptBeforeInboundMiners) {
+  bfs::path dir = makeUniqueTempDir("ces_peer_pinned");
+  minx::Hash priv; priv.fill(0xCD);
+  CesConfig cfg = makePeeringConfig(dir, priv);
+  cfg.maxPeers = 5;
+  minx::Hash mine; mine.fill(0x77);
+  {
+    CesServer srv(cfg);
+    for (int i = 1; i <= 8; ++i) {
+      minx::Hash k; k.fill(static_cast<uint8_t>(i));
+      srv._upsertPeerForTest(k, "10.0.0." + std::to_string(i) + ":5000", 1000);
+    }
+    srv._addOutboundPeer(mine, "10.0.1.1:5000");   // as the dashboard does
+  }
+  CesServer again(cfg);
+  bool kept = false;
+  for (auto& p : again._peerSnapshot())
+    if (p.ckey == mine) kept = p.outbound;
+  BOOST_CHECK_MESSAGE(kept, "the operator's peer is not in peerdata.toml");
+  BOOST_CHECK_EQUAL(again._peerSnapshot().size(), 5u);
+  boost::system::error_code ec;
+  bfs::remove_all(dir, ec);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 // Resolver::fillHost — give an advertised peer address a routable host from the
