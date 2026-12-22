@@ -1784,4 +1784,24 @@ BOOST_AUTO_TEST_CASE(ALateReadOfAPricedFileIsPaidOneTime) {
   BOOST_ERROR("the ledger never stopped between the state query and the read");
 }
 
+// A put on a name that another key has pays nothing into the file of that key.
+BOOST_AUTO_TEST_CASE(APutOnTheFileOfAnotherKeyPaysNothing) {
+  auto balanceOf = [&](const KeyPair& k) {
+    server->_drainLogic();
+    return server->_l2ProgramAccountBalanceSync(k.getPublicKeyAsHash());
+  };
+  rpc->ok("file_put", p({{"path", "/p/taken.txt"}, {"data", "mine"}, {"deposit", 5'000'000}}));
+  const int64_t file = num(rpc->ok("file_stat", p({{"path", "/p/taken.txt"}})), "balance");
+  const int64_t before = balanceOf(friendKey);
+  rpc->err("file_put", p({{"path", "/p/taken.txt"}, {"data", "a longer text"}, {"account", "@1"},
+                          {"deposit", 1'000'000'000}}),
+           "NOT_OWNER", true);
+  BOOST_CHECK_GT(balanceOf(friendKey), before - 1'000'000);   // query fees only
+  BOOST_CHECK_LE(num(rpc->ok("file_stat", p({{"path", "/p/taken.txt"}})), "balance"), file);
+
+  // The owner still can.
+  rpc->ok("file_put", p({{"path", "/p/taken.txt"}, {"data", "a longer text"},
+                         {"deposit", 5'000'000}}));
+}
+
 BOOST_AUTO_TEST_SUITE_END()

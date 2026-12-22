@@ -56,7 +56,8 @@ uint64_t upfrontRent(uint64_t size, uint64_t feeFileRent) {
 }
 
 DiskPut putDiskFileChunks(const std::function<CesClient&()>& getMain, CesFileClient& fc,
-                          const std::string& remote, uint64_t totalSize, uint64_t deposit,
+                          const minx::Hash& signer, const std::string& remote,
+                          uint64_t totalSize, uint64_t deposit,
                           const std::function<bool(uint64_t offset, size_t len, ces::Bytes& out)>&
                               readChunk) {
   DiskPut out;
@@ -89,6 +90,12 @@ DiskPut putDiskFileChunks(const std::function<CesClient&()>& getMain, CesFileCli
   const bool hidden = src == CES_ERROR_NOT_OWNER && remote.rfind("/m/", 0) == 0;
   if (src == CES_OK) {
     if (!serverZone) {
+      // Anyone can pay a deposit, and only the owner can write. So without this
+      // check the deposit goes to another person, and the put fails after it.
+      if (info.ownerPubkey != signer) {
+        step("put", CES_ERROR_NOT_OWNER);
+        return out;
+      }
       // Top up for the write cost, the upfront rent on any growth (burned), and a
       // 15-min rent float for the whole file, which also pays the rent during the
       // upload. An explicit deposit comes on top.
@@ -157,14 +164,15 @@ DiskPut putDiskFileChunks(const std::function<CesClient&()>& getMain, CesFileCli
 
 }  // namespace
 
-DiskPut putDiskFile(CesClient& cc, CesFileClient& fc, const std::string& remote,
-                    const ces::Bytes& bytes, uint64_t deposit) {
-  return putDiskFile([&cc]() -> CesClient& { return cc; }, fc, remote, bytes, deposit);
+DiskPut putDiskFile(CesClient& cc, CesFileClient& fc, const minx::Hash& signer,
+                    const std::string& remote, const ces::Bytes& bytes, uint64_t deposit) {
+  return putDiskFile([&cc]() -> CesClient& { return cc; }, fc, signer, remote, bytes, deposit);
 }
 
 DiskPut putDiskFile(const std::function<CesClient&()>& getMain, CesFileClient& fc,
-                    const std::string& remote, const ces::Bytes& bytes, uint64_t deposit) {
-  return putDiskFileChunks(getMain, fc, remote, bytes.size(), deposit,
+                    const minx::Hash& signer, const std::string& remote,
+                    const ces::Bytes& bytes, uint64_t deposit) {
+  return putDiskFileChunks(getMain, fc, signer, remote, bytes.size(), deposit,
                            [&bytes](uint64_t at, size_t n, ces::Bytes& chunk) {
                              chunk.assign(bytes.begin() + static_cast<ptrdiff_t>(at),
                                           bytes.begin() + static_cast<ptrdiff_t>(at + n));
@@ -173,8 +181,9 @@ DiskPut putDiskFile(const std::function<CesClient&()>& getMain, CesFileClient& f
 }
 
 DiskPut putDiskFileFrom(const std::function<CesClient&()>& getMain, CesFileClient& fc,
-                        const std::string& remote, const std::string& localPath,
-                        uint64_t deposit, std::string& localErr) {
+                        const minx::Hash& signer, const std::string& remote,
+                        const std::string& localPath, uint64_t deposit,
+                        std::string& localErr) {
   localErr.clear();
   namespace fs = std::filesystem;
   std::error_code ec;
@@ -194,7 +203,7 @@ DiskPut putDiskFileFrom(const std::function<CesClient&()>& getMain, CesFileClien
     return {};
   }
   return putDiskFileChunks(
-      getMain, fc, remote, totalSize, deposit,
+      getMain, fc, signer, remote, totalSize, deposit,
       [&in, &localPath, &localErr](uint64_t at, size_t n, ces::Bytes& chunk) {
         in.seekg(static_cast<std::streamoff>(at), std::ios::beg);
         chunk.resize(n);

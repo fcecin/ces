@@ -2632,7 +2632,8 @@ int ceshRun(int argc, char* argv[]) {
       // ---- put ----
       if (cmd_dfp->parsed()) {
         std::string remote = normalizePath(df_remote_arg);
-        const DiskPut put = putDiskFile(cc, cfc, remote, putBytes, df_deposit_arg);
+        const DiskPut put = putDiskFile(cc, cfc, actorKey.getPublicKeyAsHash(), remote,
+                                        putBytes, df_deposit_arg);
         if (put.rc != CES_OK) {
           std::cerr << "Error: " << put.what << " failed: " << errorString(put.rc) << "\n";
           return 1;

@@ -20,18 +20,21 @@ struct DiskPut {
 // Create `remote` with `bytes`, or give it these bytes. `deposit` is raw credits
 // for the file's balance. With 0, the deposit is the write cost and the rent of
 // a short time, and the prices come from a paid builtin-info on `cc`.
-DiskPut putDiskFile(ces::CesClient& cc, ces::CesFileClient& fc, const std::string& remote,
-                    const ces::Bytes& bytes, uint64_t deposit);
+// `signer` is the key of `fc`. A file that another key owns fails with NOT_OWNER
+// before the deposit.
+DiskPut putDiskFile(ces::CesClient& cc, ces::CesFileClient& fc, const minx::Hash& signer,
+                    const std::string& remote, const ces::Bytes& bytes, uint64_t deposit);
 
 // Same as above, resolving the main-port client lazily only when `deposit == 0`.
 DiskPut putDiskFile(const std::function<ces::CesClient&()>& getMain, ces::CesFileClient& fc,
-                    const std::string& remote, const ces::Bytes& bytes, uint64_t deposit);
+                    const minx::Hash& signer, const std::string& remote,
+                    const ces::Bytes& bytes, uint64_t deposit);
 
 // Stream a local regular file directly to `remote` in fixed-size chunks without
 // loading the whole file into memory. Sets `localErr` on local file/read errors.
 DiskPut putDiskFileFrom(const std::function<ces::CesClient&()>& getMain, ces::CesFileClient& fc,
-                        const std::string& remote, const std::string& localPath,
-                        uint64_t deposit, std::string& localErr);
+                        const minx::Hash& signer, const std::string& remote,
+                        const std::string& localPath, uint64_t deposit, std::string& localErr);
 
 struct DiskGet {
   uint8_t rc = 0;        // the code of a failed read

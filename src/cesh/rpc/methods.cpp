@@ -368,12 +368,13 @@ json::object filePut(Session& s, Params& p) {
     badParams("a file has at least 1 byte");
   }
   auto getMain = [&s]() -> CesClient& { return s.main(); };
+  const minx::Hash signer = s.signer().getPublicKeyAsHash();
   DiskPut put;
   std::string localErr;
   const uint8_t rc = s.file(false, [&](CesFileClient& fc) {
     put = local.empty()
-        ? putDiskFile(getMain, fc, path, bytes, deposit)
-        : putDiskFileFrom(getMain, fc, path, local, deposit, localErr);
+        ? putDiskFile(getMain, fc, signer, path, bytes, deposit)
+        : putDiskFileFrom(getMain, fc, signer, path, local, deposit, localErr);
     // After a change the upload must not run again: it can pay a deposit twice.
     if (!localErr.empty()) return uint8_t(CES_OK);
     return put.changed ? uint8_t(CES_OK) : put.rc;
