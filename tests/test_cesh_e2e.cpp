@@ -1349,6 +1349,20 @@ BOOST_AUTO_TEST_CASE(APaymentWithNoReplyIsNotCalledRefused) {
   assertNotContains(refused.out, "can have taken place");
 }
 
+// `keys add` with no -w writes no file, and says so, as `keys gen` does. A key
+// with a prefix has its own algorithm.
+BOOST_AUTO_TEST_CASE(KeysAddNoSaveWarns) {
+  const std::string key = "01" + KeyPair(KeyAlgo::SECP256K1).getPrivateKeyHexStr();
+  auto r = run(cmd("keys add " + key));
+  BOOST_CHECK_EQUAL(r.exitCode, 0);
+  assertContains(r.out, "Added secp256k1");
+  assertContains(r.out, "NOT saved");
+
+  auto saved = run(cmd("keys add " + key + " -w added_key.dat"));
+  BOOST_CHECK_EQUAL(saved.exitCode, 0);
+  assertNotContains(saved.out, "NOT saved");
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 // ============================================================================

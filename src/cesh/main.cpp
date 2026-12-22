@@ -1283,13 +1283,21 @@ int ceshRun(int argc, char* argv[]) {
     if (cmd_keys_add->parsed()) {
       try {
         wallet.addKey(keys_add_arg, algo);
+        // A key with a prefix (66 characters) names its own algorithm.
+        const bool secp = keys_add_arg.size() == 66
+          ? Wallet::loadKey(keys_add_arg).getAlgorithm() == KeyAlgo::SECP256K1
+          : opt_secp;
         std::cout << "Added "
-                  << (opt_secp ? "secp256k1" : "ed25519")
+                  << (secp ? "secp256k1" : "ed25519")
                   << " key to wallet.\n";
       } catch (std::exception& e) {
         std::cerr << "Error: " << e.what() << "\n";
         return 1;
       }
+      if (!cmd_keys_add->count("-w"))
+        std::cerr << "WARNING: the key was NOT saved anywhere; re-run with "
+                     "-w [path] to write it to a wallet file. Keep your copy "
+                     "of the key until then.\n";
     }
 
     if (cmd_keys_list->parsed()) {

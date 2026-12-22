@@ -37,7 +37,8 @@ key of the wallet to the first.
 | `cesh keys add <privkey> -w PATH` | Add an existing private key to the wallet file |
 | `cesh keys export` | Print a `CESH_WALLET=...` line with all keys |
 
-Without `-w`, `keys gen` prints the new keys and does not save them.
+Without `-w`, nothing is saved: `keys gen` only prints the new keys, and
+`keys add` only checks the key.
 
 ## Safety
 
