@@ -3977,4 +3977,51 @@ BOOST_AUTO_TEST_CASE(ARunWithANonceIsForNow) {
   fs::remove_all(dir, ec);
 }
 
+// A run on the wire for a later time pays for its place in the schedule, as a
+// program does with SYS_SCHEDULE. A place that nobody can pay is refused.
+BOOST_FIXTURE_TEST_CASE(AWireRunForLaterPaysForItsPlace, CesFixture) {
+  const minx::Hash me = clientKey.getPublicKeyAsHash();
+  const HashPrefix srv =
+    Account::getMapKey(server->_serverKeyPair().getPublicKeyAsHash());
+  const minx::SockAddr addr(boost::asio::ip::address_v6::loopback(), 40000);
+  const auto fill = [&](auto& req, uint64_t time) {
+    req.originId = me;
+    req.serverId = srv;
+    req.reqNonce = server->_nonceOf(me) + 1;
+    req.budget = 0;
+    req.time = time;
+  };
+  for (const bool alias : {false, true}) {
+    const auto runAt = [&](uint64_t time) {
+      minx::Bytes bytes;
+      if (alias) {
+        CesRunAlias req;
+        fill(req, time);
+        req.aliasId = 1;
+        bytes = req.toBytes(clientKey);
+      } else {
+        CesRunAsset req;
+        fill(req, time);
+        req.assetId.fill(0x74);
+        bytes = req.toBytes(clientKey);
+      }
+      server->incomingMessage(addr, minx::MinxMessage{0, 0, 0, bytes});
+      server->_drainLogic();
+    };
+    const size_t queued = server->_scheduledRunCount();
+    const int64_t before = server->_balanceOf(me);
+
+    runAt(getMicrosSinceEpoch() + 3'600'000'000ULL);   // in one hour
+    BOOST_CHECK_EQUAL(server->_scheduledRunCount(), queued + 1);
+    // (10000 + 100 for each second) * the gas factor.
+    const int64_t gas = static_cast<int64_t>(BASE_FEE_VM_MULT);
+    const int64_t paid = before - server->_balanceOf(me);
+    BOOST_CHECK_GE(paid, (10'000 + 100 * 3'590) * gas);
+    BOOST_CHECK_LE(paid, (10'000 + 100 * 3'600) * gas);
+
+    runAt(uint64_t{1} << 63);   // in 292,000 years
+    BOOST_CHECK_EQUAL(server->_scheduledRunCount(), queued + 1);
+  }
+}
+
 BOOST_AUTO_TEST_SUITE_END()

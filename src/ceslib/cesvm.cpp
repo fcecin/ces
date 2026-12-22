@@ -33,14 +33,6 @@ static constexpr uint8_t MAX_SHORT_VAL = CESVM_MAX_SHORT_VAL;
 // Plain unit conversion for the SYS_SCHEDULE gas formula.
 static constexpr uint64_t US_PER_SEC = 1'000'000;
 
-// Gas for a place in the schedule: a base, and a price for each second of the
-// delay. The seconds and the rest are priced apart, so that no product wraps.
-static constexpr uint64_t scheduleHostingCost(uint64_t delayUs) {
-  return CESVM_SCHEDULE_BASE_COST +
-         CESVM_SCHEDULE_PER_SEC * (delayUs / US_PER_SEC) +
-         CESVM_SCHEDULE_PER_SEC * (delayUs % US_PER_SEC) / US_PER_SEC;
-}
-
 CesVM::CesVM() : rng_(std::random_device{}()) {
   std::memset(io_, 0, sizeof(io_));
 }

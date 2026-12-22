@@ -4991,6 +4991,17 @@ bool CesServer::fireAccountHook(const minx::Hash& accountKey, uint16_t wantOp,
 // executeVmRun.
 // ----------------------------------------------------------------------------
 
+uint64_t CesServer::schedulePlaceFee(uint64_t timeUs, uint32_t reqNonce) const {
+  const uint64_t now = getMicrosSinceEpoch();
+  if (reqNonce == CES_NONCELESS || timeUs <= now)
+    return 0;
+  const uint64_t mult =
+    std::max<uint64_t>(1, discountFee(FeeKind::VMMult, cfg_.feeVmMult));
+  const uint64_t gas = scheduleHostingCost(timeUs - now);
+  constexpr uint64_t kMax = std::numeric_limits<uint64_t>::max();
+  return gas > kMax / mult ? kMax : gas * mult;
+}
+
 void CesServer::handleRunAsset(const CesRunAsset& req,
                                 const HashPrefix& originPrefix,
                                 const SockAddr& addr,
@@ -5022,9 +5033,10 @@ void CesServer::handleRunAsset(const CesRunAsset& req,
   res.reqNonce = effectiveNonce;
 
   // --- Pre-execution: validate and debit gas ---
+  const uint64_t place = schedulePlaceFee(req.time, req.reqNonce);
   {
     auto origin = accounts_.get(originPrefix);
-    uint8_t rc = origin.validateSpend(0, req.budget, effectiveNonce,
+    uint8_t rc = origin.validateSpend(req.budget, place, effectiveNonce,
                                       resolveFee(-1, cfg_.getFeeError()));
     if (rc != CES_OK) {
       // No gas debited — nothing committed. Leave the dedup unrecorded so a
@@ -5036,7 +5048,7 @@ void CesServer::handleRunAsset(const CesRunAsset& req,
     // Reserve the full budget upfront (WAL-logged, nonce incremented).
     // Unused portion is refunded once the VM finishes — see the
     // refund block after vm.execute returns.
-    origin.reserve(req.budget);
+    origin.reserve(req.budget + place);
     accounts_.checkFlush();
   }
 
@@ -5048,23 +5060,20 @@ void CesServer::handleRunAsset(const CesRunAsset& req,
   notePresence(originPrefix, addr);   // the program can push to its caller
 
   // --- Scheduled execution? ---
-  if (req.time > 0 && req.reqNonce != CES_NONCELESS) {
-    uint64_t now = getMicrosSinceEpoch();
-    if (req.time > now) {
-      // Schedule for future execution. Gas was already debited above, so
-      // mark the run prepaid (executeScheduledRun must not debit again).
-      // The allowance cap travels verbatim into the eventual execution.
-      res.rcode = scheduleRun(originPrefix, req.assetId, req.budget,
-                              req.allowance, req.input, req.time,
-                              /*prepaid=*/true);
-      if (res.rcode != CES_OK) {
-        // Nothing was queued — refund the upfront budget.
-        auto refund = accounts_.get(originPrefix);
-        if (refund.exists()) refund.credit(req.budget);
-      }
-      sendSignedReply(addr, msg, std::move(res));
-      return;
+  if (place > 0) {
+    // Schedule for future execution. Gas was already debited above, so
+    // mark the run prepaid (executeScheduledRun must not debit again).
+    // The allowance cap travels verbatim into the eventual execution.
+    res.rcode = scheduleRun(originPrefix, req.assetId, req.budget,
+                            req.allowance, req.input, req.time,
+                            /*prepaid=*/true);
+    if (res.rcode != CES_OK) {
+      // Nothing was queued: refund the budget and the price of the place.
+      auto refund = accounts_.get(originPrefix);
+      if (refund.exists()) refund.credit(req.budget + place);
     }
+    sendSignedReply(addr, msg, std::move(res));
+    return;
   }
 
   // --- Load program asset ---
@@ -5149,16 +5158,17 @@ void CesServer::handleRunAlias(const CesRunAlias& req,
   res.reqNonce = effectiveNonce;
 
   // --- Pre-execution: validate and debit gas ---
+  const uint64_t place = schedulePlaceFee(req.time, req.reqNonce);
   {
     auto origin = accounts_.get(originPrefix);
-    uint8_t rc = origin.validateSpend(0, req.budget, effectiveNonce,
+    uint8_t rc = origin.validateSpend(req.budget, place, effectiveNonce,
                                       resolveFee(-1, cfg_.getFeeError()));
     if (rc != CES_OK) {
       res.rcode = rc;
       sendSignedReply(addr, msg, std::move(res));
       return;
     }
-    origin.reserve(req.budget);
+    origin.reserve(req.budget + place);
     accounts_.checkFlush();
   }
 
@@ -5167,19 +5177,16 @@ void CesServer::handleRunAlias(const CesRunAlias& req,
   notePresence(originPrefix, addr);   // the program can push to its caller
 
   // --- Scheduled execution? ---
-  if (req.time > 0 && req.reqNonce != CES_NONCELESS) {
-    uint64_t now = getMicrosSinceEpoch();
-    if (req.time > now) {
-      res.rcode = scheduleRun(originPrefix, minx::Hash{}, req.budget,
-                              req.allowance, req.input, req.time,
-                              /*prepaid=*/true, req.aliasId);
-      if (res.rcode != CES_OK) {
-        auto refund = accounts_.get(originPrefix);
-        if (refund.exists()) refund.credit(req.budget);
-      }
-      sendSignedReply(addr, msg, std::move(res));
-      return;
+  if (place > 0) {
+    res.rcode = scheduleRun(originPrefix, minx::Hash{}, req.budget,
+                            req.allowance, req.input, req.time,
+                            /*prepaid=*/true, req.aliasId);
+    if (res.rcode != CES_OK) {
+      auto refund = accounts_.get(originPrefix);
+      if (refund.exists()) refund.credit(req.budget + place);
     }
+    sendSignedReply(addr, msg, std::move(res));
+    return;
   }
 
   // --- Load the inline program ---

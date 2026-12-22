@@ -683,6 +683,14 @@ static constexpr uint64_t CESVM_CRASH_FEE = 1000000;
 // Cost to schedule a delayed runAsset (base + per second of hosting)
 static constexpr uint64_t CESVM_SCHEDULE_BASE_COST = CESVM_COST_PER_OP * 100;  // 10000
 static constexpr uint64_t CESVM_SCHEDULE_PER_SEC = CESVM_COST_PER_OP;           // 100
+// Gas for a place in the schedule: a base, and a price for each second of the
+// delay. The seconds and the rest are priced apart, so that no product wraps.
+// SYS_SCHEDULE, SYS_SCHEDULE_ALIAS and a wire run for a later time pay it.
+constexpr uint64_t scheduleHostingCost(uint64_t delayUs) {
+  return CESVM_SCHEDULE_BASE_COST +
+         CESVM_SCHEDULE_PER_SEC * (delayUs / 1'000'000) +
+         CESVM_SCHEDULE_PER_SEC * (delayUs % 1'000'000) / 1'000'000;
+}
 
 // Account-hook free grant = MINIMUM COMPUTE: the fixed gas budget every trigger
 // run starts with, sized as N instructions + M asset reads (not as a fraction

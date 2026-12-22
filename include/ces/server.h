@@ -1946,6 +1946,9 @@ private:
   // handleRunAsset.
   void handleRunAlias(const CesRunAlias& req, const HashPrefix& originPrefix,
                       const SockAddr& addr, const MinxMessage& msg);
+  // What a wire run pays for its place in the schedule, on top of its budget: 0
+  // for a run for now, else what a program pays with SYS_SCHEDULE.
+  uint64_t schedulePlaceFee(uint64_t timeUs, uint32_t reqNonce) const;
 
   // CES_GOSSIP: sink-or-dedup, collect the sender's budget (leg 2), skim, fan
   // out, ack the charge (leg 1), deliver to local programs.

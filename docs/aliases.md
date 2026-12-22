@@ -165,8 +165,9 @@ The run boots the cell's inline code area with:
 
 Nonceless dedup and future-time scheduling work exactly as in
 `CES_RUN_ASSET` (a future `time` enqueues a prepaid scheduled run; the op is
-re-checked at fire time). Result carries rcode, vmError, budgetUsed,
-allowanceUsed, output (up to 1024 bytes).
+re-checked at fire time). A run for later also pays for its place in the
+schedule, the hosting cost of `SYS_SCHEDULE`, on top of the budget. Result
+carries rcode, vmError, budgetUsed, allowanceUsed, output (up to 1024 bytes).
 
 ## 4. Executable cells
 
