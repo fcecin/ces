@@ -873,6 +873,31 @@ BOOST_FIXTURE_TEST_CASE(ABadAddressGivesOneError, LuaRpcFixture) {
   BOOST_CHECK_EQUAL(callText(launch(path), ""), "RRRRRR RRRRRR");
 }
 
+// A gossip from a program to a program on the same server pays it. The server
+// that hosts the destination is the sink, also for a gossip of its own program.
+BOOST_FIXTURE_TEST_CASE(AGossipToAProgramOnTheSameServerPaysIt, LuaRpcFixture) {
+  const std::string home = "/h/" + ownerKey.getPublicKeyHexStr();
+  const auto payeePk = deploy(home + "/payee.bin", "ces.conn.run()\n");
+  launch(home + "/payee.bin");
+  // The launch-time sink registration is posted to the logic strand.
+  std::this_thread::sleep_for(std::chrono::seconds(1));
+  const int64_t before = balanceOf(payeePk);
+  BOOST_REQUIRE_GT(before, 0);
+
+  const int64_t budget = 1'000'000;
+  deploy(home + "/payer.bin",
+    "ces.gossip.send('pay', " + std::to_string(budget) + ", '" +
+      luaBytes(payeePk.data(), 32) + "')\n"
+    "ces.conn.run()\n");
+  launch(home + "/payer.bin");
+
+  int64_t bal = before;
+  waitUntil([&] { bal = balanceOf(payeePk); return bal > before; });
+  BOOST_CHECK_GT(bal, before);
+  BOOST_CHECK_LE(bal - before, budget);
+  BOOST_CHECK_EQUAL(server->gossipSinkCount(), 1u);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 // ===========================================================================

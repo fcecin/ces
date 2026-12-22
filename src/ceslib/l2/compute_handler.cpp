@@ -1651,7 +1651,9 @@ void handleChildFrame(std::shared_ptr<Instance> inst) {
       if (budget > 0 && !fhPurchase(inst->owner->server_, inst->sourceName, budget))
         return;
       ces::Bytes m(body.data() + kMsgOff, body.data() + kMsgOff + mlen);
-      uint64_t fanned = server->originateGossip(m, budget, dest);
+      // A program in /s/ paid nothing, so a sink here gets nothing from it.
+      const uint64_t paid = isServerZone(inst->sourceName) ? 0 : budget;
+      uint64_t fanned = server->originateGossip(m, budget, dest, paid);
       // Refund the reserve-backpressure surplus (what couldn't fan out) to the
       // program's file_balance -- charge only what actually propagated. No-ops
       // on /s/ (decorative there).

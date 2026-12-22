@@ -7164,7 +7164,7 @@ void CesServer::handleGossip(const CesGossip& req, const SockAddr& addr,
 }
 
 uint64_t CesServer::originateGossip(const ces::Bytes& msg, uint64_t budget,
-                                   const Hash& dest) {
+                                   const Hash& dest, uint64_t paid) {
   // Author a gossip: msgId from author+time+msg, seed it seen so a loop-back
   // dedups, then fan out.
   Hash authorId = serverKeyPair_.getPublicKeyAsHash();
@@ -7177,6 +7177,25 @@ uint64_t CesServer::originateGossip(const ces::Bytes& msg, uint64_t budget,
   Hash msgId = sha256(seed.data(), seed.size());
 
   gossipSeen_.put(Account::getMapKey(msgId), GossipCharge{});
+  // This server hosts `dest`, so it is the sink, as in handleGossip. No peer
+  // gets the gossip.
+  if (gossipDestIsSinkablePubkey(dest)) {
+    const bool sunk = logicSync([&]() {
+      auto sit = localSinkKeys_.find(Account::getMapKey(dest));
+      if (sit == localSinkKeys_.end() || sit->second.first != dest) return false;
+      const uint64_t skim = std::min<uint64_t>(
+        paid, static_cast<uint64_t>(discountedFlatFee(-1, cfg_.feeTx, FeeKind::Tx)));
+      if (paid > skim && dest != authorId)   // for this server itself it burns
+        _brrInner(dest, static_cast<int64_t>(
+          std::min<uint64_t>(paid - skim, static_cast<uint64_t>(BALANCE_MAX))));
+      gossipSinkCount_.fetch_add(1, std::memory_order_relaxed);
+      return true;
+    });
+    if (sunk) {
+      deliverGossipLocal(authorId, authorId, msgId, dest, msg);
+      return budget;
+    }
+  }
   // Plan synchronously so the caller gets `fanned` (to refund the remainder).
   // Self-deliver, then dispatch on logicStrand_ (settlementClients_ is
   // strand-only). The author pays nothing to itself; the fan-out spends this

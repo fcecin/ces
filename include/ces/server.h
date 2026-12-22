@@ -1325,10 +1325,12 @@ public:
     uint64_t bannedUntil = 0;   // unix seconds; 0 = not banned
   };
   // Author and fan out a gossip from this server (no client, no ticket).
-  // Returns the amount actually fanned out; the caller may refund budget minus
-  // that (a program refunds it to its file_balance).
+  // Returns the amount actually used; the caller may refund budget minus that
+  // (a program refunds it to its file_balance). When this server hosts `dest`,
+  // the gossip ends here: `dest` gets `paid` (what the caller took for the budget,
+  // 0 for a program in /s/) less the fee, and all of the budget is used.
   uint64_t originateGossip(const ces::Bytes& msg, uint64_t budget,
-                           const Hash& dest);
+                           const Hash& dest, uint64_t paid = 0);
   // Count of gossips received and processed (non-sink).
   uint64_t gossipReceivedCount() const {
     return gossipRecvCount_.load(std::memory_order_relaxed);
