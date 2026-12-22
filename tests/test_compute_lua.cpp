@@ -1175,4 +1175,32 @@ ces.run()
   cc.disconnect();
 }
 
+// Client messages that nobody reads do not pile up in the program. Anybody can
+// send them for free, and the owner pays for the memory.
+BOOST_AUTO_TEST_CASE(UnreadMessagesDoNotGrowTheProgram) {
+  const std::string path = "/h/" + ownerKey.getPublicKeyHexStr() + "/deaf.lua";
+  uploadScript(path, "ces.run()\n", 5'000'000'000ULL);
+  const uint64_t instId = launchScript(path);
+  BOOST_REQUIRE(instId > 0);
+  BOOST_REQUIRE(waitInstanceConnected(*server, instId));
+  auto* h = server->computeHandler();
+  auto rss = [&]() -> uint64_t {
+    h->testForceTick();
+    for (const auto& s : h->snapshot())
+      if (s.pid == instId) return s.rssBytes;
+    return 0;
+  };
+  std::this_thread::sleep_for(std::chrono::milliseconds(500));
+  const uint64_t before = rss();
+  BOOST_REQUIRE_GT(before, 0u);
+  for (int i = 0; i < 400; ++i) {     // the pause lets the program read each batch
+    h->testFloodDeliver(instId, 1000);
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(500));
+  const uint64_t after = rss();
+  BOOST_REQUIRE_GT(after, 0u);        // it still runs
+  BOOST_CHECK_LT(after, before + 8u * 1024 * 1024);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

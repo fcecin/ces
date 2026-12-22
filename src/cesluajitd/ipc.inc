@@ -337,12 +337,18 @@ int try_read_frame_nonblocking(Frame& out) {
   return read_frame(out) ? 1 : -1;
 }
 
+// Anybody can send a client message for free, so a program that reads none
+// keeps this many. The host sheds at the same number (kMaxDeliverBacklog).
+constexpr size_t kMaxInboxFrames = 1024;
+
 // Stash a frame into the queue that matches its tag. CONN_* frames
 // arriving while the program is blocked on an API call go to g_conn_q;
 // ces.conn.run() drains it before reading new frames so the listener
 // callbacks never silently miss a connection event.
 void route_to_queue(Frame f) {
-  if (f.tag == TAG_DELIVER) g_inbox.push_back(std::move(f));
+  if (f.tag == TAG_DELIVER) {
+    if (g_inbox.size() < kMaxInboxFrames) g_inbox.push_back(std::move(f));
+  }
   else if (f.tag == TAG_API_REPLY) {
     if (g_io_waiters.find(f.corr_id) != g_io_waiters.end())
       g_io_ready.push_back(std::move(f));   // a parked coroutine awaits this reply
