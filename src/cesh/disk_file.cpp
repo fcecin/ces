@@ -211,6 +211,10 @@ DiskGet getDiskFile(CesFileClient& fc, const std::string& remote, uint64_t size,
 DiskGet getDiskFileTo(CesFileClient& fc, const std::string& remote, uint64_t size,
                       const std::string& path,
                       std::optional<uint64_t> maxPricePerKb) {
+  // Each read is paid, so find this before the first one.
+  std::error_code dirEc;
+  if (std::filesystem::is_directory(path, dirEc))
+    return {CES_OK, "the local destination is a directory: " + path, false};
   const uint64_t seq = gPartSeq.fetch_add(1, std::memory_order_relaxed);
   const std::filesystem::path part(
       path + ".part." + std::to_string(currentPid()) + "." + std::to_string(seq));

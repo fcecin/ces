@@ -445,4 +445,25 @@ BOOST_AUTO_TEST_CASE(EachPutLeavesRentForTheWholeFile) {
   }
 }
 
+// A directory as the destination fails before any paid read.
+BOOST_AUTO_TEST_CASE(GetIntoADirectoryPaysNothing) {
+  auto local = writeTempFile(tempDir, "todir.txt", "paid content");
+  BOOST_REQUIRE_EQUAL(
+    runShell(cmd("file put " + local + " /p/todir.txt --deposit 5000000")).exitCode, 0);
+  BOOST_REQUIRE_EQUAL(runShell(cmd("file set-price /p/todir.txt 500000")).exitCode, 0);
+  auto balance = [&] {
+    return std::stoull(extractField(runShell(cmd("file stat /p/todir.txt")).out, "Balance"));
+  };
+  const uint64_t before = balance();
+  fs::create_directory(tempDir / "sub");
+
+  for (const std::string dst : {".", "sub", "sub/"}) {
+    auto r = runShell(cmdW(secondWalletHex, "file get /p/todir.txt " + dst));
+    BOOST_CHECK_EQUAL(r.exitCode, 1);
+    assertContains(r.out, "is a directory", dst);
+  }
+  // The price of a read goes to the balance of the file: none came.
+  BOOST_CHECK_LE(balance(), before);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
