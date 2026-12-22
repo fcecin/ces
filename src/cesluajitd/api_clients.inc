@@ -188,7 +188,17 @@ int client_call(lua_State* L, Map& reg, OffloadJob job) {
     g_parked.insert(L);
     g_pool_client.ensure(g_client_pool_size);
     g_pool_client.submit(L, [job = std::move(job), &reg, id]() -> OffloadDeliver {
-      OffloadDeliver d = job();                       // worker: the blocking verb
+      // worker: the blocking verb. A throw goes through the deliver below too,
+      // which ends the call of the handle.
+      OffloadDeliver d;
+      try {
+        d = job();
+      } catch (const std::exception& e) {
+        d = [msg = std::string(e.what())](lua_State* L) -> int {
+          lua_pushnil(L); lua_pushlstring(L, msg.data(), msg.size());
+          return 2;
+        };
+      }
       return [d = std::move(d), &reg, id](lua_State* L) -> int {
         auto it = reg.find(id);                        // Lua thread (at resume)
         if (it != reg.end()) {

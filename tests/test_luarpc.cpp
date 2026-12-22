@@ -1372,4 +1372,37 @@ BOOST_FIXTURE_TEST_CASE(AVerbReadsTheHandleOneTime, LuaRpcFixture) {
   BOOST_CHECK_EQUAL(callText(launch(path), ""), "1 true");
 }
 
+// A path that does not fit the header of a request gives an error code, and the
+// next call on the same handle works.
+BOOST_FIXTURE_TEST_CASE(ALongPathDoesNotJamTheHandle, LuaRpcFixture) {
+  KeyPair beacon;
+  const auto beaconPk = beacon.getPublicKeyAsHash();
+  server->_brr(beaconPk, 1);   // expect 1 + 44
+  const std::string rpc = std::to_string(rpcPort);
+  const auto serverPk = server->_serverKeyPair().getPublicKeyAsHash();
+
+  const std::string path = "/h/" + ownerKey.getPublicKeyHexStr() + "/longpath.bin";
+  const std::string src =
+    "local B = '" + luaBytes(beaconPk.data(), 32) + "'\n"
+    "ces.spawn(function()\n"
+    "  local fc = ces.file_client('127.0.0.1:" + rpc + "', '"
+      + luaBytes(serverPk.data(), 32) + "')\n"
+    "  if not fc then ces.transfer(B, 2); return end\n"
+    "  local st, code = fc:stat('/p/' .. string.rep('a', 2000))\n"
+    "  if st or code ~= ces.err.BAD_INPUT then ces.transfer(B, 3); return end\n"
+    "  st, code = fc:stat('/p/nothing')\n"
+    "  if st or code ~= ces.err.FILE_NOT_FOUND then ces.transfer(B, 4); return end\n"
+    "  fc:close()\n"
+    "  ces.transfer(B, 44)\n"
+    "end)\n"
+    "ces.run()\n";
+  const auto progPk = deploy(path, src);
+  server->_brr(progPk, 100'000'000'000ull);
+  launch(path);
+
+  int64_t bal = 1;
+  waitUntil([&] { bal = balanceOf(beaconPk); return bal != 1; });
+  BOOST_CHECK_EQUAL(bal, 45);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

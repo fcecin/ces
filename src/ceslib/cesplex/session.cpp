@@ -645,6 +645,9 @@ public:
     Signature sig = ces::signPerOp(*signerKey_, verb, sp, bindDigest_);
     // [u32 len][salt+preamble][65 sig]
     const size_t total = 4 + signedPre.size() + ces::CES_PLEX_SIG_SIZE;
+    // The wire type holds at most one datagram. An envelope that does not fit
+    // it is empty, and its verb gives BAD_INPUT.
+    if (total > minx::MAX_DATA_SIZE) return {};
     minx::Bytes wire(total);
     minx::Buffer buf(wire);
     buf.put<uint32_t>(static_cast<uint32_t>(signedPre.size()));
