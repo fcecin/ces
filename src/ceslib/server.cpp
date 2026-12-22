@@ -1086,7 +1086,7 @@ public:
     uint64_t discKey = ces::Buffer::peek<uint64_t>(disc);
     auto it = server_.l2Registry_.find(discKey);
     if (it == server_.l2Registry_.end()) return CES_ERROR_UNSUPPORTED;
-    if (server_.l2CallsFull())
+    if (server_.l2CallsFull(/*fromVm=*/true))
       return CES_ERROR_QUEUE_FULL;   // backpressure; nothing burned
     // Burn: park `value` in the bottomless self-account. Undo-logged (caller
     // and self both saved), so an abort rolls it back; on commit executeVmRun
@@ -1094,6 +1094,7 @@ public:
     minx::Hash selfKey = server_.serverKeyPair_.getPublicKeyAsHash();
     if (uint8_t rc = transfer(selfKey, value); rc != CES_OK) return rc;
     CesServer::PendingL2Call p;
+    p.fromVm             = true;
     p.handler            = it->second;
     p.payerKey           = this->callerKey;
     p.value              = value;
@@ -4808,7 +4809,7 @@ CesServer::VmRunResult CesServer::executeVmRun(const VmRunRequest& req) {
     // the undo log; an aborted run never reaches here (newL2Calls discarded).
     for (auto& sp : newL2Calls) {
       sp->callId = l2NextCallId_++;
-      l2PendingCount_.fetch_add(1);
+      l2PendingVm_.fetch_add(1);
       boost::asio::post(rpcTaskIO_, [this, sp]() { drainL2Call(sp); });
     }
     // Durably journal the VM's committed ledger mutations. VM syscalls mutate
@@ -9235,7 +9236,7 @@ void CesServer::completeL2Call(std::shared_ptr<PendingL2Call> pending,
                                const ces::Bytes& reply) {
   if (pending->resolved) return;   // idempotent: ignore duplicate reports
   pending->resolved = true;
-  l2PendingCount_.fetch_sub(1);
+  (pending->fromVm ? l2PendingVm_ : l2PendingCount_).fetch_sub(1);
 
   // Settle from the self-account (holds the burned value; bottomless). Zero
   // fees so exactly `value` passes through. Delivered pays the payee; a
@@ -9332,7 +9333,7 @@ uint8_t CesServer::enqueueChannelL2Call(CesPlexHandler* handler,
                                         const minx::Hash& payer, uint64_t value,
                                         ces::Bytes blob,
                                         std::shared_ptr<CesPlexRequest> replyCtx) {
-  if (l2CallsFull()) return CES_ERROR_QUEUE_FULL;
+  if (l2CallsFull(/*fromVm=*/false)) return CES_ERROR_QUEUE_FULL;
   // Escrow burn: park `value` in the bottomless self-account. Same model as
   // the VM syscall; settlement mints self -> payee or refunds self -> payer.
   if (value > 0 &&

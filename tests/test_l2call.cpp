@@ -36,10 +36,11 @@ namespace {
 // serve() is unused — SYS_L2_CALL delivery bypasses the channel path.
 class MockL2Handler : public CesPlexHandler {
 public:
-  enum class Mode { SyncRefuse, Deliver, Timeout };
+  enum class Mode { SyncRefuse, Deliver, Timeout, Hold };
   Mode mode = Mode::Deliver;
   minx::Hash payee{};                 // credited on Deliver
   std::atomic<int> calls{0};
+  std::vector<L2CallReport> held;     // the calls of Mode::Hold, not answered
 
   void serve(std::shared_ptr<minx::RudpStream>, BoundChannelContext) override {}
 
@@ -47,6 +48,10 @@ public:
     calls.fetch_add(1);
     if (mode == Mode::SyncRefuse)
       return CES_ERROR_UNSUPPORTED;   // synchronous refuse -> host refunds
+    if (mode == Mode::Hold) {
+      held.push_back(std::move(report));
+      return CES_OK;
+    }
     L2CallOutcome oc = (mode == Mode::Deliver) ? L2CallOutcome::Delivered
                                                : L2CallOutcome::Timeout;
     minx::Hash p = (mode == Mode::Deliver) ? payee : minx::Hash{};
@@ -312,6 +317,30 @@ BOOST_AUTO_TEST_CASE(QueueFull_RejectsSync) {
   std::this_thread::sleep_for(std::chrono::milliseconds(300));
   BOOST_CHECK_EQUAL(bal(payee()), payeeBefore);
   BOOST_CHECK_EQUAL(mock.calls.load(), 0);
+}
+
+BOOST_AUTO_TEST_SUITE_END()
+
+// One place for each kind of call.
+struct L2CallOnePlaceFixture : L2CallFixture {
+  L2CallOnePlaceFixture()
+      : L2CallFixture([](CesConfig& c) { c.l2MaxPending = 1; }) {}
+};
+
+BOOST_FIXTURE_TEST_SUITE(L2CallPlacesTests, L2CallOnePlaceFixture)
+
+// The calls of VM runs pay nothing while they wait. They do not take the place of
+// a call over a connection.
+BOOST_AUTO_TEST_CASE(VmCallsDoNotBlockTheCallsOfPeople) {
+  mock.mode = MockL2Handler::Mode::Hold;
+  minx::Hash pgmKey; pgmKey.fill(0); pgmKey[0] = 0xA4;
+  AssetData pgm = buildL2CallProgram(discOf(handlerName), V);
+  BOOST_REQUIRE_EQUAL(client->createAsset(pgmKey, pgm, 1), CES_OK);
+  BOOST_CHECK_EQUAL(int(run(pgmKey)), int(CES_OK));                 // it waits
+  BOOST_CHECK_EQUAL(int(run(pgmKey)), int(CES_ERROR_QUEUE_FULL));   // the VM place is taken
+
+  BOOST_CHECK_EQUAL(
+    int(server->enqueueChannelL2Call(&mock, me(), 0, {}, nullptr)), int(CES_OK));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

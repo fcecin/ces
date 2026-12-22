@@ -896,9 +896,12 @@ public:
                                uint64_t value, ces::Bytes blob,
                                std::shared_ptr<CesPlexRequest> replyCtx);
 
-  // No L2 call can start: too many are in flight, or the server stops.
-  bool l2CallsFull() const {
-    return !receiving_.load() || l2PendingCount_.load() >= cfg_.l2MaxPending;
+  // No L2 call can start: too many are in flight, or the server stops. The calls
+  // of VM runs have their own count: they pay nothing while they wait, so they
+  // must not take the places of the calls over connections, which do.
+  bool l2CallsFull(bool fromVm) const {
+    const auto& pending = fromVm ? l2PendingVm_ : l2PendingCount_;
+    return !receiving_.load() || pending.load() >= cfg_.l2MaxPending;
   }
   // The server stops: settle every L2 call in flight, while the logic strand and
   // rpcTaskIO_ still run. A started call pays its program, and the others are
@@ -1869,6 +1872,7 @@ private:
     // with it.
     uint8_t refuseRc = 0;
     bool resolved = false;               // logic-strand-guarded idempotency
+    bool fromVm = false;                 // counted in l2PendingVm_
   };
 
   struct VmHostSetup {
@@ -2222,7 +2226,8 @@ private:
     std::vector<std::string> protos;
   };
   std::map<std::string, MountedBuiltin> builtins_;
-  std::atomic<size_t> l2PendingCount_{0};
+  std::atomic<size_t> l2PendingCount_{0};   // the calls over connections
+  std::atomic<size_t> l2PendingVm_{0};      // the calls of VM runs
   uint64_t l2NextCallId_ = 1;            // logic strand only
 #ifdef CES_MAIL
   std::function<void(const MailMessage&)> mailSink_;   // relay / test override
