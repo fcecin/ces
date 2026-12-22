@@ -327,12 +327,12 @@ BOOST_AUTO_TEST_CASE(TheDailySweepKeepsABan) {
   BOOST_REQUIRE(fh->readProgramPubkey(cas, prog));
   BOOST_REQUIRE(fh->quarantineFile(cas, "policy", "test"));
 
-  // The balance is gone, and 1 MB at 6.5 times the price owes rent at once.
+  // The balance is gone, and 1 MiB owes rent after 200 ms at the base price.
   minx::Hash pk;
   std::memcpy(pk.data(), prog.data(), pk.size());
   BOOST_REQUIRE(server->_l2DebitProgramAccountSync(
       pk, server->_l2ProgramAccountBalanceSync(pk)).ok);
-  fh->_testPinRentBp(65000);
+  fh->_testPinRentBp(10000);
   std::this_thread::sleep_for(std::chrono::milliseconds(200));
   fh->sweepQuarantine();
   fh->_testPinRentBp(0);

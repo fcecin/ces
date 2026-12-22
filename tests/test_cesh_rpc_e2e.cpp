@@ -1572,9 +1572,10 @@ BOOST_AUTO_TEST_CASE(CasSealHeadPutAndTargetDeposit) {
 
   // 9. Target-capped deposit rescues an overdue file instead of deleting it first.
   {
-    const std::string saveBody(32 * 1024, 'R');
+    // 2 MiB owes 3 credits after 150 ms at the base price.
+    const std::string saveBody(2 * 1024 * 1024, 'R');
     const std::string saveStage = home() + "overdue_stage.bin";
-    rpc->ok("file_put", p({{"path", saveStage}, {"data", saveBody}, {"deposit", 2'000'000}}));
+    rpc->ok("file_put", p({{"path", saveStage}, {"data", saveBody}, {"deposit", 50'000'000}}));
     json::object sealed = rpc->ok("file_seal", p({{"path", saveStage}}));
     const std::string saveCas = str(sealed, "remote");
     std::array<uint8_t, 32> progPk{};
@@ -1583,7 +1584,7 @@ BOOST_AUTO_TEST_CASE(CasSealHeadPutAndTargetDeposit) {
     const int64_t curBal = server->_l2ProgramAccountBalanceSync(progPk);
     BOOST_REQUIRE_GT(curBal, 1);
     BOOST_REQUIRE(server->_l2DebitProgramAccountSync(progPk, curBal - 1).ok);
-    server->fileHandler()->_testPinRentBp(65000);
+    server->fileHandler()->_testPinRentBp(10000);
     std::this_thread::sleep_for(std::chrono::milliseconds(150));
     json::object saved = rpc->ok("file_deposit", p({
         {"path", saveCas}, {"amount", 5'000'000}, {"target_balance", 2'000'000}}));
@@ -1601,7 +1602,7 @@ BOOST_AUTO_TEST_CASE(CasSealHeadPutAndTargetDeposit) {
     const std::string rSig = signHead(owner, "renthead", nowMs, pl1);
     rpc->ok("file_head_put", p({{"path", rHead}, {"seq_ms", nowMs}, {"deposit", 5'000'000},
                                 {"sig", rSig}, {"data", pl1}}));
-    server->fileHandler()->_testPinRentBp(65000);
+    server->fileHandler()->_testPinRentBp(10000);
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
     json::object eqRes = rpc->ok("file_head_put", p({
         {"path", rHead}, {"seq_ms", nowMs}, {"deposit", 0},
@@ -1611,7 +1612,7 @@ BOOST_AUTO_TEST_CASE(CasSealHeadPutAndTargetDeposit) {
     const int64_t balStat1 = num(rpc->ok("file_stat", p({{"path", rHead}})), "balance");
     BOOST_CHECK_LE(balAfterEq - balStat1, 5000);
 
-    server->fileHandler()->_testPinRentBp(65000);
+    server->fileHandler()->_testPinRentBp(10000);
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
     const uint64_t staleSeq = nowMs - 500;
     rpc->err("file_head_put", p({
@@ -1685,10 +1686,10 @@ BOOST_AUTO_TEST_CASE(CasSealHeadPutAndTargetDeposit) {
     const int64_t curBal = server->_l2ProgramAccountBalanceSync(progPk);
     BOOST_REQUIRE_GT(curBal, 1);
     BOOST_REQUIRE(server->_l2DebitProgramAccountSync(progPk, curBal - 1).ok);
-    server->fileHandler()->_testPinRentBp(65000);
+    server->fileHandler()->_testPinRentBp(10000);
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
     rpc->err("file_deposit", p({
-        {"path", odCas}, {"amount", 10}, {"target_balance", 1000}}),
+        {"path", odCas}, {"amount", 2}, {"target_balance", 1000}}),
         "INSUFFICIENT_BALANCE", true);
     server->fileHandler()->_testPinRentBp(0);
     BOOST_CHECK_EQUAL(server->_l2ProgramAccountBalanceSync(progPk), 1);
