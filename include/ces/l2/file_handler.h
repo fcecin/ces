@@ -330,6 +330,13 @@ public:
                                  std::string& outCode,
                                  std::array<uint8_t, 32>& outSha256,
                                  std::array<uint8_t, 32>* outCodeOwner = nullptr);
+  // The same checks and the SHA-256, without the bytes. The hash of a file that
+  // did not change comes from memory, so a request that the server refuses
+  // makes no large read.
+  uint8_t codeSha256(const std::string& codePath,
+                     const std::array<uint8_t, 32>& callerPubkey,
+                     std::array<uint8_t, 32>& outSha256,
+                     std::array<uint8_t, 32>* outCodeOwner = nullptr);
 
   // Read metadata for a permanent service (or any flat/service file when
   // requireService == false). Returns false if missing, quarantined, or wrong type.
@@ -529,6 +536,16 @@ private:
   void sweepKvStoresFrom(std::shared_ptr<const std::vector<std::string>> names,
                          size_t at);
   std::atomic<bool> stopped_{false};
+  // The hashes of the code files read last, by path (codeSha256). An entry is
+  // good for one program key, size and modified time.
+  struct CodeSha {
+    std::array<uint8_t, 32> program{};
+    uint64_t size = 0;
+    uint64_t modifiedUs = 0;
+    std::array<uint8_t, 32> sha{};
+  };
+  std::mutex codeShaMutex_;
+  std::unordered_map<std::string, CodeSha> codeSha_;
   uint16_t bpFor(uint64_t bytes) const;
   std::mutex rentMu_;                     // guards the three below
   uint64_t storeBytes_ = 0;               // store total_bytes (rent gauge)

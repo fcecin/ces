@@ -6358,13 +6358,12 @@ void ComputeHandler::ensureServiceRunning(
     return;
   }
 
-  // Verify code image readability, SHA-256 pin, and ownership continuity
-  // before charging or spawning.
-  std::string codeStr;
+  // Verify the SHA-256 pin and ownership continuity before charging or
+  // spawning. The code itself is read when the start is paid for.
   std::array<uint8_t, 32> actualSha{};
   std::array<uint8_t, 32> codeOwner{};
-  uint8_t crc = fh->readCodeBytesAndSha256(meta.codePath, meta.ownerPubkey,
-                                           codeStr, actualSha, &codeOwner);
+  uint8_t crc = fh->codeSha256(meta.codePath, meta.ownerPubkey, actualSha,
+                               &codeOwner);
   if (crc != CES_OK) {
     if (done) done(crc, 0);
     return;
@@ -6406,6 +6405,14 @@ void ComputeHandler::ensureServiceRunning(
 
   if (isDraining) {
     if (done) pendingWakes_[servicePath].push_back(std::move(done));
+    return;
+  }
+
+  std::string codeStr;
+  crc = fh->readCodeBytesAndSha256(meta.codePath, meta.ownerPubkey, codeStr, actualSha);
+  if (crc != CES_OK) {
+    if (refundCaller) refundCaller();
+    if (done) done(crc, 0);
     return;
   }
 

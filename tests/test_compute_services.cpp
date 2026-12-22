@@ -2558,4 +2558,39 @@ ces.run()
   cc.disconnect();
 }
 
+// A create that the server refuses reads the code file one time. The hash of a
+// file that did not change comes from memory, and a change of the file is seen.
+BOOST_AUTO_TEST_CASE(ARefusedCreateReadsTheCodeOneTime) {
+  const std::string one = "function on_l2call() return 'one' end\nces.run()\n";
+  const std::string two = "function on_l2call() return 'two' end\nces.run()\n";
+  auto shaOf = [](const std::string& s) {
+    return ces::sha256(reinterpret_cast<const uint8_t*>(s.data()), s.size());
+  };
+  uploadFile(alice, "/p/app.lua", one);
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", rpcPort, visitor));
+  CesComputeClient::ServiceCreateParams p;
+  p.path = home(visitor) + "app";
+  p.codePath = "/p/app.lua";
+  p.codeSha256 = shaOf(two);   // a wrong pin
+  p.initialDeposit = 10'000'000;
+  CesComputeClient::ServiceCreateResult r;
+  CES_CHECK_RC_EQ(cc.serviceCreate(p, r), CES_ERROR_COMPUTE_CODE_MISMATCH);
+
+  // With no content on the disk, a second read would give FILE_NOT_FOUND.
+  const fs::path content = contentOf("/p/app.lua");
+  const fs::path away = content.string() + ".away";
+  fs::rename(content, away);
+  CES_CHECK_RC_EQ(cc.serviceCreate(p, r), CES_ERROR_COMPUTE_CODE_MISMATCH);
+  fs::rename(away, content);
+
+  // The new bytes have a new hash, also with the same length.
+  overwriteFile(alice, "/p/app.lua", two);
+  CES_CHECK_OK(cc.serviceCreate(p, r));
+  ces::Bytes rep;
+  CES_CHECK_OK(cc.callByName(p.path, 0, {}, rep));
+  BOOST_CHECK_EQUAL(std::string(rep.begin(), rep.end()), "two");
+  cc.disconnect();
+}
+
 BOOST_AUTO_TEST_SUITE_END()

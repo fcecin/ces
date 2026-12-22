@@ -6766,6 +6766,32 @@ bool FileHandler::storeStats(uint64_t& outTotalFiles, uint64_t& outTotalBytes) {
 // Compute Service primitives (kFileTypeService = 2)
 // ---------------------------------------------------------------------------
 
+namespace {
+
+// The checks before `callerPubkey` may use the file at `codePath` as the code
+// of a program. Rolls its rent, reads its sidecar into `sc`, and reads no code.
+uint8_t codeGate(CesServer* server, const std::string& codePath,
+                 const std::array<uint8_t, 32>& callerPubkey, Sidecar& sc) {
+  uint8_t rc = validateCesFileName(codePath);
+  if (rc != CES_OK) return rc;
+  if (isMailZone(codePath)) return CES_ERROR_NOT_OWNER;
+  const auto& cfg = server->_config();
+  const std::string& dir = cfg.cesFileStoreDir;
+  auto sPath = resolveSidecarPath(dir, codePath);
+  if (!loadSidecar(server, dir, codePath, sc)) return CES_ERROR_FILE_NOT_FOUND;
+  if (sc.quarantined) return CES_ERROR_FILE_NOT_FOUND;
+  if (sc.type != kFileTypeFlat) return CES_ERROR_BAD_INPUT;
+  if (!chargeRentOrDelete(server, resolveContentPath(dir, codePath), sPath, sc,
+                          cfg.feeFileRent, dir))
+    return CES_ERROR_FILE_NOT_FOUND;
+  if (sc.price_per_kb > 0 && sc.owner_pubkey != callerPubkey)
+    return CES_ERROR_NOT_OWNER;
+  if (sc.size == 0 || sc.size > kMaxCodeBytes) return CES_ERROR_BAD_INPUT;
+  return CES_OK;
+}
+
+}  // namespace
+
 uint8_t FileHandler::readCodeBytesAndSha256(
     const std::string& codePath,
     const std::array<uint8_t, 32>& callerPubkey,
@@ -6775,25 +6801,12 @@ uint8_t FileHandler::readCodeBytesAndSha256(
   outCode.clear();
   outSha256.fill(0);
   if (!server_) return CES_ERROR_DISABLED;
-  uint8_t rc = validateCesFileName(codePath);
-  if (rc != CES_OK) return rc;
-  if (isMailZone(codePath)) return CES_ERROR_NOT_OWNER;
-  const auto& cfg = server_->_config();
-  const std::string& dir = cfg.cesFileStoreDir;
-  auto sPath = resolveSidecarPath(dir, codePath);
-  auto cPath = resolveContentPath(dir, codePath);
   Sidecar sc{};
-  if (!loadSidecar(server_, dir, codePath, sc)) return CES_ERROR_FILE_NOT_FOUND;
-  if (sc.quarantined) return CES_ERROR_FILE_NOT_FOUND;
-  if (sc.type != kFileTypeFlat) return CES_ERROR_BAD_INPUT;
-  if (!chargeRentOrDelete(server_, cPath, sPath, sc, cfg.feeFileRent, dir))
-    return CES_ERROR_FILE_NOT_FOUND;
+  if (uint8_t rc = codeGate(server_, codePath, callerPubkey, sc); rc != CES_OK)
+    return rc;
 
-  const bool isOwner = (sc.owner_pubkey == callerPubkey);
-  if (sc.price_per_kb > 0 && !isOwner) return CES_ERROR_NOT_OWNER;
-  if (sc.size == 0 || sc.size > kMaxCodeBytes) return CES_ERROR_BAD_INPUT;
-
-  std::ifstream f(cPath, std::ios::binary);
+  std::ifstream f(resolveContentPath(server_->_config().cesFileStoreDir, codePath),
+                  std::ios::binary);
   if (!f) return CES_ERROR_FILE_NOT_FOUND;
   outCode.resize(static_cast<size_t>(sc.size));
   f.read(outCode.data(), static_cast<std::streamsize>(sc.size));
@@ -6807,7 +6820,37 @@ uint8_t FileHandler::readCodeBytesAndSha256(
                 outCode.size());
   hasher.Final(reinterpret_cast<CryptoPP::byte*>(outSha256.data()));
   if (outCodeOwner) *outCodeOwner = sc.owner_pubkey;
+  // The operator changes files in /s/ on the disk, so they are read each time.
+  if (!isServerZone(codePath)) {
+    std::lock_guard<std::mutex> lk(codeShaMutex_);
+    if (codeSha_.size() >= 1024) codeSha_.clear();
+    codeSha_[codePath] =
+        CodeSha{sc.program_pubkey, sc.size, sc.modified_us, outSha256};
+  }
   return CES_OK;
+}
+
+uint8_t FileHandler::codeSha256(const std::string& codePath,
+                                const std::array<uint8_t, 32>& callerPubkey,
+                                std::array<uint8_t, 32>& outSha256,
+                                std::array<uint8_t, 32>* outCodeOwner) {
+  outSha256.fill(0);
+  if (!server_) return CES_ERROR_DISABLED;
+  Sidecar sc{};
+  if (uint8_t rc = codeGate(server_, codePath, callerPubkey, sc); rc != CES_OK)
+    return rc;
+  {
+    std::lock_guard<std::mutex> lk(codeShaMutex_);
+    auto it = codeSha_.find(codePath);
+    if (it != codeSha_.end() && it->second.program == sc.program_pubkey &&
+        it->second.size == sc.size && it->second.modifiedUs == sc.modified_us) {
+      outSha256 = it->second.sha;
+      if (outCodeOwner) *outCodeOwner = sc.owner_pubkey;
+      return CES_OK;
+    }
+  }
+  std::string code;
+  return readCodeBytesAndSha256(codePath, callerPubkey, code, outSha256, outCodeOwner);
 }
 
 bool FileHandler::readServiceMeta(const std::string& path, ServiceMeta& out,
@@ -6896,11 +6939,9 @@ void FileHandler::createService(ServiceCreateReq req,
           reply(std::move(r));
           return;
         }
-        std::string codeBytes;
         std::array<uint8_t, 32> actualSha{};
         std::array<uint8_t, 32> codeOwner{};
-        uint8_t codeRc = readCodeBytesAndSha256(req.codePath, callerArr, codeBytes,
-                                                actualSha, &codeOwner);
+        uint8_t codeRc = codeSha256(req.codePath, callerArr, actualSha, &codeOwner);
         if (codeRc != CES_OK) {
           ServiceCreateResp r; r.status = codeRc;
           reply(std::move(r));
@@ -6995,11 +7036,9 @@ FileHandler::ServiceUpdateResp FileHandler::updateService(
   std::array<uint8_t, 32> newCodeSha = sc.service_code_sha256;
   bool newAllowForeignUnpinned = sc.service_allow_foreign_unpinned;
   if (req.updateCode || req.updateCodeSha256 || req.pinCode || req.unpinCode) {
-    std::string codeBytes;
     std::array<uint8_t, 32> actualSha{};
     std::array<uint8_t, 32> codeOwner{};
-    uint8_t codeRc = readCodeBytesAndSha256(newCodePath, sc.owner_pubkey,
-                                            codeBytes, actualSha, &codeOwner);
+    uint8_t codeRc = codeSha256(newCodePath, sc.owner_pubkey, actualSha, &codeOwner);
     if (codeRc != CES_OK) { resp.status = codeRc; return resp; }
     if (req.updateCodeSha256 && isNonZero32(req.codeSha256)) {
       if (req.codeSha256 != actualSha) {
