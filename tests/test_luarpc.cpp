@@ -823,6 +823,23 @@ BOOST_FIXTURE_TEST_CASE(ADialToAProgramWithNoListenerEnds, LuaRpcFixture) {
   BOOST_CHECK_EQUAL(bal, 8);
 }
 
+// A gossip whose budget the program cannot pay sends nothing and takes nothing.
+// The program and its file stay.
+BOOST_FIXTURE_TEST_CASE(AGossipBudgetAboveTheBalanceKeepsTheProgram, LuaRpcFixture) {
+  const std::string path = "/h/" + ownerKey.getPublicKeyHexStr() + "/crier.bin";
+  deploy(path,
+    "function on_l2call(m)\n"
+    "  if m == 'cry' then ces.gossip.send('x', 1e15) end\n"
+    "  return 'here'\n"
+    "end\n"
+    "ces.run()\n");
+  const uint64_t pid = launch(path);
+  BOOST_CHECK_EQUAL(callText(pid, "cry"), "here");
+  BOOST_CHECK_EQUAL(callText(pid, "again"), "here");
+  std::array<uint8_t, 32> pk{};
+  BOOST_CHECK(server->fileHandler()->readProgramPubkey(path, pk));
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 // ===========================================================================

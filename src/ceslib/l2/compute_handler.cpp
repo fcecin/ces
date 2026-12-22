@@ -380,6 +380,12 @@ inline bool fhDebitBalance(CesServer* sv, const std::string& name, uint64_t amou
   if (deferred) *deferred = false;
   return fh && fh->debitBalance(name, amount, deferred, collectPartial);
 }
+// Pay for a thing that the program can go without, or pay nothing.
+inline bool fhPurchase(CesServer* sv, const std::string& name, uint64_t amount) {
+  FileHandler* fh = fileHOf(sv);
+  return fh && fh->debitBalance(name, amount, nullptr, /*collectPartial=*/false,
+                                /*purchase=*/true);
+}
 inline bool fhCreditBalance(CesServer* sv, const std::string& name, uint64_t amount) {
   FileHandler* fh = fileHOf(sv);  return fh && fh->creditBalance(name, amount);
 }
@@ -1610,11 +1616,9 @@ void handleChildFrame(std::shared_ptr<Instance> inst) {
     if (server) {
       // Charge the program's source file_balance the full budget up front so a
       // non-/s/ program can't flood on the OPERATOR's PoW reserves without
-      // bound. The debit no-ops on /s/ (operator extensions stay free); on a
-      // metered program with too little balance it deletes the source (compute
-      // out-of-funds semantics) and we skip the originate. Bounds a program's
-      // total gossip to its funding -- the same discipline as every compute fee.
-      if (budget > 0 && !fhDebitBalance(inst->owner->server_, inst->sourceName, budget))
+      // bound. The debit no-ops on /s/ (operator extensions stay free). With
+      // too little balance nothing is debited, and we skip the originate.
+      if (budget > 0 && !fhPurchase(inst->owner->server_, inst->sourceName, budget))
         return;
       ces::Bytes m(body.data() + kMsgOff, body.data() + kMsgOff + mlen);
       uint64_t fanned = server->originateGossip(m, budget, dest);

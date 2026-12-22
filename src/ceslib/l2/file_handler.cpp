@@ -5199,7 +5199,8 @@ uint64_t FileHandler::serviceComputeReserve() const {
 }
 
 bool FileHandler::debitBalance(const std::string& name, uint64_t amount,
-                               bool* deferred, bool collectPartial) {
+                               bool* deferred, bool collectPartial,
+                               bool purchase) {
   if (deferred) *deferred = false;
   CesServer* server = server_;
   if (!server) return false;
@@ -5243,6 +5244,7 @@ bool FileHandler::debitBalance(const std::string& name, uint64_t amount,
     if (deferred) *deferred = true;
     return false;
   }
+  if (insufficient && purchase) return false;
   if (insufficient) {
     // Flat file debit exhaustion - treat exactly like rent exhaustion: delete.
     std::error_code ec;

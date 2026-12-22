@@ -300,8 +300,11 @@ public:
   // serviceComputeReserve() in the wallet. A debit that cannot do so takes
   // nothing and returns false. `collectPartial` is for a fee that is already
   // due. That debit takes the credits above the reserve before it fails.
+  // `purchase` is for a thing that the program can go without. A balance that
+  // cannot cover it stays, and so does the file.
   bool debitBalance(const std::string& name, uint64_t amount,
-                    bool* deferred = nullptr, bool collectPartial = false);
+                    bool* deferred = nullptr, bool collectPartial = false,
+                    bool purchase = false);
   // The credits that a debit leaves in the wallet of a service. They are 24
   // hours of rent on its 4 KiB shell at the base price, or 0 with no file rent.
   uint64_t serviceComputeReserve() const;
