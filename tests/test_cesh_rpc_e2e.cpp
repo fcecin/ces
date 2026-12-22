@@ -1553,6 +1553,100 @@ BOOST_AUTO_TEST_CASE(CasSealHeadPutAndTargetDeposit) {
   json::object hg2 = rpc->ok("file_get", p({{"path", headPath}}));
   json::object env2 = json::parse(unb64(str(hg2, "data_b64"))).as_object();
   BOOST_CHECK_EQUAL(unb64(str(env2, "payload_b64")), pl2);
+
+  // 7. Missing seq_ms on file_head_put fails closed with BAD_PARAMS.
+  rpc->err("file_head_put", p({{"path", headPath}, {"deposit", 1000000},
+                               {"sig", sig1}, {"data", pl1}}),
+           "BAD_PARAMS", true);
+
+  // 8. Brand-new head with target_balance caps deposit at target_balance (no overcharge).
+  const std::string capHead = "/p/key/" + owner.getPublicKeyHexStr() + "/capped";
+  json::object hCap = rpc->ok("file_head_put", p({
+      {"path", capHead}, {"seq_ms", nowMs},
+      {"deposit", 50'000'000}, {"target_balance", 3'000'000},
+      {"sig", signHead(owner, "capped", nowMs, pl1)}, {"data", pl1}}));
+  BOOST_CHECK(hCap.at("updated").as_bool());
+  BOOST_CHECK_LE(num(hCap, "balance"), 3'000'000);
+  BOOST_CHECK_GE(num(hCap, "balance"), 2'500'000);
+
+  // 9. Target-capped deposit rescues an overdue file instead of deleting it first.
+  {
+    const std::string saveBody(32 * 1024, 'R');
+    const std::string saveStage = home() + "overdue_stage.bin";
+    rpc->ok("file_put", p({{"path", saveStage}, {"data", saveBody}, {"deposit", 2'000'000}}));
+    json::object sealed = rpc->ok("file_seal", p({{"path", saveStage}}));
+    const std::string saveCas = str(sealed, "remote");
+    std::array<uint8_t, 32> progPk{};
+    BOOST_REQUIRE(server->fileHandler()->readProgramPubkey(saveCas, progPk));
+    server->_drainLogic();
+    const int64_t curBal = server->_l2ProgramAccountBalanceSync(progPk);
+    BOOST_REQUIRE_GT(curBal, 1);
+    BOOST_REQUIRE(server->_l2DebitProgramAccountSync(progPk, curBal - 1).ok);
+    server->fileHandler()->_testPinRentBp(65000);
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    json::object saved = rpc->ok("file_deposit", p({
+        {"path", saveCas}, {"amount", 5'000'000}, {"target_balance", 2'000'000}}));
+    server->fileHandler()->_testPinRentBp(0);
+    BOOST_CHECK_LE(num(saved, "balance"), 2'000'000);
+    BOOST_CHECK_GE(num(saved, "balance"), 1'900'000);
+    // File survived and is still readable!
+    BOOST_CHECK_EQUAL(unb64(str(rpc->ok("file_get", p({{"path", saveCas}})), "data_b64")),
+                      saveBody);
+  }
+
+  // 10. Equal-head (deposit=0) and STALE_HEAD persist rent advance (no double-charge).
+  {
+    const std::string rHead = "/p/key/" + owner.getPublicKeyHexStr() + "/renthead";
+    const std::string rSig = signHead(owner, "renthead", nowMs, pl1);
+    rpc->ok("file_head_put", p({{"path", rHead}, {"seq_ms", nowMs}, {"deposit", 5'000'000},
+                                {"sig", rSig}, {"data", pl1}}));
+    server->fileHandler()->_testPinRentBp(65000);
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    json::object eqRes = rpc->ok("file_head_put", p({
+        {"path", rHead}, {"seq_ms", nowMs}, {"deposit", 0},
+        {"sig", rSig}, {"data", pl1}}));
+    const int64_t balAfterEq = num(eqRes, "balance");
+    server->fileHandler()->_testPinRentBp(0);
+    const int64_t balStat1 = num(rpc->ok("file_stat", p({{"path", rHead}})), "balance");
+    BOOST_CHECK_LE(balAfterEq - balStat1, 5000);
+
+    server->fileHandler()->_testPinRentBp(65000);
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    const uint64_t staleSeq = nowMs - 500;
+    rpc->err("file_head_put", p({
+        {"path", rHead}, {"seq_ms", staleSeq}, {"deposit", 0},
+        {"sig", signHead(owner, "renthead", staleSeq, pl1)}, {"data", pl1}}),
+        "STALE_HEAD", true);
+    server->fileHandler()->_testPinRentBp(0);
+    const int64_t balAfterStale = num(rpc->ok("file_stat", p({{"path", rHead}})), "balance");
+    const int64_t balAfterStale2 = num(rpc->ok("file_stat", p({{"path", rHead}})), "balance");
+    BOOST_CHECK_LE(balAfterStale - balAfterStale2, 5000);
+  }
+
+  // 11. Quarantined /p/cas/ and /p/key/ return QUARANTINED (never masked as NOT_FOUND),
+  //     while ordinary /p/site/ still returns FILE_NOT_FOUND.
+  {
+    const std::string ordPath = "/p/site/ordinary_q.txt";
+    rpc->ok("file_put", p({{"path", ordPath}, {"data", "hello"}, {"deposit", 2'000'000}}));
+    BOOST_REQUIRE(server->fileHandler()->quarantineFile(ordPath, "policy", "test"));
+    rpc->err("file_stat", p({{"path", ordPath}}), "FILE_NOT_FOUND", true);
+    rpc->err("file_deposit", p({{"path", ordPath}, {"amount", 100000}}), "FILE_NOT_FOUND", true);
+
+    const std::string casPath = "/p/cas/" + wantSha;
+    BOOST_REQUIRE(server->fileHandler()->quarantineFile(casPath, "policy", "test"));
+    rpc->err("file_stat", p({{"path", casPath}}), "QUARANTINED", true);
+    rpc->err("file_deposit", p({{"path", casPath}, {"amount", 100000}}), "QUARANTINED", true);
+    const std::string stageQ = home() + "stage_cas_q.bin";
+    rpc->ok("file_put", p({{"path", stageQ}, {"data", body}, {"deposit", 2'000'000}}));
+    rpc->err("file_seal", p({{"path", stageQ}}), "QUARANTINED", true);
+
+    BOOST_REQUIRE(server->fileHandler()->quarantineFile(headPath, "policy", "test"));
+    rpc->err("file_stat", p({{"path", headPath}}), "QUARANTINED", true);
+    rpc->err("file_head_put", p({
+        {"path", headPath}, {"seq_ms", newerMs + 5000}, {"deposit", 1000000},
+        {"sig", signHead(owner, "profile", newerMs + 5000, pl2)}, {"data", pl2}}),
+        "QUARANTINED", true);
+  }
 }
 
 BOOST_AUTO_TEST_SUITE_END()

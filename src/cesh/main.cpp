@@ -2611,7 +2611,27 @@ int ceshRun(int argc, char* argv[]) {
         std::string remote = normalizePath(df_remote_arg);
         uint64_t newBal = 0;
         std::optional<uint64_t> targetOpt;
-        if (opt_dftarget->count() > 0) targetOpt = df_target_arg;
+        if (opt_dftarget->count() > 0) {
+          std::vector<ServerInfoEntry> bEntries;
+          uint8_t brc = cc.queryBuiltinInfo("file", bEntries);
+          if (brc != CES_OK) {
+            std::cerr << "Error: cannot verify deposit --target support: "
+                      << errorString(brc) << "\n";
+            return 1;
+          }
+          bool hasTarget = false;
+          for (const auto& e : bEntries) {
+            if (e.key == "depositTarget" && e.value == "1") {
+              hasTarget = true;
+              break;
+            }
+          }
+          if (!hasTarget) {
+            std::cerr << "Error: deposit --target is not supported by this server\n";
+            return 1;
+          }
+          targetOpt = df_target_arg;
+        }
         uint8_t drc = cfc.deposit(remote, df_amount_arg, newBal, targetOpt);
         if (drc != CES_OK) {
           std::cerr << "Error: deposit failed: " << errorString(drc) << "\n";

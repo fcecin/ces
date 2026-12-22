@@ -127,8 +127,10 @@ public:
   // Submit a signed mutable head at `/p/key/<64-hex-pubkey>/<label>`. Any
   // signer may submit and pay its rent; the server verifies the signature of
   // `<pubkey>` (65-byte native ces::Signature: 1-byte SigType + 64-byte raw)
-  // and accepts strictly newer `(seqMs, sha256)` heads (or deposits up to
-  // `targetBalance` idempotently when equal).
+  // and accepts strictly newer `(seqMs, sha256)` heads than any currently-stored
+  // head (or deposits up to `targetBalance` idempotently when equal). Note: once
+  // a head expires via rent GC, its sidecar is removed and a previously signed
+  // envelope may be resubmitted.
   uint8_t headPut(const std::string& name,
                   uint64_t seqMs,
                   uint64_t deposit,

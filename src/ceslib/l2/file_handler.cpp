@@ -73,6 +73,7 @@
 #include <cstdio>
 #include <cstring>
 #include <algorithm>
+#include <chrono>
 #include <filesystem>
 #include <future>
 #include <optional>
@@ -83,7 +84,12 @@
 #include <span>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
+#ifndef _WIN32
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 LOG_MODULE("file");
 
@@ -711,23 +717,34 @@ bool isReservedPublicPath(const std::string& name) {
          name == "/p/key" || name.rfind("/p/key/", 0) == 0;
 }
 
-bool isPathSealing(FileHandler* fh, const std::string& name) {
-  if (!fh) return false;
-  std::lock_guard<std::mutex> lk(fh->sealMutex_);
-  return fh->sealingPaths_.count(name) > 0;
-}
-
 struct SealPathGuard {
   FileHandler* fh = nullptr;
   std::string path;
   bool locked = false;
-  SealPathGuard(FileHandler* f, std::string p) : fh(f), path(std::move(p)) {
-    if (!fh) return;
+  SealPathGuard(FileHandler* f, std::string p, bool acquire = true)
+      : fh(f), path(std::move(p)) {
+    if (!fh || !acquire) return;
     std::lock_guard<std::mutex> lk(fh->sealMutex_);
     if (fh->sealingPaths_.count(path) == 0) {
       fh->sealingPaths_.insert(path);
       locked = true;
     }
+  }
+  bool tryAcquireWait(int attempts = 4, int sleepMs = 40) {
+    if (locked || !fh) return locked;
+    for (int i = 0; i < attempts; ++i) {
+      {
+        std::lock_guard<std::mutex> lk(fh->sealMutex_);
+        if (fh->sealingPaths_.count(path) == 0) {
+          fh->sealingPaths_.insert(path);
+          locked = true;
+          return true;
+        }
+      }
+      if (i + 1 < attempts)
+        std::this_thread::sleep_for(std::chrono::milliseconds(sleepMs));
+    }
+    return false;
   }
   ~SealPathGuard() {
     if (locked && fh) {
@@ -738,6 +755,62 @@ struct SealPathGuard {
   SealPathGuard(const SealPathGuard&) = delete;
   SealPathGuard& operator=(const SealPathGuard&) = delete;
 };
+
+void fsyncPathBestEffort(const std::filesystem::path& p) {
+#ifndef _WIN32
+  int fd = ::open(p.string().c_str(), O_RDONLY);
+  if (fd >= 0) {
+    (void)::fsync(fd);
+    ::close(fd);
+  }
+#else
+  (void)p;
+#endif
+}
+
+void fsyncParentDirBestEffort(const std::filesystem::path& p) {
+#ifndef _WIN32
+  auto parent = p.parent_path();
+  if (parent.empty()) return;
+  int fd = ::open(parent.string().c_str(), O_RDONLY | O_DIRECTORY);
+  if (fd >= 0) {
+    (void)::fsync(fd);
+    ::close(fd);
+  }
+#else
+  (void)p;
+#endif
+}
+
+bool copyAndSha256File(const std::filesystem::path& srcPath,
+                       const std::filesystem::path& tmpDstPath,
+                       minx::Hash& outHash,
+                       uint64_t& outBytes) {
+  outBytes = 0;
+  std::ifstream in(srcPath, std::ios::binary);
+  if (!in) return false;
+  std::ofstream out(tmpDstPath, std::ios::binary | std::ios::trunc);
+  if (!out) return false;
+  CryptoPP::SHA256 hasher;
+  char buf[65536];
+  while (in) {
+    in.read(buf, sizeof(buf));
+    std::streamsize n = in.gcount();
+    if (n > 0) {
+      hasher.Update(reinterpret_cast<const uint8_t*>(buf), static_cast<size_t>(n));
+      out.write(buf, n);
+      if (!out.good()) return false;
+      outBytes += static_cast<uint64_t>(n);
+    }
+  }
+  if (!in.eof() && in.fail()) return false;
+  out.flush();
+  if (!out.good()) return false;
+  out.close();
+  fsyncPathBestEffort(tmpDstPath);
+  hasher.Final(outHash.data());
+  return true;
+}
 
 std::string base64EncodeSimple(const uint8_t* data, size_t len) {
   static constexpr char kTab[] =
@@ -2005,7 +2078,8 @@ WriteOutcome writeCore(CesServer* server, const std::string& name,
   if (length == 0 || length > kMaxWriteLen) return { CES_ERROR_BAD_INPUT, 0 };
   uint8_t rc = validateCesFileName(name);
   if (rc != CES_OK) return { rc, 0 };
-  if (isPathSealing(server->fileHandler(), name)) return { CES_ERROR_BUSY, 0 };
+  SealPathGuard pathGuard(server->fileHandler(), name);
+  if (!pathGuard.locked) return { CES_ERROR_BUSY, 0 };
   const auto& cfg = server->_config();
   auto sPath = resolveSidecarPath(cfg.cesFileStoreDir, name);
   auto cPath = resolveContentPath(cfg.cesFileStoreDir, name);
@@ -2015,12 +2089,12 @@ WriteOutcome writeCore(CesServer* server, const std::string& name,
   if (isKvBacked(sc.type)) return { CES_ERROR_BAD_INPUT, 0 };
   if (!chargeRentOrDelete(server, cPath, sPath, sc, cfg.feeFileRent, cfg.cesFileStoreDir))
     return { CES_ERROR_FILE_NOT_FOUND, 0 };
+  writeSidecar(sPath, sc);     // persist rent advance immediately on all exit paths
   if (!isOwnerMatch(sc.owner_pubkey, caller))
     return { CES_ERROR_NOT_OWNER, 0 };
   if (offset > sc.size || offset + uint64_t(length) > sc.size)
     return { CES_ERROR_BAD_INPUT, 0 };
   uint64_t writeCost = isServerZone(name) ? 0 : kbCeil(length) * uint64_t(cfg.feeFileWrite);
-  writeSidecar(sPath, sc);     // persist rent advance before disk
   minx::Hash prog{};
   std::memcpy(prog.data(), sc.program_pubkey.data(), 32);
 
@@ -2133,12 +2207,15 @@ ReadOutcome readCore(CesServer* server, const std::string& name,
   // builtin:think reads a signer's own /m/ conversation (ownPrivate).
   if (name.size() > 1 && name[1] == 'm' && !(ownPrivate && ownMailPath(name, caller)))
     return { CES_ERROR_NOT_OWNER, {} };
+  const bool reservedPath = isReservedPublicPath(name);
+  SealPathGuard pathGuard(server->fileHandler(), name, reservedPath);
+  if (reservedPath && !pathGuard.locked) return { CES_ERROR_BUSY, {} };
   const auto& cfg = server->_config();
   auto sPath = resolveSidecarPath(cfg.cesFileStoreDir, name);
   auto cPath = resolveContentPath(cfg.cesFileStoreDir, name);
   Sidecar sc{};
   if (!loadSidecar(server, cfg.cesFileStoreDir, name, sc)) return { CES_ERROR_FILE_NOT_FOUND, {} };
-  if (sc.quarantined) return { CES_ERROR_FILE_NOT_FOUND, {} };
+  if (sc.quarantined) return { reservedPath ? CES_ERROR_QUARANTINED : CES_ERROR_FILE_NOT_FOUND, {} };
   if (isKvBacked(sc.type)) return { CES_ERROR_BAD_INPUT, {} };
   if (!chargeRentOrDelete(server, cPath, sPath, sc, cfg.feeFileRent, cfg.cesFileStoreDir))
     return { CES_ERROR_FILE_NOT_FOUND, {} };
@@ -2235,37 +2312,43 @@ struct DepositOutcome { uint8_t status; uint64_t balance; };
 
 // DEPOSIT core: credit a file's program account, charged via `bill`. One body,
 // one strand transaction (dedup + debit + credit + balance, atomic).
-// When `targetBalance` is provided, rolls rent forward first and deposits ONLY
-// the gap up to `*targetBalance` (capped at `amount`), preventing concurrent
-// readers from over-filling a commons file.
+// When `targetBalance` is provided, computes accrued rent without deleting an
+// overdue file, credits only the shortfall needed to reach `*targetBalance`
+// net of accrued rent (capped at `amount`), and settles accrued rent atomically
+// when the post-credit balance covers it.
 DepositOutcome depositCore(CesServer* server, const std::string& name,
                            uint64_t amount, const L2Billing& bill,
                            std::optional<uint64_t> targetBalance = std::nullopt) {
   uint8_t rc = validateCesFileName(name);
   if (rc != CES_OK) return { rc, 0 };
+  SealPathGuard pathGuard(server->fileHandler(), name);
+  if (!pathGuard.locked) return { CES_ERROR_BUSY, 0 };
   const auto& cfg = server->_config();
   auto sPath = resolveSidecarPath(cfg.cesFileStoreDir, name);
-  auto cPath = resolveContentPath(cfg.cesFileStoreDir, name);
   Sidecar sc{};
   if (!readSidecar(sPath, sc)) return { CES_ERROR_FILE_NOT_FOUND, 0 };
-  if (sc.quarantined) return { CES_ERROR_FILE_NOT_FOUND, 0 };
-  if (targetBalance) {
-    if (!chargeRentOrDelete(server, cPath, sPath, sc, cfg.feeFileRent, cfg.cesFileStoreDir))
-      return { CES_ERROR_FILE_NOT_FOUND, 0 };
-    if (sc.type != kFileTypeKv) writeSidecar(sPath, sc);
-  }
+  if (sc.quarantined)
+    return { isReservedPublicPath(name) ? CES_ERROR_QUARANTINED : CES_ERROR_FILE_NOT_FOUND, 0 };
+
+  const uint64_t now = getMicrosSinceEpoch();
+  const uint64_t indexNow = server->fileHandler()->rentIndex();
+  const uint64_t owed = (targetBalance && !isServerZone(sc.name) && sc.type != kFileTypeKv)
+                            ? owedRentOf(sc, cfg.feeFileRent, now, indexNow)
+                            : 0;
   minx::Hash prog{};
   std::memcpy(prog.data(), sc.program_pubkey.data(), 32);
 
   uint8_t status = CES_ERROR_INTERNAL;
   uint64_t bal = 0;
   bool mutated = false;
+  bool rentSettled = false;
   server->_l2Transact([&](ces::LedgerTxn& t) {
     const uint64_t curBal = static_cast<uint64_t>(std::max<int64_t>(t.balance(prog), 0));
     uint64_t toCredit = amount;
     if (targetBalance) {
-      toCredit = (*targetBalance > curBal)
-                     ? std::min<uint64_t>(amount, *targetBalance - curBal)
+      const uint64_t wantGross = addAmounts(*targetBalance, owed);
+      toCredit = (wantGross > curBal)
+                     ? std::min<uint64_t>(amount, wantGross - curBal)
                      : 0;
     }
     const uint64_t cost = addAmounts(cfg.feeQuery, toCredit);
@@ -2276,11 +2359,19 @@ DepositOutcome depositCore(CesServer* server, const std::string& name,
       t.credit(prog, static_cast<int64_t>(toCredit));
       mutated = true;
     }
+    if (targetBalance && owed > 0) {
+      const uint64_t postCredit = static_cast<uint64_t>(std::max<int64_t>(t.balance(prog), 0));
+      if (postCredit >= owed) {
+        t.debitAccount(prog, owed);
+        rentSettled = true;
+      }
+    }
     status = CES_OK;
     bal = static_cast<uint64_t>(std::max<int64_t>(t.balance(prog), 0));
   });
-  if (status == CES_OK && mutated) {
-    sc.modified_us = std::max(sc.modified_us, getMicrosSinceEpoch());
+  if (status == CES_OK && (mutated || rentSettled)) {
+    if (rentSettled) markRentCharged(sc, now, indexNow);
+    if (mutated) sc.modified_us = std::max(sc.modified_us, now);
     writeSidecar(sPath, sc);
   }
   return { status, bal };
@@ -2341,7 +2432,8 @@ WithdrawOutcome withdrawCore(CesServer* server, const std::string& name,
                              const L2Billing& bill) {
   uint8_t rc = validateCesFileName(name);
   if (rc != CES_OK) return { rc, 0 };
-  if (isPathSealing(server->fileHandler(), name)) return { CES_ERROR_BUSY, 0 };
+  SealPathGuard pathGuard(server->fileHandler(), name);
+  if (!pathGuard.locked) return { CES_ERROR_BUSY, 0 };
   const auto& cfg = server->_config();
   auto sPath = resolveSidecarPath(cfg.cesFileStoreDir, name);
   auto cPath = resolveContentPath(cfg.cesFileStoreDir, name);
@@ -2419,7 +2511,8 @@ SetPriceOutcome setPriceCore(CesServer* server, const std::string& name,
                              const L2Billing& bill) {
   uint8_t rc = validateCesFileName(name);
   if (rc != CES_OK) return { rc, 0 };
-  if (isPathSealing(server->fileHandler(), name)) return { CES_ERROR_BUSY, 0 };
+  SealPathGuard pathGuard(server->fileHandler(), name);
+  if (!pathGuard.locked) return { CES_ERROR_BUSY, 0 };
   const auto& cfg = server->_config();
   auto sPath = resolveSidecarPath(cfg.cesFileStoreDir, name);
   auto cPath = resolveContentPath(cfg.cesFileStoreDir, name);
@@ -2499,6 +2592,9 @@ StatOutcome statCore(CesServer* server, const std::string& name,
   // stats a signer's own /m/ conversation (privateOwner).
   if (name.size() > 1 && name[1] == 'm' && !(privateOwner && ownMailPath(name, *privateOwner)))
     return { CES_ERROR_NOT_OWNER, {}, 0, 0, 0, 0, 0 };
+  const bool reservedPath = isReservedPublicPath(name);
+  SealPathGuard pathGuard(server->fileHandler(), name, reservedPath);
+  if (reservedPath && !pathGuard.locked) return { CES_ERROR_BUSY, {}, 0, 0, 0, 0, 0 };
   const auto& cfg = server->_config();
   auto sPath = resolveSidecarPath(cfg.cesFileStoreDir, name);
   auto cPath = resolveContentPath(cfg.cesFileStoreDir, name);
@@ -2506,7 +2602,7 @@ StatOutcome statCore(CesServer* server, const std::string& name,
   if (!loadSidecar(server, cfg.cesFileStoreDir, name, sc))
     return { CES_ERROR_FILE_NOT_FOUND, {}, 0, 0, 0, 0, 0 };
   if (sc.quarantined)
-    return { CES_ERROR_FILE_NOT_FOUND, {}, 0, 0, 0, 0, 0 };
+    return { reservedPath ? CES_ERROR_QUARANTINED : CES_ERROR_FILE_NOT_FOUND, {}, 0, 0, 0, 0, 0 };
   if (!chargeRentOrDelete(server, cPath, sPath, sc, cfg.feeFileRent, cfg.cesFileStoreDir))
     return { CES_ERROR_FILE_NOT_FOUND, {}, 0, 0, 0, 0, 0 };
   // Persist the rent advance. A kv file has none.
@@ -2586,7 +2682,8 @@ DeleteOutcome deleteCore(CesServer* server, const std::string& name,
                          const L2Billing& bill) {
   uint8_t rc = validateCesFileName(name);
   if (rc != CES_OK) return { rc, 0 };
-  if (isPathSealing(server->fileHandler(), name)) return { CES_ERROR_BUSY, 0 };
+  SealPathGuard pathGuard(server->fileHandler(), name);
+  if (!pathGuard.locked) return { CES_ERROR_BUSY, 0 };
   const auto& cfg = server->_config();
   auto sPath = resolveSidecarPath(cfg.cesFileStoreDir, name);
   auto cPath = resolveContentPath(cfg.cesFileStoreDir, name);
@@ -2699,7 +2796,8 @@ AppendOutcome appendCore(CesServer* server, const std::string& name,
   if (length == 0 || length > kMaxWriteLen) return { CES_ERROR_BAD_INPUT, 0, 0 };
   uint8_t rc = validateCesFileName(name);
   if (rc != CES_OK) return { rc, 0, 0 };
-  if (isPathSealing(server->fileHandler(), name)) return { CES_ERROR_BUSY, 0, 0 };
+  SealPathGuard pathGuard(server->fileHandler(), name);
+  if (!pathGuard.locked) return { CES_ERROR_BUSY, 0, 0 };
   const auto& cfg = server->_config();
   auto sPath = resolveSidecarPath(cfg.cesFileStoreDir, name);
   auto cPath = resolveContentPath(cfg.cesFileStoreDir, name);
@@ -2837,7 +2935,8 @@ ResizeOutcome resizeCore(CesServer* server, const std::string& name,
   if (newSize == 0 || newSize > kMaxFileSize) return { CES_ERROR_BAD_INPUT, 0, 0 };
   uint8_t rc = validateCesFileName(name);
   if (rc != CES_OK) return { rc, 0, 0 };
-  if (isPathSealing(server->fileHandler(), name)) return { CES_ERROR_BUSY, 0, 0 };
+  SealPathGuard pathGuard(server->fileHandler(), name);
+  if (!pathGuard.locked) return { CES_ERROR_BUSY, 0, 0 };
   const auto& cfg = server->_config();
   auto sPath = resolveSidecarPath(cfg.cesFileStoreDir, name);
   auto cPath = resolveContentPath(cfg.cesFileStoreDir, name);
@@ -3426,7 +3525,9 @@ uint64_t gcReclaim(CesServer* server, const std::string& dir, int64_t feeRent,
                            isQuarantineTtlExpired(s, now, server);
       uint64_t owed = owedRentOf(s, feeRent, now, indexNow);
       uint64_t bal = server ? readProgramAccountBalance(server, s) : 0;
-      if (ttlDead || owed > bal + heldFor(server, s)) {
+      // Quarantined files stay preserved until quarantineTtlHours expires (prevents
+      // premature rent eviction from clearing operator bans on /p/cas/ or /p/key/).
+      if (ttlDead || (!s.quarantined && owed > bal + heldFor(server, s))) {
         if (ttlDead) refundProgramAccountToOwner(server, s);
         // Dead. Delete content + sidecar. Best-effort rmdir of
         // empty parents.
@@ -3936,21 +4037,6 @@ struct SealOutcome {
   uint64_t balance = 0;
 };
 
-bool sha256StreamFile(const std::filesystem::path& path, minx::Hash& outHash) {
-  std::ifstream f(path, std::ios::binary);
-  if (!f) return false;
-  CryptoPP::SHA256 hasher;
-  char buf[65536];
-  while (f) {
-    f.read(buf, sizeof(buf));
-    std::streamsize n = f.gcount();
-    if (n > 0) hasher.Update(reinterpret_cast<const uint8_t*>(buf), static_cast<size_t>(n));
-  }
-  if (!f.eof() && f.fail()) return false;
-  hasher.Final(outHash.data());
-  return true;
-}
-
 SealOutcome sealCasCore(CesServer* server, const std::string& sourceName,
                         uint8_t flags, const minx::Hash& caller,
                         const L2Billing& bill) {
@@ -3960,22 +4046,32 @@ SealOutcome sealCasCore(CesServer* server, const std::string& sourceName,
   if (isServerZone(sourceName) || isReservedPublicPath(sourceName))
     return { CES_ERROR_BAD_INPUT, false, {}, 0 };
 
+  const auto& cfg = server->_config();
+  auto srcSPath = resolveSidecarPath(cfg.cesFileStoreDir, sourceName);
+  auto srcCPath = resolveContentPath(cfg.cesFileStoreDir, sourceName);
+
+  // Authorize owner BEFORE taking the path guard so non-owners cannot stall
+  // the owner's mutations with repeated unbilled SEAL calls.
+  {
+    Sidecar preSc{};
+    if (!readSidecar(srcSPath, preSc)) return { CES_ERROR_FILE_NOT_FOUND, false, {}, 0 };
+    if (preSc.quarantined) return { CES_ERROR_QUARANTINED, false, {}, 0 };
+    if (preSc.type != kFileTypeFlat || preSc.size == 0) return { CES_ERROR_BAD_INPUT, false, {}, 0 };
+    if (!isOwnerMatch(preSc.owner_pubkey, caller)) return { CES_ERROR_NOT_OWNER, false, {}, 0 };
+  }
+
   FileHandler* fh = server->fileHandler();
   SealPathGuard srcGuard(fh, sourceName);
   if (!srcGuard.locked) return { CES_ERROR_BUSY, false, {}, 0 };
 
-  const auto& cfg = server->_config();
-  auto srcSPath = resolveSidecarPath(cfg.cesFileStoreDir, sourceName);
-  auto srcCPath = resolveContentPath(cfg.cesFileStoreDir, sourceName);
   Sidecar sc{};
   if (!readSidecar(srcSPath, sc)) return { CES_ERROR_FILE_NOT_FOUND, false, {}, 0 };
   if (sc.quarantined) return { CES_ERROR_QUARANTINED, false, {}, 0 };
   if (sc.type != kFileTypeFlat || sc.size == 0) return { CES_ERROR_BAD_INPUT, false, {}, 0 };
+  if (!isOwnerMatch(sc.owner_pubkey, caller)) return { CES_ERROR_NOT_OWNER, false, {}, 0 };
   if (!chargeRentOrDelete(server, srcCPath, srcSPath, sc, cfg.feeFileRent, cfg.cesFileStoreDir))
     return { CES_ERROR_FILE_NOT_FOUND, false, {}, 0 };
   writeSidecar(srcSPath, sc);
-  if (!isOwnerMatch(sc.owner_pubkey, caller))
-    return { CES_ERROR_NOT_OWNER, false, {}, 0 };
 
   // Charge feeQuery + read-proportional hashing cost BEFORE touching disk bytes
   // so unpaid accounts cannot trigger free hashing I/O.
@@ -3991,13 +4087,43 @@ SealOutcome sealCasCore(CesServer* server, const std::string& sourceName,
     chargeRc = CES_OK;
   });
   if (chargeRc != CES_OK) return { chargeRc, false, {}, 0 };
+  // Never re-hash/copy unbilled on a replayed signed request while staging survives.
+  if (duplicate) return { CES_ERROR_BUSY, false, {}, 0 };
+
+  // Single-pass copy + SHA-256 into a private temp file under the store dir so
+  // the hashed bytes and the committed CAS file are guaranteed bit-identical.
+  static std::atomic<uint64_t> casTmpSeq{1};
+  std::filesystem::path tmpDir = std::filesystem::path(cfg.cesFileStoreDir) / "p" / "cas";
+  std::error_code ec;
+  std::filesystem::create_directories(tmpDir, ec);
+  if (ec) return { CES_ERROR_INTERNAL, false, {}, 0 };
+  std::filesystem::path tmpC =
+      tmpDir / (".cas.tmp." + std::to_string(casTmpSeq.fetch_add(1, std::memory_order_relaxed)));
+  struct TmpCleanup {
+    std::filesystem::path p;
+    bool armed = true;
+    ~TmpCleanup() {
+      if (armed && !p.empty()) {
+        std::error_code rmec;
+        std::filesystem::remove(p, rmec);
+      }
+    }
+  } tmpGuard{tmpC, true};
 
   minx::Hash sha{};
-  if (!sha256StreamFile(srcCPath, sha)) return { CES_ERROR_INTERNAL, false, {}, 0 };
-  const std::string casPath = "/p/cas/" + hexOf(sha.data(), sha.size());
+  uint64_t copiedBytes = 0;
+  if (!copyAndSha256File(srcCPath, tmpC, sha, copiedBytes) || copiedBytes != sc.size)
+    return { CES_ERROR_INTERNAL, false, {}, 0 };
 
-  SealPathGuard dstGuard(fh, casPath);
-  if (!dstGuard.locked) return { CES_ERROR_BUSY, false, {}, 0 };
+  const std::string casPath = "/p/cas/" + hexOf(sha.data(), sha.size());
+  SealPathGuard dstGuard(fh, casPath, /*acquire=*/false);
+  if (!dstGuard.tryAcquireWait(5, 40)) {
+    // Refund hashCost when contended on an identical concurrent seal.
+    server->_l2Transact([&](ces::LedgerTxn& t) {
+      t.credit(caller, static_cast<int64_t>(hashCost));
+    });
+    return { CES_ERROR_BUSY, false, {}, 0 };
+  }
 
   auto dstSPath = resolveSidecarPath(cfg.cesFileStoreDir, casPath);
   auto dstCPath = resolveContentPath(cfg.cesFileStoreDir, casPath);
@@ -4017,8 +4143,6 @@ SealOutcome sealCasCore(CesServer* server, const std::string& sourceName,
                             dstSc.type == kFileTypeFlat &&
                             dstSc.size == sc.size;
       if (!validCas) {
-        // Evict any pre-upgrade squatted/unsealed file at /p/cas/<sha> so we
-        // never pay a squatter or deduplicate into corrupted bytes.
         refundProgramAccountToOwner(server, dstSc);
         removeMeteredFile(server, cfg.cesFileStoreDir, dstCPath, dstSPath, dstSc);
         dstExists = false;
@@ -4044,28 +4168,21 @@ SealOutcome sealCasCore(CesServer* server, const std::string& sourceName,
     return { CES_OK, true, sha, newBal };
   }
 
+  uint8_t conflictRc = checkPathConflict(cfg.cesFileStoreDir, casPath, /*createMode=*/true);
+  if (conflictRc != CES_OK) return { conflictRc, false, {}, 0 };
+
   // Create fresh ownerless CAS entry with a brand-new program account (never
   // share program_pubkey with the staging file!).
   ces::KeyPair kp = ces::KeyPair::generate();
   minx::Hash dstProg = kp.getPublicKeyAsHash();
   minx::Hash dstPriv = kp.getPrivateKey();
 
-  std::error_code ec;
   std::filesystem::create_directories(dstCPath.parent_path(), ec);
   if (ec) return { CES_ERROR_INTERNAL, false, {}, 0 };
-  static std::atomic<uint64_t> casTmpSeq{1};
-  std::filesystem::path tmpC = dstCPath;
-  tmpC += ".cas.tmp." + std::to_string(casTmpSeq.fetch_add(1, std::memory_order_relaxed));
-  std::filesystem::copy_file(srcCPath, tmpC, std::filesystem::copy_options::overwrite_existing, ec);
-  if (ec) {
-    std::filesystem::remove(tmpC, ec);
-    return { CES_ERROR_INTERNAL, false, {}, 0 };
-  }
   std::filesystem::rename(tmpC, dstCPath, ec);
-  if (ec) {
-    std::filesystem::remove(tmpC, ec);
-    return { CES_ERROR_INTERNAL, false, {}, 0 };
-  }
+  if (ec) return { CES_ERROR_INTERNAL, false, {}, 0 };
+  tmpGuard.armed = false;
+  fsyncParentDirBestEffort(dstCPath);
 
   const uint64_t now = getMicrosSinceEpoch();
   Sidecar nsc{};
@@ -4087,6 +4204,8 @@ SealOutcome sealCasCore(CesServer* server, const std::string& sourceName,
     std::filesystem::remove(dstCPath, ec);
     return { CES_ERROR_INTERNAL, false, {}, 0 };
   }
+  fsyncPathBestEffort(dstSPath);
+  fsyncParentDirBestEffort(dstSPath);
 
   uint64_t newBal = 0;
   server->_l2Transact([&](ces::LedgerTxn& t) {
@@ -4174,12 +4293,10 @@ HeadPutOutcome headPutCore(CesServer* server, const std::string& name,
   if (seqMs > nowMs + kHeadMaxFutureMs)
     return { CES_ERROR_BAD_INPUT, false, 0, 0 };
 
-  FileHandler* fh = server->fileHandler();
-  SealPathGuard guard(fh, name);
-  if (!guard.locked) return { CES_ERROR_BUSY, false, 0, 0 };
-
   const auto& cfg = server->_config();
-  // Ensure caller can cover at least feeQuery before spending signature-verify CPU.
+  // Authorize signature BEFORE taking the path guard so forged heads cannot
+  // block genuine updates with BUSY. Check feeQuery balance first to prevent
+  // unpaid verification CPU abuse.
   bool canAffordQuery = false;
   server->_l2Transact([&](ces::LedgerTxn& t) {
     canAffordQuery = t.balance(caller) >= static_cast<int64_t>(cfg.feeQuery);
@@ -4191,8 +4308,6 @@ HeadPutOutcome headPutCore(CesServer* server, const std::string& name,
   const std::string canon =
       "CESH1|" + pubHex + "|" + label + "|" + std::to_string(seqMs) + "|" + shaHex;
 
-  // Verify signature of the head's owner pubkey. Charge feeQuery on invalid
-  // signature to prevent unpaid verification CPU abuse.
   ces::PublicKey headPub(pubHash);
   if (!headPub.verifySignature(canon.data(), canon.size(), sig)) {
     server->_l2Transact([&](ces::LedgerTxn& t) {
@@ -4200,6 +4315,10 @@ HeadPutOutcome headPutCore(CesServer* server, const std::string& name,
     });
     return { CES_ERROR_BAD_INPUT, false, 0, 0 };
   }
+
+  FileHandler* fh = server->fileHandler();
+  SealPathGuard guard(fh, name);
+  if (!guard.locked) return { CES_ERROR_BUSY, false, 0, 0 };
 
   auto sPath = resolveSidecarPath(cfg.cesFileStoreDir, name);
   auto cPath = resolveContentPath(cfg.cesFileStoreDir, name);
@@ -4214,6 +4333,9 @@ HeadPutOutcome headPutCore(CesServer* server, const std::string& name,
       refundProgramAccountToOwner(server, sc);
       removeMeteredFile(server, cfg.cesFileStoreDir, cPath, sPath, sc);
       exists = false;
+    } else {
+      // Persist rent advance immediately so STALE_HEAD / deposit=0 exits cannot double-charge rent.
+      writeSidecar(sPath, sc);
     }
   }
 
@@ -4258,6 +4380,9 @@ HeadPutOutcome headPutCore(CesServer* server, const std::string& name,
       }
       return { CES_OK, false, sc.head_seq_ms, bal };
     }
+  } else {
+    uint8_t conflictRc = checkPathConflict(cfg.cesFileStoreDir, name, /*createMode=*/true);
+    if (conflictRc != CES_OK) return { conflictRc, false, 0, 0 };
   }
 
   // Build self-verifying canonical JSON envelope stored as a normal readable flat file.
@@ -4280,6 +4405,33 @@ HeadPutOutcome headPutCore(CesServer* server, const std::string& name,
     if (capRc != CES_OK) return { capRc, false, 0, 0 };
   }
 
+  // Write and fsync the temp content file BEFORE charging caller so a full disk
+  // or I/O error never forfeits the deposit into an unreferenced key.
+  std::error_code ec;
+  std::filesystem::create_directories(cPath.parent_path(), ec);
+  if (ec) return { CES_ERROR_INTERNAL, false, 0, 0 };
+  static std::atomic<uint64_t> headTmpSeq{1};
+  std::filesystem::path tmpC = cPath;
+  tmpC += ".head.tmp." + std::to_string(headTmpSeq.fetch_add(1, std::memory_order_relaxed));
+  struct HeadTmpCleanup {
+    std::filesystem::path p;
+    bool armed = true;
+    ~HeadTmpCleanup() {
+      if (armed && !p.empty()) {
+        std::error_code rmec;
+        std::filesystem::remove(p, rmec);
+      }
+    }
+  } tmpGuard{tmpC, true};
+  {
+    std::ofstream f(tmpC, std::ios::binary | std::ios::trunc);
+    if (!f) return { CES_ERROR_INTERNAL, false, 0, 0 };
+    f.write(envJson.data(), static_cast<std::streamsize>(envJson.size()));
+    f.flush();
+    if (!f.good()) return { CES_ERROR_INTERNAL, false, 0, 0 };
+  }
+  fsyncPathBestEffort(tmpC);
+
   const uint64_t writeCost = mulAmounts(kbCeil(newSize), static_cast<uint64_t>(cfg.feeFileWrite));
   const uint64_t upfront = exists ? 0
       : computeOwedRent(newSize, cfg.feeFileRent, 0, kGcDebounceUs, fh->rentBpWith(newSize));
@@ -4297,22 +4449,27 @@ HeadPutOutcome headPutCore(CesServer* server, const std::string& name,
   uint8_t status = CES_ERROR_INTERNAL;
   bool duplicate = false;
   uint64_t bal = 0;
+  uint64_t creditedAmt = 0;
+  uint64_t chargedTotal = 0;
   server->_l2Transact([&](ces::LedgerTxn& t) {
     const uint64_t curBal = exists
         ? static_cast<uint64_t>(std::max<int64_t>(t.balance(prog), 0))
         : 0;
     uint64_t toCredit = deposit;
+    uint64_t depositSpend = deposit;
     if (!exists) {
       if (deposit < upfront) { status = CES_ERROR_INSUFFICIENT_BALANCE; return; }
-      toCredit = deposit - upfront;
+      const uint64_t afterUpfront = deposit - upfront;
+      toCredit = (targetBalance > 0) ? std::min<uint64_t>(afterUpfront, targetBalance) : afterUpfront;
+      depositSpend = addAmounts(upfront, toCredit);
     } else if (targetBalance > 0) {
       toCredit = (targetBalance > curBal)
                      ? std::min<uint64_t>(deposit, targetBalance - curBal)
                      : 0;
+      depositSpend = toCredit;
     }
     const uint64_t totalCharge = addAmounts(
-        addAmounts(cfg.feeQuery, writeCost),
-        exists ? toCredit : deposit);
+        addAmounts(cfg.feeQuery, writeCost), depositSpend);
     L2ChargeResult c = bill(t, totalCharge);
     if (c.rc != CES_OK) { status = c.rc; return; }
     if (c.duplicate) {
@@ -4322,34 +4479,35 @@ HeadPutOutcome headPutCore(CesServer* server, const std::string& name,
       return;
     }
     if (toCredit > 0) t.credit(prog, static_cast<int64_t>(toCredit));
+    creditedAmt = toCredit;
+    chargedTotal = totalCharge;
     bal = static_cast<uint64_t>(std::max<int64_t>(t.balance(prog), 0));
     status = CES_OK;
   });
   if (status != CES_OK) return { status, false, 0, 0 };
-  if (duplicate) return { CES_OK, false, seqMs, bal };
-
-  std::error_code ec;
-  std::filesystem::create_directories(cPath.parent_path(), ec);
-  if (ec) return { CES_ERROR_INTERNAL, false, 0, 0 };
-  static std::atomic<uint64_t> headTmpSeq{1};
-  std::filesystem::path tmpC = cPath;
-  tmpC += ".head.tmp." + std::to_string(headTmpSeq.fetch_add(1, std::memory_order_relaxed));
-  {
-    std::ofstream f(tmpC, std::ios::binary | std::ios::trunc);
-    if (!f) return { CES_ERROR_INTERNAL, false, 0, 0 };
-    f.write(envJson.data(), static_cast<std::streamsize>(envJson.size()));
-    f.flush();
-    if (!f.good()) {
-      f.close();
-      std::filesystem::remove(tmpC, ec);
-      return { CES_ERROR_INTERNAL, false, 0, 0 };
-    }
-  }
-  std::filesystem::rename(tmpC, cPath, ec);
-  if (ec) {
-    std::filesystem::remove(tmpC, ec);
+  if (duplicate) {
+    // Reaching here means the head on disk did NOT match (seqMs, payloadSha).
     return { CES_ERROR_INTERNAL, false, 0, 0 };
   }
+
+  auto rollbackCharge = [&]() {
+    server->_l2Transact([&](ces::LedgerTxn& t) {
+      if (creditedAmt > 0) {
+        const uint64_t pbal = static_cast<uint64_t>(std::max<int64_t>(t.balance(prog), 0));
+        const uint64_t rev = std::min<uint64_t>(pbal, creditedAmt);
+        if (rev > 0) t.debitAccount(prog, rev);
+      }
+      if (chargedTotal > 0) t.credit(caller, static_cast<int64_t>(chargedTotal));
+    });
+  };
+
+  std::filesystem::rename(tmpC, cPath, ec);
+  if (ec) {
+    rollbackCharge();
+    return { CES_ERROR_INTERNAL, false, 0, 0 };
+  }
+  tmpGuard.armed = false;
+  fsyncParentDirBestEffort(cPath);
 
   Sidecar nsc{};
   nsc.version = kSidecarVersion;
@@ -4368,7 +4526,13 @@ HeadPutOutcome headPutCore(CesServer* server, const std::string& name,
   nsc.head_sha256 = payloadSha;
   markRentCharged(nsc, nowUs, fh->rentIndex());
 
-  if (!writeSidecar(sPath, nsc)) return { CES_ERROR_INTERNAL, false, 0, 0 };
+  if (!writeSidecar(sPath, nsc)) {
+    if (!exists) std::filesystem::remove(cPath, ec);
+    rollbackCharge();
+    return { CES_ERROR_INTERNAL, false, 0, 0 };
+  }
+  fsyncPathBestEffort(sPath);
+  fsyncParentDirBestEffort(sPath);
   indexSidecar(fh, nsc);
   {
     std::lock_guard lk(fh->storeMetaMutex_);
@@ -5406,6 +5570,8 @@ bool FileHandler::quarantineFile(const std::string& name,
   const std::string dir = server_->_config().cesFileStoreDir;
   if (dir.empty()) return false;
   return runSerializedOnRpcTask(server_, stopped_, [=, this]() -> bool {
+    SealPathGuard pathGuard(this, name, /*acquire=*/false);
+    if (!pathGuard.tryAcquireWait(8, 25)) return false;
     auto sPath = resolveSidecarPath(dir, name);
     Sidecar sc{};
     if (!readSidecar(sPath, sc)) return false;
@@ -5498,6 +5664,8 @@ bool FileHandler::quarantineFileIfMatch(const std::string& name,
       server_, stopped_,
       [this, dir, name, expectedOwnerHex, expectedSha256Hex, reason, category,
        expMod, expSize, expKvGen, expOwner, expProg, isKv, expType]() -> bool {
+        SealPathGuard pathGuard(this, name, /*acquire=*/false);
+        if (!pathGuard.tryAcquireWait(8, 25)) return false;
         auto sPath = resolveSidecarPath(dir, name);
         Sidecar sc{};
         if (!readSidecar(sPath, sc) || sc.quarantined) return false;
@@ -5540,6 +5708,8 @@ bool FileHandler::unquarantineFile(const std::string& name) {
   const std::string dir = server_->_config().cesFileStoreDir;
   if (dir.empty()) return false;
   return runSerializedOnRpcTask(server_, stopped_, [=, this]() -> bool {
+    SealPathGuard pathGuard(this, name, /*acquire=*/false);
+    if (!pathGuard.tryAcquireWait(8, 25)) return false;
     auto sPath = resolveSidecarPath(dir, name);
     Sidecar sc{};
     if (!readSidecar(sPath, sc)) return false;
@@ -6019,8 +6189,24 @@ void FileHandler::startupReconcile() {
   std::unordered_map<std::string, std::string> pathToProg;
   std::unordered_map<std::string, std::string> pathToOwner;
   std::unordered_map<std::string, std::map<std::string, ServiceMeta>> svcByOwner;
-  walkFileStore(dir, [&](const std::filesystem::path&,
-                         const std::filesystem::path&, Sidecar& s) {
+  walkFileStore(dir, [&](const std::filesystem::path& sp,
+                         const std::filesystem::path& cp, Sidecar& s) {
+    // Evict any pre-upgrade squatted/unsealed files under /p/cas/ or /p/key/
+    // on startup (refunding owner balance) while keeping quarantined evidence.
+    if (!s.quarantined && isReservedPublicPath(s.name)) {
+      const bool isCas = (s.name.rfind("/p/cas/", 0) == 0);
+      const bool validReserved = isCas
+          ? (!isNonZero32(s.owner_pubkey) && s.price_per_kb == 0 && s.sealed_cas && s.type == kFileTypeFlat)
+          : (!isNonZero32(s.owner_pubkey) && s.head_seq_ms > 0 && s.type == kFileTypeFlat);
+      if (!validReserved) {
+        refundProgramAccountToOwner(server, s);
+        std::error_code rmec;
+        if (isKvBacked(s.type)) std::filesystem::remove_all(cp, rmec);
+        else                    std::filesystem::remove(cp, rmec);
+        std::filesystem::remove(sp, rmec);
+        return;
+      }
+    }
     if (!s.quarantined && !isMailZone(s.name)) {
       if (hasProgramAccount(s.type) && isNonZero32(s.program_pubkey)) {
         std::string progHex = hexOf(s.program_pubkey.data(), 32);

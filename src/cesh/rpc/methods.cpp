@@ -437,6 +437,21 @@ json::object fileDeposit(Session& s, Params& p) {
   std::optional<uint64_t> targetBalance;
   if (p.has("target_balance")) targetBalance = p.num("target_balance");
   p.done();
+  if (targetBalance.has_value()) {
+    std::vector<ServerInfoEntry> bEntries;
+    check("file_deposit", s.main().queryBuiltinInfo("file", bEntries));
+    bool hasTarget = false;
+    for (const auto& e : bEntries) {
+      if (e.key == "depositTarget" && e.value == "1") {
+        hasTarget = true;
+        break;
+      }
+    }
+    if (!hasTarget) {
+      throw RpcError("UNSUPPORTED", true,
+                     "file_deposit: server does not advertise depositTarget capability");
+    }
+  }
   uint64_t left = 0;
   check("file_deposit", s.file(false, [&](CesFileClient& fc) {
     return fc.deposit(path, amount, left, targetBalance);
@@ -462,7 +477,7 @@ json::object fileSeal(Session& s, Params& p) {
 
 json::object fileHeadPut(Session& s, Params& p) {
   const std::string path = pathParam(s, p);
-  const uint64_t seqMs = p.num("seq_ms", 1);
+  const uint64_t seqMs = p.num("seq_ms");
   const uint64_t deposit = p.num("deposit", 0);
   const uint64_t targetBalance = p.num("target_balance", 0);
   const std::string sigHex = p.str("sig");
