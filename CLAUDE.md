@@ -362,7 +362,7 @@ Each server is a sovereign ledger; no global state, no shared chain. The network
 - Vostro: an account on our server, keyed by the peer's pubkey; what we owe the peer.
 - Reserve: our account on the peer's server; what the peer owes us.
 
-Cross-transfer flow: debit origin, credit vostro, return CES_OK immediately, then async `openTransfer` to the peer via `CesClientAsync`; the peer debits reserve and credits dest. No round-trip required.
+Cross-transfer flow: debit origin, credit vostro, return CES_OK immediately, then async `openTransfer` to the peer via `CesClientAsync`; the peer debits reserve and credits dest. No round-trip required. A reserve below the amount refuses the cross-transfer with `CES_ERROR_QUEUE_FULL` before the debit (`reserveCovers`). The value is the last reading of the peer miner, moved by the settlements since then (`moveReserve`).
 
 `CesClientAsync` runs multiple channels per peer (each with its own MINX ticket chain); a per-channel state machine drives handshake to request to idle; a sweep timer retries timeouts and gives an op up at its deadline (settlement after the nonceless dedup window, gossip after a short window). Backpressure exposes a `load()` percentage and a hard cap. All settlement uses `CES_NONCELESS`. `cesnetbot` verifies the invariant: across all servers, sum of balances plus vostro/reserve equals total minted.
 

@@ -40,7 +40,7 @@ These are the common codes.
 | Code | Meaning | What to do |
 | --- | --- | --- |
 | `CES_ERROR_DISABLED` | The server has this service off | Use another server |
-| `CES_ERROR_QUEUE_FULL` | The server is busy, a program holds too many calls, or a call on the same file is in progress | Try again later |
+| `CES_ERROR_QUEUE_FULL` | The server is busy, a program holds too many calls, a call on the same file is in progress, or the server has too few credits on the other server for a `cross` | Try again later |
 | `CES_ERROR_PROTO_REJECTED` | The server does not run that service, for example a file store or compute | Use a server that runs it |
 | `CES_ERROR_UNREACHABLE` | No server answered at that address | Check the address and the port, then try again |
 | `CES_ERROR_CONNECTION_LOST` | The connection to the server closed during the command. The server can have done it | After a command that pays (a deposit, a call), look at the balance first. Else try again |

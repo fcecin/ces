@@ -2630,6 +2630,16 @@ private:
     return a.totalInboundPoW > b.totalInboundPoW;
   }
 
+  // This server's account at a peer pays the settlements that go there. Its
+  // value is the last reading of the peer miner, moved by the settlements since
+  // then. False when it cannot pay `amount`. No reading (-1) refuses nothing.
+  static bool reserveCovers(const PeerEntry& p, uint64_t amount) {
+    return p.ourBalanceThere == -1 ||
+           (p.ourBalanceThere >= 0 &&
+            static_cast<uint64_t>(p.ourBalanceThere) >= amount);
+  }
+  void moveReserve(const minx::Hash& peerKey, int64_t delta);
+
   std::mutex peerTableMutex_;
   std::vector<PeerEntry> peerTable_;
   void upsertPeer(const minx::Hash& ckey, const std::string& address,

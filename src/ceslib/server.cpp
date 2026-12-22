@@ -945,11 +945,13 @@ public:
     if (!crossSink_) return CES_ERROR_DISABLED;
     minx::Hash peerKey{};
     bool peerFound = false;
+    bool covered = false;
     {
       std::lock_guard lock(server_.peerTableMutex_);
       for (auto& p : server_.peerTable_) {
         if (p.declaredAddress == server && p.reachable) {
           peerKey = p.ckey;
+          covered = reserveCovers(p, amount);
           peerFound = true;
           break;
         }
@@ -959,6 +961,7 @@ public:
       LOGDEBUG << "VM cross-transfer: unknown/unreachable peer" << SVAR(server);
       return CES_ERROR_UNKNOWN_PEER;
     }
+    if (!covered) return CES_ERROR_QUEUE_FULL;
     auto* settlementClient = server_.getOrCreateSettlementClient(server, peerKey);
     if (!settlementClient || settlementClient->load() >= 95) {
       LOGDEBUG << "VM cross-transfer: settlement queue full" << SVAR(server);
@@ -2832,11 +2835,13 @@ uint8_t CesServer::crossTransfer(const minx::Hash& originKey,
   // 2. Find peer in table
   minx::Hash peerKey{};
   bool peerFound = false;
+  bool covered = false;
   {
     std::lock_guard lock(peerTableMutex_);
     for (auto& p : peerTable_) {
       if (p.declaredAddress == destServer && p.reachable) {
         peerKey = p.ckey;
+        covered = reserveCovers(p, amount);
         peerFound = true;
         break;
       }
@@ -2847,6 +2852,14 @@ uint8_t CesServer::crossTransfer(const minx::Hash& originKey,
     outOriginBalance = origin.balance();
     LOGDEBUG << "crossTransfer: unknown/unreachable peer" << VAR(destServer);
     return CES_ERROR_UNKNOWN_PEER;
+  }
+  // The peer would refuse the settlement, and the credits would stay in its
+  // vostro here.
+  if (!covered) {
+    origin.chargeError(errFee);
+    outOriginBalance = origin.balance();
+    LOGDEBUG << "crossTransfer: reserve at the peer too small" << VAR(amount);
+    return CES_ERROR_QUEUE_FULL;
   }
 
   // 3. Resolve the settlement client and check queue capacity. A null
@@ -2913,6 +2926,7 @@ uint8_t CesServer::crossTransfer(const minx::Hash& originKey,
   // before it restarted and the reply was lost, the settlement stands and the
   // give-up is not true. Log every detail at INFO. The local debit + vostro
   // credit already stand: on a give-up, the amount stays in the vostro.
+  moveReserve(peerKey, -static_cast<int64_t>(amount));
   settlementClient->openTransfer(destKey, amount,
     [originKey, destKey, peerKey, destServer, amount](uint8_t rc) {
       if (rc != CES_OK) {
@@ -3852,6 +3866,9 @@ void CesServer::incomingMessage(const SockAddr& addr, const MinxMessage& msg) {
           // event and must stay retryable so a later attempt can land.
           if (rc == CES_OK && req.reqNonce == CES_NONCELESS)
             recordDedup(sigHash);
+          // A settlement of a peer. The peer put the amount in our account there.
+          if (rc == CES_OK)
+            moveReserve(req.originId, static_cast<int64_t>(req.amount));
           reply(effectiveNonce, newBal, rc);
         }, /*noncelessOk=*/true);
       break;
@@ -4754,6 +4771,7 @@ CesServer::VmRunResult CesServer::executeVmRun(const VmRunRequest& req) {
         // Terminal-failure callback (see crossTransfer): a non-OK rc means
         // the peer refused the settlement or did not confirm it. That is
         // expected after a peer restart; log it all at INFO.
+        moveReserve(cx.peerKey, -static_cast<int64_t>(cx.amount));
         client->openTransfer(cx.dest, cx.amount,
           [server = cx.server, peerKey = cx.peerKey,
            dest = cx.dest, amount = cx.amount](uint8_t rc) {
@@ -7310,6 +7328,13 @@ bool CesServer::_isPeerReachable(const minx::Hash& ckey) {
   return false;
 }
 
+void CesServer::moveReserve(const minx::Hash& peerKey, int64_t delta) {
+  std::lock_guard lock(peerTableMutex_);
+  for (auto& p : peerTable_)
+    if (p.ckey == peerKey && p.ourBalanceThere >= 0)
+      p.ourBalanceThere = std::max<int64_t>(p.ourBalanceThere + delta, 0);
+}
+
 bool CesServer::_isPeerByKey(const minx::Hash& ckey) {
   std::lock_guard lock(peerTableMutex_);
   for (const auto& p : peerTable_) {
@@ -8377,13 +8402,15 @@ void CesServer::peerMinerLoop() {
     // mining a single peer can run RandomX for a long time; without it a peer
     // that needs mining holds its fresh reachability hostage to that mining,
     // and cross-transfers fail CES_ERROR_UNKNOWN_PEER for the whole duration.
-    auto mergeCandidates = [&]() {
+    // Only the first call writes the readings of the reserve: settlements move
+    // the values while the miner works.
+    auto mergeCandidates = [&](bool readings) {
       std::lock_guard lock(peerTableMutex_);
       for (const auto& c : candidates) {
         if (c.lastCheckTime == 0) continue;
         for (auto& p : peerTable_) {
           if (p.ckey == c.ckey) {
-            p.ourBalanceThere = c.ourBalanceThere;
+            if (readings) p.ourBalanceThere = c.ourBalanceThere;
             p.totalOutboundPoW = c.totalOutboundPoW;
             p.reachable = c.reachable;
             p.verified = c.verified;
@@ -8462,7 +8489,7 @@ void CesServer::peerMinerLoop() {
         int64_t balance = 0;
         uint32_t nonce = 0;
         uint8_t rc = client.queryAccount(serverMapKey, balance, nonce);
-        peer.ourBalanceThere = (rc == CES_OK) ? balance : 0;
+        peer.ourBalanceThere = (rc == CES_OK) ? balance : -1;
 
         // Verification toll, paid once. A peer becomes `verified` only after a
         // SIGNED, paid server-info whose reply authenticates against its key —
@@ -8521,7 +8548,7 @@ void CesServer::peerMinerLoop() {
     }
 
     // Make reachability visible before the (possibly long) mining step below.
-    mergeCandidates();
+    mergeCandidates(true);
 
     if (bestIdx >= 0) {
       auto& peer = candidates[bestIdx];
@@ -8641,8 +8668,7 @@ void CesServer::peerMinerLoop() {
               LOGDEBUG << "peer miner: mined " << credit
                        << " credits on " << peer.declaredAddress;
               if (peer.outbound) peer.totalOutboundPoW += credit;
-              if (peer.ourBalanceThere >= 0)
-                peer.ourBalanceThere += static_cast<int64_t>(credit);
+              moveReserve(peer.ckey, static_cast<int64_t>(credit));
             } else {
               LOGDEBUG << "peer miner: mine failed on " << peer.declaredAddress
                        << " status=" << result.status;
@@ -8665,7 +8691,7 @@ void CesServer::peerMinerLoop() {
 
     // Persist the post-mining reserve/PoW totals (reachability was already
     // merged right after the probe loop above).
-    mergeCandidates();
+    mergeCandidates(false);
     savePeerData();
 
     // Heartbeat — a visible "the thread is alive and just cycled" signal for

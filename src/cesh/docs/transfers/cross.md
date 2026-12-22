@@ -20,3 +20,9 @@ cesh cross <dest> <amount> <server>
 The origin server takes the credits at once and returns. The other server
 credits the destination soon after. To check, run `cesh query <dest>` with
 `--server` set to the destination server.
+
+The origin server pays from its own account on the other server. When that
+account has less than the amount, the transfer fails with
+`CES_ERROR_QUEUE_FULL`, and you keep the credits. Send less, or try later.
+`cesh query <key of the origin server>`, with `--server` set to the
+destination server, shows what it has there.

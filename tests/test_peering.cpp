@@ -1784,6 +1784,59 @@ BOOST_AUTO_TEST_CASE(AFailedSaveKeepsTheOldPeerFile) {
   bfs::remove_all(dir, ec);
 }
 
+// A cross-transfer that this server cannot pay at the peer is refused before the
+// debit. The reserve is the last reading of the peer miner.
+BOOST_AUTO_TEST_CASE(ACrossTransferOverTheReserveTakesNothing) {
+  bfs::path dir = makeUniqueTempDir("ces_cross_reserve");
+  minx::Hash priv;
+  priv.fill(0xA7);
+  auto srv = std::make_unique<CesServer>(makePeeringConfig(dir, priv));
+  const uint16_t port = srv->start(0);
+  BOOST_REQUIRE(port > 0);
+  ces::KeyPair alice, bob, peer;
+  const minx::Hash ak = alice.getPublicKeyAsHash();
+  const minx::Hash bk = bob.getPublicKeyAsHash();
+  const minx::Hash pk = peer.getPublicKeyAsHash();
+  const std::string addr = "127.0.0.1:9";
+  srv->_brr(ak, 10'000);
+  srv->_drainLogic();
+  srv->_markPeerReachable(pk, addr);
+  srv->_testCompletePeering(pk, 5'000, 1);   // the reserve at the peer
+
+  int64_t left = 0;
+  CES_CHECK_RC_EQ(srv->crossTransfer(ak, bk, 6'000, addr, 0, left),
+                  CES_ERROR_QUEUE_FULL);
+  BOOST_CHECK_EQUAL(left, 10'000);
+  BOOST_CHECK_EQUAL(srv->_balanceOf(pk), 0);
+
+  // A settlement spends the reserve.
+  CES_CHECK_OK(srv->crossTransfer(ak, bk, 3'000, addr, 0, left));
+  BOOST_CHECK_EQUAL(left, 7'000);
+  CES_CHECK_RC_EQ(srv->crossTransfer(ak, bk, 3'000, addr, 0, left),
+                  CES_ERROR_QUEUE_FULL);
+  BOOST_CHECK_EQUAL(srv->_balanceOf(pk), 3'000);
+
+  // A settlement of the peer fills it.
+  {
+    CesClient client(boost::asio::ip::udp::endpoint(
+                       boost::asio::ip::address_v6::loopback(), port), false);
+    client.setKey(peer);
+    client.start(0);
+    BOOST_REQUIRE(client.connect());
+    int64_t rest = 0;
+    CES_CHECK_OK(client.openTransfer(bk, 3'000, rest));
+    client.disconnect();
+    client.stop();
+  }
+  CES_CHECK_OK(srv->crossTransfer(ak, bk, 5'000, addr, 0, left));
+  BOOST_CHECK_EQUAL(left, 2'000);
+  BOOST_CHECK_EQUAL(srv->_balanceOf(pk), 5'000);
+  srv->stop();
+  srv.reset();
+  boost::system::error_code ec;
+  bfs::remove_all(dir, ec);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 // Resolver::fillHost — give an advertised peer address a routable host from the

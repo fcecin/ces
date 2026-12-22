@@ -3702,6 +3702,10 @@ int ceshRun(int argc, char* argv[]) {
             std::cerr << "this server does not peer with " << cross_server_arg
                       << ", so the credit cannot go there directly\n";
         }
+        if (rc == CES_ERROR_QUEUE_FULL)
+          std::cerr << "this server cannot send that much to "
+                    << cross_server_arg << " now, and took none of it: send"
+                       " less, or try later\n";
         return 1;
       }
     }
