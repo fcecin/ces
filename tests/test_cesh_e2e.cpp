@@ -2158,4 +2158,23 @@ BOOST_AUTO_TEST_CASE(TheRetiredMicroJitKeyGetsAWarning) {
   fs::remove_all(dir, ec);
 }
 
+// `threads` has a usable default on each machine, and ces starts with it.
+BOOST_AUTO_TEST_CASE(TheDefaultThreadCountStartsAServer) {
+  for (unsigned hw = 0; hw <= 64; ++hw)
+    BOOST_CHECK_GE(ces::defaultTaskThreads(hw), 1);
+  BOOST_CHECK_EQUAL(ces::defaultTaskThreads(4), 1);
+  BOOST_CHECK_EQUAL(ces::defaultTaskThreads(6), 1);
+  BOOST_CHECK_EQUAL(ces::defaultTaskThreads(16), 6);
+
+  // No config file and no --threads, as lang/devnet.sh does.
+  fs::path dir = makeUniqueTempDir("ces_threads");
+  RunResult boot = runShell(
+    "\"" + findCesBinary() + "\" --port 0 --nopowengine --datadir \"" +
+    (dir / "data").string() + "\"", /*timeoutSecs=*/5);
+  assertContains(boot.out, "ces starting server");
+  assertNotContains(boot.out, "bad value for taskThreads");
+  boost::system::error_code ec;
+  fs::remove_all(dir, ec);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

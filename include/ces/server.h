@@ -191,6 +191,13 @@ constexpr uint32_t DEFAULT_AGENT_CHUNK_BYTES         = 32'768;
 constexpr uint32_t DEFAULT_AGENT_SCORE_THRESHOLD     = 700;
 constexpr uint32_t DEFAULT_AGENT_QUARANTINE_TTL_HOURS = 168;
 
+// The default of `threads`: half of the hardware threads less 2, and at least
+// 1. The count is 0 when the system does not tell it.
+constexpr int defaultTaskThreads(unsigned hardwareThreads) {
+  const int n = static_cast<int>(hardwareThreads / 2) - 2;
+  return n < 1 ? 1 : n;
+}
+
 struct CesConfig {
 
   boost::filesystem::path dataDir;

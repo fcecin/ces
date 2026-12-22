@@ -70,9 +70,8 @@ void dumpKeyPair(const KeyPair& keyPair) {
 
 // Dump default config to stdout.
 void dumpDefaultConfig() {
-  int defaultThreads =
-    static_cast<int>(std::thread::hardware_concurrency()) / 2 - 2;
-  if (defaultThreads < 1) defaultThreads = 1;
+  const int defaultThreads =
+    defaultTaskThreads(std::thread::hardware_concurrency());
 
   // Mint a fresh key for this dump so the emitted config is unique and
   // runnable as-is, never a shared well-known one.
@@ -589,10 +588,9 @@ int main(int argc, char* argv[]) {
   bool optNoPowEngine = false;
   bool optNoFeeDiscount = !DEFAULT_FEE_DISCOUNT_ENABLED;
   bool optCacheOnlyPoWEngine = false;
-  int defaultOptTaskThreads =
-    static_cast<int>(std::thread::hardware_concurrency()) / 2 - 2;
+  const int defaultOptTaskThreads =
+    defaultTaskThreads(std::thread::hardware_concurrency());
   int optTaskThreads = defaultOptTaskThreads;
-  if (optTaskThreads < 1) optTaskThreads = 1;
   std::string optConfigFile;
   std::string optServerKeyFile;
   std::string optServerName;
