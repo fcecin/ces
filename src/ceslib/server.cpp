@@ -7047,33 +7047,35 @@ void CesServer::handleGossip(const CesGossip& req, const SockAddr& addr,
             senderReserve = static_cast<uint64_t>(s.balance());
         }
         uint64_t collectable = std::min<uint64_t>(req.budget, senderReserve);
-        uint64_t skim = 0;
-        if (collectable > 0) {
-          skim =
-            static_cast<uint64_t>(discountedFlatFee(-1, cfg_.feeTx, FeeKind::Tx));
-          if (skim > collectable) skim = collectable;
-          uint64_t delivered = collectable - skim;
-          if (delivered > static_cast<uint64_t>(BALANCE_MAX))
-            delivered = static_cast<uint64_t>(BALANCE_MAX);
-          {
-            ActiveAccount s = accounts_.get(senderPfx);
-            if (s.exists()) s.debit(collectable);   // leg 2
-          }
-          bool toSelf = (req.dest == serverKeyPair_.getPublicKeyAsHash());
-          if (!toSelf && delivered > 0) {
-            ActiveAccount d = accounts_.get(destPfx);
-            if (d.exists() && d.data().getKey(destPfx) == req.dest)
-              d.credit(delivered);
-            else
-              accounts_.createAccount(
-                destPfx, Account(req.dest, static_cast<int64_t>(delivered), 0));
-          }
-          // toSelf: nothing credited, the delivered amount burns
-          gossipSinkCount_.fetch_add(1, std::memory_order_relaxed);
-          LOGINFO << "gossip sink" << SVAR(minx::hashToString(req.dest))
-                  << VAR(collectable) << VAR(skim) << VAR(delivered)
-                  << VAR(toSelf);
+        if (collectable == 0) {
+          // Unpaid: dropped and not recorded, as on the relay path below.
+          reply(CES_ERROR_INSUFFICIENT_BALANCE, 0);
+          return;
         }
+        uint64_t skim =
+          static_cast<uint64_t>(discountedFlatFee(-1, cfg_.feeTx, FeeKind::Tx));
+        if (skim > collectable) skim = collectable;
+        uint64_t delivered = collectable - skim;
+        if (delivered > static_cast<uint64_t>(BALANCE_MAX))
+          delivered = static_cast<uint64_t>(BALANCE_MAX);
+        {
+          ActiveAccount s = accounts_.get(senderPfx);
+          if (s.exists()) s.debit(collectable);   // leg 2
+        }
+        bool toSelf = (req.dest == serverKeyPair_.getPublicKeyAsHash());
+        if (!toSelf && delivered > 0) {
+          ActiveAccount d = accounts_.get(destPfx);
+          if (d.exists() && d.data().getKey(destPfx) == req.dest)
+            d.credit(delivered);
+          else
+            accounts_.createAccount(
+              destPfx, Account(req.dest, static_cast<int64_t>(delivered), 0));
+        }
+        // toSelf: nothing credited, the delivered amount burns
+        gossipSinkCount_.fetch_add(1, std::memory_order_relaxed);
+        LOGINFO << "gossip sink" << SVAR(minx::hashToString(req.dest))
+                << VAR(collectable) << VAR(skim) << VAR(delivered)
+                << VAR(toSelf);
         gossipSeen_.put(mid, GossipCharge{senderPfx, skim});
         recordDedup(sigHash);
         deliverGossipLocal(req.authorId, req.originId, req.msgId, req.dest,
@@ -7105,7 +7107,7 @@ void CesServer::handleGossip(const CesGossip& req, const SockAddr& addr,
     }
     uint64_t collectable = std::min<uint64_t>(req.budget, senderReserve);
     if (collectable == 0) {
-      gossipSeen_.put(mid, GossipCharge{senderPfx, 0});
+      // Not recorded: another peer can still bring a paid copy of this message.
       reply(CES_ERROR_INSUFFICIENT_BALANCE, 0);
       return;
     }

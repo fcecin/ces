@@ -745,4 +745,52 @@ BOOST_AUTO_TEST_CASE(ACopyOfAGossipDebitsNobody) {
   bfs::remove_all(dir, ec);
 }
 
+// A copy of a gossip that brings no credits does not take the place of the paid one.
+BOOST_AUTO_TEST_CASE(AnUnpaidCopyDoesNotBlockThePaidOne) {
+  blog::init();
+  auto dir = makeUniqueTempDir("ces_gossip_unpaid");
+  minx::Hash priv;
+  priv.fill(0x9D);
+  CesServer srv(makeGossipConfig(dir, priv, /*feeTx=*/1000));
+  BOOST_REQUIRE(srv.start(0) > 0);
+  ces::KeyPair broke, funded, dest;
+  srv._brr(funded.getPublicKeyAsHash(), 1'000'000);
+  srv.registerSinkTarget(dest.getPublicKeyAsHash());
+  srv._drainLogic();
+
+  const auto send = [&](ces::KeyPair& from, uint8_t id, const minx::Hash& to) {
+    CesGossip g;
+    g.originId = from.getPublicKeyAsHash();
+    g.serverId = Account::getMapKey(srv._serverKeyPair().getPublicKeyAsHash());
+    g.reqNonce = CES_NONCELESS;
+    g.authorId = g.originId;
+    g.msgId.fill(id);
+    g.dest = to;
+    g.budget = 100'000;
+    g.time = ces::getMicrosSinceEpoch();
+    g.msg = {'h', 'i'};
+    srv.incomingMessage(
+      minx::SockAddr(boost::asio::ip::address_v6::loopback(), 40000),
+      minx::MinxMessage{0, 0, 0, g.toBytes(from)});
+    srv._drainLogic();
+  };
+
+  // A relay takes the paid copy.
+  send(broke, 1, minx::Hash{});
+  BOOST_CHECK_EQUAL(srv.gossipReceivedCount(), 0u);
+  send(funded, 1, minx::Hash{});
+  BOOST_CHECK_EQUAL(srv.gossipReceivedCount(), 1u);
+
+  // The server of the destination pays it with the paid copy.
+  const minx::Hash program = dest.getPublicKeyAsHash();
+  send(broke, 2, program);
+  BOOST_CHECK_EQUAL(srv._balanceOf(program), 0);
+  send(funded, 2, program);
+  BOOST_CHECK_EQUAL(srv._balanceOf(program), 99'000);
+  BOOST_CHECK_EQUAL(srv.gossipSinkCount(), 1u);
+  srv.stop();
+  boost::system::error_code ec;
+  bfs::remove_all(dir, ec);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
