@@ -3339,11 +3339,14 @@ KvPutOutcome kvPutCore(CesServer* server, const std::string& name,
 }
 
 // The checks of each kv read. Reads the sidecar into `sc`. The KV state of a
-// service is private to its owner, and a plain kv file is public.
+// service and each store in /m/ are private to their owner, and any other kv
+// file is public.
 uint8_t kvReadGate(CesServer* server, const std::string& name,
                    const minx::Hash& caller, Sidecar& sc) {
   uint8_t rc = validateCesFileName(name);
   if (rc != CES_OK) return rc;
+  // Before the file is read, so nobody learns which stores exist.
+  if (isMailZone(name) && !ownMailPath(name, caller)) return CES_ERROR_NOT_OWNER;
   auto sPath = resolveSidecarPath(server->_config().cesFileStoreDir, name);
   if (!readSidecar(sPath, sc)) return CES_ERROR_FILE_NOT_FOUND;
   if (sc.quarantined) return CES_ERROR_FILE_NOT_FOUND;

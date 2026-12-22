@@ -1010,4 +1010,29 @@ BOOST_AUTO_TEST_CASE(ACrashInASealOrAHeadLeavesTheNameFree) {
   BOOST_CHECK(updated);
 }
 
+// The /m/ zone is private, for a store as for a flat file. A program of another
+// owner reads nothing there, and does not learn which stores exist.
+BOOST_AUTO_TEST_CASE(AStoreInThePrivateZoneIsPrivate) {
+  constexpr uint8_t KV_STAT = 0x12;
+  const std::string name =
+      "/m/" + toHex(ownerKey.getPublicKeyAsHash()) + "/box.kv";
+  createStore(name);
+  CES_REQUIRE_OK(put(name, "k", "secret", 1'000'000'000'000ull));
+  auto mine = req(KV_GET, name);
+  mine.key = b_("k");
+  BOOST_CHECK_EQUAL(s_(exec(mine).value), "secret");   // a program of the owner
+
+  KeyPair other;
+  for (uint8_t verb : {KV_GET, KV_ITER, KV_RANGE, KV_STAT}) {
+    BOOST_TEST_CONTEXT(int(verb)) {
+      auto r = req(verb, name);
+      r.ownerPubkey = toArr(other.getPublicKeyAsHash());
+      r.key = b_("k");
+      CES_CHECK_RC_EQ(exec(r).status, CES_ERROR_NOT_OWNER);
+      r.name = name + ".none";
+      CES_CHECK_RC_EQ(exec(r).status, CES_ERROR_NOT_OWNER);
+    }
+  }
+}
+
 BOOST_AUTO_TEST_SUITE_END()
