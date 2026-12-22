@@ -134,7 +134,7 @@ void LuaHandler::sendAttachReply(std::shared_ptr<LuaConnCtx> ctx,
                                  uint8_t status, uint64_t reqSigHash,
                                  const std::vector<uint8_t>& hello) {
   if (ctx->closed || !ctx->stream) return;
-  minx::Bytes preamble;
+  ces::Bytes preamble;   // the greeting has any size, so not a minx::Bytes
   if (status == CES_OK) {
     ces::Buffer::put<uint64_t>(preamble, ctx->connId);
     // Optional server-declared greeting: [u32 len][bytes], inside the signed
@@ -146,8 +146,7 @@ void LuaHandler::sendAttachReply(std::shared_ptr<LuaConnCtx> ctx,
   auto env = std::make_shared<ces::Bytes>(
     buildPerOpResponse(
       server_->_serverKeyPair(), verb, status,
-      std::span<const uint8_t>(
-        reinterpret_cast<const uint8_t*>(preamble.data()), preamble.size()),
+      std::span<const uint8_t>(preamble.data(), preamble.size()),
       reqSigHash));
   auto stream = ctx->stream;
   // ATTACH-reply is always the first write on a fresh ctx -- no other writes

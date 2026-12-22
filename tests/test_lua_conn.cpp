@@ -769,4 +769,33 @@ BOOST_FIXTURE_TEST_CASE(AServerZoneProgramGetsNoPayee, PayoutLuaConnFixture) {
   peer.closeStream();
 }
 
+// A greeting longer than one packet rides the ATTACH reply too.
+BOOST_AUTO_TEST_CASE(ALongHelloRidesAttachReply) {
+  const std::string scriptPath =
+    "/h/" + ownerKey.getPublicKeyHexStr() + "/long_hello.lua";
+  const std::string src =
+    "ces.conn.set_listener({\n"
+    "  hello = string.rep('x', 5000),\n"
+    "  on_data = function(conn, data) conn:write(data) end,\n"
+    "})\n"
+    "ces.run()\n";
+  uploadScript(scriptPath, src);
+  uint64_t instId = launchScript(scriptPath);
+  BOOST_REQUIRE(instId > 0);
+  BOOST_REQUIRE(waitInstanceListening(*server, instId));
+
+  PlexLuaPeer peer;
+  BOOST_REQUIRE(peer.start() != 0);
+  ces::BindDigest bindDigest{};
+  BOOST_REQUIRE(peer.bind(rpcPort, userKey, bindDigest));
+  auto r = peer.attach(userKey, bindDigest, instId, kTestWaitLimit);
+  CES_REQUIRE_RC_EQ(r.status, CES_OK);
+  BOOST_CHECK_EQUAL(r.hello, std::string(5000, 'x'));
+
+  BOOST_REQUIRE(peerWrite(peer, ces::Bytes{'y'}));
+  ces::Bytes got;
+  BOOST_REQUIRE(peerReadExact(peer, got, 1, kTestWaitLimit));
+  BOOST_CHECK_EQUAL(got[0], 'y');
+}
+
 BOOST_AUTO_TEST_SUITE_END()
