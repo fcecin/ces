@@ -53,7 +53,7 @@ int lua_chan_send(lua_State* L) {
 
 int lua_chan_recv(lua_State* L) {
   Channel* ch = check_chan(L, 1);
-  int timeoutMs = static_cast<int>(luaL_optinteger(L, 2, 10000));
+  const uint64_t waitUs = lua_ms_to_us(std::trunc(luaL_optnumber(L, 2, 10000)));
   // A queued value wins immediately -- even on a closed channel, drain first.
   if (!ch->queue.empty()) {
     int ref = ch->queue.front();
@@ -65,13 +65,12 @@ int lua_chan_recv(lua_State* L) {
   if (ch->closed) { lua_pushnil(L); lua_pushstring(L, "closed"); return 2; }
   // Empty + open: park with a timeout backstop. The main chunk can't yield, and
   // timeout<=0 is a non-blocking poll -- both return an immediate "timeout".
-  if (!io_yieldable(L) || timeoutMs <= 0) {
+  if (!io_yieldable(L) || waitUs == 0) {
     lua_pushnil(L); lua_pushstring(L, "timeout"); return 2;
   }
   g_parked.insert(L);
   ch->recvers.push_back(L);
-  g_chan_waiters[L] = ChanWaiter{
-    ch, timer_now_us() + static_cast<uint64_t>(timeoutMs) * 1000ULL};
+  g_chan_waiters[L] = ChanWaiter{ch, timer_now_us() + waitUs};
   // Yield the channel, so that it stays on the stack of the task, and the
   // collector does not free it under its waiter.
   lua_settop(L, 1);

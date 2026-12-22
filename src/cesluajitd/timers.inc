@@ -50,6 +50,14 @@ static uint64_t timer_now_us() {
       std::chrono::system_clock::now().time_since_epoch()).count());
 }
 
+// A time in ms from Lua, in us. A time too long for the clock (math.huge) is
+// 300 years, not 0. A negative one, or NaN, is 0.
+static uint64_t lua_ms_to_us(lua_Number ms) {
+  constexpr lua_Number kLongestMs = 1e13;
+  if (!(ms > 0)) return 0;
+  return static_cast<uint64_t>(std::min(ms, kLongestMs) * 1000.0);
+}
+
 // Poll timeout (ms) until the next due timer; -1 if no active timers.
 static int next_timer_timeout_ms() {
   uint64_t next = std::numeric_limits<uint64_t>::max();
@@ -147,10 +155,10 @@ static void drain_chan_timeouts(lua_State* mainL) {
 int lua_ces_every(lua_State* L) {
   lua_Number ms = luaL_checknumber(L, 1);
   luaL_checktype(L, 2, LUA_TFUNCTION);
-  if (ms < 1) ms = 1;
+  if (!(ms >= 1)) ms = 1;
   lua_pushvalue(L, 2);
   int ref = luaL_ref(L, LUA_REGISTRYINDEX);
-  uint64_t iv = static_cast<uint64_t>(ms * 1000.0);
+  uint64_t iv = lua_ms_to_us(ms);
   g_timers.push_back({timer_now_us() + iv, iv, ref, nullptr, true});
   lua_pushinteger(L, ref);
   return 1;
@@ -357,9 +365,7 @@ int lua_ces_peer_listen(lua_State* L) {
 // cannot yield); calling it there is a clean error, not a crash.
 int lua_ces_sleep(lua_State* L) {
   if (!io_yieldable(L)) return luaL_error(L, "ces.sleep: only inside spawn()");
-  lua_Number ms = luaL_checknumber(L, 1);
-  if (ms < 0) ms = 0;
-  uint64_t iv = static_cast<uint64_t>(ms * 1000.0);
+  const uint64_t iv = lua_ms_to_us(luaL_checknumber(L, 1));
   g_timers.push_back({timer_now_us() + iv, 0, LUA_NOREF, L, true});
   return lua_yield(L, 0);
 }

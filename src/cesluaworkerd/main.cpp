@@ -2815,6 +2815,14 @@ int setup_handler_co(Isolate* iso, lua_State* mainL, lua_State* co, const Frame&
 // Timers, spawn, sleep, chan, on_error, ces.run()
 // ---------------------------------------------------------------------------
 
+// A time in ms from Lua, in us. A time too long for the clock (math.huge) is
+// 300 years, not 0. A negative one, or NaN, is 0.
+uint64_t lua_ms_to_us(lua_Number ms) {
+  constexpr lua_Number kLongestMs = 1e13;
+  if (!(ms > 0)) return 0;
+  return static_cast<uint64_t>(std::min(ms, kLongestMs) * 1000.0);
+}
+
 int lua_ces_every(lua_State* L) {
   Isolate* iso = cur_iso();
   size_t activeEvery = 0;
@@ -2824,10 +2832,10 @@ int lua_ces_every(lua_State* L) {
     return luaL_error(L, "ces.every: timer limit exceeded");
   lua_Number ms = luaL_checknumber(L, 1);
   luaL_checktype(L, 2, LUA_TFUNCTION);
-  if (ms < 1) ms = 1;
+  if (!(ms >= 1)) ms = 1;
   lua_pushvalue(L, 2);
   int ref = luaL_ref(L, LUA_REGISTRYINDEX);
-  uint64_t iv = static_cast<uint64_t>(ms * 1000.0);
+  uint64_t iv = lua_ms_to_us(ms);
   iso->timers.push_back({wall_now_us() + iv, iv, ref, nullptr, true, nullptr});
   lua_pushinteger(L, ref);
   return 1;
@@ -2869,9 +2877,7 @@ int lua_ces_sleep(lua_State* L) {
     if (t.active && t.resume_co != nullptr) ++activeSleeps;
   if (activeSleeps >= kMaxSleepTimersPerIsolate)
     return luaL_error(L, "ces.sleep: concurrent sleep limit exceeded");
-  lua_Number ms = luaL_checknumber(L, 1);
-  if (ms < 0) ms = 0;
-  uint64_t iv = static_cast<uint64_t>(ms * 1000.0);
+  const uint64_t iv = lua_ms_to_us(luaL_checknumber(L, 1));
   iso->timers.push_back({wall_now_us() + iv, 0, LUA_NOREF, L, true, nullptr});
   return lua_yield(L, 0);
 }
@@ -2938,7 +2944,7 @@ int lua_chan_send(lua_State* L) {
 int lua_chan_recv(lua_State* L) {
   Isolate* iso = cur_iso();
   Channel* ch = check_chan(L, 1);
-  int timeoutMs = static_cast<int>(luaL_optinteger(L, 2, 10000));
+  const uint64_t waitUs = lua_ms_to_us(std::trunc(luaL_optnumber(L, 2, 10000)));
   if (!ch->queue.empty()) {
     int ref = ch->queue.front();
     ch->queue.pop_front();
@@ -2947,13 +2953,13 @@ int lua_chan_recv(lua_State* L) {
     return 1;
   }
   if (ch->closed) { lua_pushnil(L); lua_pushstring(L, "closed"); return 2; }
-  if (!io_yieldable(L) || timeoutMs <= 0) {
+  if (!io_yieldable(L) || waitUs == 0) {
     lua_pushnil(L); lua_pushstring(L, "timeout"); return 2;
   }
   iso->parked.insert(L);
   ch->recvers.push_back(L);
   iso->chan_waiters[L] = ChanWaiter{
-      ch, wall_now_us() + static_cast<uint64_t>(timeoutMs) * 1000ULL};
+      ch, wall_now_us() + waitUs};
   // Yield the channel, so that it stays on the stack of the task, and the
   // collector does not free it under its waiter.
   lua_settop(L, 1);

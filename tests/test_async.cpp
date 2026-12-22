@@ -698,4 +698,22 @@ BOOST_AUTO_TEST_CASE(TheFinalizerIsHidden) {
   BOOST_CHECK_EQUAL(runAndCollect("chanmt", src), "nil:false:7");
 }
 
+// A wait with no limit waits, and lets the other tasks run.
+BOOST_AUTO_TEST_CASE(AWaitWithNoLimitWaits) {
+  const std::string src = R"LUA(
+    local pfx = ces.client_recv()
+    local ch, naps, ticks = ces.chan(), 0, 0
+    ces.spawn(function()
+      local v
+      repeat v = ch:recv(math.huge) until v
+      ces.client_send(pfx, v .. ":" .. naps .. ":" .. ticks)
+    end)
+    ces.spawn(function() while true do ces.sleep(math.huge) naps = naps + 1 end end)
+    ces.every(math.huge, function() ticks = ticks + 1 end)
+    ces.spawn(function() ces.sleep(50) ch:send("job") end)
+    ces.run()
+  )LUA";
+  BOOST_CHECK_EQUAL(runAndCollect("forever", src), "job:0:0");
+}
+
 BOOST_AUTO_TEST_SUITE_END()
