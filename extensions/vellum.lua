@@ -110,12 +110,12 @@ local function route(req)
   if m == "GET" then
     if path == "/" or path == "" or path == "/index.html" then
       local feed, pruned = state.prune_dead(state.load_feed())
-      if pruned then state.save_feed(feed) end
+      if pruned then state.save_feed(state.load_feed()) end
       return web.html(pages.index(feed, host, name_of(req.pubkey)))
     elseif path:match("^/by/[%w_%.%-]+$") then
       local author = path:sub(5)
       local live, pruned = state.prune_dead(state.load_author(author))
-      if pruned then state.save_author(author, live) end
+      if pruned then state.save_author(author, state.load_author(author)) end
       return web.html(pages.author(author, host, live))
     elseif path == "/write" then
       local name = name_of(req.pubkey)
@@ -437,7 +437,10 @@ end
 
 -- feed --------------------------------------------------------------------
 function M.load_feed()
-  if feed_cache == nil then feed_cache = kv_read("feed", FEED_MAX) end
+  if feed_cache == nil then
+    local list = kv_read("feed", FEED_MAX)      -- waits: another request can load it first
+    feed_cache = feed_cache or list
+  end
   return feed_cache
 end
 
@@ -481,7 +484,8 @@ function M.load_author(name)
   local k = author_key(name)
   if not k then return {} end
   if author_cache[name] == nil then
-    author_cache[name] = kv_read(k, AUTHOR_MAX)
+    local list = kv_read(k, AUTHOR_MAX)         -- as in load_feed
+    author_cache[name] = author_cache[name] or list
   end
   return author_cache[name]
 end
@@ -503,16 +507,22 @@ function M.author_upsert(name, rec)
 end
 
 -- The file store is the truth for every view: drop records whose story file no
--- longer exists. Returns the live list and whether anything was dropped.
+-- longer exists. Each check waits for the server, and meanwhile a publish or an
+-- unlist can change `list`. So check a copy, and then take the dead records out
+-- of `list` as it is now. Returns the records to show, and if `list` changed.
 function M.prune_dead(list)
-  local live, dropped = {}, false
-  for _, s in ipairs(list) do
+  local all, live, dead, dropped = {}, {}, {}, false
+  for i, s in ipairs(list) do all[i] = s end
+  for _, s in ipairs(all) do
     local st = ces.file_stat(s.path)
     if st and st.size and st.size > 0 then
       live[#live + 1] = s
     else
-      dropped = true
+      dead[s] = true
     end
+  end
+  for i = #list, 1, -1 do
+    if dead[list[i]] then table.remove(list, i); dropped = true end
   end
   return live, dropped
 end

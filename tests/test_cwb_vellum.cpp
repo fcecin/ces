@@ -162,4 +162,28 @@ BOOST_AUTO_TEST_CASE(AStoryNameStaysInsideItsLink) {
   BOOST_CHECK(page.find("x\" style=\"") == std::string::npos);
 }
 
+// A publish that arrives while a reader's page takes a dead story out of the list
+// stays in the list.
+BOOST_AUTO_TEST_CASE(APublishSurvivesTheCheckOfAReader) {
+  VellumNode v;
+  std::vector<std::string> paths;
+  for (int i = 0; i < 100; ++i) paths.push_back(v.home("s" + std::to_string(i)));
+  const std::string fresh = v.home("fresh");
+  v.makeStories(paths);
+  v.makeStories({fresh});
+  for (const auto& p : paths) BOOST_REQUIRE(v.publish(p, "old"));
+  v.deleteStory(paths.back());
+
+  auto reader = v.dial();
+  auto writer = v.dial();
+  v.send(*reader, v.getRequest("/"));
+  std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  v.send(*writer, v.postRequest("/publish", fresh + "|new"));
+  const std::string said = v.reply(*writer);
+  BOOST_REQUIRE_MESSAGE(said.find("\r\n\r\nok") != std::string::npos, said);
+  v.reply(*reader);
+
+  BOOST_CHECK_EQUAL(v.post("/listed", fresh), "yes");
+}
+
 BOOST_AUTO_TEST_SUITE_END()
