@@ -50,5 +50,8 @@ ces.run()
   must be done once a day, do it at the start too.
 - Work that must not hold up the reply goes in `ces.spawn`.
 - To pass values between tasks, use a [channel](channels.md).
+- A call that asks the server (a file, a store, a bucket, a transfer) waits, and
+  other tasks run before its answer comes. So what a task read before the call
+  can be old after it. See the example in [Buckets](buckets.md).
 - An error in a task goes to the error handler, if the program has one
   (see [Errors](errors.md)). With no handler, it ends the program.

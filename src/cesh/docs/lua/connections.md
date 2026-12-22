@@ -88,9 +88,11 @@ program's own `on_data`, so the program needs a listener.
 
 ```lua
 -- Dials another program of this server and sends it a line: memo is its pid.
-local replies = ces.chan()
+local replies = {}       -- a channel for each dial, because calls run at the same time
 ces.conn.set_listener({
-  on_data = function(conn, data) replies:send(data) end,  -- dials out land here too
+  on_data = function(conn, data)                          -- dials out land here too
+    if replies[conn.id] then replies[conn.id]:send(data) end
+  end,
 })
 
 function on_l2call(memo)
@@ -105,8 +107,11 @@ function on_l2call(memo)
   if not st then return "no program " .. memo .. ": error " .. tostring(e) end
   local conn, why = ces.conn.connect(host .. ":" .. st.rpc_port, st.program_pubkey)
   if not conn then return "cannot dial: " .. why end
+  local answer = ces.chan()
+  replies[conn.id] = answer
   conn:write("hi\n")
-  local reply = replies:recv(3000)
+  local reply = answer:recv(3000)
+  replies[conn.id] = nil
   conn:close()
   return reply or "no reply in 3 s"
 end

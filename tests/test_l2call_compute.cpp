@@ -33,9 +33,12 @@
 #include <array>
 #include <chrono>
 #include <cstring>
+#include <memory>
+#include <mutex>
 #include <span>
 #include <string>
 #include <thread>
+#include <vector>
 
 using namespace ces;
 
@@ -983,6 +986,54 @@ BOOST_AUTO_TEST_CASE(CallVerb_ACopyOnTheSameChannelPaysNothing) {
     }
   }
   cpc.disconnect();
+}
+
+// The program of the manual page about buckets gives one gift per key, also when the
+// calls of one key come at the same moment.
+BOOST_AUTO_TEST_CASE(TheGiftExampleOfTheManualGivesOneGift) {
+  const ces::man::Page* page = ces::man::Manual::builtin().find("lua/buckets");
+  BOOST_REQUIRE(page);
+  const size_t from = page->body.find("```lua\n") + 7;
+  const std::string src = page->body.substr(from, page->body.find("\n```", from) - from + 1);
+  BOOST_REQUIRE(src.find("ces.bucket_new(") != std::string::npos);
+  const std::string path = "/h/" + myHex() + "/gift.lua";
+  deploy(path, src);
+  const uint64_t pid = launch(path);
+  std::this_thread::sleep_for(std::chrono::milliseconds(800));
+
+  const KeyPair visitor;
+  const minx::Hash vk = visitor.getPublicKeyAsHash();
+  server->_brr(vk, 1'000'000'000);
+  server->_drainLogic();
+
+  struct Got { std::mutex m; std::vector<std::string> replies; };
+  auto got = std::make_shared<Got>();
+  constexpr size_t kCalls = 8;
+  runSync(server->_rpcTaskIOExecutor(), [&] {
+    for (size_t i = 0; i < kCalls; ++i) {
+      L2CallRequest req;
+      req.callId = 900'000 + i;
+      req.payer = vk;
+      ces::Buffer::put<uint64_t>(req.blob, pid);
+      server->computeHandler()->cesplexL2Call(
+        req, [got](uint64_t, L2CallOutcome, const minx::Hash&, const ces::Bytes& r) {
+          std::lock_guard<std::mutex> lk(got->m);
+          got->replies.emplace_back(r.begin(), r.end());
+        });
+    }
+  });
+  size_t n = 0;
+  for (int i = 0; i < 200 && n < kCalls; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    std::lock_guard<std::mutex> lk(got->m);
+    n = got->replies.size();
+  }
+  BOOST_REQUIRE_EQUAL(n, kCalls);
+  BOOST_CHECK_EQUAL(std::count(got->replies.begin(), got->replies.end(),
+                               std::string("a gift of 0.01 credit")), 1);
+  std::array<uint8_t, 32> pk{};
+  std::memcpy(pk.data(), vk.data(), 32);
+  BOOST_CHECK_EQUAL(balanceOf(pk), 1'000'000'000 + 1'000'000);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

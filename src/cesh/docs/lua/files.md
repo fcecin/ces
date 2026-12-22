@@ -45,8 +45,8 @@ local function sign(name)
   if not ces.file_stat(book) then
     -- A file has at least 1 byte, so make it the size of the first line.
     local ok, err = ces.file_create(book, #line, 0, 100000000)  -- 1 credit
-    if not ok then return nil, err end
-    return ces.file_write(book, 0, line)
+    if ok then return ces.file_write(book, 0, line) end
+    if err ~= ces.err.FILE_EXISTS then return nil, err end      -- another call made it
   end
   return ces.file_append(book, line)
 end

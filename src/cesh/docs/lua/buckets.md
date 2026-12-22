@@ -21,6 +21,8 @@ hour", with no table that grows forever.
 - The program pays for `max_entries` × `max_entry_bytes` of memory while
   the bucket lives, also when it is empty. Ask only for what you need.
 - A full bucket refuses new entries. It does not drop old ones.
+- `get` and `put` wait for the server, and other calls run meanwhile. So two
+  calls can both find that a key is not there. The example keeps them apart.
 - The buckets end with the program.
 
 ## One gift per hour
@@ -28,13 +30,24 @@ hour", with no table that grows forever.
 ```lua
 -- One small gift per key per hour.
 local given = ces.bucket_new(3600, 10000, 64)  -- 1 h, 10000 keys, 64 bytes each
+local busy = {}                                -- the keys whose call runs now
 
-function on_l2call(memo, info)
-  if given:get(info.payer) then return "one gift an hour: come back later" end
-  if not given:put(info.payer, "1") then return "too many keys this hour" end
-  local ok, err = ces.transfer(info.payer, 1000000)   -- 0.01 credit
+local function gift(key)
+  if given:get(key) then return "one gift an hour: come back later" end
+  if not given:put(key, "1") then return "too many keys this hour" end
+  local ok, err = ces.transfer(key, 1000000)   -- 0.01 credit
   if not ok then return "no gift: error " .. err end
   return "a gift of 0.01 credit"
+end
+
+function on_l2call(memo, info)
+  local key = info.payer
+  -- Without this, two calls of one key at the same time both get a gift.
+  if busy[key] then return "one call at a time" end
+  busy[key] = true
+  local reply = gift(key)
+  busy[key] = nil
+  return reply
 end
 
 ces.run()
