@@ -255,6 +255,16 @@ local function line_max()
   return 4096 + (c and 2 * c.max_value_bytes or 0)
 end
 
+-- One write takes 1 MB at most, and the hex text of an entry can be longer.
+local WRITE_MAX = 1024 * 1024
+
+local function write_line(conn, text)
+  text = text .. "\n"
+  for i = 1, #text, WRITE_MAX do
+    conn:write(text:sub(i, i + WRITE_MAX - 1))
+  end
+end
+
 local function serve()
   ces.conn.set_listener{
     on_open = function(conn)
@@ -273,7 +283,7 @@ local function serve()
         from = i + 1
         if #line > 0 then
           local reply = dispatch(conn, line)
-          if reply then conn:write(reply .. "\n") end
+          if reply then write_line(conn, reply) end
         end
       end
       b[#b + 1] = data:sub(from)

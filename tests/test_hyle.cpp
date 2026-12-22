@@ -1120,6 +1120,18 @@ BOOST_AUTO_TEST_CASE(ALineWithNoEndClosesTheConnection) {
   BOOST_TEST(f.cmd("height").rfind("ok ", 0) == 0u);
 }
 
+// What the chain takes, it gives back, also when the answer is longer than one write.
+BOOST_AUTO_TEST_CASE(ALargeEntryReadsBack) {
+  HyleFixture f;
+  BOOST_REQUIRE(f.faucet(10000));
+  const std::string blob(600 * 1024, '\xA7');
+  BOOST_REQUIRE(f.submitApplied(encEntry(hyle::services::make_entry_put(
+      f.user, sv("photo"), f.seqOf(f.user.pub), 0, sv(blob), sv(kChain)))));
+  const std::string e = f.cmd("entry photo");
+  BOOST_TEST(e.rfind("ok ", 0) == 0u, e.substr(0, 80));
+  BOOST_TEST((HyleFixture::field(e, "payload") == hexOf(blob)));
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 #endif  // CES_HYLE
