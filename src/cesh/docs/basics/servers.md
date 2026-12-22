@@ -15,9 +15,8 @@ Each command talks to one server. A server has two UDP ports:
   `cesh bootstrap` sets `CESH_SERVER` to the public server
   `ces.pubcom.org:53830` in a new shell. A `--server` on the command line
   has priority over `$CESH_SERVER`.
-- The rpc port: the server announces it, and `file`, `compute`, `think` and
-  `mail` use it. Give `--rpc-port N` only to use another port. `dial` needs
-  `--rpc-port`.
+- The rpc port: the server announces it, and `file`, `compute`, `think`,
+  `mail` and `dial` use it. Give `--rpc-port N` only to use another port.
 
 `cesh --server host:port ping` shows the server's public key and its rpc
 port. The ping is free.

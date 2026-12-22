@@ -11,7 +11,7 @@ Each file path starts with a zone. A path in no zone fails with
 | --- | --- |
 | `/h/<64-hex-pubkey>/...` | Only that key: it is the home of the key |
 | `/f/<name>/...` | Only the key that owns the key name `<name>` (see [Key names](../names/keynames.md)) |
-| `/p/...` | Anyone, first come first served on the exact path |
+| `/p/...` | Anyone, first come first served on the exact path. `/p/cas/` and `/p/key/` are reserved: a create there fails |
 | `/s/...` | Only the server itself (files of the operator) |
 | `/m/<64-hex-pubkey>/...` | Only that key. Private: nobody reads it over the network, the owner included. The server reads it for that key's mail attachments and `think` conversations |
 

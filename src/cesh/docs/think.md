@@ -12,7 +12,8 @@ cesh think <words...> [--file <path>] [-v]
 cesh think --chat [--in <request>] [-v]
 ```
 
-- The prompt is the words, or `--in <file>`, or stdin.
+- The prompt is the words, or `--in file:<path>` (the content of a local file), or
+  stdin. `--in` with no `file:` in front takes the text itself.
 - Only the reply goes to stdout, so the command can pipe. `-v` also prints
   on stderr the charge, the tokens that the call used (the prompt, the part
   of it from the model's cache, and the reply), and the server's limits (the

@@ -75,7 +75,9 @@ the next request connects again.
 | `file_put` | yes | `path`, `deposit`, and one of `data`, `data_b64` and `file_path` | as `file_stat`; in `/m/` only `remote` and `owner` |
 | `file_get` | yes | `path`, `out_path`, `max_bytes`, `max_price_per_kb` | as `file_stat`, and `data_b64` or `out_path` |
 | `file_stat` | yes | `path` | as `cesh -q file stat` |
-| `file_deposit` | yes | `path`, `amount` | `remote`, `balance` |
+| `file_deposit` | yes | `path`, `amount`, `target_balance` | `remote`, `balance` |
+| `file_seal` | yes | `path` | `remote`, `sha256`, `balance`, `deduplicated` |
+| `file_head_put` | yes | `path`, `seq_ms`, `sig`, `data` or `data_b64`, `deposit`, `target_balance` | `remote`, `updated`, `seq_ms`, `balance` |
 | `file_delete` | yes | `path` | `remote`, `refunded` |
 | `service_create` | yes | `path`, `code_path`, `deposit`, `start`, `sha256`, `pin`, `unpin`, `wake_policy`, `idle_sleep_s`, `tier`, `mem_max` | as `cesh -q compute service create` |
 | `service_resolve` | yes | `target` | as `cesh -q compute service resolve` |

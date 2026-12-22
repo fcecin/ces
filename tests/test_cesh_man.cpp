@@ -11,6 +11,7 @@
 #include "man/http.h"
 #include "man/manual.h"
 #include "man/markdown.h"
+#include "rpc/methods.h"
 
 #include <boost/asio/connect.hpp>
 #include <boost/asio/read.hpp>
@@ -343,5 +344,16 @@ BOOST_AUTO_TEST_CASE(Cesh_ManCommand) {
   BOOST_CHECK(contains(r.out, "No page or command"));
 }
 #endif
+
+// `cesh man rpc` names each method that `cesh rpc` answers.
+BOOST_AUTO_TEST_CASE(TheRpcPageNamesEachMethod) {
+  std::string body;
+  for (auto& p : Manual::builtin().pages())
+    if (p.path == "rpc") body = p.body;
+  BOOST_REQUIRE(!body.empty());
+  for (const auto& m : ces::rpc::methods())
+    BOOST_CHECK_MESSAGE(contains(body, "| `" + std::string(m.name) + "` |"),
+                        "rpc.md has no " << m.name);
+}
 
 BOOST_AUTO_TEST_SUITE_END()
