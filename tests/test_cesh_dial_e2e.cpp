@@ -29,6 +29,8 @@
 #include <ces/buffer.h>
 #include <ces/keys.h>
 
+#include <boost/asio/io_context.hpp>
+#include <boost/asio/ip/udp.hpp>
 #include <boost/test/unit_test.hpp>
 
 #include <fcntl.h>
@@ -42,6 +44,7 @@
 
 #include <chrono>
 #include <cstring>
+#include <fstream>
 #include <span>
 #include <sstream>
 #include <string>
@@ -893,6 +896,38 @@ BOOST_AUTO_TEST_CASE(TheEndOfADialFreesItsChannel) {
     "i=0; while [ $i -lt 30 ]; do " + one + " || exit 1; i=$((i+1)); done", 120);
   BOOST_REQUIRE_EQUAL(r.exitCode, 0);
   BOOST_CHECK(ces::waitUntil(free, std::chrono::seconds(3)));
+  killScript(pid);
+}
+
+// A dial is a client with one connection. The web gateway runs one for each open
+// WebSocket, so it must not take the buffers of a server.
+BOOST_AUTO_TEST_CASE(ADialTakesLittleMemory) {
+  const std::string path = "/h/" + ownerKey.getPublicKeyHexStr() + "/echo_rss.lua";
+  uploadScript(path,
+    "ces.conn.set_listener({\n"
+    "  on_data = function(conn, data) conn:write(data) end,\n"
+    "})\n"
+    "ces.conn.run()\n");
+  const uint64_t pid = launchScript(path);
+  BOOST_REQUIRE(ces::waitInstanceListening(*server, pid));
+  DialChild ch = spawnCeshDial(ces::e2e::findCeshBinary(), ownerWalletInline(ownerKey),
+                               rpcPort, pid, /*verbose=*/false);
+  BOOST_REQUIRE(writeAll(ch.stdinW, "x\n", 2));
+  BOOST_REQUIRE_EQUAL(readLine(ch.stdoutR, std::chrono::seconds(10)), "x");
+
+  // The memory that the process wrote itself, without the pages of the binary.
+  std::ifstream status("/proc/" + std::to_string(ch.pid) + "/status");
+  std::string word;
+  long kb = 0;
+  while (status >> word)
+    if (word == "RssAnon:") { status >> kb; break; }
+  BOOST_REQUIRE_GT(kb, 0);
+  BOOST_CHECK_LT(kb, 24 * 1024);
+
+  ::kill(ch.pid, SIGTERM);
+  int code = 0;
+  BOOST_REQUIRE(waitForExit(ch.pid, code, std::chrono::seconds(5)));
+  ch.pid = -1;
   killScript(pid);
 }
 

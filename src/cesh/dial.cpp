@@ -191,6 +191,11 @@ public:
     mc.randomXVMsToKeep = 0;
     mc.randomXInitThreads = 0;
     mc.trustLoopback = true;
+    // The Minx defaults are sized for a server (about 45 MB, written up front).
+    // A dial has one peer, and the web gateway runs one dial for each open
+    // WebSocket.
+    mc.recvBuffersSize = 1024;
+    mc.spamFilterWidth = 1024;
     minx_ = std::make_unique<minx::Minx>(&listener_, mc);
 
     minx::RudpConfig rcfg{};
