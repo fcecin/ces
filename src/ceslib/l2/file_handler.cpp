@@ -3976,9 +3976,12 @@ void execDelete(CesServer* server, FileExecReq req,
                 boost::asio::any_io_executor cbEx) {
   execWithSource(server, req, cb, cbEx,
     [&](L2Billing bill, minx::Hash srcProg, bool metered) -> FileExecResp {
-      // Refund returns to the source program account (burned if /s/).
+      // Refund returns to the source program account (burned if /s/). When the
+      // file is the source, that account goes with it, so the owner gets the
+      // refund, as on the wire.
       std::optional<minx::Hash> dest =
         metered ? std::optional<minx::Hash>(srcProg) : std::nullopt;
+      if (metered && req.name == req.sourceName) dest = hashOf(req.ownerPubkey);
       DeleteOutcome out = deleteCore(server, req.name, hashOf(req.ownerPubkey),
                                      dest, bill);
       FileExecResp r; r.status = out.status; r.refunded = out.refunded;

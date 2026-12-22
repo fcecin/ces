@@ -24,6 +24,7 @@ namespace {
 constexpr uint8_t kWrite    = 0x02;
 constexpr uint8_t kRead     = 0x03;
 constexpr uint8_t kWithdraw = 0x06;
+constexpr uint8_t kDelete   = 0x08;
 constexpr uint8_t kAppend   = 0x09;
 constexpr uint8_t kResize   = 0x0a;
 constexpr uint8_t kKvCreate = 0x0b;
@@ -438,6 +439,22 @@ BOOST_AUTO_TEST_CASE(AShrinkOnAFullDiskChangesNothing) {
   CES_REQUIRE_OK(mine.resize(name, 200, size));
   CES_REQUIRE_OK(mine.read(name, 100, 100, out, h));
   BOOST_CHECK(out == ces::Bytes(100, 0));
+}
+
+// A program that deletes its own file has no account after it. The owner gets the
+// credits, as with a DELETE on the wire.
+BOOST_AUTO_TEST_CASE(AProgramThatDeletesItsFilePaysItsOwner) {
+  const std::string name = home + "job.lua";
+  const uint64_t balance = make(name);   // about 100'000'000
+  const minx::Hash pk = owner.getPublicKeyAsHash();
+  const int64_t before = server->_l2ProgramAccountBalanceSync(pk);
+  FileExecReq r = req(kDelete, name, owner);
+  r.sourceName = name;
+  CES_CHECK_OK(exec(r));
+  BOOST_CHECK_GT(server->_l2ProgramAccountBalanceSync(pk),
+                 before + static_cast<int64_t>(balance / 2));
+  CesFileClient::StatInfo st{};
+  BOOST_CHECK_EQUAL(mine.stat(name, st), CES_ERROR_FILE_NOT_FOUND);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

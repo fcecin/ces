@@ -27,7 +27,7 @@ every deposit.
 | `ces.file_deposit(path, raw)` | `true, file_balance`. Anyone can pay into any file |
 | `ces.file_withdraw(path, raw)` | `true, file_balance`. The credits go back to the program |
 | `ces.file_set_price(path, price_per_kb)` | `true, new_price`. What a reader pays per KB |
-| `ces.file_delete(path)` | `true, refunded`. The rest of the balance goes back to the program |
+| `ces.file_delete(path)` | `true, refunded`. The rest of the balance goes back to the program, or to its owner when the program deletes its own file |
 
 Each call returns `nil, code` when it fails, for example
 `ces.err.FILE_NOT_FOUND` or `ces.err.NOT_OWNER`.
