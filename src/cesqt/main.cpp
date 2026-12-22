@@ -730,13 +730,20 @@ protected:
 
         uint8_t rc = client.queryAccount(mapKey, balance, nonce,
                                          lastDest, lastAmount, lastTime);
+        if (rc != ces::CES_OK) {
+          // No answer is not "no account". The page keeps its old numbers.
+          client.disconnect();
+          client.stop();
+          emit allQueried(false, {}, 0, QString::fromUtf8(ces::errorString(rc)));
+          return;
+        }
 
         AccountBalance ab;
         ab.index = static_cast<int>(i);
         ab.fullPubKey = QString::fromStdString(pubKeys_[i]);
         ab.pubKey = ab.fullPubKey.left(8) + "..." + ab.fullPubKey.right(8);
 
-        if (rc == ces::CES_OK && !(balance == 0 && nonce == 0)) {
+        if (!(balance == 0 && nonce == 0)) {
           ab.balance = balance;
           ab.exists = true;
           total += balance;
