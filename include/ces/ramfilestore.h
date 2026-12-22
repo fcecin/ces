@@ -133,14 +133,15 @@ uint8_t ramfileScan(CesClient& client, const minx::Hash& headKey,
                  std::vector<minx::Hash>& outKeys);
 
 /**
- * Fund all assets listed in a scan file (no chain walking needed).
+ * Fund all assets of a file, from its scan. Chunks that the scan does not have
+ * (the file grew after it) are added to `keys` and funded too.
  * @param client Connected CesClient
  * @param keys Vector of asset keys (head + chunks)
  * @param days Days to add to each asset
  * @return CES_OK on success, error code on first failure
  */
 uint8_t ramfileFundFromScan(CesClient& client,
-                         const std::vector<minx::Hash>& keys, uint16_t days);
+                         std::vector<minx::Hash>& keys, uint16_t days);
 
 /**
  * Build scan filename: <name>@<server>.scan

@@ -2400,6 +2400,7 @@ int ceshRun(int argc, char* argv[]) {
       }
       uint8_t rc = ramfileFundFromScan(cc, keys, file_days_arg);
       if (rc == CES_OK) {
+        writeRamfileScan(scanPath, keys);
         print_header("File Funded");
         print_field("Key", file_key_arg);
         print_field("Assets funded", keys.size());

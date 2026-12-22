@@ -133,6 +133,31 @@ static uint8_t touchHead(CesClient& client, const minx::Hash& headKey,
   return client.updateAssetFast(headKey, headContent);
 }
 
+// Another directory can have grown the file after this scan. Add the chunks that
+// `keys` does not have, so that keys.back() is the real end of the chain.
+static uint8_t catchUpKeys(CesClient& client, const RamfileHeader& header,
+                           std::vector<minx::Hash>& keys) {
+  // The scan of an older file with the same head key.
+  if (keys.size() > 1 && keys[1] != header.firstChunk)
+    return CES_ERROR_BAD_INPUT;
+  std::set<minx::Hash> visited(keys.begin(), keys.end());
+  minx::Hash next = header.firstChunk;
+  AssetData content;
+  if (keys.size() > 1) {
+    uint8_t rc = fetchAsset(client, keys.back(), content);
+    if (rc != CES_OK) return rc;
+    std::memcpy(next.data(), &content[RAMFILE_NEXT_OFFSET], RAMFILE_NEXT_SIZE);
+  }
+  while (!isZeroHash(next)) {
+    if (!visited.insert(next).second) return CES_ERROR_INTERNAL; // cycle
+    uint8_t rc = fetchAsset(client, next, content);
+    if (rc != CES_OK) return rc;
+    keys.push_back(next);
+    std::memcpy(next.data(), &content[RAMFILE_NEXT_OFFSET], RAMFILE_NEXT_SIZE);
+  }
+  return CES_OK;
+}
+
 // Create a chain of chunks covering `data[0..totalLen)` by splitting it into
 // RAMFILE_CHUNK_DATA_SIZE-sized pieces, working backward so each chunk can embed
 // the key of its successor. `terminalNextKey` is the "next" pointer of the
@@ -324,9 +349,14 @@ uint8_t ramfileScan(CesClient& client, const minx::Hash& headKey,
 }
 
 uint8_t ramfileFundFromScan(CesClient& client,
-                         const std::vector<minx::Hash>& keys, uint16_t days) {
+                         std::vector<minx::Hash>& keys, uint16_t days) {
+  if (keys.empty()) return CES_ERROR_INTERNAL;
+  RamfileHeader header;
+  uint8_t rc = readHead(client, keys[0], header);
+  if (rc == CES_OK) rc = catchUpKeys(client, header, keys);
+  if (rc != CES_OK) return rc;
   for (auto& key : keys) {
-    uint8_t rc = client.fundAsset(key, days);
+    rc = client.fundAsset(key, days);
     if (rc != CES_OK) return rc;
   }
   return CES_OK;
@@ -433,7 +463,7 @@ uint8_t ramfileRead(CesClient& client, const std::vector<minx::Hash>& keys,
     ++chunkKeyIdx;
   }
 
-  return CES_OK;
+  return remaining == 0 ? CES_OK : CES_ERROR_INTERNAL; // the scan is too short
 }
 
 // --- Write at offset ---
@@ -536,9 +566,14 @@ uint8_t ramfileResize(CesClient& client, std::vector<minx::Hash>& keys,
   if (newSize > header.fileSize) {
     // Check current chain capacity (total bytes the existing chunks
     // can hold, ignoring declared size).
-    const uint64_t capacity =
+    uint64_t capacity =
       static_cast<uint64_t>(keys.size() - 1) * RAMFILE_CHUNK_DATA_SIZE;
 
+    if (newSize > capacity) {
+      rc = catchUpKeys(client, header, keys);
+      if (rc != CES_OK) return rc;
+      capacity = static_cast<uint64_t>(keys.size() - 1) * RAMFILE_CHUNK_DATA_SIZE;
+    }
     if (newSize > capacity) {
       // Need to extend the chain. Allocate enough new zero-filled
       // chunks to cover the shortfall. Backward-chained via

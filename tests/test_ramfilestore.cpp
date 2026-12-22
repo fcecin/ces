@@ -657,4 +657,53 @@ BOOST_FIXTURE_TEST_CASE(ExpiredChunkIsAnError, CesFixture) {
   CES_CHECK_RC_EQ(ramfileRehash(*client, key), CES_ERROR_ASSET_NOT_FOUND);
 }
 
+// A scan that is older than the chain does not cut off the chunks that it does
+// not know.
+BOOST_FIXTURE_TEST_CASE(GrowWithAnOldScanKeepsTheChain, CesFixture) {
+  minx::Hash key; key.fill(0); key[0] = 0xCF;
+  ces::Bytes a(178, 0xAA), b(178, 0xBB), c(178, 0xCC);
+  CES_REQUIRE_OK(ramfilePut(*client, key, a.data(), a.size(), 30));
+  std::vector<minx::Hash> oldKeys;
+  CES_REQUIRE_OK(ramfileScan(*client, key, oldKeys));
+
+  // Somebody else with the same scan appends b.
+  std::vector<minx::Hash> newKeys = oldKeys;
+  CES_REQUIRE_OK(ramfileResize(*client, newKeys, 356, 30));
+  CES_REQUIRE_OK(ramfileWrite(*client, newKeys, 178, b.data(), b.size()));
+
+  // The old scan reads a part only, and says so.
+  ces::Bytes got;
+  BOOST_CHECK_NE(static_cast<int>(ramfileRead(*client, oldKeys, 0, 356, got)),
+                 static_cast<int>(CES_OK));
+
+  // The old scan appends c.
+  CES_REQUIRE_OK(ramfileResize(*client, oldKeys, 534, 30));
+  CES_REQUIRE_OK(ramfileWrite(*client, oldKeys, 356, c.data(), c.size()));
+
+  CES_REQUIRE_OK(ramfileGet(*client, key, got));
+  BOOST_REQUIRE_EQUAL(got.size(), 534u);
+  BOOST_CHECK_EQUAL(got[0], 0xAA);
+  BOOST_CHECK_EQUAL(got[178], 0xBB);   // 0 before the fix: b was cut off
+  BOOST_CHECK_EQUAL(got[356], 0xCC);
+}
+
+// Rent for a file is rent for each of its chunks, also for those that came after
+// the scan.
+BOOST_FIXTURE_TEST_CASE(FundWithAnOldScanFundsEachChunk, CesFixture) {
+  minx::Hash key; key.fill(0); key[0] = 0xDC;
+  ces::Bytes a(178, 0xAA), b(178, 0xBB);
+  CES_REQUIRE_OK(ramfilePut(*client, key, a.data(), a.size(), 10));
+  std::vector<minx::Hash> oldKeys;
+  CES_REQUIRE_OK(ramfileScan(*client, key, oldKeys));
+  std::vector<minx::Hash> newKeys = oldKeys;
+  CES_REQUIRE_OK(ramfileResize(*client, newKeys, 356, 10));
+  CES_REQUIRE_OK(ramfileWrite(*client, newKeys, 178, b.data(), b.size()));
+
+  CES_REQUIRE_OK(ramfileFundFromScan(*client, oldKeys, 20));
+  server->_drainLogic();
+  BOOST_CHECK(oldKeys == newKeys);
+  for (const auto& k : newKeys)   // 10 + 1 + 20. The last chunk had 11 before the fix.
+    BOOST_CHECK_EQUAL(assetDays(server->_adminQueryAsset(k).balance), 31);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
