@@ -4073,4 +4073,43 @@ BOOST_FIXTURE_TEST_CASE(AWireRunForLaterPaysForItsPlace, CesFixture) {
   }
 }
 
+// A signature that is good in a direct run is good in a scheduled run.
+BOOST_FIXTURE_TEST_CASE(ScheduledRunVerifiesSignatures, CesFixture) {
+  // Input: message (cells 0..3), public key (4..7), signature (65 bytes from
+  // cell 8), destination key (17..20).
+  VmProgram p;
+  p.sysVerifySig({.dataPtr = Imm(CESVM_IO_INPUT),
+                  .dataLen = Imm(32),
+                  .sigPtr = Imm(CESVM_IO_INPUT + 8),
+                  .pubkeyPtr = Imm(CESVM_IO_INPUT + 4)});
+  p.require(Ref(CESVM_CELL_R));
+  p.sysTransfer({.destKeyPtr = Imm(CESVM_IO_INPUT + 17), .amount = Imm(50)});
+  p.term();
+  minx::Hash progId; progId.fill(0x5A);
+  CES_REQUIRE_OK(client->createAsset(progId, p.buildBootBlock(), 30));
+
+  KeyPair signer, dest;
+  server->_brr(dest.getPublicKeyAsHash(), 1000);
+  server->_drainLogic();
+  minx::Hash msg; msg.fill(0x42);
+  const Signature sig =
+    signer.signData(std::span<const uint8_t>(msg.data(), msg.size()));
+
+  ces::Bytes input(21 * 8, 0);
+  std::memcpy(input.data(), msg.data(), 32);
+  std::memcpy(input.data() + 32, signer.getPublicKeyAsHash().data(), 32);
+  std::memcpy(input.data() + 64, sig.data(), sig.size());
+  std::memcpy(input.data() + 17 * 8, dest.getPublicKeyAsHash().data(), 32);
+
+  BOOST_REQUIRE(server->_executeScheduledRunSync(
+    getMyId(), progId, 1'000'000'000, std::numeric_limits<uint64_t>::max(),
+    input));
+
+  int64_t bal = 0;
+  uint32_t nonce = 0;
+  CES_REQUIRE_OK(client->queryAccount(
+    Account::getMapKey(dest.getPublicKeyAsHash()), bal, nonce));
+  BOOST_CHECK_EQUAL(bal, 1050);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

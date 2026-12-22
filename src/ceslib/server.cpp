@@ -4985,6 +4985,7 @@ bool CesServer::runAccountHook(const minx::Hash& hookedKey, ces::Bytes code,
   vreq.invokeKind         = invokeKind;
   vreq.freeBudget         = true;           // grant debited from no one
   vreq.refillCeiling      = refillCeiling;  // SYS_REFILL cap (0 = off)
+  vreq.enableVerifySig    = true;
 
   inHook_ = true;
   VmRunResult vres;
@@ -8959,7 +8960,7 @@ bool CesServer::executeScheduledRun(ScheduledRun& run) {
   vreq.budget             = run.budget;
   vreq.allowance          = run.allowance;
   vreq.gasMult            = cfg_.feeVmMult;
-  vreq.enableVerifySig    = false;
+  vreq.enableVerifySig    = true;
   executeVmRun(vreq);
 
   tpsInc();
