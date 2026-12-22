@@ -3781,10 +3781,12 @@ void CesServer::incomingInit(const SockAddr& addr, const MinxInit& msg) {
     MinxMessage{msg.version, named(minx_->generatePassword(), addr), msg.gpassword, {}});
 }
 
-// True when the address block of `addr` is over its spam budget. A connected
+// True when the address block of `addr` is over its spam budget. MINX counts one
+// of SPAM_SAMPLE_RATE packets, so this only reads the filter. A connected
 // address passes, as it does in MINX.
 bool CesServer::overSpamBudget(const SockAddr& addr) {
-  return minx_->checkSpam(addr.address()) && !isConnected(addr);
+  return minx_->checkSpam(addr.address(), /*alsoUpdate=*/false) &&
+         !isConnected(addr);
 }
 
 void CesServer::incomingMessage(const SockAddr& addr, const MinxMessage& msg) {

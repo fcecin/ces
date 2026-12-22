@@ -1484,6 +1484,26 @@ BOOST_FIXTURE_TEST_CASE(AVerifiedPeerPassesTheSpamFilter, CesFixture) {
   BOOST_CHECK(served(at("10.20.30.50")));
 }
 
+// MINX counts one message of 512 in the spam filter, and the server counts none,
+// so a busy address block keeps its service.
+BOOST_FIXTURE_TEST_CASE(ABusyAddressBlockKeepsItsService, CesFixture) {
+  blog::set_level(blog::fatal);
+  // The system refuses a send to port 0, so no answer leaves the machine.
+  const minx::SockAddr from(boost::asio::ip::make_address("203.0.113.7"), 0);
+  // 200,000 requests, 27 a second for two hours. 0xEE is no operation.
+  const minx::MinxMessage request{0, 1, 0, minx::Bytes(1, static_cast<char>(0xEE))};
+  for (int i = 0; i < 200'000; ++i) server->incomingMessage(from, request);
+
+  CesQueryAccount query{};
+  query.originId = clientKey.getPublicKeyAsHash();
+  query.serverId = Account::getMapKey(server->_serverKeyPair().getPublicKeyAsHash());
+  query.queryId = getMyId();
+  const uint64_t n = server->getTxCount();
+  server->incomingMessage(from, minx::MinxMessage{0, 1, 0, query.toBytes(clientKey)});
+  server->_drainLogic();
+  BOOST_CHECK_EQUAL(server->getTxCount() - n, 1u);
+}
+
 // A settlement counts only when the known peer key signed it. A server that
 // answers on the peer's address with another key is not the peer.
 BOOST_AUTO_TEST_CASE(SettlementIgnoresAnswerFromAnotherKey) {
