@@ -990,12 +990,10 @@ int push_ipc_fail(lua_State* L) {
 // Only scheduler-owned coroutines pinned in iso->coro_refs may park/yield on
 // host I/O, timers, or channels. User-created coroutine.create/wrap threads
 // can be garbage-collected by Lua while parked, which would cause UAF.
+// A call under a C function (a string.gsub callback) cannot yield at all.
 bool io_yieldable(lua_State* L) {
   Isolate* iso = cur_iso();
-  if (!iso) return false;
-  int isMain = lua_pushthread(L);
-  lua_pop(L, 1);
-  return isMain == 0 && iso->coro_refs.count(L) != 0;
+  return iso && iso->coro_refs.count(L) != 0 && lua_isyieldable(L);
 }
 
 int io_call(lua_State* L, uint16_t method,
@@ -1004,7 +1002,7 @@ int io_call(lua_State* L, uint16_t method,
   if (!iso) return push_ipc_fail(L);
   if (!io_yieldable(L)) {
     lua_pushnil(L);
-    lua_pushstring(L, "cannot block on main state");
+    lua_pushstring(L, "cannot wait in a callback of a library function");
     return 2;
   }
   uint16_t corr = send_api_call(iso, method, args);
@@ -2150,7 +2148,7 @@ int lua_ces_think(lua_State* L) {
     lua_pushnil(L); lua_pushstring(L, "file path too long"); return 2;
   }
   if (!io_yieldable(L)) {
-    lua_pushnil(L); lua_pushstring(L, "cannot block on main state"); return 2;
+    lua_pushnil(L); lua_pushstring(L, "cannot wait in a callback of a library function"); return 2;
   }
   int cb = LUA_NOREF;
   if (!lua_isnoneornil(L, 2)) {

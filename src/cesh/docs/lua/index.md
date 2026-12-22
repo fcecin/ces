@@ -55,7 +55,8 @@ second that the program runs, and for what the program does.
   `ces.err`, for example `err == ces.err.FILE_NOT_FOUND`. See [Errors](errors.md).
 - A call that waits, such as a file call or `ces.sleep`, runs in a task:
   `on_l2call`, a connection callback or `ces.spawn`. While it waits, the
-  program goes on with its other tasks.
+  program goes on with its other tasks. On the micro tier it cannot wait
+  inside a callback of `string.gsub` or `table.sort`.
 - `tostring` of a big number gives `1.795e+15`. Use
   `string.format("%.0f", n)` for times in microseconds.
 

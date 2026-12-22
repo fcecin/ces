@@ -1074,4 +1074,31 @@ ces.run()
   cc.disconnect();
 }
 
+// The reply of a host call that could not wait does not land in a later call.
+BOOST_AUTO_TEST_CASE(AHostCallInACallbackDoesNotAnswerTheNextCall) {
+  ScaleServer env([](CesConfig& cfg) { cfg.computeWorkerCount = 1; });
+  env.uploadFile(env.alice, "/p/callback.lua", R"lua(
+function on_l2call()
+  pcall(string.gsub, "ab", ".", function() return #ces.random_bytes(1) end)
+  local a = ces.account_read(string.rep("\0", 32))
+  return type(a)
+end
+ces.run()
+)lua");
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", env.rpcPort, env.alice));
+  CesComputeClient::ServiceCreateParams p;
+  p.path = "callback@alice";
+  p.codePath = "/p/callback.lua";
+  p.initialDeposit = 20'000'000;
+  p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::Manual);
+  p.autoStart = true;
+  CesComputeClient::ServiceCreateResult r;
+  CES_REQUIRE_OK(cc.serviceCreate(p, r));
+  ces::Bytes rep;
+  CES_REQUIRE_OK(cc.callByName("callback@alice", 0, {}, rep));
+  BOOST_CHECK_EQUAL(std::string(rep.begin(), rep.end()), "table");
+  cc.disconnect();
+}
+
 BOOST_AUTO_TEST_SUITE_END()
