@@ -9,7 +9,7 @@ import { execSync, spawnSync } from "node:child_process";
 import { mkdirSync, writeFileSync, readFileSync, rmSync, existsSync } from "node:fs";
 import { join, resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { isAlive, launchServer, stopServers, waitServerUp } from "./cesnet_proc.mjs";
+import { isAlive, launchServer, serverPids, stopServers, waitServerUp } from "./cesnet_proc.mjs";
 
 const PROJECT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const MANIFEST = "cesnet.json";
@@ -72,7 +72,7 @@ function saveManifest(dir, manifest) {
 function loadPids(dir) {
   const p = join(dir, PIDFILE);
   if (!existsSync(p)) return null;
-  return JSON.parse(readFileSync(p, "utf8"));
+  return serverPids(JSON.parse(readFileSync(p, "utf8")));
 }
 
 function savePids(dir, pids) {
@@ -288,7 +288,7 @@ function cmdDown() {
     console.error(`  These servers did not stop: ${stuck.join(" ")}`);
     process.exit(1);
   }
-  for (const pid of pids) console.log(`  Stopped pid ${pid}`);
+  for (const pid of pids.filter(Boolean)) console.log(`  Stopped pid ${pid}`);
   clearPids(dir);
   console.log("Network stopped. Workspace preserved.");
 }

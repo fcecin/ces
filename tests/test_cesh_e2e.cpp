@@ -1481,6 +1481,24 @@ BOOST_AUTO_TEST_CASE(MultiServerTransfers) {
   BOOST_CHECK_EQUAL(noEffect, 0);  // each key that cesnet writes is read
 }
 
+// A pid file from before a reboot names programs that are not ours.
+BOOST_AUTO_TEST_CASE(AStalePidFileEndsNoOtherProgram) {
+  const std::string home = "--home " + workDir.string();
+  const uint16_t base = findFreeUdpPortRange(1);
+  BOOST_REQUIRE(base != 0);
+  BOOST_REQUIRE_EQUAL(
+    run(cesnetBin + " " + home + " init 1 --base-port " + std::to_string(base)).exitCode, 0);
+
+  auto other = run("sleep 300 > /dev/null 2>&1 & echo $!");
+  const pid_t pid = std::stoi(other.out);
+  { std::ofstream(workDir / "cesnet.pids") << "[" << pid << "]"; }
+
+  assertContains(run(cesnetBin + " " + home + " status").out, "DOWN");
+  BOOST_CHECK_EQUAL(run(cesnetBin + " " + home + " down").exitCode, 0);
+  BOOST_CHECK_EQUAL(::kill(pid, 0), 0);   // the other program still runs
+  ::kill(pid, SIGKILL);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 // ============================================================================

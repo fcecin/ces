@@ -35,6 +35,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import http from 'node:http';
 import { fileURLToPath } from 'node:url';
+import { runsConfig } from './cesnet_proc.mjs';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = process.env.CES_DIR || path.resolve(SCRIPT_DIR, '..');
@@ -235,7 +236,9 @@ function sleepSync(ms) { const end = Date.now() + ms; while (Date.now() < end) {
 function down() {
   if (!fs.existsSync(pidsPath)) { console.log('no pids'); return; }
   const pids = JSON.parse(fs.readFileSync(pidsPath));
-  const list = Object.values(pids);
+  // After a reboot a pid can belong to another program.
+  const list = Object.entries(pids)
+    .filter(([i, pid]) => runsConfig(pid, `/n${i}/config.toml`)).map(([, pid]) => pid);
   for (const p of list) { try { process.kill(p, 'SIGTERM'); } catch {} }
   // Wait up to 10s for graceful exit, then SIGKILL stragglers.
   for (let i = 0; i < 20; i++) { if (!list.some(alive)) break; sleepSync(500); }

@@ -18,11 +18,26 @@ export function sleep(ms) {
 // True while the process exists and is not a zombie. A zombie is a child that
 // ended before its parent reaped it, and it still answers kill(pid, 0).
 export function isAlive(pid) {
+  if (!pid) return false;   // kill(0, 0) asks about our own process group
   try { process.kill(pid, 0); } catch { return false; }
   let stat;
   try { stat = readFileSync(`/proc/${pid}/stat`, "utf8"); } catch { return true; }
   const close = stat.lastIndexOf(")");   // the name in parentheses can hold ")"
   return stat[close + 2] !== "Z";
+}
+
+// True while `pid` runs with a config file whose path ends in `suffix`. After a
+// reboot, a pid that a file remembers can belong to another program.
+export function runsConfig(pid, suffix) {
+  if (!isAlive(pid)) return false;
+  let cmd;
+  try { cmd = readFileSync(`/proc/${pid}/cmdline`, "utf8"); } catch { return true; }
+  return cmd.split("\0").some((arg) => arg.endsWith(suffix));
+}
+
+// The pids of a cesnet workspace by server index, with 0 for each one that is not its server.
+export function serverPids(pids) {
+  return pids.map((pid, i) => (runsConfig(pid, `/server${i}.toml`) ? pid : 0));
 }
 
 // Poll `cond` every `everyMs` until it is true or `limitMs` passes.

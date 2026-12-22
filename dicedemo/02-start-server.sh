@@ -8,7 +8,7 @@ if [ ! -f "${ENV_FILE}" ]; then
   echo "error: workspace not initialized — run ./01-setup.sh first." >&2
   exit 1
 fi
-if [ -f "${SERVER_PID}" ] && kill -0 "$(cat "${SERVER_PID}")" 2>/dev/null; then
+if server_alive; then
   echo "error: server already running (pid $(cat "${SERVER_PID}"))." >&2
   echo "       run ./99-stop-server.sh first." >&2
   exit 1

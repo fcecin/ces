@@ -10,10 +10,6 @@
 set -euo pipefail
 . "$(dirname "$0")/common.sh"
 
-server_alive() {
-  [ -f "${SERVER_PID}" ] && kill -0 "$(cat "${SERVER_PID}")" 2>/dev/null
-}
-
 up() {
   if [ ! -x "${CES_BIN}" ] || [ ! -x "${CESH_BIN}" ]; then
     echo "error: ces / cesh not built. run \`./build.sh debug\` from ${CES_ROOT}" >&2

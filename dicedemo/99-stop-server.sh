@@ -8,10 +8,10 @@ if [ ! -f "${SERVER_PID}" ]; then
   exit 0
 fi
 PID=$(cat "${SERVER_PID}")
-if kill -0 "${PID}" 2>/dev/null; then
+if server_alive; then
   kill "${PID}"
   sleep 1
-  if kill -0 "${PID}" 2>/dev/null; then
+  if server_alive; then
     kill -9 "${PID}"
   fi
   echo "stopped pid ${PID}"

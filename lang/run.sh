@@ -24,7 +24,7 @@ if [ ! -f "${SRC}" ]; then
   echo "error: no such source file or example: $1" >&2
   exit 1
 fi
-if ! { [ -f "${SERVER_PID}" ] && kill -0 "$(cat "${SERVER_PID}")" 2>/dev/null; }; then
+if ! server_alive; then
   echo "error: devnet not running -- ./devnet.sh up first" >&2
   exit 1
 fi

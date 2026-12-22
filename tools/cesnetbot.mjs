@@ -9,7 +9,7 @@ import { execSync, spawn as nodeSpawn, spawnSync } from "node:child_process";
 import { readFileSync, writeFileSync, existsSync } from "node:fs";
 import { join, resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { SERVER_WAIT_LIMIT_MS, isAlive, launchServer, sleep, stopServers,
+import { SERVER_WAIT_LIMIT_MS, isAlive, launchServer, serverPids, sleep, stopServers,
          waitServerUp } from "./cesnet_proc.mjs";
 
 const PROJECT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -172,7 +172,7 @@ async function main() {
   // ---- Setup: credit users (serial, stops/restarts servers) ----
 
   const pidFile = join(dir, "cesnet.pids");
-  const pids = existsSync(pidFile) ? JSON.parse(readFileSync(pidFile, "utf8")) : [];
+  const pids = existsSync(pidFile) ? serverPids(JSON.parse(readFileSync(pidFile, "utf8"))) : [];
 
   // Group credits by server to minimize stop/restart cycles
   const creditsByServer = {};

@@ -26,3 +26,14 @@ unset CESH_WALLET
 if [ -f "${ENV_FILE}" ]; then
   . "${ENV_FILE}"
 fi
+
+# True while our server runs. After a reboot the pid in the file can belong to
+# another program, so look at the data directory that the process runs with.
+server_alive() {
+  [ -f "${SERVER_PID}" ] || return 1
+  local pid
+  pid="$(cat "${SERVER_PID}")"
+  kill -0 "${pid}" 2>/dev/null || return 1
+  [ ! -r "/proc/${pid}/cmdline" ] ||
+    tr '\0' '\n' < "/proc/${pid}/cmdline" | grep -xF -- "${DATA_DIR}" >/dev/null
+}
