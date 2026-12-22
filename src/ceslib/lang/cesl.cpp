@@ -631,11 +631,13 @@ private:
       return;
     }
     const uint64_t cell = allocCells(1);
-    define(name, {Sym::Var, cell, 0, 0});
     if (acceptP("=")) {
+      // The new name is not known yet: in `let fee = fee / 2;` the right side
+      // is the fee of the outer scope.
       expr();
       pgm_.pop(Imm(cell));
     }
+    define(name, {Sym::Var, cell, 0, 0});
     expectP(";");
   }
 

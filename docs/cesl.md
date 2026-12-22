@@ -97,6 +97,8 @@ scratch space for the lifetime of the program; block scoping controls
 name visibility, not storage. Region sizes must be constant
 expressions. Redefinition in the same scope is an error; reserved
 names (keywords, builtins, syscalls) cannot be shadowed.
+An inner block can use the name of an outer variable for a new one. The
+right side of its `let` still means the outer one: `let x = x + 1;`.
 
 A bare region name is a value: the index of its first cell (a
 pointer). `buf[i]` reads or writes cell i of the region; a constant

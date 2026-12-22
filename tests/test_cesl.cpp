@@ -417,4 +417,26 @@ BOOST_AUTO_TEST_CASE(PlainSyscallWithNoResultYieldsZero) {
   BOOST_CHECK_EQUAL(r.outU64(), 1u);
 }
 
+// The right side of a let is the outer variable of the same name, as for a const.
+BOOST_AUTO_TEST_CASE(LetReadsTheOuterVariable) {
+  auto block = runSrc(R"(
+    let fee = 100;
+    let paid = 0;
+    if (1) {
+      let fee = fee / 2;
+      paid = fee;
+    }
+    return paid * 1000 + fee;
+  )");
+  BOOST_CHECK_EQUAL(block.error, static_cast<uint64_t>(CESVM_OK));
+  BOOST_CHECK_EQUAL(block.outU64(), 50'100u);
+
+  auto fn = runSrc("let fee = 100;\n"
+                   "fn half() { let fee = fee / 2; return fee; }\n"
+                   "return half();\n");
+  BOOST_CHECK_EQUAL(fn.outU64(), 50u);
+
+  BOOST_CHECK_THROW(ceslCompile("let n = n + 1; return n;"), CeslError);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
