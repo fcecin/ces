@@ -1286,7 +1286,8 @@ bool ContentMonitor::scanPdf(const ScanCtx& ctx, const ces::Bytes& data,
   if (!trimmedPdfText.empty()) {
     ces::Bytes txtBytes(trimmedPdfText.begin(), trimmedPdfText.end());
     Stage0Result ts0 =
-        stage0_.evaluateArchiveEntry(true, "pdf-text.txt", txtBytes);
+        stage0_.evaluateArchiveEntry(true, "pdf-text.txt", txtBytes,
+                                     ctx.threshold);
     if (ts0.decision == Stage0Result::kFlag) {
       {
         std::lock_guard<std::mutex> lk(mu_);
@@ -1460,7 +1461,8 @@ bool ContentMonitor::scanArchive(const ScanCtx& ctx, const Stage0Result& s0,
     if (entry.encrypted || entry.data.empty()) continue;
     const std::string safeName = detail::sanitizeSingleLine(entry.name, 128);
     Stage0Result es0 =
-        stage0_.evaluateArchiveEntry(inPublicZone, safeName, entry.data);
+        stage0_.evaluateArchiveEntry(inPublicZone, safeName, entry.data,
+                                     ctx.threshold);
     if (es0.decision == Stage0Result::kFlag) {
       {
         std::lock_guard<std::mutex> lk(mu_);
@@ -1666,7 +1668,7 @@ ScanRecord ContentMonitor::scanFileNow(const std::string& path) {
       return finishScan(std::move(rec));
     }
     Stage0Result s0 = stage0_.evaluate(path, ctx.sha, data, data.size(),
-                                       /*forceTextScan=*/true);
+                                       /*forceTextScan=*/true, ctx.threshold);
     if (s0.decision == Stage0Result::kClean) {
       {
         std::lock_guard<std::mutex> lk(mu_);
@@ -1712,7 +1714,8 @@ ScanRecord ContentMonitor::scanFileNow(const std::string& path) {
   // Flat file: Stage-0 deterministic check over up to ctx.maxScanBytes.
   ces::Bytes sample(data.begin(),
                     data.begin() + std::min<size_t>(data.size(), ctx.maxScanBytes));
-  Stage0Result s0 = stage0_.evaluate(path, ctx.sha, sample, ctx.totalSize);
+  Stage0Result s0 = stage0_.evaluate(path, ctx.sha, sample, ctx.totalSize,
+                                     /*forceTextScan=*/false, ctx.threshold);
   rec.fileKind = s0.fileKind;
 
   if (s0.decision == Stage0Result::kClean) {

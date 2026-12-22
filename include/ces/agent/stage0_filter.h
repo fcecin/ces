@@ -66,15 +66,19 @@ class Stage0Filter {
   bool loadFile(const std::string& path);
   bool saveFile(const std::string& path) const;
 
+  // A flag rule with a score under `threshold` cannot hide the file. It is
+  // skipped, so that the file gets the other checks.
   Stage0Result evaluate(const std::string& name, const std::string& sha256Hex,
                         const ces::Bytes& sample, uint64_t totalSize,
-                        bool forceTextScan = false) const;
+                        bool forceTextScan = false,
+                        uint32_t threshold = 0) const;
 
   // Evaluate an extracted archive member or KV text dump WITHOUT applying
   // path_prefix_allow or hash allowlists (prevents forged member-name bypass).
   Stage0Result evaluateArchiveEntry(bool inPublicZone,
                                     const std::string& entryName,
-                                    const ces::Bytes& data) const;
+                                    const ces::Bytes& data,
+                                    uint32_t threshold = 0) const;
 
   // Bounded LRU SHA-256 verdict cache (keyed by sha256Hex).
   bool lookupCache(const std::string& sha256Hex, CachedVerdict& out);

@@ -14,6 +14,9 @@ namespace json = boost::json;
 
 namespace {
 
+// The score of builtin:public_executable.
+constexpr uint32_t kPublicExecutableScore = 750;
+
 constexpr const char* kEicarTestString =
     "X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*";
 
@@ -241,7 +244,8 @@ Stage0Result Stage0Filter::evaluate(const std::string& name,
                                     const std::string& sha256Hex,
                                     const ces::Bytes& sample,
                                     uint64_t totalSize,
-                                    bool forceTextScan) const {
+                                    bool forceTextScan,
+                                    uint32_t threshold) const {
   Stage0Result res;
   res.fileKind = detectFileKind(name, sample);
   if (totalSize == 0 || sample.empty()) {
@@ -276,7 +280,8 @@ Stage0Result Stage0Filter::evaluate(const std::string& name,
   //   6. builtin:public_executable
   if (!shaLower.empty()) {
     for (const auto& r : rules_) {
-      if (r.kind == "sha256_block" && shaLower == detail::lowerAscii(r.pattern)) {
+      if (r.kind == "sha256_block" && r.score >= threshold &&
+          shaLower == detail::lowerAscii(r.pattern)) {
         res.decision = Stage0Result::kFlag;
         res.category = r.category;
         res.score = r.score;
@@ -315,6 +320,7 @@ Stage0Result Stage0Filter::evaluate(const std::string& name,
   }
 
   for (const auto& r : rules_) {
+    if (r.score < threshold) continue;   // flag rules only from here on
     if (r.kind == "mime_flag" &&
         detail::lowerAscii(res.fileKind) == detail::lowerAscii(r.pattern)) {
       res.decision = Stage0Result::kFlag;
@@ -335,11 +341,12 @@ Stage0Result Stage0Filter::evaluate(const std::string& name,
     }
   }
 
-  if (flagPublicExecutables_ && isExecutableKind(res.fileKind) &&
+  if (flagPublicExecutables_ && kPublicExecutableScore >= threshold &&
+      isExecutableKind(res.fileKind) &&
       isPublicUserZone(name)) {
     res.decision = Stage0Result::kFlag;
     res.category = "malware";
-    res.score = 750;
+    res.score = kPublicExecutableScore;
     res.reason = "Compiled executable (" + res.fileKind + ") uploaded to public zone";
     res.matchedRule = "builtin:public_executable";
     return res;
@@ -379,7 +386,7 @@ Stage0Result Stage0Filter::evaluate(const std::string& name,
 
 Stage0Result Stage0Filter::evaluateArchiveEntry(
     bool inPublicZone, const std::string& entryName,
-    const ces::Bytes& data) const {
+    const ces::Bytes& data, uint32_t threshold) const {
   Stage0Result res;
   res.fileKind = detectFileKind(entryName, data);
   if (data.empty()) {
@@ -411,6 +418,7 @@ Stage0Result Stage0Filter::evaluateArchiveEntry(
 
   std::lock_guard<std::mutex> lk(mu_);
   for (const auto& r : rules_) {
+    if (r.score < threshold) continue;
     if (r.kind == "mime_flag" &&
         detail::lowerAscii(res.fileKind) == detail::lowerAscii(r.pattern)) {
       res.decision = Stage0Result::kFlag;
@@ -431,10 +439,11 @@ Stage0Result Stage0Filter::evaluateArchiveEntry(
     }
   }
 
-  if (flagPublicExecutables_ && inPublicZone && isExecutableKind(res.fileKind)) {
+  if (flagPublicExecutables_ && kPublicExecutableScore >= threshold &&
+      inPublicZone && isExecutableKind(res.fileKind)) {
     res.decision = Stage0Result::kFlag;
     res.category = "malware";
-    res.score = 750;
+    res.score = kPublicExecutableScore;
     res.reason = "Compiled executable (" + res.fileKind + ") inside archive in public zone";
     res.matchedRule = "builtin:public_executable";
     return res;

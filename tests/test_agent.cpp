@@ -1278,6 +1278,30 @@ BOOST_AUTO_TEST_CASE(ContentMonitorDataAndControlPlaneSeparation) {
     BOOST_CHECK_EQUAL(nMon.scanFileNow("/p/gif8.html").actionTaken, "quarantine");
   }
 
+  // A rule under the threshold does not end the check.
+  {
+    ContentMonitorConfig tCfg = cfg;
+    tCfg.workDir = (dir / "low_rule").string();
+    tCfg.scoreThreshold = 860;
+    ContentMonitor tMon(tCfg, bk);
+    tMon._testSetTools(ToolCapabilities{});
+    tMon.stage0().addRule(
+        Stage0Rule{"", "keyword_flag", "gift card", "phishing", 850, ""});
+    bk.files["/p/gift.html"] = {"<html>gift card PHISHING_BAIT</html>", 0};
+    auto r = tMon.scanFileNow("/p/gift.html");
+    BOOST_CHECK_EQUAL(r.stage, "stage2");
+    BOOST_CHECK_EQUAL(r.actionTaken, "quarantine");
+
+    // A program goes to the branch of the virus scanner.
+    ces::Bytes elf = {0x7F, 'E', 'L', 'F', 2, 1, 1, 0, 0, 0};
+    BOOST_CHECK_EQUAL(
+        tMon.stage0().evaluate("/p/tool", "x", elf, elf.size(), false, 860).decision,
+        Stage0Result::kSkipBinary);
+    BOOST_CHECK_EQUAL(
+        tMon.stage0().evaluate("/p/tool", "x", elf, elf.size(), false, 700).decision,
+        Stage0Result::kFlag);
+  }
+
   fs::remove_all(dir);
 }
 
