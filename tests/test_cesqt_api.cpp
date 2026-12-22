@@ -450,4 +450,45 @@ BOOST_AUTO_TEST_CASE(AQueryWithNoAnswerIsAnError) {
   BOOST_CHECK_MESSAGE(resp.find("\"content\"") == std::string::npos, resp);
 }
 
+// The content of an asset is text in the window, and never HTML. The file of the
+// tag is a pipe with no writer, so a window that opens it never comes up.
+BOOST_AUTO_TEST_CASE(AnAssetCannotMakeTheWindowOpenAFile) {
+  const fs::path dir = tempDir / "html";
+  fs::create_directories(dir);
+  const std::string pipe = (dir / "pipe").string();
+  BOOST_REQUIRE_EQUAL(::mkfifo(pipe.c_str(), 0600), 0);
+  const std::string text = "<img src=\"file://" + pipe + "\">";
+  AssetData content{};
+  BOOST_REQUIRE_LE(text.size(), content.size());
+  std::copy(text.begin(), text.end(), content.begin());
+  std::string hex(2 * content.size(), '0');
+  logkv::encodeHex(hex.data(), hex.size(), reinterpret_cast<const char*>(content.data()),
+                   content.size());
+  const std::string serverAddr = "localhost:" + std::to_string(serverPort);
+  {
+    std::ofstream w((dir / "wallet").string());
+    w << "00" << originKey.getPrivateKeyHexStr() << " " << testOrigin << "\n";
+    std::ofstream cfg((dir / "config.json").string());
+    cfg << "{\"currentServer\":\"" << serverAddr << "\",\"trackedAssets\":[{\"assetKey\":\""
+        << std::string(64, '1') << "\",\"server\":\"" << serverAddr
+        << "\",\"known\":true,\"owner\":\"0011223344556677\",\"contentHex\":\"" << hex
+        << "\",\"days\":5}]}";
+  }
+  const uint16_t port = static_cast<uint16_t>(rpcPort + 3000);
+  auto r = run("QT_QPA_PLATFORM=offscreen " + cesqtBin + " --datadir " + dir.string() +
+               " --rpcport " + std::to_string(port) + " --autoapprove --no-daemon > " +
+               (tempDir / "html.log").string() + " 2>&1 & echo $!");
+  const pid_t pid = std::stoi(r.out);
+  // -m: a frozen window accepts the connection and never answers.
+  const std::string ask = "curl -s -m 2 -X POST http://localhost:" + std::to_string(port) +
+                          "/ -H 'Origin: " + testOrigin + "' -d '{\"method\":\"ping\"}'";
+  bool ready = false;
+  for (int i = 0; i < 10 && !ready; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    ready = run(ask).out.find("pong") != std::string::npos;
+  }
+  kill(pid, SIGKILL);
+  BOOST_CHECK_MESSAGE(ready, "cesqt does not come up with this asset in its list");
+}
+
 BOOST_AUTO_TEST_SUITE_END()

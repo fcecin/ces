@@ -2650,6 +2650,10 @@ public:
     priceLabel_ = new QLabel("Price: —");
     queryTimeLabel_ = new QLabel("");
     queryTimeLabel_->setStyleSheet("color: #6b7b8d; font-size: 9pt;");
+    // Strangers write these texts. A label that guesses its format shows them
+    // as HTML, and a tag can make it open a local file.
+    keyLabel_->setTextFormat(Qt::PlainText);
+    contentLabel_->setTextFormat(Qt::PlainText);
 
     detailLayout->addWidget(keyLabel_);
     detailLayout->addWidget(contentLabel_);
@@ -2729,6 +2733,7 @@ public:
     statusLabel_ = new QLabel("");
     statusLabel_->setStyleSheet("font-style: italic; color: #6b7b8d;");
     statusLabel_->setWordWrap(true);
+    statusLabel_->setTextFormat(Qt::PlainText);  // it shows the ID of an asset
     layout->addWidget(statusLabel_);
 
     layout->addStretch();
@@ -2880,7 +2885,7 @@ private slots:
     auto a = config_.trackedAssets[idx];
 
     auto reply = QMessageBox::question(this, "Remove Asset",
-      "Stop tracking " + a.fullId() + "?",
+      "Stop tracking " + a.fullId().toHtmlEscaped() + "?",
       QMessageBox::Yes | QMessageBox::No);
     if (reply != QMessageBox::Yes) return;
 
@@ -3520,6 +3525,10 @@ public:
     resultOwner_ = new QLabel("Owner: —");
     resultDays_ = new QLabel("Days left: —");
     resultPrice_ = new QLabel("Price: —");
+    // Strangers write these texts. A label that guesses its format shows them
+    // as HTML, and a tag can make it open a local file.
+    resultKey_->setTextFormat(Qt::PlainText);
+    resultContent_->setTextFormat(Qt::PlainText);
 
     resultLayout->addWidget(resultKey_);
     resultLayout->addWidget(resultContent_);
@@ -3562,6 +3571,7 @@ public:
     statusLabel_ = new QLabel("");
     statusLabel_->setStyleSheet("font-style: italic; color: #6b7b8d;");
     statusLabel_->setWordWrap(true);
+    statusLabel_->setTextFormat(Qt::PlainText);  // it shows the ID of an asset
     layout->addWidget(statusLabel_);
 
     layout->addStretch();
