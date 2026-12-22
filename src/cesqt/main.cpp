@@ -587,6 +587,7 @@ public slots:
       keyCombo_->setCurrentIndex(sel);
     }
     keyCombo_->blockSignals(false);
+    dropOtherInfo();
 
     // Auto-query the selected account (unless suppressed)
     if (autoQuery && !w.empty())
@@ -594,6 +595,10 @@ public slots:
   }
 
   void addCredit(uint64_t credit) {
+    if (shownKey_.empty()) {  // there is no balance to add it to
+      querySelected();
+      return;
+    }
     currentBalance_ += static_cast<int64_t>(credit);
     balanceLabel_->setText(QString("Balance: %1").arg(formatAmount(currentBalance_)));
   }
@@ -622,6 +627,7 @@ private slots:
 
 public:
   void querySelected() {
+    dropOtherInfo();
     if (keyCombo_->count() == 0) {
       statusLabel_->setText("No keys to query.");
       return;
@@ -631,7 +637,7 @@ public:
       log("Account query failed: no current server configured.");
       return;
     }
-    if (querying_) return;
+    if (querying_) return;  // onQueryResult asks again when it must
 
     int idx = keyCombo_->currentData().toInt();
     auto& w = keyManager_.wallet();
@@ -641,6 +647,8 @@ public:
     std::string pubHex = kp.getPublicKeyHexStr();
 
     querying_ = true;
+    queriedKey_ = pubHex;
+    queriedServer_ = config_.currentServer;
     statusLabel_->setText("Querying...");
     statusLabel_->setStyleSheet("color: #dcdcaa; font-style: italic;");
     log(QString("Querying account @%1 on %2...")
@@ -657,14 +665,23 @@ public:
                      QString lastDest, uint64_t lastAmount, uint32_t lastTime,
                      QString error) {
     querying_ = false;
+    // The user can select another account or server while a query runs. This
+    // answer is not for what the page shows then, so ask again.
+    if (queriedKey_ != selectedKey() || queriedServer_ != config_.currentServer) {
+      querySelected();
+      return;
+    }
     if (!ok) {
       statusLabel_->setText("Error: " + error);
       statusLabel_->setStyleSheet("color: #f44747; font-style: italic;");
       log("Account query error: " + error);
       return;
     }
+    shownKey_ = queriedKey_;
+    shownServer_ = queriedServer_;
 
     if (error == "not found") {
+      currentBalance_ = 0;
       balanceLabel_->setText("Balance: 0 (account not found)");
       nonceLabel_->setText("Nonce: —");
       lastXferLabel_->setText("Last transfer: —");
@@ -704,6 +721,32 @@ private:
   QLabel* statusLabel_ = nullptr;
   bool querying_ = false;
   int64_t currentBalance_ = 0;
+  std::string queriedKey_;  // the account and the server of the last question
+  QString queriedServer_;
+  std::string shownKey_;    // the account and the server of the numbers
+  QString shownServer_;
+
+  // The public key of the selected account. Empty when there is none.
+  std::string selectedKey() const {
+    auto& w = keyManager_.wallet();
+    const int idx = selectedAccountIndex();
+    if (idx < 0 || idx >= w.size()) return {};
+    return w.keyPair(idx).getPublicKeyHexStr();
+  }
+
+  // The numbers on the page are of the last answer. They must not stay there
+  // under another account or another server.
+  void dropOtherInfo() {
+    if (!shownKey_.empty() && shownKey_ == selectedKey() &&
+        shownServer_ == config_.currentServer)
+      return;
+    shownKey_.clear();
+    shownServer_.clear();
+    currentBalance_ = 0;
+    balanceLabel_->setText("Balance: —");
+    nonceLabel_->setText("Nonce: —");
+    lastXferLabel_->setText("Last transfer: —");
+  }
 
   void log(const QString& msg) {
     if (console_) console_->appendLog(msg);
@@ -931,9 +974,38 @@ public:
   }
 
 public slots:
+  // The wallet or the current server changed.
   void refreshKeyList() {
-    // Wallet changed — clear known-existing cache, query all
+    ++generation_;  // a query that still runs is for the old state
+
+    // A balance belongs to a key on a server. It stays with its key when the
+    // index of the key changes, and nothing stays on another server. The web
+    // server reads these rows directly after it saved the key of a new site.
+    QList<AccountBalance> kept;
+    if (config_.currentServer == shownServer_) {
+      auto& w = keyManager_.wallet();
+      for (int i = 0; i < w.size(); ++i) {
+        const QString pub =
+          QString::fromStdString(w.keyPair(i).getPublicKeyHexStr());
+        for (auto& a : accounts_) {
+          if (a.fullPubKey != pub) continue;
+          kept.append(a);
+          kept.last().index = i;
+          break;
+        }
+      }
+    } else {
+      shownServer_ = config_.currentServer;
+      animTimer_->stop();
+      targetBalance_ = 0;
+      displayedBalance_ = 0.0;
+      balanceLabel_->setText("—");
+    }
+    accounts_ = kept;
     knownExisting_.clear();
+    for (auto& a : accounts_)
+      if (a.exists) knownExisting_.insert(a.index);
+    updateTable();
     QTimer::singleShot(cesqt_timing::kWalletRefreshDelayMs, this,
                        &WalletWidget::queryAllFull);
   }
@@ -1012,8 +1084,14 @@ private slots:
     auto* worker = new WalletQueryWorker(
       config_.currentServer, pubKeys, this);
     connect(worker, &WalletQueryWorker::allQueried,
-      this, [this, existingOnly](bool ok, QList<AccountBalance> accounts,
+      this, [this, existingOnly, generation = generation_](
+                                  bool ok, QList<AccountBalance> accounts,
                                   int64_t total, QString error) {
+        if (generation != generation_) {  // see refreshKeyList
+          querying_ = false;
+          queryAllFull();
+          return;
+        }
         onAllQueried(ok, accounts, total, error, existingOnly);
       });
     connect(worker, &QThread::finished, worker, &QObject::deleteLater);
@@ -1123,6 +1201,8 @@ private:
   QList<AccountBalance> accounts_;
   QSet<int> knownExisting_;
   std::vector<int> queryIndices_;
+  uint64_t generation_ = 0;  // counts the changes of the wallet and the server
+  QString shownServer_;      // the server of the numbers
 
   void updateTable() {
     int rowCount = 0;
@@ -4055,6 +4135,14 @@ public:
       });
     connect(serverManager_, &ServerManagerWidget::serverListChanged,
       createAssetWidget_, &CreateAssetWidget::refreshServerList);
+    // The balances are of the current server, so ask the new one. The Transfer
+    // page reads the rows of the Overview, so it comes last.
+    connect(serverManager_, &ServerManagerWidget::serverListChanged,
+      accountWidget_, &AccountWidget::refreshKeyList);
+    connect(serverManager_, &ServerManagerWidget::serverListChanged,
+      walletWidget_, &WalletWidget::refreshKeyList);
+    connect(serverManager_, &ServerManagerWidget::serverListChanged,
+      transferWidget_, &TransferWidget::updateInfoLabels);
 
     // Tree-on-left navigation + stacked-pages on the right. Replaces
     // the flat tab strip — categories group naturally and there's room

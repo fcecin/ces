@@ -584,4 +584,17 @@ BOOST_AUTO_TEST_CASE(ASiteGetsNoKeyWhenTheWalletCannotBeSaved) {
   BOOST_CHECK_EQUAL(server->_balanceOf(fundedKey.getPublicKeyAsHash()), before);
 }
 
+// A new site gets its first credit from an account of the person. The web server
+// reads the balances of the Overview page directly after it saved the key of the
+// site, so a change of the wallet must keep them.
+BOOST_AUTO_TEST_CASE(ANewSiteGetsItsFirstCredit) {
+  std::this_thread::sleep_for(std::chrono::milliseconds(2000));  // the page has the balances now
+  server->_drainLogic();
+  const int64_t before = server->_balanceOf(fundedKey.getPublicKeyAsHash());
+  auto resp = rpcCall(rpcPort, "https://new.example", "ping");
+  BOOST_TEST(resp.find("pong") != std::string::npos);
+  server->_drainLogic();
+  BOOST_CHECK_EQUAL(before - server->_balanceOf(fundedKey.getPublicKeyAsHash()), 100'000'000);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
