@@ -525,4 +525,35 @@ BOOST_FIXTURE_TEST_CASE(ScheduledRunOfAProgramThatIsGone, OverflowFixture) {
   BOOST_CHECK_EQUAL(circ(), circBefore);
 }
 
+// A program makes no account past max_accounts, as a transfer on the wire.
+BOOST_AUTO_TEST_CASE(AProgramMakesNoAccountPastTheCap) {
+  fs::path dir = makeUniqueTempDir("ces_vm_cap");
+  minx::Hash priv;
+  priv.fill(0xEE);
+  CesConfig cfg = makeTestConfig(dir, priv, std::numeric_limits<uint64_t>::max());
+  cfg.minAcc = cfg.maxAcc = 2;   // the server's own account and the payer
+  cfg.feeTx = cfg.feeQuery = cfg.feeAccount = cfg.feeAsset = 0;
+  {
+    CesServer srv(cfg);
+    BOOST_REQUIRE(srv.start(0) > 0);
+    KeyPair payer, fresh;
+    const minx::Hash pk = payer.getPublicKeyAsHash(), fk = fresh.getPublicKeyAsHash();
+    srv._brr(pk, 1'000'000'000);
+    srv._drainLogic();
+    BOOST_REQUIRE_EQUAL(srv._adminStats().accounts, 2u);
+    minx::Hash progId;
+    progId.fill(0xC5);
+    CES_REQUIRE_OK(srv.createAsset(pk, Account::getMapKey(pk), progId,
+                                   buildOwnerPaysProgram(fk, 10), /*days=*/100, 0));
+    srv._executeScheduledRunSync(Account::getMapKey(pk), progId, 10'000'000,
+                                 std::numeric_limits<uint64_t>::max(), {});
+    srv._drainLogic();
+    BOOST_CHECK(!srv._accountExists(fk));
+    BOOST_CHECK_EQUAL(srv._adminStats().accounts, 2u);
+    srv.stop();
+  }
+  boost::system::error_code ec;
+  fs::remove_all(dir, ec);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

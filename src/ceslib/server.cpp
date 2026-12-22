@@ -758,6 +758,7 @@ public:
     if (key == minx::Hash{}) return CES_ERROR_BAD_INPUT;   // reserved sentinel
     auto it = server_.assets_->find(key);
     if (it != server_.assets_->end()) return CES_ERROR_ASSET_EXISTS;
+    if (assetsFull(1)) return CES_ERROR_INTERNAL;
     maybeSaveAsset(key);
     bool priv = isAssetPrivate(days);
     bool immut = isAssetImmutable(days);
@@ -777,6 +778,7 @@ public:
     if (key == minx::Hash{}) return CES_ERROR_BAD_INPUT;   // reserved sentinel
     auto it = server_.assets_->find(key);
     if (it != server_.assets_->end()) return CES_ERROR_ASSET_EXISTS;
+    if (assetsFull(1)) return CES_ERROR_INTERNAL;
     maybeSaveAsset(key);
     // No boot asset (self is the zero sentinel): nothing for a managed
     // asset to be owned by.
@@ -802,6 +804,7 @@ public:
   // content[0..3], native.
   uint8_t createAssetRange(const minx::Hash& firstKey, uint32_t n,
                            uint16_t days) override {
+    if (assetsFull(n)) return CES_ERROR_INTERNAL;
     minx::Hash key = firstKey;
     for (uint32_t i = 0; i < n; ++i) {
       rangeSetCellIndex(key, i);
@@ -1157,8 +1160,17 @@ private:
     int64_t bal = (it != server_.accounts_->end()) ? it->second.getBalance() : 0;
     return creditWouldOverflow(bal, amount) ? CES_ERROR_BALANCE_OVERFLOW : CES_OK;
   }
+  // A transfer to a key with no account makes one, up to max_accounts.
   uint8_t checkCredit(const minx::Hash& key, uint64_t amount) {
-    return checkCredit(Account::getMapKey(key), amount);
+    const HashPrefix prefix = Account::getMapKey(key);
+    if (server_.accounts_->getObjects().size() >= server_.cfg_.maxAcc &&
+        server_.accounts_->find(prefix) == server_.accounts_->end())
+      return CES_ERROR_INTERNAL;
+    return checkCredit(prefix, amount);
+  }
+
+  bool assetsFull(uint64_t n) const {
+    return server_.assets_->getObjects().size() + n > server_.cfg_.maxAsset;
   }
 
   // Credit-side of any transfer. Both transfer (caller-as-source) and
