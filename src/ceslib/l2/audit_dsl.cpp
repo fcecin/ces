@@ -504,13 +504,18 @@ int pushHandleId(lua_State* L, uint32_t id) {
   return 1;
 }
 
+// A file in /p/cas/ or /p/key/ has an all-zero owner key. Two of them have no
+// known common author, so each one counts by its path.
 bool hasMultipleDistinctOwners(const std::vector<AuditSourceRef>& sources) {
-  std::string firstOwner;
+  const std::string* first = nullptr;
   for (const auto& s : sources) {
     if (s.ownerHex.empty()) continue;
-    if (firstOwner.empty()) {
-      firstOwner = s.ownerHex;
-    } else if (firstOwner != s.ownerHex) {
+    const bool ownerless =
+        s.ownerHex.find_first_not_of('0') == std::string::npos;
+    const std::string& who = ownerless ? s.path : s.ownerHex;
+    if (!first) {
+      first = &who;
+    } else if (*first != who) {
       return true;
     }
   }

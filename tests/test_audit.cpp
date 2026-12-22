@@ -4686,4 +4686,77 @@ BOOST_AUTO_TEST_CASE(Hardening_R15_H1_M1_AgentEicarPolyglotAndBlockPrecedence) {
 }
 #endif
 
+// Files in /p/cas/ have no owner, so two of them can have two authors. An
+// audit over both only reports, as it does for two owners.
+BOOST_AUTO_TEST_CASE(OwnerlessFilesDoNotCountAsOneOwner) {
+  AuditFixture fx([](CesConfig& cfg) { cfg.audit.enableLlm = false; });
+
+  AuditStage0Rule kw;
+  kw.id = "kw_evil";
+  kw.kind = "keyword_flag";
+  kw.pattern = "EVIL_MULTI_SIG";
+  kw.category = "malware";
+  kw.score = 950;
+  fx.server->auditHandler()->addStage0Rule(kw);
+
+  auto seal = [&](const KeyPair& who, const std::string& stage,
+                  const std::string& data) {
+    fx.putFile(who, stage, data);
+    CesFileClient fc;
+    fc.setServerPubkey(fx.server->_serverKeyPair().getPublicKeyAsHash());
+    CES_REQUIRE_OK(fc.connect("localhost", fx.rpcPort, who));
+    std::string cas;
+    minx::Hash sha{};
+    uint64_t bal = 0;
+    bool dedup = false;
+    CES_REQUIRE_OK(fc.sealCas(stage, cas, sha, bal, dedup));
+    fc.disconnect();
+    return cas;
+  };
+
+  const std::string innocent = "a short and harmless note by alice";
+  const std::string victim = seal(fx.aliceKey, "/p/stage_a.txt", innocent);
+
+  // Bob picks a key, and reads the note as the start of a message under that
+  // key. The start must have no zero byte, so that the result is a text.
+  const std::string nonce(12, 'N');
+  std::string key, head;
+  for (char c = 'A'; c <= 'Z'; ++c) {
+    key = std::string(32, c);
+    const std::string stream =
+        chacha20PolyEnc(std::string(innocent.size(), '\0'), key, nonce)
+            .substr(0, innocent.size());
+    head = xorBytes(innocent, stream);
+    if (head.find('\0') == std::string::npos) break;
+  }
+  BOOST_REQUIRE(head.find('\0') == std::string::npos);
+  std::string plain = head + " EVIL_MULTI_SIG ";
+  while (plain.size() < 2048) plain += "filler text ";
+  const std::string ct = chacha20PolyEnc(plain, key, nonce);
+  BOOST_REQUIRE_EQUAL(ct.substr(0, innocent.size()), innocent);
+  const std::string tail =
+      seal(fx.bobKey, "/p/stage_b.bin", ct.substr(innocent.size()));
+
+  auto rep = fx.runViaWire(
+      fx.bobKey,
+      "local a = audit.read('" + victim + "')\n"
+      "local b = audit.read('" + tail + "')\n"
+      "audit.submit(audit.chacha20_poly1305(audit.concat(a, b)," +
+          luaBinLit(key) + "," + luaBinLit(nonce) + "), {mode = 'stage0'})\n");
+  BOOST_CHECK_MESSAGE(rep.ok, rep.error);
+  BOOST_CHECK_EQUAL(rep.verdict, "flagged");
+  BOOST_CHECK_EQUAL(rep.action, "report");
+  BOOST_CHECK_EQUAL(rep.filesActed, 0u);
+  BOOST_CHECK(!fx.isQuarantined(victim));
+
+  // One ownerless file alone is acted on as before.
+  const std::string bad =
+      seal(fx.bobKey, "/p/stage_c.txt", "plain EVIL_MULTI_SIG text");
+  auto one = fx.runViaWire(
+      fx.aliceKey, "audit.submit(audit.read('" + bad + "'), {mode = 'stage0'})");
+  BOOST_CHECK_EQUAL(one.verdict, "flagged");
+  BOOST_CHECK_EQUAL(one.filesActed, 1u);
+  BOOST_CHECK(fx.isQuarantined(bad));
+}
+
 BOOST_AUTO_TEST_SUITE_END()
