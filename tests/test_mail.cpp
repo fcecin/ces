@@ -180,6 +180,19 @@ BOOST_AUTO_TEST_CASE(MailZone_NotWireReadable) {
   fc.disconnect();
 }
 
+// A line break in the address or the subject can never go out (smtpSend), so
+// the mail is refused before the fee.
+BOOST_AUTO_TEST_CASE(Submit_LineBreakInAHeader_RefusedBeforeCharge) {
+  const int64_t before = balance();
+  CES_CHECK_RC_EQ(mail()->mailSubmit(me(), "u@example.com", "Report\n", "Body", ""),
+                  CES_ERROR_BAD_INPUT);
+  CES_CHECK_RC_EQ(mail()->mailSubmit(me(), "u@example.com\r\n", "Hi", "Body", ""),
+                  CES_ERROR_BAD_INPUT);
+  BOOST_CHECK_EQUAL(balance(), before);
+  std::lock_guard<std::mutex> lk(rec.mu);
+  BOOST_CHECK(!rec.got);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 BOOST_FIXTURE_TEST_SUITE(MailTooBigTests, MailTinyMaxFixture)

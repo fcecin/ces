@@ -130,6 +130,11 @@ uint8_t MailHandler::mailSubmit(const minx::Hash& payer, const std::string& to,
                                 const std::string& text,
                                 const std::string& attachmentPath) {
   const auto& cfg = server_->_config();
+  // smtpSend refuses a line break in a header field, so say it here, before
+  // the fee.
+  if (to.find_first_of("\r\n") != std::string::npos ||
+      subject.find_first_of("\r\n") != std::string::npos)
+    return CES_ERROR_BAD_INPUT;
   const bool hasAtt = !attachmentPath.empty();
   uint64_t attSize = 0;
   if (hasAtt) {
