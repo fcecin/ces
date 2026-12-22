@@ -344,7 +344,7 @@ int runChat(const ChatArgs& args, ChatGlobals g) {
       hooks.run = [&](const std::vector<std::string>& a) {
         auto words = commandWords(a);
         std::string label = "running";
-        for (size_t i = 0; i < words.size() && i < 2; ++i) label += " " + words[i];
+        for (size_t i = 0; i < words.size() && i < 2; ++i) label += " " + printable(words[i]);
         tui.busy(label);
         CeshResult r = ceshCapture(a);
         tui.busy("");

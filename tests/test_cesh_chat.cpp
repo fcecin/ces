@@ -1219,6 +1219,26 @@ BOOST_AUTO_TEST_CASE(Turn_NoLineHidesAnAction) {
   }
 }
 
+// The words, the command and the question of the model reach the terminal with
+// no control characters: a terminal answers some of them, as keys.
+BOOST_AUTO_TEST_CASE(Show_HasNoControlCharacters) {
+  Script s;
+  s.replies = {Say("Hi\x05 \x1b[>q there.\r\nMore.", {"dial 3 --line \"\x05\x1b[>q\nx\""}), "ok"};
+  std::vector<std::string> seen;
+  Hooks h = s.hooks();
+  h.confirm = [&](const std::string& q) { seen.push_back(q); return true; };
+  Chat chat(testOptions(), h, Memory());
+  chat.turn("talk to 3");
+  BOOST_REQUIRE_EQUAL(seen.size(), 1u);
+  BOOST_CHECK_EQUAL(seen[0], "Send \"??[>q x\" to program 3 and read one reply. Run it?");
+  seen.insert(seen.end(), s.shown.begin(), s.shown.end());
+  for (auto& t : seen)
+    BOOST_CHECK_MESSAGE(std::none_of(t.begin(), t.end(), [](unsigned char c) {
+      return (c < 0x20 && c != '\n' && c != '\t') || c == 0x7f;
+    }), t);
+  BOOST_CHECK(shows(s, "Hi? ?[>q there.\nMore."));
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 #ifndef CES_CLIENT_ONLY

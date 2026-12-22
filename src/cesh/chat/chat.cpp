@@ -882,7 +882,11 @@ std::string Chat::runFile(const std::string& verb, const std::string& name, cons
 
 void Chat::show(const std::string& text) {
   ++seen_;
-  hooks_.show(text);
+  // The text can have words of the model or of a remote program. A terminal
+  // answers some control characters, and the chat reads the answer as keys.
+  std::string t = text;
+  std::erase(t, '\r');
+  hooks_.show(printable(t));
 }
 
 void Chat::output(const std::string& text) {
@@ -893,10 +897,11 @@ void Chat::output(const std::string& text) {
 
 bool Chat::confirm(const std::string& question) {
   ++seen_;
-  return hooks_.confirm(question);
+  // One line: a line break could push the command off the screen.
+  return hooks_.confirm(oneLine(printable(question)));
 }
 
-std::string Chat::echo(const std::string& command) const { return "→ " + command; }
+std::string Chat::echo(const std::string& command) const { return "→ " + oneLine(command); }
 
 std::string Chat::readLine(const std::string& what, const std::string& text) const {
   size_t n = static_cast<size_t>(std::count(text.begin(), text.end(), '\n'));
