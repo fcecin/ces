@@ -331,6 +331,10 @@ local function on_open(conn)
   conn.buf = ""
 end
 
+-- What is left after the last line end is an unfinished line. A command has a few
+-- bytes, and a line that never ends must not fill the memory of the program.
+local LINE_MAX = 4096
+
 local function on_data(conn, data)
   conn.buf = (conn.buf or "") .. data
   while true do
@@ -339,6 +343,10 @@ local function on_data(conn, data)
     local line = trim(conn.buf:sub(1, nl - 1))
     conn.buf = conn.buf:sub(nl + 1)
     handle_line(conn, line)
+  end
+  if #conn.buf > LINE_MAX then
+    send_line(conn, "line too long")
+    conn:close()
   end
 end
 

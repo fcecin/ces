@@ -388,4 +388,14 @@ BOOST_AUTO_TEST_CASE(TheResultComesBeforeTheQuit) {
   peer.closeStream();
 }
 
+// A line that never ends closes the dial. It must not fill the memory of the program.
+BOOST_AUTO_TEST_CASE(ALineWithNoEndClosesTheDial) {
+  PlexLuaPeer peer;
+  PlexLineReader rd(peer);
+  diceSetup(*this, peer, rd);
+  BOOST_REQUIRE(peerWrite(peer, ces::Bytes(8192, 'x')));
+  BOOST_CHECK_EQUAL(rd.nextLine(), "line too long");
+  peer.closeStream();
+}
+
 BOOST_AUTO_TEST_SUITE_END()

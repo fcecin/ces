@@ -28,6 +28,7 @@ local game = require("game")
 local page = require("page")
 
 web.serve{
+  max_request = 65536,
   on_request   = function(_req) return web.html(page.HTML) end,
   on_websocket = function(ws) game.on_connect(ws) end,
 }
@@ -154,10 +155,13 @@ local function make_ws(conn, hs)
 end
 
 -- serve{ on_request, on_websocket }: arm the ces.conn listener and dispatch.
+-- max_request: the largest request, or WebSocket message, in bytes (1 MB if not
+-- given). A larger one closes the connection.
 function M.serve(opts)
   opts = opts or {}
   local on_request = opts.on_request
   local on_websocket = opts.on_websocket
+  local max_request = opts.max_request or 1048576
   local conns = {}                        -- conn.id -> per-connection state
 
   local function handle_http(st, conn)
@@ -212,6 +216,16 @@ function M.serve(opts)
         st.mode = (b0 == 0) and "ws" or "http"
       end
       if st.mode == "http" then handle_http(st, conn) else handle_ws(st, conn) end
+      -- What is left is an unfinished request or message.
+      if not st.done and #st.buf > max_request then
+        st.done, st.buf = true, ""
+        if st.ws and st.ws.on_close then pcall(st.ws.on_close) end
+        if st.mode == "http" then
+          conn:write(build_response(M.response(413, "request too large")))
+        end
+        conns[conn.id] = nil
+        conn:close()
+      end
     end,
     on_close = function(conn)
       local st = conns[conn.id]

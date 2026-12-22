@@ -624,6 +624,10 @@ function Admin:on_data(conn, data)
     b = rest
     self:cmd(conn, line)
   end
+  if #b > 4096 then                     -- a line that never ends
+    self.buf[conn.id] = nil
+    conn:write("ERR line too long\n"); conn:close(); return
+  end
   self.buf[conn.id] = b
 end
 

@@ -34,6 +34,10 @@ ces.conn.set_listener({
       buf = rest
       peerfunder:admin(conn, line)
     end
+    if #buf > 4096 then                 -- a line that never ends
+      lbuf[conn.id] = nil
+      conn:write("err line too long\n"); conn:close(); return
+    end
     lbuf[conn.id] = buf
   end,
   on_close = function(conn) lbuf[conn.id] = nil end,
