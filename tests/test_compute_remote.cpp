@@ -631,4 +631,48 @@ BOOST_AUTO_TEST_CASE(PeerInfoReadsRemotePeerTable) {
   BOOST_CHECK_MESSAGE(r2 == "OK 1 false ", "expected 'OK 1 false ', got '" << r2 << "'");
 }
 
+// Payments one after the other on a server of the same host. The server repeats
+// each answer after 0.25 s and 2 s, and a repeat is not the answer to a later
+// question, so each payment has its own nonce. The waits between the payments
+// differ, so a repeat comes at each point of a payment.
+BOOST_AUTO_TEST_CASE(RemoteTransfersInARowAllWork) {
+  const std::string path = "/h/" + ownerKey.getPublicKeyHexStr() + "/many.lua";
+  uploadScript(path,
+    "while true do\n"
+    "  local pfx, msg = ces.client_recv()\n"
+    "  if not pfx then break end\n"
+    "  if #msg == 1 then\n"
+    "    ces.client_send(pfx, ces.program_pubkey())\n"
+    "  else\n"
+    "    local dest, addr = string.sub(msg, 1, 32), string.sub(msg, 33)\n"
+    "    local made, err = 0, 'none'\n"
+    "    for i = 1, 30 do\n"
+    "      local till = ces.now() + (i % 8) * 9000\n"
+    "      while ces.now() < till do end\n"
+    "      local ok, e = ces.remote_transfer(addr, dest, 10)\n"
+    "      if ok then made = made + 1 else err = tostring(e) end\n"
+    "    end\n"
+    "    ces.client_send(pfx, made .. ' last error ' .. err)\n"
+    "  end\n"
+    "end\n");
+  BOOST_REQUIRE(launchScript(path) > 0);
+  auto prog = progPrefixOf(path);
+  std::this_thread::sleep_for(std::chrono::milliseconds(250));
+
+  const std::string ppk = cmd(prog, ces::Bytes{0});
+  BOOST_REQUIRE_EQUAL(ppk.size(), 32u);
+  minx::Hash progPk{};
+  std::memcpy(progPk.data(), ppk.data(), 32);
+  serverB->_brr(progPk, 1'000'000'000);
+  KeyPair y;
+  serverB->_brr(y.getPublicKeyAsHash(), 1);
+  serverB->_drainLogic();
+
+  const auto ypk = y.getPublicKeyAsHash();
+  const std::string addr = bAddr();
+  ces::Bytes c(ypk.begin(), ypk.end());
+  c.insert(c.end(), addr.begin(), addr.end());
+  BOOST_CHECK_EQUAL(cmd(prog, c), "30 last error none");
+}
+
 BOOST_AUTO_TEST_SUITE_END()

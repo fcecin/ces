@@ -153,12 +153,12 @@ int lua_ces_transfer(lua_State* L) {
   });
 }
 
-// Minx config for a single outbound round-trip from this compute instance:
-// the small recv ring of a client (a server-sized ring inside a child capped
-// by RLIMIT_AS throws std::bad_alloc), and loopback trusted.
+// Minx config for a single outbound round-trip from this compute instance: the
+// small recv ring of a client (a server-sized ring inside a child capped by
+// RLIMIT_AS throws std::bad_alloc). It does not trust loopback: a server repeats
+// each answer, and only the password of the question tells a repeat from the
+// answer to a later question.
 minx::MinxConfig luaClientConfig() {
-  minx::MinxConfig c = ces::CesClient::clientConfig("luacl");
-  c.trustLoopback = true;
-  return c;
+  return ces::CesClient::clientConfig("luacl");
 }
 
