@@ -455,6 +455,7 @@ function M.feed_upsert(rec)
     if feed[i].path == rec.path then table.remove(feed, i) end
   end
   table.insert(feed, 1, rec)
+  while #feed > FEED_MAX do table.remove(feed) end
   return M.save_feed(feed)
 end
 
@@ -483,17 +484,18 @@ end
 function M.load_author(name)
   local k = author_key(name)
   if not k then return {} end
-  if author_cache[name] == nil then
-    local list = kv_read(k, AUTHOR_MAX)         -- as in load_feed
-    author_cache[name] = author_cache[name] or list
-  end
-  return author_cache[name]
+  local list = author_cache[name]
+  if list then return list end
+  list = kv_read(k, AUTHOR_MAX)          -- waits: another request can load it first
+  -- Anybody can ask for any name. Remember only an author who has a story.
+  if #list > 0 and author_cache[name] == nil then author_cache[name] = list end
+  return author_cache[name] or list
 end
 
 function M.save_author(name, list)
   local k = author_key(name)
   if not k then return end
-  author_cache[name] = list
+  author_cache[name] = #list > 0 and list or nil
   kv_save(k, list, AUTHOR_MAX)
 end
 
@@ -503,6 +505,7 @@ function M.author_upsert(name, rec)
     if list[i].path == rec.path then table.remove(list, i) end
   end
   table.insert(list, 1, rec)
+  while #list > AUTHOR_MAX do table.remove(list) end
   M.save_author(name, list)
 end
 

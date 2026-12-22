@@ -186,4 +186,21 @@ BOOST_AUTO_TEST_CASE(APublishSurvivesTheCheckOfAReader) {
   BOOST_CHECK_EQUAL(v.post("/listed", fresh), "yes");
 }
 
+// The front page shows the 30 last stories, also before a restart.
+BOOST_AUTO_TEST_CASE(TheFrontPageHasThirtyStories) {
+  VellumNode v;
+  std::vector<std::string> paths;
+  for (int i = 0; i < 35; ++i) paths.push_back(v.home("s" + std::to_string(i)));
+  v.makeStories(paths);
+  for (const auto& p : paths) BOOST_REQUIRE(v.publish(p, "t"));
+  const std::string page = v.get("/");
+  size_t shown = 0;
+  for (size_t at = page.find("<p class=e>"); at != std::string::npos;
+       at = page.find("<p class=e>", at + 1))
+    ++shown;
+  BOOST_CHECK_EQUAL(shown, 30u);
+  BOOST_CHECK(page.find("/s34\"") != std::string::npos);    // the newest one
+  BOOST_CHECK(page.find("/s4\"") == std::string::npos);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
