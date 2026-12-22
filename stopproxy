@@ -1,3 +1,16 @@
 #!/bin/bash
-pkill -f 'cesproxy' && echo "cesproxy stopped" || echo "cesproxy not running"
-pkill -f './build.*/ces ' && echo "ces stopped" || echo "ces not running"
+# Stop the two processes that startproxy launched. It uses the pid file and not
+# pkill -f, which also matches editors and the servers of cesnet and devnet.sh.
+PID_FILE="/tmp/cesproxy.pids"
+read -r CES_PID PROXY_PID 2>/dev/null < "$PID_FILE"
+
+stop() {  # <pid> <name>
+  if [ -n "$1" ] && [ "$(cat "/proc/$1/comm" 2>/dev/null)" = "$2" ]; then
+    kill "$1" && echo "$2 stopped"
+  else
+    echo "$2 not running"
+  fi
+}
+stop "$PROXY_PID" cesproxy
+stop "$CES_PID" ces
+rm -f "$PID_FILE"

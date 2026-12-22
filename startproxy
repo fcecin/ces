@@ -11,3 +11,5 @@ sleep 3
 ./run cesproxy localhost 53831 -p 53830 &
 PROXY_PID=$!
 echo "cesproxy started on port 53830 -> localhost:53831 (pid $PROXY_PID)"
+
+echo "$CES_PID $PROXY_PID" > /tmp/cesproxy.pids   # for stopproxy
