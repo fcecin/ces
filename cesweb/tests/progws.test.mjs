@@ -61,6 +61,7 @@ process.exit(1);
 process.on('SIGTERM', () => {
   process.stderr.write('ignored SIGTERM\\n');
 });
+process.stderr.write('ready\\n');
 setInterval(() => {}, 1000);
 `;
   }
@@ -382,12 +383,15 @@ test('bounded pending queue rejects > 16 frames while spawning and teardown esca
     releaseResolve();
 
     let spawnedChild = null;
+    let onReady;
+    const ready = new Promise((r) => { onReady = r; });
     const mgrKill = new ProgWsManager({
       cesh: stubChildScript,
       resolver,
       killGraceMs: 120,
       spawnFn: (cmd, args, opts) => {
         spawnedChild = spawn(cmd, args, opts);
+        spawnedChild.stderr.once('data', onReady);
         return spawnedChild;
       },
       log: () => {},
@@ -406,8 +410,8 @@ test('bounded pending queue rejects > 16 frames while spawning and teardown esca
       handshake: 'GET / HTTP/1.1\r\n\r\n',
     }, { ip: '1.2.3.5' });
 
-    await new Promise((r) => setTimeout(r, 150));
-    assert.ok(spawnedChild && spawnedChild.exitCode === null);
+    await ready;
+    assert.equal(spawnedChild.exitCode, null);
 
     const exitSig = new Promise((resolve) => {
       spawnedChild.once('exit', (_code, sig) => resolve(sig));
