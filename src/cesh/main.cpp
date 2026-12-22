@@ -2337,6 +2337,14 @@ int ceshRun(int argc, char* argv[]) {
       } else {
         std::cerr << "Append Failed (write): "
                   << errorString(rc) << "\n";
+        // Take the size back, or the next append starts behind a hole. The new
+        // chunks stay as capacity.
+        const uint8_t back = ramfileResize(cc, keys, oldSize, file_days_arg);
+        writeRamfileScan(scanPath, keys);
+        if (back != CES_OK)
+          std::cerr << "The file now has a wrong size (" << errorString(back)
+                    << "). Before the next append, run: cesh ramfile resize "
+                    << file_key_arg << " " << oldSize << "\n";
         return 1;
       }
 

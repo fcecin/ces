@@ -1270,6 +1270,32 @@ BOOST_AUTO_TEST_CASE(PaymentDaysThatDoNotFitFail) {
   BOOST_CHECK(server->_accountExists(dest.kp.getPublicKeyAsHash()));
 }
 
+// An append that stops in the middle tells how to repair the size, and the
+// repair makes the next append whole.
+BOOST_AUTO_TEST_CASE(FileAppendAfterAFailedAppendHasNoHole) {
+  // put: 2 assets x 3 days. append: 6 chunks x 3 days, the tail and the head.
+  // What is left pays for 2 of the 7 chunk writes.
+  const int64_t day = 2'560'000;
+  auto u = makeFunded(6 * day + 18 * day + 2 * day + 2 * day + day / 2);
+  auto as = [&](const std::string& c) { return runShell(cmdW(u.walletHex, c)); };
+  const std::string a(100, 'a'), b(1000, 'b');
+  BOOST_REQUIRE_EQUAL(as("ramfile put holes --in text:" + a + " --days 1").exitCode, 0);
+  BOOST_REQUIRE_EQUAL(as("ramfile scan holes").exitCode, 0);
+
+  auto failed = as("ramfile append holes --in text:" + b + " --days 1");
+  BOOST_CHECK_NE(failed.exitCode, 0);
+  assertContains(failed.out, "ramfile resize holes 100");
+
+  server->_brr(u.kp.getPublicKeyAsHash(), 1'000'000'000);
+  server->_drainLogic();
+  BOOST_REQUIRE_EQUAL(as("ramfile resize holes 100").exitCode, 0);
+  BOOST_REQUIRE_EQUAL(as("ramfile append holes --in text:" + b + " --days 1").exitCode, 0);
+
+  auto got = as("ramfile read holes");
+  BOOST_CHECK_EQUAL(got.exitCode, 0);
+  BOOST_CHECK(got.out == a + b);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 // ============================================================================
