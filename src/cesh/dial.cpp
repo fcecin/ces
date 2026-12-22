@@ -55,6 +55,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <csignal>
 #include <cstdint>
 #include <sstream>
 #include <cstdio>
@@ -486,7 +487,7 @@ public:
   }
 
   // Drive the data pump until the channel closes (EOF) or a signal
-  // arrives. Returns the exit code (0 / 130 / 143). All operations
+  // arrives. Returns the exit code (0 / 129 / 130 / 143). All operations
   // run on taskIO_; the calling thread blocks on a promise.
   int runDataPump() {
     auto exitCode = std::make_shared<std::promise<int>>();
@@ -495,6 +496,11 @@ public:
 
     auto signals = std::make_shared<boost::asio::signal_set>(
       taskIO_, SIGINT, SIGTERM);
+#ifdef SIGHUP
+    // The terminal window closed. Under nohup the signal is ignored, and it
+    // stays ignored.
+    if (std::signal(SIGHUP, SIG_IGN) != SIG_IGN) signals->add(SIGHUP);
+#endif
     // A signal that came before this line only set the flag. The destructor
     // closes the channel.
     if (ces::interrupted()) return 143;
@@ -782,8 +788,7 @@ public:
         boost::system::error_code cec;
         strm->close();
         stdinFd->cancel(cec);
-        int code = (signo == SIGTERM) ? 143 : 130;
-        setExit(code);
+        setExit(128 + signo);   // 129 SIGHUP, 130 SIGINT, 143 SIGTERM
       });
 
     boost::asio::post(taskIO_, [readStdin, readChan]() {
@@ -1023,6 +1028,11 @@ int runDial(const DialArgs& args) {
   ces::platform::setStdioRawBinary();
   std::setvbuf(stdin,  nullptr, _IONBF, 0);
   std::setvbuf(stdout, nullptr, _IONBF, 0);
+#ifdef SIGPIPE
+  // `cesh dial ... | head`: a write to the closed pipe fails, and the pump
+  // closes the channel. The default action would kill cesh before that.
+  std::signal(SIGPIPE, SIG_IGN);
+#endif
 
   minx::SockAddr peer;
   std::string err;

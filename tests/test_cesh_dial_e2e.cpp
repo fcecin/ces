@@ -951,4 +951,53 @@ BOOST_AUTO_TEST_CASE(ASignalEndsADialThatConnects) {
   BOOST_CHECK(WIFEXITED(status));
 }
 
+// A dial ends its channel at the server when its output has no reader any more
+// (`| head`) and when its terminal closes (SIGHUP).
+BOOST_AUTO_TEST_CASE(ALostReaderOrTerminalEndsTheChannel) {
+  const std::string path = "/h/" + ownerKey.getPublicKeyHexStr() + "/ticks.lua";
+  uploadScript(path,
+    "local conns = {}\n"
+    "ces.conn.set_listener({ hello = 'ready\\n',\n"
+    "  on_open = function(c) conns[c.id] = c end,\n"
+    "  on_close = function(c) conns[c.id] = nil end })\n"
+    "ces.every(50, function() for _, c in pairs(conns) do c:write('tick\\n') end end)\n"
+    "ces.run()\n");
+  const uint64_t pid = launchScript(path);
+  BOOST_REQUIRE(ces::waitInstanceListening(*server, pid));
+  auto peers = [&] {
+    return ces::runSync(server->_rpcTaskIOExecutor(),
+                        [&] { return server->_rpcRudp()->peerCount(); });
+  };
+  BOOST_REQUIRE(ces::waitUntil([&] { return peers() == 0; }));
+
+  for (const bool readerGoes : {true, false}) {
+    // The child must start with the default actions, however this test runs.
+    auto oldPipe = ::signal(SIGPIPE, SIG_DFL);
+    auto oldHup = ::signal(SIGHUP, SIG_DFL);
+    DialChild ch = spawnCeshDial(ces::e2e::findCeshBinary(), ownerWalletInline(ownerKey),
+                                 rpcPort, pid, /*verbose=*/false);
+    ::signal(SIGPIPE, oldPipe);
+    ::signal(SIGHUP, oldHup);
+    // "ready" comes with the ATTACH reply. The first "tick" comes through the
+    // pump, so the pump and its signal handler run after that.
+    BOOST_REQUIRE_EQUAL(readLine(ch.stdoutR, std::chrono::seconds(10)), "ready");
+    BOOST_REQUIRE_EQUAL(readLine(ch.stdoutR, std::chrono::seconds(10)), "tick");
+    BOOST_CHECK_EQUAL(peers(), 1u);
+
+    if (readerGoes) {
+      ::close(ch.stdoutR);
+      ch.stdoutR = -1;
+    } else {
+      ::kill(ch.pid, SIGHUP);
+    }
+    int status = 0;
+    BOOST_REQUIRE(waitForExit(ch.pid, status, std::chrono::seconds(5)));
+    ch.pid = -1;
+    BOOST_CHECK(WIFEXITED(status));
+    BOOST_CHECK_EQUAL(WEXITSTATUS(status), readerGoes ? 1 : 129);
+    BOOST_CHECK(ces::waitUntil([&] { return peers() == 0; }, std::chrono::seconds(3)));
+  }
+  killScript(pid);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

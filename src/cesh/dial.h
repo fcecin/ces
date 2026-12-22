@@ -7,15 +7,17 @@
 //   - stderr only for diagnostics; -v adds a single ATTACH-ok line.
 //   - stdin EOF = stop sending, keep reading until peer closes (TCP
 //     half-close style).
-//   - SIGINT/SIGTERM = active stream close, exit 130/143.
+//   - SIGINT/SIGTERM/SIGHUP = active stream close, exit 130/143/129.
+//   - a stdout that nobody reads any more = active stream close, exit 1.
 //
 // Exit codes:
 //   0  clean (peer closed, or stdin EOF then peer closed)
-//   1  generic / unknown error
+//   1  generic / unknown error, or stdout is gone
 //   2  CES_ERROR_COMPUTE_INSTANCE_NOT_FOUND on ATTACH
 //   3  CES_ERROR_NOT_LISTENING on ATTACH
 //   4  bind handshake failure (network / sig / NACK)
 //   5  ATTACH protocol error (sig/wire issue server-side)
+//  129  SIGHUP (the terminal closed)
 //  130  SIGINT
 //  143  SIGTERM
 #pragma once
