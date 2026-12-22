@@ -502,4 +502,23 @@ BOOST_AUTO_TEST_CASE(ADebitAtTheEndOfACallKeepsTheProgram) {
   BOOST_CHECK_MESSAGE(kept, "the program is gone after round " << round);
 }
 
+// A stranger gets one answer for each path in the private zone of a person.
+BOOST_AUTO_TEST_CASE(AStrangerLearnsNothingAboutPrivateFiles) {
+  const std::string box = "/m/" + owner.getPublicKeyHexStr() + "/";
+  uint64_t n = 0, m = 0;
+  CES_REQUIRE_OK(mine.create(box + "there", 1, 0, 100'000'000, n, m));
+  for (const std::string& name : {box + "there", box + "not-there"}) {
+    BOOST_TEST_CONTEXT(name) {
+      BOOST_CHECK_EQUAL(theirs.deposit(name, 0, n), CES_ERROR_NOT_OWNER);
+      BOOST_CHECK_EQUAL(theirs.write(name, 0, {'x'}, n), CES_ERROR_NOT_OWNER);
+      BOOST_CHECK_EQUAL(theirs.append(name, {'x'}, n, m), CES_ERROR_NOT_OWNER);
+      BOOST_CHECK_EQUAL(theirs.resize(name, 5, n), CES_ERROR_NOT_OWNER);
+      BOOST_CHECK_EQUAL(theirs.withdraw(name, 1, n), CES_ERROR_NOT_OWNER);
+      BOOST_CHECK_EQUAL(theirs.setPrice(name, 1, n), CES_ERROR_NOT_OWNER);
+      BOOST_CHECK_EQUAL(theirs.deleteFile(name, n), CES_ERROR_NOT_OWNER);
+    }
+  }
+  CES_CHECK_OK(mine.deposit(box + "there", 1000, n));   // the owner can
+}
+
 BOOST_AUTO_TEST_SUITE_END()

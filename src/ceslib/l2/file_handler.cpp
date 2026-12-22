@@ -2218,6 +2218,8 @@ WriteOutcome writeCore(CesServer* server, const std::string& name,
   if (length == 0 || length > kMaxWriteLen) return { CES_ERROR_BAD_INPUT, 0 };
   uint8_t rc = validateCesFileName(name);
   if (rc != CES_OK) return { rc, 0 };
+  rc = FileHandler::checkPrivateZone(name, caller);
+  if (rc != CES_OK) return { rc, 0 };
   SealPathGuard pathGuard(server->fileHandler(), name, /*acquire=*/false);
   if (!pathGuard.tryAcquireWait(3, 15)) return { CES_ERROR_BUSY, 0 };
   const auto& cfg = server->_config();
@@ -2456,9 +2458,12 @@ struct DepositOutcome { uint8_t status; uint64_t balance; };
 // `*targetBalance` net of accrued rent (capped at `amount`), and settles
 // accrued rent atomically when the post-credit balance covers it.
 DepositOutcome depositCore(CesServer* server, const std::string& name,
-                           uint64_t amount, const L2Billing& bill,
+                           uint64_t amount, const minx::Hash& caller,
+                           const L2Billing& bill,
                            std::optional<uint64_t> targetBalance = std::nullopt) {
   uint8_t rc = validateCesFileName(name);
+  if (rc != CES_OK) return { rc, 0 };
+  rc = FileHandler::checkPrivateZone(name, caller);
   if (rc != CES_OK) return { rc, 0 };
   SealPathGuard pathGuard(server->fileHandler(), name, /*acquire=*/false);
   if (!pathGuard.tryAcquireWait(3, 15)) return { CES_ERROR_BUSY, 0 };
@@ -2557,7 +2562,7 @@ void dispatchDeposit(std::shared_ptr<ReqCtx> ctx, ces::Bytes pre) {
   }
   const auto& cfg = reqServer(ctx)->_config();
   DepositOutcome out = depositCore(
-    reqServer(ctx), name, amount,
+    reqServer(ctx), name, amount, ctx->bound.boundPubkey.getHash(),
     signerBilling(ctx->bound.boundPubkey, ctx->reqNonce, ctx->reqSigHash,
                   static_cast<int64_t>(cfg.getFeeError())),
     targetBalance);
@@ -2584,6 +2589,8 @@ WithdrawOutcome withdrawCore(CesServer* server, const std::string& name,
                              const std::optional<minx::Hash>& creditDest,
                              const L2Billing& bill) {
   uint8_t rc = validateCesFileName(name);
+  if (rc != CES_OK) return { rc, 0 };
+  rc = FileHandler::checkPrivateZone(name, caller);
   if (rc != CES_OK) return { rc, 0 };
   SealPathGuard pathGuard(server->fileHandler(), name, /*acquire=*/false);
   if (!pathGuard.tryAcquireWait(3, 15)) return { CES_ERROR_BUSY, 0 };
@@ -2665,6 +2672,8 @@ SetPriceOutcome setPriceCore(CesServer* server, const std::string& name,
                              uint64_t newPrice, const minx::Hash& caller,
                              const L2Billing& bill) {
   uint8_t rc = validateCesFileName(name);
+  if (rc != CES_OK) return { rc, 0 };
+  rc = FileHandler::checkPrivateZone(name, caller);
   if (rc != CES_OK) return { rc, 0 };
   SealPathGuard pathGuard(server->fileHandler(), name, /*acquire=*/false);
   if (!pathGuard.tryAcquireWait(3, 15)) return { CES_ERROR_BUSY, 0 };
@@ -2835,6 +2844,8 @@ DeleteOutcome deleteCore(CesServer* server, const std::string& name,
                          const L2Billing& bill) {
   uint8_t rc = validateCesFileName(name);
   if (rc != CES_OK) return { rc, 0 };
+  rc = FileHandler::checkPrivateZone(name, caller);
+  if (rc != CES_OK) return { rc, 0 };
   SealPathGuard pathGuard(server->fileHandler(), name, /*acquire=*/false);
   if (!pathGuard.tryAcquireWait(3, 15)) return { CES_ERROR_BUSY, 0 };
   const auto& cfg = server->_config();
@@ -2947,6 +2958,8 @@ AppendOutcome appendCore(CesServer* server, const std::string& name,
   uint32_t length = static_cast<uint32_t>(body.size());
   if (length == 0 || length > kMaxWriteLen) return { CES_ERROR_BAD_INPUT, 0, 0 };
   uint8_t rc = validateCesFileName(name);
+  if (rc != CES_OK) return { rc, 0, 0 };
+  rc = FileHandler::checkPrivateZone(name, caller);
   if (rc != CES_OK) return { rc, 0, 0 };
   SealPathGuard pathGuard(server->fileHandler(), name, /*acquire=*/false);
   if (!pathGuard.tryAcquireWait(3, 15)) return { CES_ERROR_BUSY, 0, 0 };
@@ -3084,6 +3097,8 @@ ResizeOutcome resizeCore(CesServer* server, const std::string& name,
                          const L2Billing& bill) {
   if (newSize == 0 || newSize > kMaxFileSize) return { CES_ERROR_BAD_INPUT, 0, 0 };
   uint8_t rc = validateCesFileName(name);
+  if (rc != CES_OK) return { rc, 0, 0 };
+  rc = FileHandler::checkPrivateZone(name, caller);
   if (rc != CES_OK) return { rc, 0, 0 };
   SealPathGuard pathGuard(server->fileHandler(), name, /*acquire=*/false);
   if (!pathGuard.tryAcquireWait(3, 15)) return { CES_ERROR_BUSY, 0, 0 };
@@ -4012,7 +4027,8 @@ void execDeposit(CesServer* server, FileExecReq req,
                  std::function<void(FileExecResp)> cb,
                  boost::asio::any_io_executor cbEx) {
   execWithSource(server, req, cb, cbEx, [&](L2Billing bill, minx::Hash, bool) -> FileExecResp {
-    DepositOutcome out = depositCore(server, req.name, req.amount, bill);
+    DepositOutcome out = depositCore(server, req.name, req.amount,
+                                     hashOf(req.ownerPubkey), bill);
     FileExecResp r; r.status = out.status; r.fileBalance = out.balance;
     return r;
   });
@@ -4261,6 +4277,8 @@ SealOutcome sealCasCore(CesServer* server, const std::string& sourceName,
                         const L2Billing& bill) {
   if (flags != 0x01) return { CES_ERROR_BAD_INPUT, false, {}, 0 };
   uint8_t rc = validateCesFileName(sourceName);
+  if (rc != CES_OK) return { rc, false, {}, 0 };
+  rc = FileHandler::checkPrivateZone(sourceName, caller);
   if (rc != CES_OK) return { rc, false, {}, 0 };
   if (isServerZone(sourceName) || isReservedPublicPath(sourceName))
     return { CES_ERROR_BAD_INPUT, false, {}, 0 };
@@ -5237,6 +5255,12 @@ bool FileHandler::readProgramPrivkey(
 
 uint8_t FileHandler::checkName(const std::string& name) {
   return validateCesFileName(name);
+}
+
+uint8_t FileHandler::checkPrivateZone(const std::string& name,
+                                      const minx::Hash& caller) {
+  return isMailZone(name) && !ownMailPath(name, caller) ? CES_ERROR_NOT_OWNER
+                                                        : CES_OK;
 }
 
 bool FileHandler::readOwnerAndBalance(

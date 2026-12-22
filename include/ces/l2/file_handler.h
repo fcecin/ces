@@ -272,6 +272,10 @@ public:
   // The rule for the form and the zone of a path. CES_OK, or the code of the
   // fault. A handler that takes a path from outside checks it before its use.
   static uint8_t checkName(const std::string& name);
+  // CES_ERROR_NOT_OWNER for a path in the private zone (/m/) of another key, so
+  // that a stranger gets one answer whether the file exists or not. Else CES_OK.
+  static uint8_t checkPrivateZone(const std::string& name,
+                                  const minx::Hash& caller);
 
   // -------------------------------------------------------------------------
   // Cross-handler primitives (builtin:compute). In-process, unsigned; no
