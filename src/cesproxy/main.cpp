@@ -48,7 +48,7 @@ int main(int argc, char** argv) {
     return 1;
   }
 
-  minx::MinxProxyConfig config;
+  minx::MinxProxyConfig config = cesProxyConfig();
   config.numChannels = channels;
   config.maxClients = maxClients;
   config.maxQueueSize = maxQueue;

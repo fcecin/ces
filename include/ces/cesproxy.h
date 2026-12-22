@@ -19,6 +19,15 @@
 #include <ces/types.h>
 #include <minx/proxy/minxproxy.h>
 
+// The settings of a CES proxy. It checks a proof of work now and then, so it
+// uses the RandomX cache (256 MB, ready in about a second). The full dataset
+// takes 2 GB more, and the proxy serves nobody while it is built.
+inline minx::MinxProxyConfig cesProxyConfig() {
+  minx::MinxProxyConfig config;
+  config.powFullDataset = false;
+  return config;
+}
+
 class CesProxy : public minx::MinxProxy {
 public:
   using MinxProxy::MinxProxy; // inherit constructors

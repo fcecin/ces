@@ -816,4 +816,9 @@ BOOST_AUTO_TEST_CASE(AliasRangeAndPeerOpsThroughProxy) {
   BOOST_CHECK_EQUAL(ask(peer.toBytes()), int(ces::CES_QUERY_PEER_INFO_RESULT));
 }
 
+// The proxy does not build the 2 GB dataset of RandomX to check a solution.
+BOOST_AUTO_TEST_CASE(ProxyChecksSolutionsWithTheCacheOnly) {
+  BOOST_CHECK(!cesProxyConfig().powFullDataset);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
