@@ -247,6 +247,7 @@ public:
       boost::system::error_code ec;
       tickTimer_->cancel();
     }
+    flushSends();
     minx_->closeSocket(false);
     if (netGuard_) netGuard_->reset();
     if (taskGuard_) taskGuard_->reset();
@@ -813,6 +814,19 @@ public:
   }
 
 private:
+  // Minx::closeSocket drops queued sends, and with them the close of the channel.
+  // So wait until the net thread has sent them, as CesPlexClient does.
+  void flushSends() {
+    if (!netThread_.joinable()) return;
+    for (int round = 0; round < 2 && !netIO_.stopped(); ++round) {
+      auto done = std::make_shared<std::promise<void>>();
+      auto fut = done->get_future();
+      boost::asio::post(netIO_, [done] { done->set_value(); });
+      if (fut.wait_for(std::chrono::seconds(1)) != std::future_status::ready)
+        return;
+    }
+  }
+
   // Write a bind request built for `hello`, and read and check the reply.
   std::string sendBind(minx::Bytes request, const ServerHello& hello) {
     auto run =

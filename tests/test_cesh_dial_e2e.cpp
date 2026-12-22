@@ -868,4 +868,32 @@ BOOST_AUTO_TEST_CASE(ASlowTerminalGetsAllTheOutput) {
   killScript(pid);
 }
 
+// The end of a dial reaches the server at once: no channel waits for the
+// idle timeout.
+BOOST_AUTO_TEST_CASE(TheEndOfADialFreesItsChannel) {
+  const std::string path = "/h/" + ownerKey.getPublicKeyHexStr() + "/echo_end.lua";
+  uploadScript(path,
+    "ces.conn.set_listener({\n"
+    "  on_data = function(conn, data) conn:write(data) end,\n"
+    "})\n"
+    "ces.conn.run()\n");
+  uint64_t pid = launchScript(path);
+  BOOST_REQUIRE(ces::waitInstanceListening(*server, pid));
+  auto free = [&] {
+    return ces::runSync(server->_rpcTaskIOExecutor(),
+                        [&] { return server->_rpcRudp()->peerCount() == 0; });
+  };
+  BOOST_REQUIRE(ces::waitUntil(free));
+
+  const std::string one =
+    "CESH_WALLET=" + ownerWalletInline(ownerKey) + " " + ces::e2e::findCeshBinary() +
+    " -l fatal --server localhost --rpc-port " + std::to_string(rpcPort) + " dial " +
+    std::to_string(pid) + " --line x < /dev/null > /dev/null";
+  auto r = ces::e2e::runShell(
+    "i=0; while [ $i -lt 30 ]; do " + one + " || exit 1; i=$((i+1)); done", 120);
+  BOOST_REQUIRE_EQUAL(r.exitCode, 0);
+  BOOST_CHECK(ces::waitUntil(free, std::chrono::seconds(3)));
+  killScript(pid);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
