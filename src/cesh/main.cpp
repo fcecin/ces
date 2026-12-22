@@ -261,8 +261,8 @@ int ceshRun(int argc, char* argv[]) {
 
   uint16_t rpcPort_arg = 0;
   app.add_option("--rpc-port", rpcPort_arg,
-                 "Server's CesPlex/file-store UDP port "
-                 "(required for 'file' subcommands)");
+                 "Server's CesPlex UDP port, for file, compute, think, mail, audit "
+                 "and dial (default: the port that the server announces)");
 
   std::string server_key_arg;
   app.add_option("--server-key", server_key_arg,
@@ -466,7 +466,8 @@ int ceshRun(int argc, char* argv[]) {
   bool asset_owner_pays_arg = false;
   auto* cmd_ac = cmd_asset->add_subcommand("create", "Create asset");
   cmd_ac->add_option("id", asset_id_arg, "Asset ID or name")->required();
-  cmd_ac->add_option("--content", asset_content_arg, "Content (text string)");
+  cmd_ac->add_option("--content", asset_content_arg,
+                     "Content (text string; 64 hex characters are stored as 32 bytes)");
   cmd_ac->add_option("--hexcontent", asset_hexcontent_arg, "Content (hex bytes)");
   cmd_ac->add_option("--days", asset_days_arg, "Days to fund")->required();
   cmd_ac->add_flag("--private", asset_private_arg, "Make asset private (content hidden from non-owner)");
@@ -480,7 +481,8 @@ int ceshRun(int argc, char* argv[]) {
 
   auto* cmd_au = cmd_asset->add_subcommand("update", "Full asset update");
   cmd_au->add_option("id", asset_id_arg, "Asset ID or name")->required();
-  cmd_au->add_option("--content", asset_content_arg, "Content (text string)");
+  cmd_au->add_option("--content", asset_content_arg,
+                     "Content (text string; 64 hex characters are stored as 32 bytes)");
   cmd_au->add_option("--hexcontent", asset_hexcontent_arg, "Content (hex bytes)");
   cmd_au->add_option("--price", asset_price_arg, "Price in whole credits (0=not for sale)");
   cmd_au->add_option("--target", asset_target_arg, "New owner (key or @index)");
@@ -501,7 +503,8 @@ int ceshRun(int argc, char* argv[]) {
     cmd_asset->add_subcommand("fast", "Fast content-only update (in memory: a "
                                       "restart before the next snapshot loses it)");
   cmd_af->add_option("id", asset_id_arg, "Asset ID or name")->required();
-  cmd_af->add_option("--content", asset_content_arg, "Content (text string)");
+  cmd_af->add_option("--content", asset_content_arg,
+                     "Content (text string; 64 hex characters are stored as 32 bytes)");
   cmd_af->add_option("--hexcontent", asset_hexcontent_arg, "Content (hex bytes)");
 
   auto* cmd_afd = cmd_asset->add_subcommand("fund", "Fund asset");
@@ -705,7 +708,8 @@ int ceshRun(int argc, char* argv[]) {
   cmd_dfp->add_option("--deposit", df_deposit_arg,
                       "Deposit into the file's balance, in raw units "
                       "(1 credit = 100000000 raw). "
-                      "On CREATE: defaults to the 15-min upfront rent. "
+                      "On CREATE: defaults to the write cost and two times the "
+                      "15-min rent (one is burned, one stays). "
                       "On re-upload of an existing file: always added as a "
                       "top-up DEPOSIT.");
 

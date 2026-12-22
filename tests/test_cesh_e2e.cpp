@@ -1516,6 +1516,14 @@ BOOST_AUTO_TEST_CASE(KeysNeedNoServer) {
   assertContains(q.out, "Resolve error");
 }
 
+// The rpc port comes from the server when there is no --rpc-port.
+BOOST_AUTO_TEST_CASE(TheHelpDoesNotAskForTheRpcPort) {
+  auto r = run(cmd("--help"));
+  BOOST_CHECK_EQUAL(r.exitCode, 0);
+  assertNotContains(r.out, "required for");
+  assertContains(r.out, "announces");
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 // ============================================================================

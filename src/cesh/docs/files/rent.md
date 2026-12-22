@@ -14,8 +14,9 @@ pays:
 ## Rules
 
 - A new file, or a file that grows, must pay 15 minutes of rent in advance.
-  `cesh file put` deposits that amount by default; use `--deposit` to give
-  more.
+  With no `--deposit`, `cesh file put` pays that, the write fee, and 15 more
+  minutes of rent that stay in the balance. Use `--deposit` to give more. It
+  must cover the write fee too.
 - The rent price follows how full the server's store is. An empty store
   costs much less than a full one.
 - A key-value store has no balance of its own. Each key has one (see
