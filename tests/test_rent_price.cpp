@@ -351,4 +351,35 @@ BOOST_AUTO_TEST_CASE(AFullDiskKeepsTheSidecar) {
   BOOST_CHECK_EQUAL(bytes, kMiB);
 }
 
+// The rent index is saved in .store.toml. When that file is lost, the index
+// starts again far above the ones in the sidecars. A file then pays the base
+// price since its last charge, and not all the discount of the store's life.
+BOOST_AUTO_TEST_CASE(ALostStoreMeta_PaysOnlySinceTheLastCharge) {
+  const std::string a = "/h/" + ownerKey.getPublicKeyHexStr() + "/a";
+  const uint64_t day = rentFor(kMiB, 10000, 24 * kHourUs);   // 1048576
+  CES_REQUIRE_OK(create(a, kMiB, upfrontAt(kMiB, 625) + day));
+  server->stop();
+  server.reset();
+
+  // The store is 100 days old, all of them at 625 bp. So its index, and the one
+  // of the sidecar, are 100 days x 9375 bp below the base price line.
+  const fs::path sp = sidecarOf(a);
+  toml::table t = toml::parse_file(sp.string());
+  const int64_t idx = t["rent_index"].value_or<int64_t>(0);
+  BOOST_REQUIRE_GT(idx, 0);
+  t.insert_or_assign("rent_index",
+                     idx - static_cast<int64_t>(100ull * 86'400'000 * (10000 - 625)));
+  std::ofstream(sp, std::ios::trunc) << t << '\n';
+  BOOST_REQUIRE(fs::remove(fs::path(cfg.cesFileStoreDir) / ".store.toml"));
+
+  server = std::make_unique<CesServer>(cfg);
+  server->start(0);
+  rpcPort = server->_rpcBoundPort();
+  CesFileClient::StatInfo info;
+  CES_REQUIRE_OK(stat(a, info));
+  // A minute of rent at the base price is 728.
+  BOOST_CHECK_LE(info.fileBalance, day);
+  BOOST_CHECK_GE(info.fileBalance + 728, day);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

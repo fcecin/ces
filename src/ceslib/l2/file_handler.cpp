@@ -1257,15 +1257,20 @@ inline uint64_t wholeFileRentBytes(const Sidecar& s) {
 }
 
 // The rent a file owes from its last charge to now: the rent index span
-// since its last charge (FileHandler::rentIndex). A sidecar from before the
-// index, or with an index past the store's (a lost store meta), pays the
-// base price for the time since last_rent_us. GC and the rent charge both
-// use this, so they agree on which files are broke.
+// since its last charge (FileHandler::rentIndex), and at most the base price
+// for the time, because the index starts again when the store meta is lost.
+// A sidecar from before the index pays the base price. GC and the rent charge
+// both use this, so they agree on which files are broke.
 uint64_t owedRentOf(const Sidecar& sc, int64_t feeRent, uint64_t nowUs,
                     uint64_t indexNow) {
   const uint64_t bytes = wholeFileRentBytes(sc);
-  if (sc.has_rent_index && indexNow >= sc.rent_index)
-    return rentForIndexSpan(bytes, feeRent, indexNow - sc.rent_index);
+  if (sc.has_rent_index && indexNow >= sc.rent_index) {
+    // The clock and the index are read one after the other, so add 1 ms.
+    const uint64_t ms =
+        (nowUs > sc.last_rent_us ? (nowUs - sc.last_rent_us) / 1000 : 0) + 1;
+    return rentForIndexSpan(bytes, feeRent,
+                            std::min(indexNow - sc.rent_index, ms * 10000));
+  }
   return computeOwedRent(bytes, feeRent, sc.last_rent_us, nowUs);
 }
 
