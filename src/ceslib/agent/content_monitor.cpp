@@ -1030,8 +1030,15 @@ bool ContentMonitor::classifyVisionImage(
   outCategory = cv.category;
   outReason = cv.reason;
   if (!phash.empty() && cv.score >= threshold) {
-    stage0_.storeFlaggedPHash(phash, cv.score, cv.category);
-    saveRulesFile();
+    // A new policy sets policy_ and then empties the hashes. Under mu_, a scan
+    // of the old policy cannot put its hash back after that.
+    bool kept = false;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      kept = (policy_ == policyText);
+      if (kept) stage0_.storeFlaggedPHash(phash, cv.score, cv.category);
+    }
+    if (kept) saveRulesFile();
   }
   return true;
 }
@@ -1079,12 +1086,17 @@ std::string ContentMonitor::applyAction(const ScanCtx& ctx, uint32_t score,
 }
 
 ScanRecord ContentMonitor::finishScan(ScanRecord rec) {
+  bool policyChanged = false;
   {
     std::lock_guard<std::mutex> lk(mu_);
     scanning_ = false;
     currentFile_.clear();
     ++scannedCount_;
+    policyChanged = (policy_ != scanPolicy_);
   }
+  // A new policy sets policy_ and then empties the cache. This scan can have put
+  // its verdict of the old policy into the cache after that.
+  if (policyChanged) stage0_.forgetCached(rec.sha256);
   appendAuditLog(rec);
   flushVerdictCache(/*force=*/false);
   notifyChanged();
@@ -1616,6 +1628,7 @@ ScanRecord ContentMonitor::scanFileNow(const std::string& path) {
     ctx.threshold = cfg_.scoreThreshold;
     ctx.action = cfg_.action;
     ctx.policyText = policy_;
+    scanPolicy_ = policy_;
   }
 
   // Direct single-pass read (up to 32 MiB cap for media/archives/PDFs, zero IPC copies).

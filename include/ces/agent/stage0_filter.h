@@ -79,6 +79,7 @@ class Stage0Filter {
   // Bounded LRU SHA-256 verdict cache (keyed by sha256Hex).
   bool lookupCache(const std::string& sha256Hex, CachedVerdict& out);
   void storeCache(const std::string& sha256Hex, const CachedVerdict& v);
+  void forgetCached(const std::string& sha256Hex);
   void clearCache();
   // Persist/restore the bounded LRU SHA-256 verdict cache keyed to the active
   // POLICY.md SHA-256. A mismatched policy hash automatically discards stale

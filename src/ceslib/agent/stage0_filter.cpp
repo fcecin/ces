@@ -487,6 +487,16 @@ void Stage0Filter::storeCache(const std::string& sha256Hex,
   ++cacheWritesSinceSave_;
 }
 
+void Stage0Filter::forgetCached(const std::string& sha256Hex) {
+  std::lock_guard<std::mutex> lk(mu_);
+  auto it = cacheIdx_.find(detail::lowerAscii(sha256Hex));
+  if (it == cacheIdx_.end()) return;
+  cacheLru_.erase(it->second);
+  cacheIdx_.erase(it);
+  cacheDirty_ = true;
+  ++cacheWritesSinceSave_;
+}
+
 void Stage0Filter::clearCache() {
   std::lock_guard<std::mutex> lk(mu_);
   cacheDirty_ = true;

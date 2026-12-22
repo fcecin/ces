@@ -1353,6 +1353,61 @@ BOOST_AUTO_TEST_CASE(AFileThatTheModelDidNotSeeStaysInTheBag) {
   mon.stop();
 }
 
+// The operator saves a new policy while the model reads a file. The verdict of
+// the old policy must not answer the next scan.
+BOOST_AUTO_TEST_CASE(AScanUnderTheOldPolicyIsNotCached) {
+  using namespace ces::agent;
+  struct Fake : AgentBackend {
+    std::function<void()> during;
+    int calls = 0;
+    const std::string body = "a text about cats";
+    ThinkCallResult think(const std::string&, uint32_t) override {
+      ++calls;
+      if (during) during();
+      ThinkCallResult r;
+      r.ok = true;
+      r.content = R"({"score":10,"category":"clean","reason":"ok"})";
+      return r;
+    }
+    bool hasBackend() const override { return true; }
+    std::string serverName() const override { return "unit.test"; }
+    std::string modelName() const override { return "mock"; }
+    std::string baseUrl() const override { return ""; }
+    bool fileList(const std::vector<std::string>&, bool,
+                  std::vector<AdminFileInfo>& out) override {
+      out.clear();
+      return true;
+    }
+    bool fileRead(const std::string&, uint64_t, ces::Bytes& out,
+                  uint64_t& total, std::string& sha, uint8_t& type) override {
+      out.assign(body.begin(), body.end());
+      total = body.size();
+      sha = "sha_cat";
+      type = 0;
+      return true;
+    }
+    bool fileQuarantine(const std::string&, const std::string&,
+                        const std::string&) override { return true; }
+    bool fileDelete(const std::string&) override { return true; }
+  };
+
+  Fake bk;
+  ContentMonitor mon(ContentMonitorConfig{}, bk);
+  mon._testSetTools(ToolCapabilities{});
+  bk.during = [&] { mon.handleCommand("save_policy", "No cats."); };
+  mon.scanFileNow("/p/cat.txt");
+  BOOST_CHECK_EQUAL(bk.calls, 1);
+
+  bk.during = nullptr;
+  auto again = mon.scanFileNow("/p/cat.txt");
+  BOOST_CHECK_EQUAL(again.stage, "stage2");
+  BOOST_CHECK_EQUAL(bk.calls, 2);
+
+  // With no change of the policy, the verdict answers the next scan.
+  BOOST_CHECK_EQUAL(mon.scanFileNow("/p/cat.txt").stage, "cache");
+  BOOST_CHECK_EQUAL(bk.calls, 2);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 #ifdef CES_AGENT

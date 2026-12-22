@@ -285,6 +285,7 @@ class ContentMonitor {
   bool budgetExhausted_ = false;
   std::string currentFile_;
   std::string policy_;
+  std::string scanPolicy_;   // the policy of the scan that runs now
   uint64_t scannedCount_ = 0;
   uint64_t stage0FilteredCount_ = 0;
   uint64_t llmCallsCount_ = 0;
