@@ -64,6 +64,8 @@ struct RamfileHeader {
   std::array<uint8_t, RAMFILE_HEAD_META_SIZE> metadata{};
   minx::Hash firstChunk{};
   bool valid = false;
+
+  bool operator==(const RamfileHeader&) const = default;
 };
 
 // Parse a head asset's content into a RamfileHeader
@@ -214,7 +216,7 @@ uint8_t ramfileWrite(CesClient& client, const std::vector<minx::Hash>& keys,
  * Rehash a file: download all data, recompute SHA256, update head.
  * @param client Connected CesClient
  * @param headKey The key of the head asset
- * @return CES_OK on success
+ * @return CES_OK on success, CES_ERROR_BUSY if the file changed during the download
  */
 uint8_t ramfileRehash(CesClient& client, const minx::Hash& headKey);
 
@@ -227,7 +229,8 @@ uint8_t ramfileRehash(CesClient& client, const minx::Hash& headKey);
  * @param keys Scan file keys — may be modified
  * @param newSize Target file size in bytes
  * @param days Days for any new chunks (only used if extending)
- * @return CES_OK on success
+ * @return CES_OK on success, CES_ERROR_BUSY if the file changed while it made the
+ *         new chunks
  */
 uint8_t ramfileResize(CesClient& client, std::vector<minx::Hash>& keys,
                    uint64_t newSize, uint16_t days);

@@ -167,6 +167,16 @@ static uint8_t touchHead(CesClient& client, const minx::Hash& headKey,
   return updateChunk(client, headKey, headContent);
 }
 
+// Another command of the owner can change the file while a long operation works.
+// The head that the operation read at its start must not go back over that.
+static uint8_t checkHeadUnchanged(CesClient& client, const minx::Hash& headKey,
+                                  const RamfileHeader& seen) {
+  RamfileHeader now;
+  const uint8_t rc = readHead(client, headKey, now);
+  if (rc != CES_OK) return rc;
+  return now == seen ? CES_OK : CES_ERROR_BUSY;
+}
+
 // Another directory can have grown the file after this scan. Add the chunks that
 // `keys` does not have, so that keys.back() is the real end of the chain.
 static uint8_t catchUpKeys(CesClient& client, const RamfileHeader& header,
@@ -607,6 +617,10 @@ uint8_t ramfileWrite(CesClient& client, const std::vector<minx::Hash>& keys,
     ++chunkKeyIdx;
   }
 
+  // The chunks took a while. Put the end of this write into the head of now.
+  rc = readHead(client, keys[0], header);
+  if (rc != CES_OK) return rc;
+
   // Extend fileSize if the write pushed past it. fileSize never shrinks
   // here — a short write that overlaps the old live region leaves
   // fileSize unchanged and the caller cannot observe the partial write
@@ -671,6 +685,9 @@ uint8_t ramfileResize(CesClient& client, std::vector<minx::Hash>& keys,
       if (rc != CES_OK) return rc;
       if (newKeys.empty()) return CES_ERROR_INTERNAL;
 
+      rc = checkHeadUnchanged(client, keys[0], header);
+      if (rc != CES_OK) return rc;
+
       // Splice the new chunks onto the existing chain's tail. If the
       // old chain was empty (keys.size() == 1, head-only), patch the
       // head's firstChunk field. Otherwise patch the previous last
@@ -708,6 +725,7 @@ uint8_t ramfileRehash(CesClient& client, const minx::Hash& headKey) {
   ces::Bytes data;
   RamfileHeader header;
   uint8_t rc = ramfileGet(client, headKey, data, &header, nullptr);
+  if (rc == CES_OK) rc = checkHeadUnchanged(client, headKey, header);
   if (rc != CES_OK) return rc;
 
   return touchHead(client, headKey, header, sha256(data.data(), data.size()));

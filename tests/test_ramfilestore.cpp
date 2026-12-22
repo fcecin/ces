@@ -809,4 +809,39 @@ BOOST_FIXTURE_TEST_CASE(PutAndFundBesideAnotherCommandOfTheKey, CesFixture) {
     BOOST_CHECK_EQUAL(assetDays(server->_adminQueryAsset(k).balance), 4);
 }
 
+// An append that comes while a rehash reads the file stays in the file.
+BOOST_FIXTURE_TEST_CASE(RehashKeepsAnAppendThatCameDuringIt, CesFixture) {
+  ces::Bytes data(40 * RAMFILE_CHUNK_DATA_SIZE - 10, 0x5A);
+  minx::Hash key; key.fill(0); key[0] = 0xDE;
+  CES_REQUIRE_OK(ramfilePut(*client, key, data.data(), data.size(), 1));
+  std::vector<minx::Hash> keys;
+  CES_REQUIRE_OK(ramfileScan(*client, key, keys));
+
+  // A second command of the same person.
+  CesClient other(testServerEp(serverPort), /*useDataset=*/false);
+  BOOST_REQUIRE(other.start(0));
+  other.setKey(clientKey);
+  BOOST_REQUIRE(other.connect());
+
+  std::atomic<bool> rehashed{false};
+  std::thread rehash([&] {
+    ramfileRehash(*client, key);
+    rehashed = true;
+  });
+  wait_net();  // the rehash has read the head
+  const uint8_t more[5] = {1, 2, 3, 4, 5};
+  uint8_t rc = ramfileResize(other, keys, data.size() + sizeof(more), 1);
+  if (rc == CES_OK) rc = ramfileWrite(other, keys, data.size(), more, sizeof(more));
+  const bool during = !rehashed;
+  rehash.join();
+  other.stop();
+  CES_REQUIRE_OK(rc);
+  BOOST_REQUIRE_MESSAGE(during, "the rehash ended before the append");
+
+  ces::Bytes got;
+  CES_REQUIRE_OK(ramfileGet(*client, key, got));
+  BOOST_REQUIRE_EQUAL(got.size(), data.size() + sizeof(more));  // 5 less before the fix
+  BOOST_CHECK_EQUAL(got.back(), 5);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

@@ -2488,6 +2488,8 @@ int ceshRun(int argc, char* argv[]) {
         std::cout << "Success.\n";
       } else {
         std::cerr << "Rehash Failed: " << errorString(rc) << "\n";
+        if (rc == CES_ERROR_BUSY)
+          std::cerr << "Another command changed the file in the meantime. Run rehash again.\n";
         return 1;
       }
 
