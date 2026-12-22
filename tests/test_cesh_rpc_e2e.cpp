@@ -625,6 +625,9 @@ BOOST_AUTO_TEST_CASE(InstancesByPidAndTheErrorsOfTheLedger) {
   const std::string nobody = KeyPair().getPublicKeyHexStr();
   rpc->err("transfer", p({{"to", nobody}, {"amount", 1}}), "TARGET_NOT_FOUND", true);
   rpc->err("transfer", p({{"to", "no_such_name"}, {"amount", 1}}), "BAD_PARAMS", true);
+  // A name that is too long is no name, and not a server that does not answer.
+  rpc->err("transfer", p({{"to", nobody.substr(1)}, {"amount", 1}}), "BAD_PARAMS", true);
+  BOOST_CHECK(!rpc->ok("keyname_resolve", p({{"name", std::string(33, 'a')}})).at("found").as_bool());
   rpc->err("transfer", p({{"to", "@1"}, {"amount", 90'000'000'000}}), "INSUFFICIENT_BALANCE", true);
   rpc->ok("transfer", p({{"to", nobody}, {"amount", 1000000}, {"open", true}}));
   rpc->err("cross_transfer", p({{"to", "@1"}, {"amount", 5}, {"dest_server", "example.com:1"}}),
@@ -680,6 +683,15 @@ BOOST_AUTO_TEST_CASE(ASessionOutlivesARestartOfTheServer) {
   BOOST_CHECK_EQUAL(str(rpc->ok("file_stat", p({{"path", "keep.txt"}, {"timeout_ms", 12000}})), "remote"),
                     home() + "keep.txt");
   rpc->ok("file_deposit", p({{"path", "keep.txt"}, {"amount", 7}}));
+
+  // A key name is looked up on the new server, also with no quiet time.
+  rpc->ok("balance", p());
+  server->stop();
+  server.reset();
+  start(port);
+  BOOST_REQUIRE(server->_registerKeyName(friendKey.getPublicKeyAsHash(), "friend"));
+  BOOST_CHECK_EQUAL(str(rpc->ok("balance", p({{"key", "friend"}, {"timeout_ms", 12000}})), "key"),
+                    friendKey.getPublicKeyHexStr());
 
   // Regression (P0): file_put with default deposit (queries builtin-info via
   // s.main()) after restart + quiet time forces a retry through closeAll()

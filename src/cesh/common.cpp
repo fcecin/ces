@@ -265,8 +265,12 @@ std::string resolveAccountArg(const Wallet& wallet, CesClient& cc,
   minx::Hash key{};
   bool found = false;
   ces::Bytes name(arg.begin(), arg.end());
-  if (!arg.empty() && arg[0] != '@' && cc.queryKeyNameByName(name, key, found) == CES_OK && found)
-    return minx::hashToString(key);
+  if (!arg.empty() && arg[0] != '@') {
+    const uint8_t rc = cc.queryKeyNameByName(name, key, found);
+    if (rc != CES_OK)
+      throw std::runtime_error("cannot look up the key name \"" + arg + "\": " + errorString(rc));
+    if (found) return minx::hashToString(key);
+  }
   throw std::runtime_error("\"" + arg + "\" is not a key: give a public key (64 hex), @N, "
                            "or a key name that this server knows");
 }

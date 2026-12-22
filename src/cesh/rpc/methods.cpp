@@ -92,11 +92,21 @@ std::string servicePath(Session& s, Params& p, const char* name) {
 // An account param as a key. An unknown name fails before anything is sent.
 minx::Hash accountParam(Session& s, const std::string& arg) {
   minx::Hash h;
+  if (!arg.empty() && arg[0] != '@' && !is32ByteHex(arg)) {   // a name
+    bool found = false;
+    const uint8_t rc = s.read([&](CesClient& cc) {
+      return cc.queryKeyNameByName(ces::Bytes(arg.begin(), arg.end()), h, found);
+    });
+    // Nothing but this free question went out.
+    if (rc != CES_OK) fail("the key name \"" + arg + "\"", rc, true);
+    if (!found)
+      badParams("\"" + arg + "\" is not a key: give a public key (64 hex), @N, "
+                "or a key name that this server knows");
+    return h;
+  }
   std::string hex;
   try {
-    // Only a name needs the server.
-    hex = !arg.empty() && (arg[0] == '@' || is32ByteHex(arg)) ? s.wallet().resolveKey(arg) : "";
-    if (hex.empty()) hex = resolveAccountArg(s.wallet(), s.main(), arg);
+    hex = s.wallet().resolveKey(arg);
   } catch (const RpcError&) {
     throw;
   } catch (const std::exception& e) {
