@@ -32,6 +32,7 @@
 #include <QComboBox>
 #include <QCheckBox>
 #include <QLockFile>
+#include <QRegularExpression>
 #include <QStringConverter>
 
 #include "appmodel.h"
@@ -42,6 +43,7 @@
 #include <ces/util/wallet.h>
 #include <ces/account.h>
 #include <ces/server.h>
+#include <ces/util/hex.h>
 #include <ces/util/resolver.h>
 
 #include <QSpinBox>
@@ -3350,9 +3352,10 @@ signals:
 private slots:
   void updatePreview() {
     QString text;
-    text += formatFieldPreview(keyEdit_->text(), 32, keyHexCheck_->isChecked(), "Asset Key");
+    // trimmed(), as in onCreate: show what the asset gets.
+    text += formatFieldPreview(keyEdit_->text().trimmed(), 32, keyHexCheck_->isChecked(), "Asset Key");
     text += "\n";
-    text += formatFieldPreview(contentEdit_->toPlainText(), 210, contentHexCheck_->isChecked(), "Content");
+    text += formatFieldPreview(contentEdit_->toPlainText().trimmed(), 210, contentHexCheck_->isChecked(), "Content");
     previewEdit_->setPlainText(text);
   }
 
@@ -3382,9 +3385,7 @@ private slots:
     minx::Hash keyBytes{};
     try {
       if (keyHexCheck_->isChecked()) {
-        QString cleaned = keyStr;
-        cleaned.remove(' ');
-        QByteArray raw = QByteArray::fromHex(cleaned.toLatin1());
+        QByteArray raw = hexToBytes(keyStr);
         if (raw.size() > 32) throw std::runtime_error("Key hex too long (max 32 bytes)");
         memcpy(keyBytes.data(), raw.data(), raw.size());
       } else {
@@ -3393,9 +3394,7 @@ private slots:
         memcpy(keyBytes.data(), utf8.data(), utf8.size());
       }
       if (contentHexCheck_->isChecked()) {
-        QString cleaned = contentStr;
-        cleaned.remove(' ');
-        QByteArray raw = QByteArray::fromHex(cleaned.toLatin1());
+        QByteArray raw = hexToBytes(contentStr);
         if (raw.size() > 210) throw std::runtime_error("Content hex too long (max 210 bytes)");
         memcpy(content.data(), raw.data(), raw.size());
       } else {
@@ -3468,6 +3467,18 @@ private:
     if (console_) console_->appendLog(msg);
   }
 
+  // The bytes of a hex text. Spaces, line ends, ':' and '-' can stand between
+  // the digits. QByteArray::fromHex drops each other character and moves the
+  // digits, so a typing mistake would give other bytes and no error.
+  static QByteArray hexToBytes(QString text) {
+    text.remove(QRegularExpression("[\\s:-]"));
+    if (text.size() % 2 != 0)
+      throw std::runtime_error("hex needs two digits for each byte");
+    const ces::Bytes raw = ces::parseHex(text.toStdString());
+    return QByteArray(reinterpret_cast<const char*>(raw.data()),
+                      static_cast<qsizetype>(raw.size()));
+  }
+
 
   static QString bytesToHexSpaced(const QByteArray& bytes) {
     QString result;
@@ -3515,11 +3526,12 @@ private:
     int activeLen = 0;
 
     if (hexMode) {
-      QString cleaned = input;
-      cleaned.remove(' ');
-      if (cleaned.size() % 2 != 0)
-        return QString("%1 (? /%2 bytes — odd hex length)").arg(name).arg(fieldSize);
-      QByteArray raw = QByteArray::fromHex(cleaned.toLatin1());
+      QByteArray raw;
+      try {
+        raw = hexToBytes(input);
+      } catch (const std::exception& e) {
+        return QString("%1 (? /%2 bytes — %3)").arg(name).arg(fieldSize).arg(e.what());
+      }
       if (raw.size() > fieldSize)
         return QString("%1 (%2/%3 bytes — too long!)").arg(name).arg(raw.size()).arg(fieldSize);
       memcpy(bytes.data(), raw.data(), raw.size());
