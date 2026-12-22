@@ -12,11 +12,11 @@ stops.
 | Call | Returns |
 | --- | --- |
 | `local db = ces.store(path)` | A handle. It keeps no state: a new handle on the same path sees the same data |
-| `db:create()` | `true`. Makes the store. When a file is at that path, it fails with `PATH_CONFLICT` |
-| `db:put(key, value [, deposit])` | `true, key_balance, store_size`. `deposit` raw goes into the key's balance |
+| `db:create()` | `true`. Makes the store. When a store is at that path, it fails with `PATH_CONFLICT`. When a file is there, it fails with `FILE_EXISTS` |
+| `db:put(key, value [, deposit])` | `true, key_balance, store_size`. `deposit` raw is added to the key's balance, also when the key is there already |
 | `db:get(key)` | The value, or a single `nil` for a key that is not there. `nil, code` is an error |
 | `db:stat(key)` | `{exists, size, balance, ttl_s, owner}` with no value bytes, or `{exists = false}` for a key that is not there. `nil, code` is an error |
-| `db:erase(key)` | `true`, also for a key that is not there |
+| `db:erase(key)` | `true`, also for a key that is not there. The balance of the key is lost |
 | `db:deposit(key, raw)` | The key's new balance, or `nil, code`. Anyone can pay for any key |
 | `db:keys()` | An array of all the keys |
 | `db:range(lo, hi [, max_bytes])` | `entries, next`. The keys from `lo` up to `hi`, in order, as `{key=, value=}`. `""` is the start or the end |
@@ -25,6 +25,9 @@ stops.
 - Each key has a balance of its own that pays its rent. A key with a
   balance of 0 goes at the next daily rent sweep. Give each key that must
   stay a deposit, with `put` or `deposit`.
+- Nobody can take a deposit back from a key. So do not give one with each
+  `put` on the same key. Look at `ttl_s` first, and pay when the key has not
+  much time left, as in the examples below.
 - Each `put` pays a small write fee from the program's balance. A `deposit`
   pays no fee and leaves the value, so use it to keep a key.
 - `ttl_s` is the number of seconds that the key's balance pays for. `size` is
@@ -73,8 +76,11 @@ if not ces.file_stat(path) then db:create() end   -- make it the first time
 function on_l2call(memo)
   local name, score = memo:match("^set (%w+) (%d+)$")
   if name then
-    -- Each key pays its own rent: 0.01 credit here keeps it.
-    local ok, err = db:put(name, score, 1000000)
+    -- Each key pays its own rent. Give it 0.01 credit when it is new or has
+    -- less than a week left, and nothing at the other calls.
+    local st = db:stat(name)
+    local low = not (st and st.exists) or st.ttl_s < 7 * 86400
+    local ok, err = db:put(name, score, low and 1000000 or 0)
     if not ok then return "error " .. err end
     return name .. " has " .. score
   end
