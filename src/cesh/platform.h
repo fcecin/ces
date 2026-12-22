@@ -33,6 +33,9 @@ private:
   bool prev_;
 };
 
+// True during a ScopedStdioCapture on this thread.
+bool isStdioCaptured();
+
 // True when stdout is a terminal that renders ANSI/VT escape sequences.
 // On Windows, enables UTF-8 output and ENABLE_VIRTUAL_TERMINAL_PROCESSING.
 bool stdoutSupportsAnsi();

@@ -1617,6 +1617,18 @@ int ceshRun(int argc, char* argv[]) {
     return 0;
   }
 
+  // ceslib's handler for SIGINT and SIGTERM only sets a flag. Most commands wait
+  // where nothing reads it, so a signal must end them. In a capture (cesh chat)
+  // the signals belong to the caller.
+  if (!ces::platform::isStdioCaptured() &&
+      !cmd_ccall->parsed() && !cmd_dfg->parsed() &&
+      (cmd_mine->parsed() || cmd_dfile->parsed() || cmd_compute->parsed() ||
+       cmd_mail->parsed() || cmd_think->parsed() || cmd_audit->parsed() ||
+       cmd_dial->parsed())) {
+    std::signal(SIGINT, SIG_DFL);
+    std::signal(SIGTERM, SIG_DFL);
+  }
+
   // ---- dial --extsign — external-signing tunnel; no wallet/private key. ----
   // Handled before actor/wallet resolution: there is deliberately no key here;
   // the bind + ATTACH signatures arrive over a stdio control handshake.

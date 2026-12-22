@@ -3,6 +3,7 @@
 #include "platform.h"
 
 #include <ces/types.h>
+#include <ces/util/ctrlc.h>
 
 #include <algorithm>
 #include <atomic>
@@ -195,6 +196,8 @@ DiskGet getDiskFile(CesFileClient& fc, const std::string& remote, uint64_t size,
                     std::optional<uint64_t> maxPricePerKb) {
   bool anyRead = false;
   for (uint64_t at = 0; at < size;) {
+    if (ces::interrupted())   // each read is paid
+      return {CES_OK, "stopped at offset " + std::to_string(at), anyRead};
     const auto n = static_cast<uint32_t>(std::min<uint64_t>(kChunkSize, size - at));
     ces::Bytes chunk;
     minx::Hash rangeHash;

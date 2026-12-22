@@ -98,6 +98,8 @@ ScopedStdioCapture::~ScopedStdioCapture() {
   g_stdioCaptured = prev_;
 }
 
+bool isStdioCaptured() { return g_stdioCaptured; }
+
 bool isStdinTty() {
   if (g_stdioCaptured) return false;
 #ifdef _WIN32

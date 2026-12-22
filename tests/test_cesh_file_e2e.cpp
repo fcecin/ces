@@ -466,4 +466,39 @@ BOOST_AUTO_TEST_CASE(GetIntoADirectoryPaysNothing) {
   BOOST_CHECK_LE(balance(), before);
 }
 
+// A signal ends a put that reads stdin. The part that came so far does not go
+// over the old file. `timeout` sends SIGTERM after 2 s, and the input ends at 4 s.
+BOOST_AUTO_TEST_CASE(ASignalEndsAPutFromStdin) {
+  auto good = writeTempFile(tempDir, "good.txt", "the full old content");
+  BOOST_REQUIRE_EQUAL(
+    runShell(cmd("file put " + good + " /p/keep.txt --deposit 5000000")).exitCode, 0);
+
+  // No -k: with it, the timeout of Ubuntu 26.04 sends SIGKILL at once.
+  runShell("(printf part; sleep 4) | CESH_WALLET=" + fundedWalletHex +
+           " CESH_SERVER=localhost:" + std::to_string(serverPort) + " timeout 2 " + ceshBin +
+           " -l fatal --rpc-port " + std::to_string(rpcPort) +
+           " file put - /p/keep.txt --deposit 1000000");
+
+  BOOST_CHECK_EQUAL(runShell(cmd("file get /p/keep.txt")).out, "the full old content");
+}
+
+// An interrupt ends a download before its next paid read.
+BOOST_AUTO_TEST_CASE(AnInterruptEndsADownload) {
+  auto local = writeTempFile(tempDir, "stop.txt", "some content");
+  BOOST_REQUIRE_EQUAL(runShell(cmd("file put " + local + " /p/stop.txt")).exitCode, 0);
+  CesFileClient fc;
+  fc.setServerPubkey(server->_serverKeyPair().getPublicKeyAsHash());
+  CES_REQUIRE_OK(fc.connect("localhost", rpcPort, fundedKey));
+  auto get = [&] {
+    return getDiskFile(fc, "/p/stop.txt", 12, [](const ces::Bytes&) { return true; });
+  };
+  BOOST_CHECK(get().ok());
+  ces::internal::g_interrupted = 1;
+  const DiskGet stopped = get();
+  ces::internal::g_interrupted = 0;
+  BOOST_CHECK(!stopped.ok());
+  BOOST_CHECK(!stopped.anyRead);
+  fc.disconnect();
+}
+
 BOOST_AUTO_TEST_SUITE_END()
