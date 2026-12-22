@@ -215,7 +215,6 @@ constexpr size_t   kMaxPatternLen         = 256u;
 constexpr size_t   kMaxPatternQuantifiers = 6u;
 constexpr size_t   kMaxPatternOptionals   = 8u;
 constexpr uint32_t kMaxFullCpuStreak      = 10u;
-constexpr uint32_t kMaxNonIdleResumes     = 2048u;
 constexpr size_t   kMaxResumesPerStep     = 32u;
 // One turn of the loop reads at most this much from the host.
 constexpr size_t   kMaxReadPerTurn        = 256u * 1024u;
@@ -422,7 +421,7 @@ struct Isolate {
   uint64_t slice_deadline_ns = 0;  // CLOCK_THREAD_CPUTIME_ID deadline
   uint64_t cpu_ns_delta = 0;
   uint32_t full_cpu_streak = 0;
-  uint32_t non_idle_resumes = 0;
+  uint64_t ready_busy_ns = 0;      // CPU time since the ready queue was last empty
   size_t channel_count = 0;
   size_t tx_queued_bytes = 0;
   size_t conn_pending_bytes = 0;
@@ -3714,18 +3713,13 @@ void drain_ready(Isolate* iso, StepBudget& step) {
     // coroutines merely for straddling a step boundary).
     resume_coro(iso, rc.co, rc.nargs);
     ++step.resumes;
-    if (++iso->non_idle_resumes >= kMaxNonIdleResumes && !iso->ready.empty()) {
-      host_log(iso, 4, "isolate runaway coroutine loop");
-      mark_dead(iso, EXIT_REASON_CPU, "cpu quantum exceeded (runaway coroutine loop)");
-      return;
-    }
   }
-  if (iso->ready.empty()) iso->non_idle_resumes = 0;
 }
 
 void step_isolate(Isolate* iso) {
   if (!iso || iso->dead) return;
-  StepBudget step{thread_cpu_ns() + iso->quantum_ns, 0};
+  const uint64_t start_ns = thread_cpu_ns();
+  StepBudget step{start_ns + iso->quantum_ns, 0};
   uint64_t now = wall_now_us();
   fire_due_timers(iso, now, step);
   drain_chan_timeouts(iso, now, step);
@@ -3737,6 +3731,16 @@ void step_isolate(Isolate* iso) {
   drain_l2call(iso);
   drain_ready(iso, step);
   if (iso->dead) return;
+  // A program that makes a new task in each task never gets idle, and does so
+  // little in each step that the streak below does not see it.
+  if (iso->ready.empty()) {
+    iso->ready_busy_ns = 0;
+  } else if ((iso->ready_busy_ns += thread_cpu_ns() - start_ns) >=
+             kMaxFullCpuStreak * iso->quantum_ns) {
+    host_log(iso, 4, "isolate runaway coroutine loop");
+    mark_dead(iso, EXIT_REASON_CPU, "cpu quantum exceeded (runaway coroutine loop)");
+    return;
+  }
   // Detect sustained 100%-CPU continuous burn across consecutive passes
   // without ever going idle, while letting legitimate multi-coro bursts finish.
   bool stillBusy = !iso->ready.empty() || !iso->conn_advance.empty();
