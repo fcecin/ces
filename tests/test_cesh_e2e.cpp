@@ -280,6 +280,29 @@ BOOST_AUTO_TEST_CASE(KeysSaveKeepsTheKeysOfTheFile) {
   BOOST_CHECK_EQUAL(line, "hello");
 }
 
+// A save that cannot write fails, and the wallet stays as it was.
+BOOST_AUTO_TEST_CASE(KeysSaveThatFailsKeepsTheWallet) {
+  const std::string file = (tempDir / "full_wallet.dat").string();
+  BOOST_REQUIRE_EQUAL(run(cmdNoWallet("keys gen 2 -w " + file)).exitCode, 0);
+  auto text = [&] {
+    std::ifstream in(file, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(in), {});
+  };
+  const std::string before = text();
+  BOOST_REQUIRE_EQUAL(before.size(), 2u * 67u);
+
+  auto r = run("trap \"\" XFSZ; ulimit -f 0; " +
+               cmdNoWallet("-r " + file + " keys gen -w " + file));
+  BOOST_CHECK_NE(r.exitCode, 0);
+  assertNotContains(r.out, "Saved wallet");
+  BOOST_CHECK(text() == before);
+
+  // With no limit, the same command adds its key.
+  BOOST_CHECK_EQUAL(run(cmdNoWallet("-r " + file + " keys gen -w " + file)).exitCode, 0);
+  BOOST_CHECK_EQUAL(text().size(), 3u * 67u);
+  BOOST_CHECK_EQUAL(text().compare(0, before.size(), before), 0);
+}
+
 // -w with a bare file name saves in the current directory.
 BOOST_AUTO_TEST_CASE(KeysGenSavesABareFileName) {
   auto r = run(cmdNoWallet("keys gen -w bare_wallet.dat"));

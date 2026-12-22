@@ -87,11 +87,18 @@ void Wallet::saveToFile(const fs::path& path) const {
   // directory, which is there already.
   if (path.has_parent_path())
     fs::create_directories(path.parent_path());
-  // Create the file empty and tighten its permissions to owner-only BEFORE
-  // writing any key bytes, so the private keys never sit in a world-readable
-  // file (re-opening an existing file to truncate does not reset its mode).
+  std::string text;
+  for (size_t i = 0; i < keys_.size(); ++i) {
+    text += keys_[i];
+    if (i < labels_.size() && !labels_[i].empty())
+      text += " " + labels_[i];
+    text += "\n";
+  }
+  // Create the file if there is none, and tighten its permissions to
+  // owner-only BEFORE writing any key bytes, so the private keys never sit in
+  // a world-readable file.
   {
-    std::ofstream create(path, std::ios::trunc);
+    std::ofstream create(path, std::ios::app);
     if (!create.is_open())
       throw std::runtime_error("Cannot write wallet file: " + path.string());
   }
@@ -99,16 +106,18 @@ void Wallet::saveToFile(const fs::path& path) const {
   if (!permErr.empty())
     throw std::runtime_error("Failed to set wallet file permissions: " + permErr);
 
-  std::ofstream f(path, std::ios::trunc);
-  if (!f.is_open())
-    throw std::runtime_error("Cannot write wallet file: " + path.string());
-  for (size_t i = 0; i < keys_.size(); ++i) {
-    f << keys_[i];
-    if (i < labels_.size() && !labels_[i].empty())
-      f << " " << labels_[i];
-    f << "\n";
+  // Write over the old bytes and cut the file last, so that a write that
+  // fails leaves the old keys in the file.
+  {
+    std::fstream f(path, std::ios::in | std::ios::out | std::ios::binary);
+    if (!f.is_open())
+      throw std::runtime_error("Cannot write wallet file: " + path.string());
+    f << text;
+    f.close();
+    if (!f)
+      throw std::runtime_error("Cannot write wallet file: " + path.string());
   }
-  f.flush();
+  fs::resize_file(path, text.size());
 }
 
 // =============================================================================
