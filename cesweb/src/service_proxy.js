@@ -555,7 +555,9 @@ export class ServiceProxy {
       this.now,
     );
     this.gate = new ServiceConcurrencyGate({
-      maxConcurrent: opts.maxConcurrentPerService ?? 12,
+      // Below the 32 lua_http lanes of rpc.js, so a slow service leaves room
+      // for the others.
+      maxConcurrent: opts.maxConcurrentPerService ?? 8,
       maxQueue: opts.maxQueuePerService ?? 48,
       queueTimeoutMs: opts.queueTimeoutMs ?? 5000,
     });

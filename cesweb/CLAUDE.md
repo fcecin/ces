@@ -11,7 +11,7 @@ loopback.
 ```
 src/config.js         Zero-dep TOML parser, defaults, validation, CLI flags
                       (--config, --generate-config, local dev overrides).
-src/rpc.js            Persistent 3-worker `cesh rpc` pool (lookup/control,
+src/rpc.js            Persistent `cesh rpc` worker pool (lookup/control,
                       parallel lua_http, dedicated bulk file_get), each capped
                       strictly below cesh rpc's kMaxOpenRequests (256).
 src/ratelimit.js      Bounded global and per-IP token-bucket rate limiter for

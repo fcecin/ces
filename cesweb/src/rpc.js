@@ -1,15 +1,18 @@
 // src/rpc.js - persistent cesh rpc process pool.
 //
-// Maintains three isolated persistent `cesh rpc` workers, each capped strictly
+// Maintains isolated persistent `cesh rpc` workers, each capped strictly
 // below cesh rpc's kMaxOpenRequests (256) so stdin can never deadlock:
 //   1. lookupWorker: fast control RPCs (ping, service_resolve, service_start,
 //      service_list, keyname_resolve, file_stat, compute_ps)
-//   2. httpWorker:   parallel lua_http lanes
+//   2. httpWorkers:  parallel lua_http lanes. One `cesh rpc` runs 8 lua_http
+//      of one key at a time, so one worker would let one slow service take all.
 //   3. bulkWorker:   dedicated file_get transfers to out_path
 
 import { spawn } from 'node:child_process';
 
 const DEFAULT_MAX_LINE_BYTES = 24 * 1024 * 1024;
+// 4 workers have 32 lanes. A service holds at most 8 (service_proxy.js).
+const HTTP_WORKERS = 4;
 
 export class RpcError extends Error {
   constructor(code, message, preExec = true) {
@@ -291,13 +294,13 @@ export class RpcPool {
       defaultTimeoutMs: opts.lookupTimeoutMs || 15000,
       maxPending: opts.maxLookupPending ?? 96,
     });
-    this.http = opts.httpWorker || new RpcWorker({
-      name: 'rpc-http',
+    this.http = opts.httpWorkers || Array.from({ length: HTTP_WORKERS }, (_, i) => new RpcWorker({
+      name: `rpc-http-${i}`,
       cesh: this.cesh,
       log: this.log,
       defaultTimeoutMs: opts.httpTimeoutMs || 15000,
-      maxPending: opts.maxHttpPending ?? 96,
-    });
+      maxPending: opts.maxHttpPending ?? 24,
+    }));
     this.bulk = opts.bulkWorker || new RpcWorker({
       name: 'rpc-bulk',
       cesh: this.cesh,
@@ -354,10 +357,11 @@ export class RpcPool {
   }
 
   luaHttp(server, params, opts) {
-    return this.http.call('lua_http', this._withWallet(server, params), opts);
+    const w = this.http.reduce((a, b) => (b.pending.size < a.pending.size ? b : a));
+    return w.call('lua_http', this._withWallet(server, params), opts);
   }
 
   async close() {
-    await Promise.all([this.lookup.close(), this.http.close(), this.bulk.close()]);
+    await Promise.all([this.lookup, ...this.http, this.bulk].map((w) => w.close()));
   }
 }
