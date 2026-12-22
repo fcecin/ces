@@ -105,6 +105,11 @@ int lua_ces_conn_write(lua_State* L) {
   }
   uint64_t id = static_cast<uint64_t>(lua_tonumber(L, -1));
   lua_pop(L, 1);
+  // The other side is gone, and its CONN_CLOSED waits behind a callback of this
+  // connection. A callback that writes in a loop must learn it here.
+  if (auto ce = g_conn_exec.find(id); ce != g_conn_exec.end() && ce->second.ended) {
+    lua_pushnil(L); lua_pushstring(L, "closed"); return 2;
+  }
 
   size_t n = 0;
   const char* s = luaL_checklstring(L, 2, &n);
@@ -362,7 +367,9 @@ static void conn_advance(lua_State* mainL, uint64_t id) {
 bool dispatch_conn_frame(lua_State* L, Frame f) {
   if (f.body.size() < sizeof(uint64_t)) return true;
   uint64_t id = get_u64(f.body.data());
-  g_conn_exec[id].pending.push_back(std::move(f));
+  ConnExec& ce = g_conn_exec[id];
+  if (f.tag == TAG_CONN_CLOSED) ce.ended = true;
+  ce.pending.push_back(std::move(f));
   g_conn_advance.push_back(id);
   (void)L;
   return true;

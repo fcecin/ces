@@ -86,7 +86,11 @@ int                      g_luarpc_wakefd = -1;  // eventfd; nudges run()'s poll
 // direct-transport twin of g_conn_exec/g_conn_advance (see their comment). Kept
 // separate because the direct id space (g_luarpc_next_id) is independent of the
 // relay's.
-struct LuaRpcExec { std::deque<LuaRpcEvent> pending; bool busy = false; };
+struct LuaRpcExec {
+  std::deque<LuaRpcEvent> pending;
+  bool busy = false;
+  bool ended = false;   // its Closed event came (see ConnExec)
+};
 std::map<uint64_t, LuaRpcExec> g_luarpc_exec;     // direct conn id -> serialized state
 std::deque<uint64_t>           g_luarpc_advance;  // direct conns with an event ready
 

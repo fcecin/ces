@@ -187,7 +187,11 @@ constexpr uint32_t kIpcMaxFrameLen = 2u * 1024u * 1024u;
 // that conn wait in `pending` and run in arrival order. Different conns
 // interleave freely. The relay and direct id spaces are separate, so each
 // transport keeps its own exec/advance state (isLuarpc tells resume_coro which).
-struct ConnExec { std::deque<Frame> pending; bool busy = false; };
+struct ConnExec {
+  std::deque<Frame> pending;
+  bool busy = false;
+  bool ended = false;   // its CONN_CLOSED came
+};
 struct HandlerCo { uint64_t id; bool isClose; bool isLuarpc; };
 std::map<uint64_t, ConnExec>    g_conn_exec;     // relay conn id -> serialized state
 std::map<lua_State*, HandlerCo> g_handler_co;    // handler coroutine -> its conn

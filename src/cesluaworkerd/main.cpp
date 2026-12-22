@@ -374,6 +374,7 @@ struct L2CallRun {
 struct ConnExec {
   std::deque<Frame> pending;
   bool busy = false;
+  bool ended = false;   // its CONN_CLOSED came
 };
 
 struct HandlerCo {
@@ -2660,6 +2661,11 @@ int lua_ces_conn_write(lua_State* L) {
   }
   uint64_t id = static_cast<uint64_t>(lua_tonumber(L, -1));
   lua_pop(L, 1);
+  // The other side is gone, and its CONN_CLOSED waits behind a callback of this
+  // connection. A callback that writes in a loop must learn it here.
+  if (auto ce = iso->conn_exec.find(id); ce != iso->conn_exec.end() && ce->second.ended) {
+    lua_pushnil(L); lua_pushstring(L, "closed"); return 2;
+  }
   size_t n = 0;
   const char* s = luaL_checklstring(L, 2, &n);
   if (n > 1024 * 1024) {
@@ -4031,6 +4037,7 @@ void dispatch_isolate_frame(Worker& w, uint64_t inst_id, Frame f) {
               ? (iso->conn_pending_bytes - pf.body.size()) : 0;
         }
         q.clear();
+        iso->conn_exec[cid].ended = true;
         std::vector<uint8_t> cb;
         put_u64(cb, cid);
         w.enqueue_frame(inst_id, TAG_CONN_CLOSE, 0, cb.data(), cb.size());
@@ -4044,6 +4051,7 @@ void dispatch_isolate_frame(Worker& w, uint64_t inst_id, Frame f) {
         return;
       }
       iso->conn_pending_bytes += f.body.size();
+      if (f.tag == TAG_CONN_CLOSED) iso->conn_exec[cid].ended = true;
       q.push_back(std::move(f));
       iso->conn_advance.push_back(cid);
     }

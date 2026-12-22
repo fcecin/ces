@@ -30,6 +30,9 @@ ces.run()
 - `conn:write(s)` sends bytes. It returns true, or nil and an error. What the
   other side does not take yet waits. When too much waits, the connection
   ends. `conn:close()` ends the connection.
+- When the other side is gone, `conn:write` gives `nil, "closed"`. A callback
+  that sends in a loop must look at that, because `on_close` runs only after
+  this callback ends.
 - `conn.id` is a number that no other connection of the program has.
   `conn.pubkey` is the key of the side that dialed (32 raw bytes), so the
   program knows who it talks to.

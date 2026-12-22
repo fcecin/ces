@@ -2658,4 +2658,60 @@ BOOST_FIXTURE_TEST_CASE(ANewFileDoesNotPayForTheOldProgram, ServiceBillFixture) 
   cc.disconnect();
 }
 
+struct ServiceShortIdleFixture : ServiceFixture {
+  ServiceShortIdleFixture()
+      : ServiceFixture([](CesConfig& c) { c.rpcRudpChannelIdleSecs = 2; }) {}
+};
+
+// A callback that writes in a loop ends when its visitor leaves, and then on_close runs.
+BOOST_FIXTURE_TEST_CASE(AWriteLoopEndsWhenTheVisitorLeaves, ServiceShortIdleFixture) {
+  uploadFile(alice, "/p/clock.lua", R"lua(
+local left, closed = 0, 0
+ces.conn.set_listener({
+  on_open = function(conn)
+    local ok, err = true
+    while ok do ok, err = conn:write("tick") ces.sleep(20) end
+    if err == "closed" then left = left + 1 end
+  end,
+  on_close = function() closed = closed + 1 end,
+})
+function on_l2call() return left .. ":" .. closed end
+ces.run()
+)lua");
+  for (const ServiceTier tier : {ServiceTier::Micro, ServiceTier::Dedicated}) {
+    BOOST_TEST_CONTEXT("tier " << int(tier)) {
+      const std::string name = "clock" + std::to_string(int(tier)) + "@alice";
+      CesComputeClient::ServiceCreateParams p;
+      p.path = name;
+      p.codePath = "/p/clock.lua";
+      p.initialDeposit = 20'000'000;
+      p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::Manual);
+      p.tier = static_cast<uint8_t>(tier);
+      p.autoStart = true;
+      {
+        CesComputeClient cc;
+        CES_REQUIRE_OK(cc.connect("127.0.0.1", rpcPort, alice));
+        CesComputeClient::ServiceCreateResult cr;
+        CES_REQUIRE_OK(cc.serviceCreate(p, cr));
+        cc.disconnect();
+      }
+      std::string greeting, recv;
+      CES_REQUIRE_OK(attachByNameExchange(visitor, name, "hi", greeting, recv));
+      BOOST_CHECK_EQUAL(recv.substr(0, 4), "tick");
+
+      CesComputeClient cc;
+      CES_REQUIRE_OK(cc.connect("127.0.0.1", rpcPort, alice));
+      std::string said;
+      BOOST_CHECK(waitUntil([&] {
+        ces::Bytes rep;
+        if (cc.callByName(name, 0, {}, rep) != CES_OK) return false;
+        said.assign(rep.begin(), rep.end());
+        return said == "1:1";
+      }, std::chrono::seconds(20), std::chrono::milliseconds(100)));
+      BOOST_CHECK_EQUAL(said, "1:1");
+      cc.disconnect();
+    }
+  }
+}
+
 BOOST_AUTO_TEST_SUITE_END()

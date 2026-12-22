@@ -24,6 +24,9 @@ int lua_ces_luarpc_conn_write(lua_State* L) {
   lua_getfield(L, 1, "__sid");
   uint64_t id = static_cast<uint64_t>(lua_tonumber(L, -1));
   lua_pop(L, 1);
+  if (auto ce = g_luarpc_exec.find(id); ce != g_luarpc_exec.end() && ce->second.ended) {
+    lua_pushnil(L); lua_pushstring(L, "closed"); return 2;   // see lua_ces_conn_write
+  }
   luarpc_conn_write(id, std::string(s, n));
   lua_pushboolean(L, 1);
   return 1;
@@ -227,7 +230,9 @@ static void drain_offload_done(lua_State* mainL) {
 // the handler runs (as a coroutine) in luarpc_advance, drained by the run loop.
 void dispatch_luarpc_event(lua_State* L, LuaRpcEvent e) {
   uint64_t id = e.connId;
-  g_luarpc_exec[id].pending.push_back(std::move(e));
+  LuaRpcExec& ce = g_luarpc_exec[id];
+  if (e.type == LuaRpcEvent::Type::Closed) ce.ended = true;
+  ce.pending.push_back(std::move(e));
   g_luarpc_advance.push_back(id);
   (void)L;
 }
