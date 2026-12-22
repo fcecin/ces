@@ -2918,12 +2918,22 @@ void handleChildApiCall(std::shared_ptr<Instance> inst,
     }, cbEx);
 }
 
+// The source goes to the child in one bootstrap frame, with less than 4 KiB of
+// other fields. So a larger file never runs.
+bool sourceFitsFrame(const CesConfig& cfg, const std::string& name) {
+  std::error_code ec;
+  const uintmax_t n = std::filesystem::file_size(
+    std::filesystem::path(cfg.cesFileStoreDir) / name.substr(1), ec);
+  return !ec && n <= kIpcMaxFrameLen - 4096;
+}
+
 // Read the Lua source from disk for a source-file path (e.g.
 // /h/<hex>/echo.lua). Returns empty vector on any failure. The
 // handler is the caller; it already validated that the file exists
 // via the file handler's readOwnerAndBalance.
 ces::Bytes readSourceBytes(const CesConfig& cfg,
                                      const std::string& name) {
+  if (!sourceFitsFrame(cfg, name)) return {};
   auto p = std::filesystem::path(cfg.cesFileStoreDir) /
            name.substr(1);   // name is "/h/..."; drop the leading /
   std::ifstream f(p, std::ios::binary);
@@ -4170,6 +4180,9 @@ void dispatchLaunch(std::shared_ptr<ReqCtx> ctx, ces::Bytes pre) {
     if (rc != CES_OK) { sendErrorAndLoop(ctx, rc); return; }
     // LAUNCH passes reqNonce=0 (opted out of dedup) so `duplicate` is never
     // true here; each call independently mints + charges a fresh instance.
+    if (!sourceFitsFrame(reqServer(ctx)->_config(), name)) {
+      sendErrorAndLoop(ctx, CES_ERROR_BAD_INPUT); return;
+    }
 
     // Debit the 15-min upfront from the source file's file_balance.
     // This is a commitment the host honors by starting + monitoring

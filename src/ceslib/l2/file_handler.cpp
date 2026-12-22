@@ -197,6 +197,9 @@ constexpr uint32_t kMaxWriteLen = 1024 * 1024; // 1 MB per WRITE
 constexpr uint32_t kMaxReadLen  = 1024 * 1024; // 1 MB per READ
 constexpr size_t   kMaxPathComponents = 5;
 constexpr uint64_t kMaxFileSize = 64ull * 1024 * 1024 * 1024; // 64 GB
+// The largest source of a program. It stays below the 2 MiB frame between the
+// host and a compute child, with room for the other bootstrap fields.
+constexpr uint64_t kMaxCodeBytes = 2ull * 1024 * 1024 - 4096;
 
 constexpr const char* kSidecarSuffix = ".sidecar.toml";
 constexpr const char* kStoreMetaName = ".store.toml";
@@ -5150,6 +5153,8 @@ bool FileHandler::getProgramHash(
   }
 
   // Compute sha256(content || name) by streaming the file.
+  // The owner can grow the source after the launch.
+  if (sc.size > kMaxCodeBytes) return false;
   CryptoPP::SHA256 hasher;
   std::ifstream f(cPath, std::ios::binary);
   if (!f) return false;
@@ -6730,8 +6735,6 @@ uint8_t FileHandler::readCodeBytesAndSha256(
 
   const bool isOwner = (sc.owner_pubkey == callerPubkey);
   if (sc.price_per_kb > 0 && !isOwner) return CES_ERROR_NOT_OWNER;
-  // Keep code bytes comfortably below the 2 MiB host<->worker IPC frame cap.
-  constexpr uint64_t kMaxCodeBytes = 2ull * 1024 * 1024 - 4096;
   if (sc.size == 0 || sc.size > kMaxCodeBytes) return CES_ERROR_BAD_INPUT;
 
   std::ifstream f(cPath, std::ios::binary);

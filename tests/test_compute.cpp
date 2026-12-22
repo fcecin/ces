@@ -735,6 +735,34 @@ BOOST_AUTO_TEST_CASE(InstanceCatalogTracksServerZonePidSet) {
   cc.disconnect();
 }
 
+// The source of a program goes to the child in one frame of at most 2 MiB. A
+// larger file can never run, so LAUNCH refuses it and starts nothing.
+BOOST_AUTO_TEST_CASE(LaunchRefusesASourceThatDoesNotFitAFrame) {
+  CesFileClient fc;
+  fc.setServerPubkey(server->_serverKeyPair().getPublicKeyAsHash());
+  CES_REQUIRE_OK(fc.connect("localhost", rpcPort, ownerKey));
+  uint64_t bal = 0, cost = 0, size = 0;
+  CES_REQUIRE_OK(fc.create(ownerPath, /*size=*/3ull * 1024 * 1024,
+                           /*pricePerKb=*/0, /*deposit=*/1'000'000, bal, cost));
+
+  CesComputeClient cc;
+  cc.setServerPubkey(server->_serverKeyPair().getPublicKeyAsHash());
+  CES_REQUIRE_OK(cc.connect("localhost", rpcPort, ownerKey));
+  uint64_t pid = 0, startedAt = 0;
+  CES_CHECK_RC_EQ(cc.launch(ownerPath, pid, startedAt), CES_ERROR_BAD_INPUT);
+  std::vector<CesComputeClient::InstanceInfo> list;
+  CES_REQUIRE_OK(cc.list(list));
+  BOOST_CHECK_EQUAL(list.size(), 0u);
+
+  // The largest source that fits still starts.
+  CES_REQUIRE_OK(fc.resize(ownerPath, 2ull * 1024 * 1024 - 4096, size));
+  CES_REQUIRE_OK(cc.launch(ownerPath, pid, startedAt));
+  BOOST_CHECK(pid > 0);
+  CES_REQUIRE_OK(cc.kill(pid));
+  fc.disconnect();
+  cc.disconnect();
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 // ---------------------------------------------------------------------------
