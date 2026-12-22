@@ -110,7 +110,8 @@ class Again {
 public:
   bool operator()(uint8_t rc) {
     if (rc == CES_ERROR_WRONG_NONCE) return ++wrongNonce_ <= 50;
-    if (rc == CES_ERROR_TIMEOUT || rc == CES_ERROR_INTERNAL)
+    if (rc == CES_ERROR_TIMEOUT || rc == CES_ERROR_INTERNAL ||
+        rc == CES_ERROR_UNREACHABLE)
       return ++noAnswer_ <= 5;
     return false;
   }

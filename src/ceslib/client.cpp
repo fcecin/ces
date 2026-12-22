@@ -378,8 +378,16 @@ uint8_t CesClient::getMyNonce(uint32_t& outNextNonce) {
   HashPrefix myId = Account::getMapKey(myFullKey);
   int64_t bal = 0;
   uint32_t nonce = 0;
-  if (queryAccount(myId, bal, nonce) != CES_OK)
-    return CES_ERROR_INTERNAL;
+  uint8_t rc = queryAccount(myId, bal, nonce);
+  // The server drops a question with a ticket that it does not know: one that an
+  // earlier request used, or one from before its restart. Ask one more time with
+  // a new ticket, but only the same server: the caller compared its key before
+  // this operation, and an INFO is not signed.
+  const Hash server = serverKey_;
+  if (rc == CES_ERROR_TIMEOUT && getInfo() && serverKey_ == server)
+    rc = queryAccount(myId, bal, nonce);
+  if (rc != CES_OK)
+    return CES_ERROR_UNREACHABLE;
   outNextNonce = nonce + 1;
   return CES_OK;
 }
@@ -402,7 +410,7 @@ uint8_t CesClient::queryAccountSigned(const ces::HashPrefix& accountMapKey,
   LOGTRACE << "queryAccountSigned";
   uint32_t reqNonce;
   if (!ensureServerTicket() || getMyNonce(reqNonce) != CES_OK)
-    return CES_ERROR_INTERNAL;
+    return CES_ERROR_UNREACHABLE;
 
   Hash myFullKey = keyPair_.getPublicKeyAsHash();
   HashPrefix myId = Account::getMapKey(myFullKey);
@@ -435,7 +443,7 @@ uint8_t CesClient::transfer(const ces::Hash& dest, uint64_t amount,
   newOriginBal = std::numeric_limits<int64_t>::max();
   uint32_t reqNonce;
   if (!ensureServerTicket() || getMyNonce(reqNonce) != CES_OK)
-    return CES_ERROR_INTERNAL;
+    return CES_ERROR_UNREACHABLE;
 
   CesTransfer req;
   req.originId = keyPair_.getPublicKeyAsHash();
@@ -459,7 +467,7 @@ uint8_t CesClient::openTransfer(const ces::Hash& dest, uint64_t amount,
   newOriginBal = std::numeric_limits<int64_t>::max();
   uint32_t reqNonce;
   if (!ensureServerTicket() || getMyNonce(reqNonce) != CES_OK)
-    return CES_ERROR_INTERNAL;
+    return CES_ERROR_UNREACHABLE;
 
   CesOpenTransfer req;
   req.originId = keyPair_.getPublicKeyAsHash();
@@ -484,7 +492,7 @@ uint8_t CesClient::createPayment(const ces::Hash& dest, uint64_t amount,
   newOriginBal = std::numeric_limits<int64_t>::max();
   uint32_t reqNonce;
   if (!ensureServerTicket() || getMyNonce(reqNonce) != CES_OK)
-    return CES_ERROR_INTERNAL;
+    return CES_ERROR_UNREACHABLE;
 
   CesCreatePayment req;
   req.originId = keyPair_.getPublicKeyAsHash();
@@ -511,7 +519,7 @@ uint8_t CesClient::crossTransfer(const ces::Hash& dest, uint64_t amount,
   newOriginBal = std::numeric_limits<int64_t>::max();
   uint32_t reqNonce;
   if (!ensureServerTicket() || getMyNonce(reqNonce) != CES_OK)
-    return CES_ERROR_INTERNAL;
+    return CES_ERROR_UNREACHABLE;
 
   CesCrossTransfer req;
   req.originId = keyPair_.getPublicKeyAsHash();
@@ -538,7 +546,7 @@ uint8_t CesClient::bulkTransfer(const std::vector<BulkTransferItem>& transfers,
   successfulCount = 0;
   uint32_t reqNonce;
   if (!ensureServerTicket() || getMyNonce(reqNonce) != CES_OK)
-    return CES_ERROR_INTERNAL;
+    return CES_ERROR_UNREACHABLE;
 
   Hash myFullKey = keyPair_.getPublicKeyAsHash();
 
@@ -626,7 +634,7 @@ uint8_t CesClient::createAsset(const Hash& assetId, const AssetData& content,
   LOGTRACE << "createAsset";
   uint32_t reqNonce;
   if (!ensureServerTicket() || getMyNonce(reqNonce) != CES_OK)
-    return CES_ERROR_INTERNAL;
+    return CES_ERROR_UNREACHABLE;
 
   Hash myFullKey = keyPair_.getPublicKeyAsHash();
   HashPrefix myId = Account::getMapKey(myFullKey);
@@ -653,7 +661,7 @@ uint8_t CesClient::createAssetRange(const Hash& firstKey, uint32_t count,
                                     uint16_t days) {
   uint32_t reqNonce;
   if (!ensureServerTicket() || getMyNonce(reqNonce) != CES_OK)
-    return CES_ERROR_INTERNAL;
+    return CES_ERROR_UNREACHABLE;
   Hash myFullKey = keyPair_.getPublicKeyAsHash();
   HashPrefix myId = Account::getMapKey(myFullKey);
   CesCreateAssetRange req;
@@ -675,7 +683,7 @@ uint8_t CesClient::writeAlias(uint32_t aliasId, uint16_t offset,
   outAliasId = 0;
   uint32_t reqNonce;
   if (!ensureServerTicket() || getMyNonce(reqNonce) != CES_OK)
-    return CES_ERROR_INTERNAL;
+    return CES_ERROR_UNREACHABLE;
   Hash myFullKey = keyPair_.getPublicKeyAsHash();
   HashPrefix myId = Account::getMapKey(myFullKey);
   CesSetAlias req;
@@ -697,7 +705,7 @@ uint8_t CesClient::writeAlias(uint32_t aliasId, uint16_t offset,
 uint8_t CesClient::deleteAlias() {
   uint32_t reqNonce;
   if (!ensureServerTicket() || getMyNonce(reqNonce) != CES_OK)
-    return CES_ERROR_INTERNAL;
+    return CES_ERROR_UNREACHABLE;
   Hash myFullKey = keyPair_.getPublicKeyAsHash();
   HashPrefix myId = Account::getMapKey(myFullKey);
   CesDeleteAlias req;
@@ -747,7 +755,7 @@ uint8_t CesClient::readAlias(uint32_t aliasId, uint16_t offset,
 uint8_t CesClient::registerKeyName(const ces::Bytes& name) {
   uint32_t reqNonce;
   if (!ensureServerTicket() || getMyNonce(reqNonce) != CES_OK)
-    return CES_ERROR_INTERNAL;
+    return CES_ERROR_UNREACHABLE;
   Hash myFullKey = keyPair_.getPublicKeyAsHash();
   HashPrefix myId = Account::getMapKey(myFullKey);
   CesRegisterKeyName req;
@@ -764,7 +772,7 @@ uint8_t CesClient::registerKeyName(const ces::Bytes& name) {
 uint8_t CesClient::clearKeyName() {
   uint32_t reqNonce;
   if (!ensureServerTicket() || getMyNonce(reqNonce) != CES_OK)
-    return CES_ERROR_INTERNAL;
+    return CES_ERROR_UNREACHABLE;
   Hash myFullKey = keyPair_.getPublicKeyAsHash();
   HashPrefix myId = Account::getMapKey(myFullKey);
   CesClearKeyName req;
@@ -854,7 +862,7 @@ uint8_t CesClient::updateAsset(const Hash& assetId, const HashPrefix& newOwner,
   LOGTRACE << "updateAsset";
   uint32_t reqNonce;
   if (!ensureServerTicket() || getMyNonce(reqNonce) != CES_OK)
-    return CES_ERROR_INTERNAL;
+    return CES_ERROR_UNREACHABLE;
 
   Hash myFullKey = keyPair_.getPublicKeyAsHash();
   HashPrefix myId = Account::getMapKey(myFullKey);
@@ -879,7 +887,7 @@ uint8_t CesClient::updateAssetMeta(const Hash& assetId,
   LOGTRACE << "updateAssetMeta";
   uint32_t reqNonce;
   if (!ensureServerTicket() || getMyNonce(reqNonce) != CES_OK)
-    return CES_ERROR_INTERNAL;
+    return CES_ERROR_UNREACHABLE;
 
   Hash myFullKey = keyPair_.getPublicKeyAsHash();
   HashPrefix myId = Account::getMapKey(myFullKey);
@@ -901,7 +909,7 @@ uint8_t CesClient::updateAssetMeta(const Hash& assetId,
 uint8_t CesClient::setAssetOwnerPays(const Hash& assetId, bool ownerPays) {
   uint32_t reqNonce;
   if (!ensureServerTicket() || getMyNonce(reqNonce) != CES_OK)
-    return CES_ERROR_INTERNAL;
+    return CES_ERROR_UNREACHABLE;
   Hash myFullKey = keyPair_.getPublicKeyAsHash();
   HashPrefix myId = Account::getMapKey(myFullKey);
   CesSetAssetOwnerPays req;
@@ -921,7 +929,7 @@ uint8_t CesClient::updateAssetFast(const Hash& assetId,
   LOGTRACE << "updateAssetFast";
   uint32_t reqNonce;
   if (!ensureServerTicket() || getMyNonce(reqNonce) != CES_OK)
-    return CES_ERROR_INTERNAL;
+    return CES_ERROR_UNREACHABLE;
 
   Hash myFullKey = keyPair_.getPublicKeyAsHash();
   HashPrefix myId = Account::getMapKey(myFullKey);
@@ -943,7 +951,7 @@ uint8_t CesClient::fundAsset(const Hash& assetId, uint16_t days) {
   LOGTRACE << "fundAsset";
   uint32_t reqNonce;
   if (!ensureServerTicket() || getMyNonce(reqNonce) != CES_OK)
-    return CES_ERROR_INTERNAL;
+    return CES_ERROR_UNREACHABLE;
 
   Hash myFullKey = keyPair_.getPublicKeyAsHash();
   HashPrefix myId = Account::getMapKey(myFullKey);
@@ -965,7 +973,7 @@ uint8_t CesClient::buyAsset(const Hash& assetId, uint64_t amount) {
   LOGTRACE << "buyAsset";
   uint32_t reqNonce;
   if (!ensureServerTicket() || getMyNonce(reqNonce) != CES_OK)
-    return CES_ERROR_INTERNAL;
+    return CES_ERROR_UNREACHABLE;
 
   Hash myFullKey = keyPair_.getPublicKeyAsHash();
   HashPrefix myId = Account::getMapKey(myFullKey);
@@ -987,7 +995,7 @@ uint8_t CesClient::giveAsset(const Hash& assetId, const HashPrefix& newOwner) {
   LOGTRACE << "giveAsset";
   uint32_t reqNonce;
   if (!ensureServerTicket() || getMyNonce(reqNonce) != CES_OK)
-    return CES_ERROR_INTERNAL;
+    return CES_ERROR_UNREACHABLE;
 
   Hash myFullKey = keyPair_.getPublicKeyAsHash();
   HashPrefix myId = Account::getMapKey(myFullKey);
@@ -1020,7 +1028,7 @@ uint8_t CesClient::runAsset(const Hash& assetId, uint64_t budget,
     reqNonce = CES_NONCELESS;
   } else {
     if (getMyNonce(reqNonce) != CES_OK)
-      return CES_ERROR_INTERNAL;
+      return CES_ERROR_UNREACHABLE;
   }
 
   Hash myFullKey = keyPair_.getPublicKeyAsHash();
@@ -1070,7 +1078,7 @@ uint8_t CesClient::runAlias(uint32_t aliasId, uint64_t budget,
     reqNonce = CES_NONCELESS;
   } else {
     if (getMyNonce(reqNonce) != CES_OK)
-      return CES_ERROR_INTERNAL;
+      return CES_ERROR_UNREACHABLE;
   }
 
   Hash myFullKey = keyPair_.getPublicKeyAsHash();
@@ -1139,7 +1147,7 @@ uint8_t CesClient::queryAssetSigned(const Hash& assetId, uint8_t items,
   LOGTRACE << "queryAsset";
   uint32_t reqNonce;
   if (!ensureServerTicket() || getMyNonce(reqNonce) != CES_OK)
-    return CES_ERROR_INTERNAL;
+    return CES_ERROR_UNREACHABLE;
 
   CesQueryAsset req;
   req.originId = keyPair_.getPublicKeyAsHash();
@@ -1254,7 +1262,7 @@ uint8_t CesClient::queryServerInfo(std::vector<ServerInfoEntry>& outEntries) {
   LOGTRACE << "queryServerInfo";
   uint32_t reqNonce;
   if (!ensureServerTicket() || getMyNonce(reqNonce) != CES_OK)
-    return CES_ERROR_INTERNAL;
+    return CES_ERROR_UNREACHABLE;
 
   Hash myFullKey = keyPair_.getPublicKeyAsHash();
   HashPrefix myId = Account::getMapKey(myFullKey);
@@ -1285,7 +1293,7 @@ uint8_t CesClient::queryBuiltinInfo(const std::string& name,
     return CES_ERROR_BAD_INPUT;
   uint32_t reqNonce;
   if (!ensureServerTicket() || getMyNonce(reqNonce) != CES_OK)
-    return CES_ERROR_INTERNAL;
+    return CES_ERROR_UNREACHABLE;
 
   Hash myFullKey = keyPair_.getPublicKeyAsHash();
   HashPrefix myId = Account::getMapKey(myFullKey);

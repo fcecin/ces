@@ -309,6 +309,9 @@ public:
   bool ensureServerTicket();
 
 private:
+  // The next nonce of our account, for a signed operation. When the server does
+  // not answer, an operation returns CES_ERROR_UNREACHABLE: it sent nothing but
+  // this question.
   uint8_t getMyNonce(uint32_t& outNextNonce);
 
   // `rc` answers a later copy of a request with the nonce `reqNonce`. True when

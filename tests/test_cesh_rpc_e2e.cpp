@@ -702,6 +702,43 @@ BOOST_AUTO_TEST_CASE(ASessionOutlivesARestartOfTheServer) {
   std::this_thread::sleep_for(std::chrono::milliseconds(2100));
   json::object r = rpc->ok("file_put", p({{"path", "after_restart.txt"}, {"data", "safe"}}));
   BOOST_CHECK_EQUAL(num(r, "size"), 4);
+
+  // A restart with no quiet time, and then a payment. Its question for the nonce
+  // has a ticket of the old server, so it goes out again with a new one.
+  rpc->ok("balance", p());
+  server->stop();
+  server.reset();
+  start(port);
+  rpc->ok("transfer", p({{"to", "@1"}, {"amount", 7}, {"timeout_ms", 4000}}));
+
+  // The server is gone, with no quiet time. The payment was not sent.
+  server->stop();
+  server.reset();
+  rpc->err("transfer", p({{"to", "@1"}, {"amount", 7}, {"timeout_ms", 1000}}), "UNREACHABLE", true);
+  start(port);
+
+  // Another server has the address now, also with no quiet time. It gets no payment.
+  rpc->ok("balance", p());
+  server->stop();
+  server.reset();
+  const CesConfig own = cfg;
+  fs::create_directories(tempDir / "other");
+  cfg.dataDir = tempDir / "other";
+  cfg.cesFileStoreDir = (tempDir / "other_store").string();
+  cfg.serverPrivKey.fill(0xE9);
+  start(port);
+  server->_brr(owner.getPublicKeyAsHash(), 50'000'000'000);
+  server->_brr(friendKey.getPublicKeyAsHash(), 1);
+  server->_drainLogic();
+  const json::object other =
+    rpc->call("transfer", p({{"to", "@1"}, {"amount", 7}, {"timeout_ms", 4000}}));
+  BOOST_CHECK_MESSAGE(!other.at("ok").as_bool(), json::serialize(other));
+  server->_drainLogic();
+  BOOST_CHECK_EQUAL(server->_l2ProgramAccountBalanceSync(friendKey.getPublicKeyAsHash()), 1);
+  server->stop();
+  server.reset();
+  cfg = own;
+  start(port);
 }
 
 // Regression: per-link server_key verification, TOFU pinning across links,
