@@ -630,6 +630,7 @@ std::string buildFileStore(CesServer& s) {
   const CesConfig& c = s._config();
   std::ostringstream o;
   uint64_t files = 0, bytes = 0;
+  size_t quarantined = 0;
   // Enabled = the file handler is mounted (wired in [cesplex_mounts]); the cap
   // is a separate knob, not the on/off switch. Stats are best-effort on top.
   bool enabled = s.fileHandler() != nullptr;
@@ -641,8 +642,9 @@ std::string buildFileStore(CesServer& s) {
     << ",\"dir\":" << jstr(c.cesFileStoreDir)
     << ",\"quarantine\":[";
   if (enabled) {
-    auto q = s.fileHandler()->listFiles({}, /*onlyQuarantined=*/true, 200);
-    for (size_t i = 0; i < q.size(); ++i) {
+    auto q = s.fileHandler()->listFiles({}, /*onlyQuarantined=*/true);
+    quarantined = q.size();
+    for (size_t i = 0; i < q.size() && i < 200; ++i) {
       if (i) o << ",";
       o << "{\"name\":" << jstr(q[i].name)
         << ",\"size\":" << q[i].size
@@ -651,7 +653,7 @@ std::string buildFileStore(CesServer& s) {
         << ",\"quarantined_us\":" << q[i].quarantinedUs << "}";
     }
   }
-  o << "]}";
+  o << "],\"quarantine_total\":" << quarantined << "}";
   return o.str();
 }
 
@@ -839,6 +841,20 @@ std::string buildAsset(CesServer& s, const std::string& keyHex) {
 // L2 file STAT lookup (public). enabled=false when the file feature is off.
 std::string buildFileStat(CesServer& s, const std::string& path) {
   if (path.empty()) return "{\"error\":\"path required\"}";
+  // STAT says "not found" for a file in quarantine, to everybody. The operator
+  // must find it here: the lists of the page have the newest ones only.
+  if (FileHandler* fh = s.fileHandler()) {
+    for (const auto& q : fh->listFiles({}, /*onlyQuarantined=*/true)) {
+      if (q.name != path) continue;
+      std::ostringstream h;
+      h << "{\"enabled\":true,\"found\":true,\"quarantined\":true"
+        << ",\"name\":" << jstr(q.name) << ",\"size\":" << q.size
+        << ",\"quarantine_reason\":" << jstr(q.quarantineReason)
+        << ",\"quarantine_category\":" << jstr(q.quarantineCategory)
+        << ",\"quarantined_us\":" << q.quarantinedUs << "}";
+      return h.str();
+    }
+  }
   auto f = s._fileStat(path);
   std::ostringstream o;
   o << "{\"enabled\":" << (f.enabled ? "true" : "false")
@@ -3244,6 +3260,7 @@ async function lookupFile(){const p=$('#fileLookupPath').value.trim();if(!p){toa
     if(f.error){e.innerHTML=`<p class="hint" style="color:var(--danger)">${esc(f.error)}</p>`;return;}
     if(!f.enabled){e.innerHTML='<p class="hint">file feature disabled on this node</p>';return;}
     if(!f.found){e.innerHTML='<p class="hint" style="color:var(--danger)">no file at that path</p>';return;}
+    if(f.quarantined){e.innerHTML='<p class="hint">this file is in quarantine</p><table class="data">'+renderQuarTable([f],'lookupFile')+'</table>';return;}
     e.innerHTML=`<table class="kvtable" style="margin-top:10px">
       <tr><td>path</td><td class="mono">${esc(p)}</td></tr>
       <tr><td>owner</td><td class="mono" style="word-break:break-all;font-size:11px">${esc(f.owner)}</td></tr>
@@ -3401,7 +3418,7 @@ async function loadFile(){let fs,cfg;try{fs=await api('/api/filestore');cfg=awai
   const fqSec=$('#fileQuarSec');
   if(fqSec){
     fqSec.style.display=fq.length?'':'none';
-    $('#fileQuarTbl').innerHTML=renderQuarTable(fq,'loadFile');
+    $('#fileQuarTbl').innerHTML=renderQuarTable(fq,'loadFile',fs.quarantine_total);
   }
 }
 async function loadCompute(){
@@ -3683,7 +3700,8 @@ async function extConfigReset(name){
 }
 
 /* quarantine table (shared by File and Agent tabs) */
-function renderQuarTable(q,after){
+// `total`: all files in quarantine. The server sends the newest 200.
+function renderQuarTable(q,after,total){
   return `<tr><th>path</th><th>size</th><th>category</th><th>reason</th><th>actions</th></tr>`+
     (q.length?q.map(f=>`<tr>
       <td class="mono">${esc(f.name)}</td>
@@ -3693,7 +3711,7 @@ function renderQuarTable(q,after){
       <td style="white-space:nowrap">
         <button class="green sm" onclick="fileQuarAct('${jsq(f.name)}','release','${after}')">Release</button>
         <button class="danger sm" onclick="fileQuarAct('${jsq(f.name)}','delete','${after}')">Delete</button>
-      </td></tr>`).join('')
+      </td></tr>`).join('')+(total>q.length?`<tr><td colspan="5" class="muted">the newest ${q.length} of ${fmtNum(total)} &mdash; find the others by their path on the Lookup tab</td></tr>`:'')
      :`<tr><td colspan="5" class="muted" style="text-align:center;padding:18px">no quarantined files</td></tr>`);
 }
 async function fileQuarAct(name,action,after){
@@ -3702,6 +3720,7 @@ async function fileQuarAct(name,action,after){
     const r=await post('/api/file_quarantine_action',{name,action});
     toast(r.ok?(action==='release'?'file released':'file deleted'):(r.error||'failed'),r.ok?'ok':'err');
     if(after==='loadFile')loadFile();
+    else if(after==='lookupFile')lookupFile();
     else if(!wsOk)loadAgents();
   }catch(e){toast('server error','err');}
 }
@@ -3726,14 +3745,14 @@ function renderAgents(d){
     ['Status',status,status==='running'||status==='scanning'?'green':(status==='paused'?'warn':'')],
     ['Agent LLM',llmTxt,d.backend_ready?'green':''],
     ['Daily tokens',fmtNum(used)+' / '+fmtNum(lim)+' ('+pct+'%)',''],
-    ['Quarantined',String(q.length),q.length?'warn':'']
+    ['Quarantined',fmtNum(d.quarantine_total!==undefined?d.quarantine_total:q.length),q.length?'warn':'']
   ].map(c=>`<div class="card"><h3>${c[0]}</h3><div class="stat ${c[2]}">${esc(c[1])}</div></div>`).join('');
 
   const wb=$('#agWorkerBox');
   if(!d.enabled){
     if(wb)wb.style.display='none';
     $('#agHint').innerHTML='Enable <span class="mono">[agent]</span> (<span class="mono">enabled = true</span>) in your server TOML config and restart.';
-    $('#agQuarTbl').innerHTML=renderQuarTable(q,'loadAgents');
+    $('#agQuarTbl').innerHTML=renderQuarTable(q,'loadAgents',d.quarantine_total);
     return;
   }
   if(wb)wb.style.display='';
@@ -3790,7 +3809,7 @@ function renderAgents(d){
     const missing=!t.ffmpeg||(!t.pdftotext&&!t.pdftoppm);
     toolsEl.innerHTML='<span>Extractors:</span>'+pill('zip/gzip',true)+pill('vision',!!t.vision_inline)+pill('video/resize/phash (ffmpeg)',!!t.ffmpeg)+pill('pdf (poppler)',!!(t.pdftotext||t.pdftoppm))+pill('av (clamav)',!!t.clamav)+(missing?'<span class="muted"> — install optional tools via <code>./tools/install-agent-tools.sh</code></span>':'');
   }
-  $('#agQuarTbl').innerHTML=renderQuarTable(q,'loadAgents');
+  $('#agQuarTbl').innerHTML=renderQuarTable(q,'loadAgents',d.quarantine_total);
 }
 async function agSendChat(){
   const inp=$('#agInput'), btn=$('#agSendBtn');

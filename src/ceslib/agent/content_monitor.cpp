@@ -2264,6 +2264,7 @@ std::string ContentMonitor::buildDashboardJson() const {
     }
   }
   root["quarantine"] = std::move(qArr);
+  root["quarantine_total"] = qFiles.size();
   return json::serialize(root);
 }
 

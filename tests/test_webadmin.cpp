@@ -10,6 +10,8 @@
 #include "test_common.h"
 #include "test_http.h"
 
+#include <ces/l2/file_client.h>
+#include <ces/l2/file_handler.h>
 #include <ces/webadmin.h>
 
 #include <boost/asio.hpp>
