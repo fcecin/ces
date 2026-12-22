@@ -2359,4 +2359,126 @@ ces.run()
   cc.disconnect();
 }
 
+namespace {
+// Each child binary waits 1 s and then runs the real one, so a second verb comes
+// in the middle of a start.
+struct SlowStartFixture : ServiceFixture {
+  SlowStartFixture() : ServiceFixture([](CesConfig& c) {
+    const fs::path dir = fs::path(c.cesComputeWorkDir).parent_path();
+    auto slow = [&](const std::string& name, const std::string& real) {
+      const fs::path bin = dir / name;
+      std::ofstream(bin.string()) << "#!/bin/sh\nsleep 1\nexec '" << real << "' \"$@\"\n";
+      fs::permissions(bin, fs::owner_all);
+      return bin.string();
+    };
+    c.cesComputeChildBinary = slow("slow-child", c.cesComputeChildBinary);
+    c.cesComputeWorkerBinary = slow("slow-worker", ces::e2e::findBinary("cesluaworkerd"));
+  }) {}
+
+  static CesComputeClient::ServiceCreateParams manual(const std::string& path,
+                                                      const std::string& code,
+                                                      ServiceTier tier) {
+    CesComputeClient::ServiceCreateParams p;
+    p.path = path;
+    p.codePath = code;
+    p.initialDeposit = 20'000'000;
+    p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::Manual);
+    p.tier = static_cast<uint8_t>(tier);
+    return p;
+  }
+};
+}  // namespace
+
+BOOST_FIXTURE_TEST_CASE(AStopDuringAStartStopsTheService, SlowStartFixture) {
+  uploadFile(alice, "/p/v1.lua", "function on_l2call() return 'v1' end\nces.run()\n");
+  CesComputeClient a, b;
+  CES_REQUIRE_OK(a.connect("127.0.0.1", rpcPort, alice));
+  CES_REQUIRE_OK(b.connect("127.0.0.1", rpcPort, alice));
+  CesComputeClient::ServiceCreateResult cr;
+  CES_REQUIRE_OK(a.serviceCreate(manual("slow@alice", "/p/v1.lua", ServiceTier::Dedicated), cr));
+
+  std::thread starter([&] {
+    uint64_t pid = 0, at = 0;
+    (void)a.serviceStart("slow@alice", pid, at);
+  });
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  bool wasRunning = false;
+  const uint8_t rc = b.serviceStop("slow@alice", wasRunning);
+  starter.join();
+  CES_CHECK_OK(rc);
+  BOOST_CHECK(wasRunning);
+  CesComputeClient::ServiceResolveInfo ri;
+  CES_REQUIRE_OK(b.resolve("slow@alice", ri));
+  BOOST_CHECK_EQUAL(ri.state, static_cast<uint8_t>(ServiceRunState::Offline));
+  BOOST_CHECK_EQUAL(ri.pid, 0u);
+  a.disconnect();
+  b.disconnect();
+}
+
+BOOST_FIXTURE_TEST_CASE(AnUpgradeDuringAStartRunsTheNewCode, SlowStartFixture) {
+  uploadFile(alice, "/p/v1.lua", "function on_l2call() return 'v1' end\nces.run()\n");
+  uploadFile(alice, "/p/v2.lua", "function on_l2call() return 'v2' end\nces.run()\n");
+  CesComputeClient a, b;
+  CES_REQUIRE_OK(a.connect("127.0.0.1", rpcPort, alice));
+  CES_REQUIRE_OK(b.connect("127.0.0.1", rpcPort, alice));
+  CesComputeClient::ServiceCreateResult cr;
+  CES_REQUIRE_OK(a.serviceCreate(manual("slow@alice", "/p/v1.lua", ServiceTier::Dedicated), cr));
+
+  std::thread starter([&] {
+    uint64_t pid = 0, at = 0;
+    (void)a.serviceStart("slow@alice", pid, at);
+  });
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  CesComputeClient::ServiceUpdateParams u;
+  u.target = "slow@alice";
+  u.updateCode = true;
+  u.codePath = "/p/v2.lua";
+  u.restart = true;
+  CesComputeClient::ServiceUpdateResult ur;
+  const uint8_t rc = b.serviceUpdate(u, ur);
+  starter.join();
+  CES_CHECK_OK(rc);
+  ces::Bytes rep;
+  CES_REQUIRE_OK(b.callByName("slow@alice", 0, {}, rep));
+  BOOST_CHECK_EQUAL(strOf(rep), "v2");
+  a.disconnect();
+  b.disconnect();
+}
+
+// The first stop waits for the worker process. The second one finds the instance,
+// whose program still loads, and ends the start. Both get an answer, and the
+// server goes on.
+BOOST_FIXTURE_TEST_CASE(TwoStopsDuringAMicroStartGetAnswers, SlowStartFixture) {
+  uploadFile(alice, "/p/loads.lua",
+             "ces.sleep(3000)\nfunction on_l2call() return 'up' end\nces.run()\n");
+  CesComputeClient a, b, c;
+  for (auto* k : {&a, &b, &c}) CES_REQUIRE_OK(k->connect("127.0.0.1", rpcPort, alice));
+  CesComputeClient::ServiceCreateResult cr;
+  CES_REQUIRE_OK(a.serviceCreate(manual("slow@alice", "/p/loads.lua", ServiceTier::Micro), cr));
+
+  std::thread starter([&] {
+    uint64_t pid = 0, at = 0;
+    (void)a.serviceStart("slow@alice", pid, at);
+  });
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  bool first = false, second = false;
+  uint8_t rc1 = 0xff;
+  std::thread early([&] { rc1 = b.serviceStop("slow@alice", first); });
+  // RESOLVE gives a pid from the moment when the worker has the instance.
+  CesComputeClient::ServiceResolveInfo ri;
+  const bool up = waitUntil([&] {
+    return c.resolve("slow@alice", ri) == CES_OK && ri.pid != 0;
+  }, std::chrono::seconds(4));
+  const uint8_t rc2 = c.serviceStop("slow@alice", second);
+  early.join();
+  starter.join();
+  BOOST_REQUIRE(up);
+  CES_CHECK_OK(rc1);
+  CES_CHECK_OK(rc2);
+  BOOST_CHECK(second);
+  CES_REQUIRE_OK(c.resolve("slow@alice", ri));
+  BOOST_CHECK_EQUAL(ri.pid, 0u);
+  for (auto* k : {&a, &b, &c}) k->disconnect();
+}
+
 BOOST_AUTO_TEST_SUITE_END()

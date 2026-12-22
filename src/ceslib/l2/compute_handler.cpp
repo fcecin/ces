@@ -4811,6 +4811,21 @@ void scheduleNextTick(ComputeHandler& H) {
   });
 }
 
+// Run `then` now, or after the start of the service at `path` that is in flight.
+// Its instance is not in byName_ until its process connects.
+void afterPendingStart(ComputeHandler& H, const std::string& path,
+                       std::function<void()> then) {
+  auto wit = H.pendingWakes_.find(path);
+  if (wit == H.pendingWakes_.end() || H.byName_.count(path)) { then(); return; }
+  // `then` can kill an instance, and killByPid runs these waiters from its
+  // middle, so a waiter posts and looks again.
+  wit->second.push_back([Hp = &H, path, then = std::move(then)](uint8_t, uint64_t) {
+    boost::asio::post(Hp->server_->_rpcTaskIOExecutor(), [Hp, path, then] {
+      if (!Hp->stopped_.load()) afterPendingStart(*Hp, path, then);
+    });
+  });
+}
+
 // ---------------------------------------------------------------------------
 // File-deletion interlock: any file handler delete path fires our
 // callback. If the deleted file has a running instance, kill it.
@@ -4826,11 +4841,13 @@ void onFileDeleted(ComputeHandler& H, const std::string& name) {
   if (!io) return;
   ComputeHandler* Hp = &H;
   boost::asio::post(io, [Hp, name]() {
-    auto it = Hp->byName_.find(name);
-    if (it == Hp->byName_.end()) return;
-    // Snapshot ids — killByPid mutates byName_.
-    std::vector<uint64_t> ids(it->second.begin(), it->second.end());
-    for (uint64_t pid : ids) killByPid(*Hp, pid);
+    afterPendingStart(*Hp, name, [Hp, name]() {
+      auto it = Hp->byName_.find(name);
+      if (it == Hp->byName_.end()) return;
+      // Snapshot ids — killByPid mutates byName_.
+      std::vector<uint64_t> ids(it->second.begin(), it->second.end());
+      for (uint64_t pid : ids) killByPid(*Hp, pid);
+    });
   });
 }
 
@@ -5167,37 +5184,40 @@ void dispatchServiceUpdate(std::shared_ptr<ReqCtx> ctx, ces::Bytes pre) {
     sendResponseAndLoop(ctx, CES_OK, wrapVarResp(body));
   };
 
-  // Check if an Activation is currently live for this service.
-  uint64_t livePid = 0;
-  if (auto nit = H->byName_.find(resolved.path);
-      nit != H->byName_.end() && !nit->second.empty()) {
-    livePid = *nit->second.begin();
-  }
   const bool wantRestart = (mask & kSvcUpdateMaskRestart) != 0;
-  if (livePid != 0 && wantRestart) {
-    killByPid(*H, livePid);
-    H->ensureServiceRunning(
-        resolved.path, /*autoWake=*/false,
-        [ctx, H, sendOk = std::move(sendOk)](uint8_t src, uint64_t pid) mutable {
-          if (src != CES_OK) { sendErrorAndLoop(ctx, src); return; }
-          uint64_t started = 0;
-          if (auto it = H->instances_.find(pid); it != H->instances_.end())
-            started = it->second->startedAtUs;
-          sendOk(pid, started);
-        });
-    return;
-  }
-  uint64_t started = 0;
-  if (livePid != 0) {
-    if (auto it = H->instances_.find(livePid); it != H->instances_.end()) {
-      it->second->wakePolicy = r.meta.wakePolicy;
-      it->second->idleSleepS = r.meta.idleSleepS;
-      it->second->tier = r.meta.tier;
-      it->second->memMax = r.meta.memMax;
-      started = it->second->startedAtUs;
+  afterPendingStart(*H, resolved.path, [ctx, H, path = resolved.path, meta = r.meta,
+                                        wantRestart, sendOk]() {
+    // Check if an Activation is currently live for this service.
+    uint64_t livePid = 0;
+    if (auto nit = H->byName_.find(path);
+        nit != H->byName_.end() && !nit->second.empty()) {
+      livePid = *nit->second.begin();
     }
-  }
-  sendOk(livePid, started);
+    if (livePid != 0 && wantRestart) {
+      killByPid(*H, livePid);
+      H->ensureServiceRunning(
+          path, /*autoWake=*/false,
+          [ctx, H, sendOk](uint8_t src, uint64_t pid) {
+            if (src != CES_OK) { sendErrorAndLoop(ctx, src); return; }
+            uint64_t started = 0;
+            if (auto it = H->instances_.find(pid); it != H->instances_.end())
+              started = it->second->startedAtUs;
+            sendOk(pid, started);
+          });
+      return;
+    }
+    uint64_t started = 0;
+    if (livePid != 0) {
+      if (auto it = H->instances_.find(livePid); it != H->instances_.end()) {
+        it->second->wakePolicy = meta.wakePolicy;
+        it->second->idleSleepS = meta.idleSleepS;
+        it->second->tier = meta.tier;
+        it->second->memMax = meta.memMax;
+        started = it->second->startedAtUs;
+      }
+    }
+    sendOk(livePid, started);
+  });
 }
 
 // 0x0a SERVICE_START (owner): idempotent singleton start
@@ -5289,17 +5309,16 @@ void dispatchServiceStop(std::shared_ptr<ReqCtx> ctx, ces::Bytes pre) {
       static_cast<int64_t>(cfg.getFeeError()), /*allowMissingOrigin=*/false);
   if (chg.status != CES_OK) { sendErrorAndLoop(ctx, chg.status); return; }
 
-  uint8_t wasRunning = 0;
-  if (!chg.duplicate) {
-    if (auto it = H->byName_.find(resolved.path); it != H->byName_.end()) {
+  if (chg.duplicate) { sendResponseAndLoop(ctx, CES_OK, ces::Bytes(1, 0)); return; }
+  afterPendingStart(*H, resolved.path, [ctx, H, path = resolved.path]() {
+    uint8_t wasRunning = 0;
+    if (auto it = H->byName_.find(path); it != H->byName_.end()) {
       std::vector<uint64_t> ids(it->second.begin(), it->second.end());
       wasRunning = ids.empty() ? 0 : 1;
       for (uint64_t pid : ids) killByPid(*H, pid);
     }
-  }
-  ces::Bytes resp;
-  resp.push_back(wasRunning);
-  sendResponseAndLoop(ctx, CES_OK, std::move(resp));
+    sendResponseAndLoop(ctx, CES_OK, ces::Bytes(1, wasRunning));
+  });
 }
 
 // 0x0c SERVICE_LIST (owner): list all permanent services owned by signer
@@ -5404,18 +5423,20 @@ void dispatchServiceDestroy(std::shared_ptr<ReqCtx> ctx, ces::Bytes pre) {
   }
 
   // Stop any live Activation first so it cannot touch the store during delete.
-  if (auto it = H->byName_.find(resolved.path); it != H->byName_.end()) {
-    std::vector<uint64_t> ids(it->second.begin(), it->second.end());
-    for (uint64_t pid : ids) killByPid(*H, pid);
-  }
+  afterPendingStart(*H, resolved.path, [ctx, H, fh, path = resolved.path]() {
+    if (auto it = H->byName_.find(path); it != H->byName_.end()) {
+      std::vector<uint64_t> ids(it->second.begin(), it->second.end());
+      for (uint64_t pid : ids) killByPid(*H, pid);
+    }
 
-  FileHandler::ServiceDestroyResp r = fh->destroyService(
-      resolved.path, ctx->bound.boundPubkey, ctx->reqNonce, ctx->reqSigHash);
-  if (r.status != CES_OK) { sendErrorAndLoop(ctx, r.status); return; }
+    FileHandler::ServiceDestroyResp r = fh->destroyService(
+        path, ctx->bound.boundPubkey, ctx->reqNonce, ctx->reqSigHash);
+    if (r.status != CES_OK) { sendErrorAndLoop(ctx, r.status); return; }
 
-  ces::Bytes resp;
-  ces::Buffer::put<uint64_t>(resp, r.refunded);
-  sendResponseAndLoop(ctx, CES_OK, std::move(resp));
+    ces::Bytes resp;
+    ces::Buffer::put<uint64_t>(resp, r.refunded);
+    sendResponseAndLoop(ctx, CES_OK, std::move(resp));
+  });
 }
 
 // 0x0e CALL_BY_NAME (any signer): paid call by target, auto-waking WakeOnCall
