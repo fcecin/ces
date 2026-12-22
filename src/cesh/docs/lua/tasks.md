@@ -45,6 +45,9 @@ ces.run()
 ```
 
 - A game or a clock moves with `ces.every`.
+- A timer lives as long as the program runs. A service sleeps after 10 minutes
+  with no visitor, and at its next start each timer begins again. For work that
+  must be done once a day, do it at the start too.
 - Work that must not hold up the reply goes in `ces.spawn`.
 - To pass values between tasks, use a [channel](channels.md).
 - An error in a task goes to the error handler, if the program has one

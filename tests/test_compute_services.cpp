@@ -2481,4 +2481,49 @@ BOOST_FIXTURE_TEST_CASE(TwoStopsDuringAMicroStartGetAnswers, SlowStartFixture) {
   for (auto* k : {&a, &b, &c}) k->disconnect();
 }
 
+// The recipe "Keep a key" of `cesh man store` works in a service that sleeps.
+// The test runs the lines of the page.
+BOOST_AUTO_TEST_CASE(TheRecipeOfTheManualKeepsAKeyOfAServiceThatSleeps) {
+  std::ifstream f(std::string(CES_SOURCE_DIR) + "/src/cesh/docs/lua/store.md");
+  const std::string page((std::istreambuf_iterator<char>(f)), {});
+  const std::string open = "```lua\n";
+  const size_t from = page.find(open, page.find("## Keep a key"));
+  BOOST_REQUIRE(from != std::string::npos);
+  const std::string recipe =
+      page.substr(from + open.size(), page.find("```", from + open.size()) - from - open.size());
+
+  uploadFile(alice, "/p/keep.lua", recipe + R"lua(
+function on_l2call(memo)
+  if memo == "put" then return tostring((ces.kv:put("post", "hello", 100))) end
+  return string.format("%.0f", ces.kv:stat("post").balance)
+end
+ces.run()
+)lua");
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", rpcPort, alice));
+  CesComputeClient::ServiceCreateParams p;
+  p.path = "keep@alice";
+  p.codePath = "/p/keep.lua";
+  p.initialDeposit = 50'000'000;
+  p.idleSleepS = 1;
+  CesComputeClient::ServiceCreateResult cr;
+  CES_REQUIRE_OK(cc.serviceCreate(p, cr));
+  auto ask = [&](const std::string& memo) {
+    ces::Bytes rep;
+    CES_REQUIRE_OK(cc.callByName(p.path, 0, ces::Bytes(memo.begin(), memo.end()), rep));
+    return std::string(rep.begin(), rep.end());
+  };
+
+  BOOST_CHECK_EQUAL(ask("put"), "true");
+  CesComputeClient::ServiceResolveInfo ri;
+  BOOST_REQUIRE(waitUntil(
+      [&] { return cc.resolve(p.path, ri) == CES_OK && ri.pid == 0; },
+      std::chrono::seconds(15), std::chrono::milliseconds(200)));
+
+  // The next visitor starts the program, and the recipe pays for the post.
+  BOOST_CHECK(waitUntil([&] { return std::stoll(ask("balance")) >= 5'000'000; },
+                        std::chrono::seconds(5), std::chrono::milliseconds(200)));
+  cc.disconnect();
+}
+
 BOOST_AUTO_TEST_SUITE_END()

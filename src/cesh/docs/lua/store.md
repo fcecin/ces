@@ -38,16 +38,27 @@ stops.
 ## Keep a key
 
 ```lua
--- Once a day, give each post with less than a week left another 0.05 credit.
-ces.every(86400000, function()
+-- At each start and once a day, give each post with less than a week left
+-- another 0.05 credit.
+local function keep()
   local keys = ces.kv:keys()
-  if not keys then return end      -- an error: try again tomorrow
+  if not keys then return end      -- an error: try again the next time
   for _, key in ipairs(keys) do
     local st = ces.kv:stat(key)    -- nil is an error, not a missing key
     if st and st.exists and st.ttl_s < 7 * 86400 then ces.kv:deposit(key, 5000000) end
   end
-end)
+end
+ces.spawn(keep)
+ces.every(86400000, keep)
 ```
+
+- A service sleeps after 10 minutes with no visitor, and its timers end then.
+  So the timer alone is not enough: `ces.spawn(keep)` does the work each time
+  that a visitor wakes the service.
+- With no visitor for longer than a key lives, the key goes. Give such keys
+  more credits, or let the service run all the time: `cesh compute service
+  policy <service> --wake manual`, and then `cesh compute service start
+  <service>`.
 
 ## High scores
 
