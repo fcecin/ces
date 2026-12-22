@@ -81,7 +81,8 @@ cesh -r $WALLET keys gen -w $WALLET 1
 
 # 2. Get credits
 cesh -r $WALLET --server $SRV mine                   # PoW, or
-ces --config server.toml credit <amount> <user-pub>  # operator-side
+# operator-side: the Wallet tab of the dashboard, or, with the server stopped:
+ces --config server.toml credit <amount> <user-pub>
 
 # 3. Find the dice pid
 cesh -r $WALLET --server $SRV --rpc-port $RPC \

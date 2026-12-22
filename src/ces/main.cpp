@@ -7,10 +7,14 @@
  */
 
 #include <chrono>
+#include <cerrno>
 #include <cmath>
 #include <filesystem>
 #include <set>
 #include <thread>
+#include <fcntl.h>
+#include <pthread.h>
+#include <sys/file.h>
 #include <unistd.h>
 
 #include <CLI/CLI.hpp>
@@ -42,6 +46,21 @@ static const std::string DEFAULT_PRIV_KEY_HEX_STR =
 // <ces/server.h> (namespace ces) -- the single source the CesConfig struct,
 // the CLI option defaults below, and dumpDefaultConfig() all read. DATA_DIR
 // and the dump's sample key are main-only, so they stay here.
+
+// Takes the lock of a ledger until this process ends. False when another
+// process has it: a second ces deletes the event log that the first one writes.
+// The lock is on the directory itself, so it leaves no file.
+bool lockDataDir(const std::string& dir) {
+  static int fd = -1;
+  if (fd < 0) {
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    // A snapshot child can live longer than a server that was killed.
+    ::pthread_atfork(nullptr, nullptr, [] { if (fd >= 0) ::close(fd); });
+  }
+  return fd < 0 || ::flock(fd, LOCK_EX | LOCK_NB) == 0 || errno != EWOULDBLOCK;
+}
 
 void dumpKeyPair(const KeyPair& keyPair) {
   std::cout << "Private Key: " << keyPair.getPrivateKeyHexStr() << std::endl;
@@ -1017,21 +1036,22 @@ int main(int argc, char* argv[]) {
 
     // -- Subcommands (mutually exclusive with running the server) --
     cmd_credit = app.add_subcommand("credit",
-      "Credit an account and exit (no server run)");
+      "Credit an account and exit (the server of this ledger must be stopped)");
     cmd_credit->add_option("amount", optCreditAmount, "Amount to credit")
       ->required();
     cmd_credit->add_option("account", optCreditAccount,
       "Full public key hex (64 chars)")->required();
 
     cmd_debit = app.add_subcommand("debit",
-      "Debit an account and exit (no server run)");
+      "Debit an account and exit (the server of this ledger must be stopped)");
     cmd_debit->add_option("amount", optDebitAmount, "Amount to debit")
       ->required();
     cmd_debit->add_option("account", optDebitAccount,
       "Full public key hex (64 chars)")->required();
 
     cmd_snapshot = app.add_subcommand("snapshot",
-      "Load data, write a snapshot, and exit (no server run)");
+      "Load data, write a snapshot, and exit (the server of this ledger must "
+      "be stopped)");
 
     app.require_subcommand(0, 1);
 
@@ -1775,6 +1795,21 @@ int main(int argc, char* argv[]) {
     for (size_t i = 0; i < config.peers.size(); ++i)
       LOGINFO << "  peer " << i << ": " << config.peers[i].address
               << " key=" << config.peers[i].pubKeyHex.substr(0, 16) << "...";
+  }
+
+  bool locked = lockDataDir(optDataDir);
+  if (!cmd_credit->parsed() && !cmd_debit->parsed() && !cmd_snapshot->parsed()) {
+    // A server that is still stopping gets 5 seconds.
+    for (int i = 0; !locked && i < 50; ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      locked = lockDataDir(optDataDir);
+    }
+  }
+  if (!locked) {
+    std::cerr << "Error: another ces process uses the ledger in " << optDataDir
+              << ". Stop it first, or use its admin console (admin_socket) or "
+                 "its dashboard (web_port).\n";
+    return 1;
   }
 
   auto server = std::make_unique<CesServer>(config);

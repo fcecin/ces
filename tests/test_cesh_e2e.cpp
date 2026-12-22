@@ -1766,6 +1766,64 @@ BOOST_AUTO_TEST_CASE(CescoLiveSnapshot) {
   fs::remove_all(tempDir, ec2);
 }
 
+// The ledger has one writer. The offline commands and a second server refuse a
+// ledger that a server uses, and leave the files of that server alone.
+BOOST_AUTO_TEST_CASE(ALedgerInUseIsRefused) {
+  const std::string cesBin = findCesBinary();
+  auto tempDir = makeUniqueTempDir("ledger_in_use");
+  const std::string sockPath = (tempDir / "admin.sock").string();
+  const std::string tomlPath = (tempDir / "test.toml").string();
+  const std::string logPath = (tempDir / "ces.log").string();
+  minx::Hash serverPriv;
+  serverPriv.fill(0xAC);
+  const std::string user = ces::KeyPair().getPublicKeyHexStr();
+  {
+    std::ofstream f(tomlPath);
+    f << "data_dir = \"" << (tempDir / "data").string() << "\"\n"
+      << "server_key = \"" << minx::hashToString(serverPriv) << "\"\n"
+      << "port = 0\n"
+      << "threads = 1\n"
+      << "min_accounts = 100\n"
+      << "max_accounts = 10000\n"
+      << "min_assets = 100\n"
+      << "max_assets = 10000\n"
+      << "no_pow_engine = true\n"
+      << "admin_socket = \"" << sockPath << "\"\n";
+  }
+  const std::string base = cesBin + " --config " + tomlPath;
+
+  // No server: the command works.
+  BOOST_REQUIRE_EQUAL(run(base + " credit 1000 " + user).exitCode, 0);
+
+  auto started = run(base + " -l info > " + logPath + " 2>&1 & echo $!");
+  BOOST_REQUIRE_EQUAL(started.exitCode, 0);
+  const pid_t pid = std::stoi(started.out);
+  BOOST_REQUIRE(waitUntil([&] { return fs::exists(sockPath); }));
+
+  auto files = [&] {
+    std::set<std::string> names;
+    for (auto& e : fs::directory_iterator(tempDir / "data" / "accounts"))
+      names.insert(e.path().filename().string());
+    return names;
+  };
+  const auto before = files();
+  for (const std::string& cmd : {" credit 1 " + user, " debit 1 " + user,
+                                 std::string(" snapshot"), std::string()}) {
+    auto r = run("timeout 20 " + base + cmd);
+    BOOST_CHECK_NE(r.exitCode, 0);
+    assertContains(r.out, "another ces process uses the ledger");
+  }
+  BOOST_CHECK(files() == before);
+
+  // The server stops, and the command works again.
+  kill(pid, SIGTERM);
+  BOOST_REQUIRE(waitUntil([&] { return kill(pid, 0) != 0; }));
+  BOOST_CHECK_EQUAL(run(base + " credit 1 " + user).exitCode, 0);
+
+  boost::system::error_code ec;
+  fs::remove_all(tempDir, ec);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 // ===========================================================================
