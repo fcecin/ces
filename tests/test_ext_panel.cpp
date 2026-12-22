@@ -482,4 +482,27 @@ BOOST_AUTO_TEST_CASE(TheSavedConfigSurvivesAHostCall) {
   stopExt(n);
 }
 
+// The form of discovery has each setting. One that it does not have is lost at the next
+// save, and without min_peer_target the server starts to mine.
+BOOST_AUTO_TEST_CASE(TheDiscoveryFormKeepsTheMiningOff) {
+  ExtNode n;
+  startExtNode(n, 7, ces::e2e::findBinary("cesluajitd"), "discovery",
+               "seeds =\nmin_peer_target = 0\ncrawl_ms = 60000\n");
+  std::string frame;
+  BOOST_REQUIRE(waitPanel(n.server.get(), "discovery", frame));
+  BOOST_CHECK(frame.find("\"min_peer_target\"") != std::string::npos);
+
+  BOOST_REQUIRE(extensionPanelEvent(n.server.get(), "discovery",
+    "{\"on\":\"cfg\",\"value\":{\"seeds\":\"\",\"announce\":\"\","
+    "\"sample_k\":\"32\",\"min_peer_target\":\"0\"}}", frame));
+  std::string conf;
+  BOOST_REQUIRE(waitUntil([&] {
+    conf = extensionConfigGet(n.server.get(), "discovery");
+    return conf.find("sample_k = 32") != std::string::npos;
+  }, kTestWaitLimit, std::chrono::milliseconds(100)));
+  BOOST_CHECK_MESSAGE(conf.find("min_peer_target = 0") != std::string::npos, conf);
+  BOOST_CHECK_EQUAL(n.server->_peerTarget(), 0u);
+  stopExt(n);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

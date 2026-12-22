@@ -120,6 +120,8 @@ probe_ms = 3000                # per-ping reply wait; lower to give up on dead
                                #   hosts faster (the ces.ping default is 3s)
 dead_after = 10                # failed re-validations before a host is dropped
 peer_min_credit = 100000000    # reserve floor (1.0 credit) to keep at each peer
+min_peer_target = 100000000    # raise the server's peer_target to at least this,
+                               #   so that it mines a reserve; 0 = leave it alone
 announce =                     # our own address to self-announce over gossip
                                #   (empty = off); the operator's public host:port
 announce_ms = 86400000         # self-announce interval (24h); also once on boot

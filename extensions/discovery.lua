@@ -159,7 +159,8 @@ local spec = {
     "sample_k = 16\n" ..
     "probe_ms = 3000\n" ..          -- per-ping reply wait (lower to give up on dead hosts faster)
     "dead_after = 10\n" ..          -- failed re-validations before a host is given up
-    "peer_min_credit = 100000000\n",   -- floor credits to keep funded at each peer (1.0)
+    "peer_min_credit = 100000000\n" ..  -- floor credits to keep funded at each peer (1.0)
+    "min_peer_target = 100000000\n",    -- raise the server's peer_target to this (0 = leave it)
   -- Live reconfigure: the host pushes the edited config map here (no restart).
   -- We rebuild the same opts the launch path uses and hand them to the agent.
   -- The panel's config form applies through the same function.
@@ -1020,7 +1021,7 @@ local MAX_ROWS = 200
 local CFG_KEYS = {
   "seeds", "announce", "active_target", "crawl_ms", "maint_ms", "save_ms",
   "pull_floor_ms", "pull_ceil_ms", "sample_k", "probe_ms", "dead_after",
-  "peer_min_credit", "announce_ms", "announce_budget",
+  "peer_min_credit", "min_peer_target", "announce_ms", "announce_budget",
 }
 
 -- Form value map (strings/bools) -> conf-file text, fixed key order.
@@ -1102,6 +1103,7 @@ function M.build(reg, agent, apply_cfg, get_opts)
               num_field("probe_ms", "probe ms", o.probe_ms),
               num_field("dead_after", "dead after", o.dead_after),
               num_field("peer_min_credit", "peer min credit", o.peer_min_credit),
+              num_field("min_peer_target", "min peer target (0 = no mining)", o.min_peer_target),
               num_field("announce_ms", "announce ms", o.announce_ms),
               num_field("announce_budget", "announce budget", o.announce_budget)),
             mene.row({ align = "end" },
