@@ -345,4 +345,28 @@ BOOST_AUTO_TEST_CASE(TheDailySweepKeepsABan) {
   BOOST_CHECK_EQUAL(mine.sealCas(stage, cas, sha, bal, dedup), CES_ERROR_QUARANTINED);
 }
 
+// The sidecar is TOML, so a name must be UTF-8. CREATE refuses another one and
+// takes no credits, for a flat file and for a kv store. A name in UTF-8 works,
+// and STAT finds the file.
+BOOST_AUTO_TEST_CASE(ANameThatIsNotUtf8) {
+  const std::string source = home + "src.lua";   // pays for the kv store
+  make(source);
+  auto credits = [&] {
+    return server->_l2ProgramAccountBalanceSync(owner.getPublicKeyAsHash());
+  };
+  uint64_t a = 0, b = 0;
+  for (const std::string& bad : {std::string("caf\xE9.txt"), std::string("\xFF"),
+                                 std::string("a\xC3"), std::string("\xED\xA0\x80")}) {
+    const int64_t before = credits();
+    BOOST_CHECK_EQUAL(mine.create(home + bad, 1, 0, 1'000'000'000, a, b), CES_ERROR_BAD_NAME);
+    BOOST_CHECK_GT(credits(), before - 100'000'000);
+    FileExecReq kv = req(kKvCreate, home + bad + ".kv", owner);
+    kv.sourceName = source;
+    BOOST_CHECK_EQUAL(exec(kv), CES_ERROR_BAD_NAME);
+  }
+  const std::string good = home + "caf\xC3\xA9.txt";
+  make(good);
+  BOOST_CHECK_LE(balanceOf(good), 100'000'000u);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

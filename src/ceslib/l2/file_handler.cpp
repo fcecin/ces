@@ -36,6 +36,7 @@
 #include <ces/cesplex/session.h>
 #include <ces/l2/file_handler.h>
 #include <ces/l2/builtin_site.h>
+#include <ces/l2/think_backend.h>   // thinkValidUtf8
 #include <ces/buffer.h>
 #include <ces/ramfilestore.h>
 #include <ces/keys.h>
@@ -1908,6 +1909,9 @@ CreateOutcome createCore(CesServer* server, const std::string& name,
                          uint8_t type = kFileTypeFlat,
                          const ServiceSidecarInit* svcInit = nullptr) {
   if (isReservedPublicPath(name)) return { CES_ERROR_BAD_NAME, 0, 0 };
+  // The sidecar is TOML, so another name does not come back from it, and then no
+  // rent, no GC and no owner reaches the file.
+  if (!thinkValidUtf8(name)) return { CES_ERROR_BAD_NAME, 0, 0 };
   const auto& cfg = server->_config();
   uint8_t rc = checkPathConflict(cfg.cesFileStoreDir, name, /*createMode=*/true);
   if (rc != CES_OK) return { rc, 0, 0 };
