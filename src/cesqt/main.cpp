@@ -1135,7 +1135,6 @@ signals:
   void mineStatus(const QString& status);
   void solutionFound(uint64_t credit, int resultCode);
   void mineError(const QString& error);
-  void mineFinished();
 
 protected:
   void run() override {
@@ -1171,6 +1170,10 @@ protected:
         uint64_t nonce = 0;
         auto w = [&]() -> std::optional<minx::MinxProveWork> {
           while (!stop_.load()) {
+            // mine() gives nothing when no hash of the batch was good, and
+            // also when the server does not answer. A UDP client goes on when
+            // the server is back. A TCP link must be opened again.
+            if (probe.isTcp && !client.ensureServerTicket()) return {};
             auto r = client.mine(extraDiff_, {}, numThreads_, nonce, batchSize);
             if (r) return r;
             nonce += batchSize;
@@ -1187,6 +1190,7 @@ protected:
           client.disconnect();
           sleepMs(cesqt_timing::kMineReconnectMs);
           if (stop_.load()) break;
+          if (probe.isTcp) client.setRemoteEndpoint(probe.tcpEp);
           if (!client.connect()) {
             emit mineError("Reconnect failed");
             break;
@@ -1228,7 +1232,6 @@ protected:
     } catch (std::exception& e) {
       emit mineError(QString(e.what()));
     }
-    emit mineFinished();
   }
 
 private:
@@ -1378,11 +1381,14 @@ private slots:
       threadSpin_->setEnabled(true);
       throttleSpin_->setEnabled(true);
       keyCombo_->setEnabled(true);
+      if (!worker_) {  // the last one failed, and the next one did not start yet
+        showIdle();
+        return;
+      }
       statusLabel_->setText("Stopping...");
       statusLabel_->setStyleSheet("color: #dcdcaa; font-style: italic;");
       log("Stopping mining...");
-      if (worker_)
-        worker_->requestStop();
+      worker_->requestStop();
     } else {
       startMining();
     }
@@ -1418,24 +1424,32 @@ private slots:
   }
 
   void onMineError(const QString& error) {
+    failed_ = true;
     log("Mine error: " + error);
     statusLabel_->setText("Error: " + error);
     statusLabel_->setStyleSheet("color: #f44747; font-style: italic;");
   }
 
+  // The thread of worker_ has ended, in whatever way run() was left.
   void onWorkerFinished() {
     worker_ = nullptr;
     if (wantMining_) {
-      // User toggled back to "start" while worker was winding down — restart.
-      launchWorker();
+      // The user toggled back to "start" while the worker was winding down, or
+      // the worker failed. After a failure, wait before the next try.
+      QTimer::singleShot(failed_ ? cesqt_timing::kMineReconnectMs : 0, this,
+                         [this] { if (wantMining_) launchWorker(); });
     } else {
-      statusLabel_->setText("Idle");
-      statusLabel_->setStyleSheet("color: #888; font-style: italic;");
-      log("Mining stopped.");
+      showIdle();
     }
   }
 
 private:
+  void showIdle() {
+    statusLabel_->setText("Idle");
+    statusLabel_->setStyleSheet("color: #888; font-style: italic;");
+    log("Mining stopped.");
+  }
+
   const KeyManagerWidget& keyManager_;
   AppConfig& config_;
   ConsoleWidget* console_ = nullptr;
@@ -1451,6 +1465,7 @@ private:
 
   bool wantMining_ = false;
   bool autoMineOnce_ = false;
+  bool failed_ = false;  // the last worker ended with an error
   uint64_t totalSolutions_ = 0;
   uint64_t totalCredits_ = 0;
   MineWorker* worker_ = nullptr;
@@ -1516,6 +1531,10 @@ private:
   }
 
   void launchWorker() {
+    // One worker at a time. While the last one is winding down, its end starts
+    // the next one (onWorkerFinished).
+    if (worker_) return;
+    failed_ = false;
     auto& w = keyManager_.wallet();
     int idx = keyCombo_->currentData().toInt();
     if (idx < 0 || idx >= w.size()) return;
@@ -1532,7 +1551,7 @@ private:
       this, &MiningWidget::onSolutionFound);
     connect(worker_, &MineWorker::mineError,
       this, &MiningWidget::onMineError);
-    connect(worker_, &MineWorker::mineFinished,
+    connect(worker_, &QThread::finished,
       this, &MiningWidget::onWorkerFinished);
     connect(worker_, &QThread::finished,
       worker_, &QObject::deleteLater);
