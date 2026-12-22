@@ -6262,10 +6262,6 @@ void ComputeHandler::ensureServiceRunning(
     uint64_t pid = *nit->second.begin();
     if (auto iit = instances_.find(pid); iit != instances_.end()) {
       if (iit->second->hibernating) {
-        if (!iit->second->hibernateAllowRewake) {
-          if (done) done(CES_ERROR_COMPUTE_SERVICE_OFFLINE, 0);
-          return;
-        }
         isDraining = true;
       } else {
         if (chargeCaller) {
@@ -6612,7 +6608,7 @@ void ComputeHandler::cesplexInfo(
 uint64_t ComputeHandler::openConnection(uint64_t pid,
                                 const std::array<uint8_t, 32>& userPubkey) {
   auto it = instances_.find(pid);
-  if (it == instances_.end()) return 0;
+  if (it == instances_.end() || it->second->hibernating) return 0;
   auto inst = it->second;
   inst->lastActiveUs = getMicrosSinceEpoch();
   uint64_t connId = inst->nextConnId++;

@@ -1777,4 +1777,49 @@ BOOST_AUTO_TEST_CASE(AStartThatLoadsForLongWorks) {
   cc.disconnect();
 }
 
+// A call that comes while the service runs its on_sleep waits for the end of the
+// old Activation and wakes a new one. A dial into the old one opens nothing.
+BOOST_AUTO_TEST_CASE(ACallDuringOnSleepWakesTheServiceAgain) {
+  ScaleServer env([](CesConfig& cfg) {
+    cfg.computeMaxInstances = 4;
+    cfg.computeWorkerCount = 1;
+  });
+  env.uploadFile(env.alice, "/p/slowsleep.lua", R"lua(
+function on_l2call() return "awake" end
+function on_sleep() ces.sleep(120) end
+ces.run()
+)lua");
+
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", env.rpcPort, env.alice));
+  CesComputeClient::ServiceCreateParams p;
+  p.path = "doze@alice";
+  p.codePath = "/p/slowsleep.lua";
+  p.initialDeposit = 20'000'000;
+  p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::WakeOnCall);
+  p.idleSleepS = 1;
+  p.autoStart = true;
+  CesComputeClient::ServiceCreateResult cr;
+  CES_REQUIRE_OK(cc.serviceCreate(p, cr));
+  ComputeHandler* h = env.server->computeHandler();
+  BOOST_REQUIRE(h->testInstanceOnWorker(cr.pid));
+
+  // RESOLVE says "hibernated" from the start of the drain on.
+  CesComputeClient::ServiceResolveInfo ri;
+  BOOST_REQUIRE(waitUntil([&] {
+    return cc.resolve("doze@alice", ri) == CES_OK &&
+           ri.state == static_cast<uint8_t>(ServiceRunState::Hibernated);
+  }));
+  BOOST_CHECK_EQUAL(runSync(env.server->_rpcTaskIOExecutor(),
+                            [&] { return h->openConnection(cr.pid, {}); }), 0u);
+
+  ces::Bytes rep;
+  CES_CHECK_OK(cc.callByName("doze@alice", 0, {}, rep));
+  BOOST_CHECK_EQUAL(std::string(rep.begin(), rep.end()), "awake");
+  CES_REQUIRE_OK(cc.resolve("doze@alice", ri));
+  BOOST_CHECK_EQUAL(ri.state, static_cast<uint8_t>(ServiceRunState::Online));
+  BOOST_CHECK_NE(ri.pid, cr.pid);
+  cc.disconnect();
+}
+
 BOOST_AUTO_TEST_SUITE_END()
