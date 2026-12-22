@@ -1257,6 +1257,26 @@ static std::string normalizeHello(std::string s) {
   return s;
 }
 
+// Write a small file of the data directory in full, or leave the old one: a
+// temporary file first, then a rename. So the old file survives a full disk and
+// a crash in the middle. It keeps the mode of the old file. Throws on a failure.
+static void replaceFile(const std::string& path, const std::string& content) {
+  const std::string tmp = path + ".tmp";
+  std::error_code ec;
+  std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+  const auto old = std::filesystem::status(path, ec);
+  if (std::filesystem::exists(old))
+    std::filesystem::permissions(tmp, old.permissions(), ec);
+  f << content;
+  f.close();
+  if (!f) {
+    const std::string why = std::strerror(errno);
+    std::filesystem::remove(tmp, ec);
+    throw std::runtime_error("write to " + path + " failed: " + why);
+  }
+  std::filesystem::rename(tmp, path);
+}
+
 CesServer::CesServer(const CesConfig& config)
     : cfg_(config),
       logicStrand_(boost::asio::make_strand(taskIO_)),
@@ -7739,9 +7759,10 @@ std::string CesServer::_getHello() {
 std::string CesServer::_setHello(const std::string& raw) {
   std::string norm = normalizeHello(raw);
   auto path = (cfg_.dataDir / "hello.txt").string();
-  {
-    std::ofstream f(path, std::ios::binary | std::ios::trunc);
-    f << norm;
+  try {
+    replaceFile(path, norm);
+  } catch (const std::exception& e) {
+    LOGWARNING << "hello banner not saved" << SVAR(e.what());
   }
   {
     std::lock_guard lock(helloMutex_);
@@ -8085,14 +8106,7 @@ std::string CesServer::_exportConfig(std::string* errReason) {
     o << "# peerdata.toml) and not captured here; peers reload from\n";
     o << "# peerdata.toml automatically. Re-add any [extension] <name> = 1 you rely on.\n";
 
-    std::ofstream f(path, std::ios::trunc);
-    f << o.str();
-    if (!f) {
-      std::string why = std::strerror(errno);
-      LOGWARNING << "config export: write failed" << SVAR(path) << SVAR(why);
-      if (errReason) *errReason = "write to " + path + " failed: " + why;
-      return "";
-    }
+    replaceFile(path, o.str());
     LOGINFO << "config exported via admin" << SVAR(path);
     return path;
   } catch (std::exception& e) {
@@ -8191,7 +8205,7 @@ void CesServer::savePeerData() {
   };
 
   try {
-    std::ofstream f(path);
+    std::ostringstream f;
     f << "# CES peer data (auto-generated, top peers by inbound PoW)\n\n";
     for (auto& pe : sorted) {
       f << "[[peers]]\n";
@@ -8207,6 +8221,7 @@ void CesServer::savePeerData() {
       f << "outbound = " << (pe.outbound ? "true" : "false") << "\n";
       f << "ping_failures = " << pe.pingFailures << "\n\n";
     }
+    replaceFile(path, f.str());
     LOGDEBUG << "saved " << sorted.size() << " peer(s) to " << path;
   } catch (std::exception& e) {
     LOGWARNING << "failed to save peer data: " << e.what();

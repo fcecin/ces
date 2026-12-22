@@ -16,7 +16,9 @@
 #include <toml++/toml.hpp>
 #include <boost/asio/ip/address.hpp>
 #include <filesystem>
+#include <fstream>
 #include <future>
+#include <sstream>
 
 // ces/wallet.h declares ces::fs = std::filesystem, which collides with
 // the boost::filesystem `fs` from test_common.h (via `using namespace ces`).
@@ -1739,6 +1741,45 @@ BOOST_AUTO_TEST_CASE(ALargeCountDoesNotLoseThePeerFile) {
     if (p.ckey == big)
       BOOST_CHECK_EQUAL(p.totalInboundPoW,
                         static_cast<uint64_t>(std::numeric_limits<int64_t>::max()));
+  boost::system::error_code ec;
+  bfs::remove_all(dir, ec);
+}
+
+// A save that fails (a full disk) leaves the old peer file as it is.
+BOOST_AUTO_TEST_CASE(AFailedSaveKeepsTheOldPeerFile) {
+  bfs::path dir = makeUniqueTempDir("ces_peer_full");
+  minx::Hash priv; priv.fill(0xD1);
+  const CesConfig cfg = makePeeringConfig(dir, priv);
+  const std::string file = (dir / "peerdata.toml").string();
+  const auto content = [&]() {
+    std::ifstream f(file);
+    std::ostringstream ss;
+    ss << f.rdbuf();
+    return ss.str();
+  };
+  minx::Hash one; one.fill(0x31);
+  minx::Hash two; two.fill(0x32);
+  {
+    CesServer srv(cfg);
+    srv._addOutboundPeer(one, "10.0.0.1:5000");
+  }
+  const std::string before = content();
+  BOOST_REQUIRE(before.find("10.0.0.1:5000") != std::string::npos);
+
+  std::filesystem::create_symlink("/dev/full", file + ".tmp");
+  {
+    CesServer srv(cfg);
+    srv._addOutboundPeer(two, "10.0.0.2:5000");   // the save fails
+  }
+  BOOST_CHECK_EQUAL(content(), before);
+
+  // The next save works again: the failed one took its temporary file away.
+  {
+    CesServer srv(cfg);
+    srv._addOutboundPeer(two, "10.0.0.2:5000");
+  }
+  CesServer again(cfg);
+  BOOST_CHECK_EQUAL(again._peerSnapshot().size(), 2u);
   boost::system::error_code ec;
   bfs::remove_all(dir, ec);
 }
