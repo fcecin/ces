@@ -1,4 +1,6 @@
 #include "test_ext_common.h"
+#include "test_lua_conn_common.h"
+#include "test_compute_wait.h"
 
 #include <ces/l2/compute_client.h>
 
@@ -52,6 +54,112 @@ BOOST_AUTO_TEST_CASE(ShippedServicesLaunchTogetherAndOwnLivePorts) {
   BOOST_CHECK(!fs::exists(s / "vellum" / "stories.log"));
   cc.disconnect();
   n.server->stop();
+}
+
+namespace {
+
+// Vellum on a real server, and one author with credits. `get` and `post` send one
+// request as the author and give back the full reply.
+struct VellumNode {
+  ExtNode n;
+  KeyPair author;
+  uint64_t pid = 0;
+
+  VellumNode() {
+    startExtNode(n, 92, ces::e2e::findBinary("cesluajitd"), "vellum", "");
+    n.server->_brr(author.getPublicKeyAsHash(), 100'000'000'000);
+    n.server->_drainLogic();
+    BOOST_REQUIRE(waitUntil([&] {
+      CesComputeClient cc;
+      cc.setServerPubkey(n.pub);
+      std::vector<CesComputeClient::InstanceInfo> rows;
+      if (cc.connect("localhost", n.rpcPort, author) == CES_OK &&
+          cc.instances("/s/vellum.lua", rows) == CES_OK && !rows.empty())
+        pid = rows[0].pid;
+      cc.disconnect();
+      return pid != 0;
+    }, kTestWaitLimit, std::chrono::milliseconds(100)));
+    BOOST_REQUIRE(waitInstanceListening(*n.server, pid));
+  }
+  ~VellumNode() { stopExt(n); }
+
+  // An open dial, a request into it, and the reply up to the end of the dial.
+  std::unique_ptr<PlexLuaPeer> dial() {
+    auto p = std::make_unique<PlexLuaPeer>();
+    BOOST_REQUIRE(p->start() != 0);
+    ces::BindDigest bindDigest{};
+    BOOST_REQUIRE(p->bind(n.rpcPort, author, bindDigest));
+    auto r = p->attach(author, bindDigest, pid);
+    CES_REQUIRE_RC_EQ(r.status, CES_OK);
+    return p;
+  }
+  static void send(PlexLuaPeer& p, const std::string& request) {
+    BOOST_REQUIRE(peerWrite(p, ces::Bytes(request.begin(), request.end())));
+  }
+  static std::string reply(PlexLuaPeer& p) {
+    std::string out;
+    for (;;) {                                  // Vellum closes after its reply
+      ces::Bytes chunk;
+      if (peerReadSome(p, chunk, 65536) == 0) return out;
+      out.append(chunk.begin(), chunk.end());
+    }
+  }
+  static std::string getRequest(const std::string& path) {
+    return "GET " + path + " HTTP/1.1\r\nHost: x\r\n\r\n";
+  }
+  static std::string postRequest(const std::string& path, const std::string& body) {
+    return "POST " + path + " HTTP/1.1\r\nHost: x\r\nContent-Length: " +
+           std::to_string(body.size()) + "\r\n\r\n" + body;
+  }
+  std::string get(const std::string& path) {
+    auto p = dial();
+    send(*p, getRequest(path));
+    return reply(*p);
+  }
+  // The body of the reply.
+  std::string post(const std::string& path, const std::string& body) {
+    auto p = dial();
+    send(*p, postRequest(path, body));
+    const std::string r = reply(*p);
+    const size_t at = r.find("\r\n\r\n");
+    return at == std::string::npos ? "" : r.substr(at + 4);
+  }
+  bool publish(const std::string& path, const std::string& title) {
+    return post("/publish", path + "|" + title) == "ok";
+  }
+  std::string home(const std::string& file) const {
+    return "/h/" + author.getPublicKeyHexStr() + "/" + file;
+  }
+  void makeStories(const std::vector<std::string>& paths) {
+    CesFileClient fc;
+    fc.setServerPubkey(n.pub);
+    CES_REQUIRE_OK(fc.connect("localhost", n.rpcPort, author));
+    uint64_t bal = 0, cost = 0;
+    for (const auto& p : paths)
+      CES_REQUIRE_OK(fc.create(p, 1, 0, 1'000'000, bal, cost));
+    fc.disconnect();
+  }
+  void deleteStory(const std::string& path) {
+    CesFileClient fc;
+    fc.setServerPubkey(n.pub);
+    CES_REQUIRE_OK(fc.connect("localhost", n.rpcPort, author));
+    uint64_t refunded = 0;
+    CES_REQUIRE_OK(fc.deleteFile(path, refunded));
+    fc.disconnect();
+  }
+};
+
+}  // namespace
+
+// The name of a story cannot end the link that shows it.
+BOOST_AUTO_TEST_CASE(AStoryNameStaysInsideItsLink) {
+  VellumNode v;
+  const std::string path = v.home("x\" style=\"position:fixed");
+  v.makeStories({path});
+  BOOST_REQUIRE(v.publish(path, "Hi"));
+  const std::string page = v.get("/");
+  BOOST_CHECK(page.find(">Hi</a>") != std::string::npos);
+  BOOST_CHECK(page.find("x\" style=\"") == std::string::npos);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

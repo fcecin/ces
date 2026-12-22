@@ -528,9 +528,11 @@ __mods["pages"] = function()
 
 local M = {}
 
+-- For text and for a value between quotes: a story path can have a quote.
 local function esc(s)
   s = tostring(s or "")
-  return (s:gsub("&", "&amp;"):gsub("<", "&lt;"):gsub(">", "&gt;"))
+  return (s:gsub("&", "&amp;"):gsub("<", "&lt;"):gsub(">", "&gt;")
+           :gsub('"', "&quot;"):gsub("'", "&#39;"))
 end
 
 -- The display form: the stored key_name is the underscore form; show spaces.
@@ -639,7 +641,7 @@ end
 -- Setting a name is a signed ledger op -- cwb's ces:// account UI, not Vellum's
 -- business. host = the Host header, so the link points back at this server.
 function M.register(host)
-  local acct = "ces://" .. (host ~= "" and host or "") .. "/"
+  local acct = esc("ces://" .. (host or "") .. "/")
   return HEAD ..
     "<div class=bar><span class=vm2>VELLUM</span></div>" ..
     "<h1>First, your name</h1>" ..
