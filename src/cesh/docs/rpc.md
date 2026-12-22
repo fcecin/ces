@@ -86,6 +86,7 @@ the next request connects again.
 | `service_destroy` | yes | `target` | `destroyed`, `refunded` |
 | `compute_call` | yes | `target` or `pid`, `memo` or `memo_b64`, and `value` | `reply` (null when it is not text), `reply_b64` |
 | `compute_ps` | yes | none | `instances` |
+| `compute_stat` | yes | `pid`, of any owner | one instance, as in `instances` |
 | `compute_instances` | yes | `path` | `instances` |
 | `compute_spawn` | yes | `path` | `pid`, `startedAtUs` |
 | `compute_kill` | yes | `pid` | `pid`, `killed` |

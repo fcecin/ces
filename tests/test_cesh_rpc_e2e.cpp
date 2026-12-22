@@ -1261,6 +1261,10 @@ ces.run()
           static_cast<uint64_t>(spawnedPid));
     });
   }));
+  // Another signer sees the instance by its pid, but not in its own list.
+  BOOST_CHECK_EQUAL(num(rpc->ok("compute_stat", p({{"pid", spawnedPid}, {"account", "@1"}})), "pid"),
+                    spawnedPid);
+  rpc->err("compute_stat", p({{"pid", 999999}}), "COMPUTE_INSTANCE_NOT_FOUND", true);
   r = rpc->ok("lua_http", p({{"pid", spawnedPid},
                              {"request", "GET /hello HTTP/1.1\r\nHost: x\r\n\r\n"}}));
   BOOST_CHECK(unb64(str(r, "response_b64")).find("hello-world") != std::string::npos);

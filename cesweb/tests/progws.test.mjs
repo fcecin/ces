@@ -89,7 +89,10 @@ test('WS pre-resolves, wake-coalesces once, enforces maxPayload, and preserves t
   const fakeRpc = {
     async ping() { return { status: 'ok', rpcPort: 53831, serverPublicKey: 'bb'.repeat(32) }; },
     async keynameResolve(_n, u) { return u === 'alice' ? { found: true, key: aliceHex } : { found: false, key: '' }; },
-    async computePs() { return { instances: [{ pid: 42 }] }; },
+    async computeStat(_n, pid) {
+      if (pid !== 42) throw new RpcError('COMPUTE_INSTANCE_NOT_FOUND', 'no such pid', true);
+      return { pid };
+    },
     async serviceResolve(_n, target) {
       if (target === 'missing') return { exists: false };
       if (target === 'starved') {
@@ -515,6 +518,42 @@ test('a visitor that leaves during the start of a service does not block it for 
 
     const res = await fetch(`http://127.0.0.1:${port}/service/chat/`);
     assert.equal(res.status, 200, 'the next visitor must be able to start the service');
+  } finally {
+    await gw.close();
+    cleanup();
+  }
+});
+
+test('a WebSocket to /i/<pid>/ works for a program of another owner and does not hide its page', async () => {
+  const { cfg, dir, cleanup } = makeTemp({ legacy_pid: true });
+  const page = Buffer.from('HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok').toString('base64');
+  const fakeRpc = {
+    async ping() { return { status: 'ok', rpcPort: 53831, serverPublicKey: 'bb'.repeat(32) }; },
+    async computePs() { return { instances: [] }; },     // the key of the gateway launched nothing
+    async computeStat(_n, pid) {
+      if (pid !== 7) throw new RpcError('COMPUTE_INSTANCE_NOT_FOUND', 'no such pid', true);
+      return { pid };
+    },
+    async luaHttp() { return { response_b64: page }; },
+    async close() {},
+  };
+  const resolver = new NodeResolver({ node: cfg.node, rpc: fakeRpc });
+  const serviceProxy = new ServiceProxy({ config: cfg, resolver, rpc: fakeRpc });
+  const progWs = new ProgWsManager({
+    cesh: createFakeDialScript(dir, 'echo'), resolver, serviceProxy, log: () => {},
+  });
+  const gw = createGateway(cfg, { rpc: fakeRpc, resolver, serviceProxy, progWs, log: () => {} });
+  const { port } = await gw.listen();
+  const open = (p) => new Promise((resolve) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${port}${p}`);
+    ws.on('open', () => { ws.close(); resolve(101); });
+    ws.on('unexpected-response', (_req, res) => resolve(res.statusCode));
+    ws.on('error', () => {});
+  });
+  try {
+    assert.equal(await open('/i/7/ws'), 101);
+    assert.equal((await fetch(`http://127.0.0.1:${port}/i/7/`)).status, 200);
+    assert.equal(await open('/i/8/ws'), 404);
   } finally {
     await gw.close();
     cleanup();

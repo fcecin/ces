@@ -3,7 +3,7 @@
 // Maintains isolated persistent `cesh rpc` workers, each capped strictly
 // below cesh rpc's kMaxOpenRequests (256) so stdin can never deadlock:
 //   1. lookupWorker: fast control RPCs (ping, service_resolve, service_start,
-//      service_list, keyname_resolve, file_stat, compute_ps)
+//      service_list, keyname_resolve, file_stat, compute_stat)
 //   2. httpWorkers:  parallel lua_http lanes. One `cesh rpc` runs 8 lua_http
 //      of one key at a time, so one worker would let one slow service take all.
 //   3. bulkWorker:   dedicated file_get transfers to out_path
@@ -344,8 +344,8 @@ export class RpcPool {
     return this.lookup.call('service_list', this._withWallet(server), opts);
   }
 
-  computePs(server, opts) {
-    return this.lookup.call('compute_ps', this._withWallet(server), opts);
+  computeStat(server, pid, opts) {
+    return this.lookup.call('compute_stat', this._withWallet(server, { pid }), opts);
   }
 
   fileStat(server, filePath, opts) {

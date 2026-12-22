@@ -757,6 +757,15 @@ json::object computePs(Session& s, Params& p) {
   return instancesJson(list);
 }
 
+// One instance by its pid. Public, so the signer need not own it.
+json::object computeStat(Session& s, Params& p) {
+  const uint64_t pid = p.num("pid");
+  p.done();
+  CesComputeClient::InstanceInfo info;
+  check("compute_stat", s.compute(true, [&](CesComputeClient& cc) { return cc.stat(pid, info); }));
+  return cliJson(instanceJson(info));
+}
+
 json::object computeInstances(Session& s, Params& p) {
   const std::string path = pathParam(s, p);
   p.done();
@@ -989,6 +998,7 @@ const std::vector<Method>& methods() {
     {"service_destroy",    serviceDestroy,   true,   15'000},
     {"compute_call",       computeCall,      true,   30'000},
     {"compute_ps",         computePs,        true,   15'000},
+    {"compute_stat",       computeStat,      true,   15'000},
     {"compute_instances",  computeInstances, true,   15'000},
     {"compute_kill",       computeKill,      true,   15'000},
     {"compute_spawn",      computeSpawn,     true,   30'000},

@@ -297,25 +297,18 @@ export class NodeResolver {
     if (neg) return Promise.resolve(neg);
 
     return this._singleflight(this.pidInflight, pidStr, async () => {
-      if (typeof this.rpc.computePs !== 'function') {
+      if (typeof this.rpc.computeStat !== 'function') {
         return { found: true, node: this.node, nodeDown: false, busy: false, unverified: true };
       }
-      const targetPid = Number(pidStr);
       try {
-        const res = await this.rpc.computePs(this.node, { timeoutMs: 5000 });
-        const list = res && Array.isArray(res.instances) ? res.instances : [];
-        const hit = list.find((inst) => Number(inst.pid) === targetPid);
-        if (hit) {
-          const out = { found: true, node: this.node, instance: hit, nodeDown: false, busy: false };
-          this.pidPosCache.set(pidStr, out, 15000, this.now());
-          return out;
-        }
-        const out = { found: false, node: this.node, nodeDown: false, busy: false };
-        this.pidNegCache.set(pidStr, out, this.negTtlMs, this.now());
+        const instance = await this.rpc.computeStat(this.node, Number(pidStr), { timeoutMs: 5000 });
+        const out = { found: true, node: this.node, instance, nodeDown: false, busy: false };
+        this.pidPosCache.set(pidStr, out, 15000, this.now());
         return out;
       } catch (err) {
         const busy = Boolean(err && err.code === 'RPC_BUSY');
-        const out = { found: false, node: this.node, nodeDown: true, busy };
+        const gone = Boolean(err && err.code === 'COMPUTE_INSTANCE_NOT_FOUND');
+        const out = { found: false, node: this.node, nodeDown: !gone, busy };
         if (!busy) {
           this.pidNegCache.set(pidStr, out, this.negTtlMs, this.now());
         }
