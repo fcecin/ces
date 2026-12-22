@@ -257,7 +257,9 @@ export class NodeResolver {
         if (code === 'RPC_BUSY') {
           return { found: false, code: 'RPC_BUSY', node: this.node, nodeDown: true, busy: true };
         }
-        if (code === 'FILE_NOT_FOUND') {
+        // The server names a quarantine only under /p/cas/ and /p/key/. For the web
+        // it is a missing file, so a cached copy goes too.
+        if (code === 'FILE_NOT_FOUND' || code === 'QUARANTINED') {
           const out = { found: false, code: 'FILE_NOT_FOUND', node: this.node, nodeDown: false, busy: false };
           this.fileNegCache.set(cesPath, out, this.negTtlMs, this.now());
           return out;

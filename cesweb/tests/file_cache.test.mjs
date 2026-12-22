@@ -490,3 +490,43 @@ test('a visitor that leaves during a cold fetch leaves no open file behind', asy
     cleanup();
   }
 });
+
+test('a file in quarantine leaves the cache, also when the server names the quarantine', async () => {
+  const { cfg, dir, cleanup } = makeTemp();
+  const casPath = `/p/cas/${'ab'.repeat(32)}`;
+  let fakeNow = 1000;
+  let quarantined = false;
+  const fakeRpc = {
+    async fileStat(_node, p) {
+      if (quarantined) throw new RpcError('QUARANTINED', 'file_stat: CES_ERROR_QUARANTINED', true);
+      return { remote: p, size: 3, pricePerKb: 0, modifiedUs: 1000000 };
+    },
+    async fileGet(_node, params) {
+      if (quarantined) throw new RpcError('QUARANTINED', 'file_get: CES_ERROR_QUARANTINED', true);
+      fs.writeFileSync(params.out_path, 'bad');
+      return { remote: params.path, size: 3, pricePerKb: 0, modifiedUs: 1000000 };
+    },
+    async close() {},
+  };
+  const resolver = new NodeResolver({ node: cfg.node, rpc: fakeRpc, now: () => fakeNow });
+  const fileCache = new FileCache({
+    cacheDir: dir, cacheMb: 1, resolver, rpc: fakeRpc, now: () => fakeNow, revalidateTtlMs: 100, log: () => {},
+  });
+  const gw = createGateway(cfg, { rpc: fakeRpc, resolver, fileCache, log: () => {} });
+  const { port } = await gw.listen();
+  try {
+    assert.equal((await reqHttp(port, { path: casPath })).status, 200);
+
+    quarantined = true;
+    fakeNow += 500;
+    await reqHttp(port, { path: casPath });          // starts the question to the server
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal((await reqHttp(port, { path: casPath })).status, 404);
+
+    // With no copy the answer is 404 too, and not "Could not reach CES backend".
+    assert.equal((await reqHttp(port, { path: `/p/cas/${'cd'.repeat(32)}` })).status, 404);
+  } finally {
+    await gw.close();
+    cleanup();
+  }
+});

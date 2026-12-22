@@ -336,7 +336,7 @@ export class FileCache {
       if (code === 'TOO_BIG') {
         return { ok: false, status: 413, kind: 'too_large' };
       }
-      if (code === 'FILE_NOT_FOUND') {
+      if (code === 'FILE_NOT_FOUND' || code === 'QUARANTINED') {
         return { ok: false, status: 404, kind: 'not_found' };
       }
       if (code === 'INSUFFICIENT_BALANCE') {
