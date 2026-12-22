@@ -8184,6 +8184,12 @@ void CesServer::savePeerData() {
   std::sort(sorted.begin(), sorted.end(), keepPeerFirst);
   if (sorted.size() > maxPersistedPeers()) sorted.resize(maxPersistedPeers());
 
+  // A number in TOML has a sign. One larger value makes the whole file
+  // unreadable, and then the next start has no peers.
+  const auto num = [](uint64_t v) {
+    return std::min<uint64_t>(v, std::numeric_limits<int64_t>::max());
+  };
+
   try {
     std::ofstream f(path);
     f << "# CES peer data (auto-generated, top peers by inbound PoW)\n\n";
@@ -8191,8 +8197,8 @@ void CesServer::savePeerData() {
       f << "[[peers]]\n";
       f << "key = \"" << minx::hashToString(pe.ckey) << "\"\n";
       f << "address = \"" << pe.declaredAddress << "\"\n";
-      f << "total_inbound_pow = " << pe.totalInboundPoW << "\n";
-      f << "total_outbound_pow = " << pe.totalOutboundPoW << "\n";
+      f << "total_inbound_pow = " << num(pe.totalInboundPoW) << "\n";
+      f << "total_outbound_pow = " << num(pe.totalOutboundPoW) << "\n";
       f << "our_balance = " << pe.ourBalanceThere << "\n";
       f << "last_inbound_time = " << pe.lastInboundTime << "\n";
       f << "last_check_time = " << pe.lastCheckTime << "\n";
@@ -8585,11 +8591,15 @@ void CesServer::peerMinerLoop() {
             if (!peer.outbound && result.difficulty > 0)
               peer.totalOutboundPoW += powReward(result.difficulty);
             if (result.success) {
-              LOGDEBUG << "peer miner: mined " << result.credit
+              // The peer wrote this number into its receipt. No server pays more
+              // than the reward of the solution.
+              const uint64_t credit =
+                std::min(result.credit, powReward(result.difficulty));
+              LOGDEBUG << "peer miner: mined " << credit
                        << " credits on " << peer.declaredAddress;
-              if (peer.outbound) peer.totalOutboundPoW += result.credit;
+              if (peer.outbound) peer.totalOutboundPoW += credit;
               if (peer.ourBalanceThere >= 0)
-                peer.ourBalanceThere += static_cast<int64_t>(result.credit);
+                peer.ourBalanceThere += static_cast<int64_t>(credit);
             } else {
               LOGDEBUG << "peer miner: mine failed on " << peer.declaredAddress
                        << " status=" << result.status;

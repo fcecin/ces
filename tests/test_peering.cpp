@@ -1718,6 +1718,31 @@ BOOST_AUTO_TEST_CASE(ASearchEndsWhenTheServerIsGone) {
   client.stop();
 }
 
+// A count that is too large for a TOML number does not make the peer file
+// unreadable: the next start has all the peers.
+BOOST_AUTO_TEST_CASE(ALargeCountDoesNotLoseThePeerFile) {
+  bfs::path dir = makeUniqueTempDir("ces_peer_count");
+  minx::Hash priv; priv.fill(0xDA);
+  const CesConfig cfg = makePeeringConfig(dir, priv);
+  minx::Hash big; big.fill(0x51);
+  minx::Hash other; other.fill(0x52);
+  {
+    CesServer srv(cfg);
+    srv._upsertPeerForTest(big, "10.0.0.1:5000",
+                           std::numeric_limits<uint64_t>::max());
+    srv._addOutboundPeer(other, "10.0.0.2:5000");   // it saves the table
+  }
+  CesServer again(cfg);
+  const auto peers = again._peerSnapshot();
+  BOOST_REQUIRE_EQUAL(peers.size(), 2u);
+  for (const auto& p : peers)
+    if (p.ckey == big)
+      BOOST_CHECK_EQUAL(p.totalInboundPoW,
+                        static_cast<uint64_t>(std::numeric_limits<int64_t>::max()));
+  boost::system::error_code ec;
+  bfs::remove_all(dir, ec);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 // Resolver::fillHost — give an advertised peer address a routable host from the
