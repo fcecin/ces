@@ -2734,4 +2734,38 @@ BOOST_AUTO_TEST_CASE(VerbWithNoServerLeftIsUnreachable) {
   CES_CHECK_RC_EQ(statMissing(ch), CES_ERROR_UNREACHABLE);
 }
 
+// An envelope is good only on the channel that it was signed for. When the open
+// for the envelope fails, the verb returns that code. It does not open another
+// channel and send the envelope there.
+BOOST_AUTO_TEST_CASE(AVerbIsNotSentOnAChannelThatItsEnvelopeDoesNotSign) {
+  CesPlexFixture fx({ {"/ces/file/1", "builtin:file"} });
+  PlexTestPeer peer;
+  BOOST_REQUIRE(peer.start() != 0);
+  ces::KeyPair signer;
+  fx.server->_brr(signer.getPublicKeyAsHash(), 10'000'000'000);
+  fx.server->_drainLogic();
+  const minx::SockAddr to(boost::asio::ip::address_v6::loopback(), fx.rpcPort);
+  ces::CesPlexChannel ch(peer.taskIO(), peer.rudp());
+  CES_REQUIRE_OK(ch.select(to, "/ces/file/1", signer));
+
+  constexpr uint8_t kVerbStat = 0x04;
+  const std::string name = "/f/nothing";
+  ces::Bytes pre;
+  ces::Buffer::put<uint32_t>(pre, CES_NONCELESS);
+  ces::Buffer::put<uint16_t>(pre, static_cast<uint16_t>(name.size()));
+  pre.insert(pre.end(), name.begin(), name.end());
+
+  // The channel ended, and the open for the envelope has no time to finish.
+  ch.markDirty();
+  ch.setDeadline(std::chrono::steady_clock::now());
+  const auto env = ch.buildEnvelope(kVerbStat, pre);
+  // The verb has time.
+  ch.setDeadline(std::chrono::steady_clock::time_point::max());
+  ces::Bytes resp;
+  CES_CHECK_RC_EQ(ch.driveVerb(kVerbStat, env, 0, nullptr, resp),
+                  CES_ERROR_UNREACHABLE);
+  // The next envelope opens the channel, and its verb runs.
+  CES_CHECK_RC_EQ(statMissing(ch), CES_ERROR_FILE_NOT_FOUND);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

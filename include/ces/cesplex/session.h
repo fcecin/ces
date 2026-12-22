@@ -359,7 +359,7 @@ public:
   minx::Bytes buildEnvelope(uint8_t verb,
                             std::span<const uint8_t> preamble);
 
-  // Drive one verb to completion. ensureClean() → write
+  // Drive one verb to completion on the channel of its envelope. Write
   // [verb][envelope][extraBodyToSend?] → read status → on OK read the
   // fixed preamble (respFixedPreambleLen) + run readVariablePreamble →
   // verify the server-signed trailer → on OK read a response body whose

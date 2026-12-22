@@ -476,6 +476,14 @@ public:
     return rc;
   }
 
+  // The code of a verb whose envelope has no open channel, else CES_OK. An
+  // envelope signs the digest of one bind, so only buildEnvelope opens one.
+  uint8_t envelopeRc() const {
+    if (!streamDirty_) return CES_OK;
+    if (openRc_ != CES_OK) return openRc_;
+    return CES_ERROR_CONNECTION_LOST;
+  }
+
   // Read + verify the server-signed response trailer. Hash/sig failures
   // are advisory (logged, returns true); returns false only on read error.
   bool readAndVerifyTail(uint8_t status, uint8_t verb,
@@ -618,9 +626,9 @@ public:
   minx::Bytes buildEnvelope(uint8_t verb,
                             std::span<const uint8_t> preamble) {
     // The signature covers the bind digest of the channel, so open the new one
-    // first when the old one failed. If that fails too, the verb's own
-    // ensureClean returns the code.
-    (void)ensureClean();
+    // first when the old one failed. If that fails too, envelopeRc gives the
+    // code to the verb.
+    openRc_ = ensureClean();
     // Prepend an 8-byte per-op salt so two ops with identical (verb,
     // preamble) still sign differently — otherwise the server's sig-dedup
     // treats a repeated query as a replay and skips its fee. The salt is
@@ -654,8 +662,8 @@ public:
       ces::Bytes& outBody,
       bool untilClosed) {
     if (untilClosed && cancelled_.exchange(false)) return CES_ERROR_CONNECTION_LOST;
-    const uint8_t clean = ensureClean();
-    if (clean != CES_OK) return clean;
+    const uint8_t open = envelopeRc();
+    if (open != CES_OK) return open;
     ioRc_ = CES_OK;
 
     auto fail = [&](uint8_t rc) -> uint8_t {
@@ -708,8 +716,8 @@ public:
       size_t respFixedPreambleLen,
       const std::function<bool(ces::Bytes&)>& readVariablePreamble,
       ces::Bytes& outPreamble) {
-    const uint8_t clean = ensureClean();
-    if (clean != CES_OK) return clean;
+    const uint8_t open = envelopeRc();
+    if (open != CES_OK) return open;
     ioRc_ = CES_OK;
     auto fail = [&](uint8_t rc) -> uint8_t {
       if (rc == CES_ERROR_TIMEOUT) close();
@@ -903,6 +911,7 @@ private:
   uint64_t opSalt_ = 1;          // per-op envelope uniquifier (see buildEnvelope)
 
   bool streamDirty_ = false;
+  uint8_t openRc_ = CES_OK;      // of the open in the last buildEnvelope
   // The stream of the last attempt (see doSelect), and the one that the next
   // doSelect closes first (set by reselect).
   std::shared_ptr<std::shared_ptr<minx::RudpStream>> attempt_;
