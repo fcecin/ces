@@ -318,8 +318,9 @@ int ceshRun(int argc, char* argv[]) {
   cmd_payment->add_option("amount", payment_amount_arg,
                           "Amount in raw units (1 credit = 100000000 raw)")
     ->required();
-  cmd_payment->add_option("--days", payment_days_arg, "Payment days")
-    ->default_val(1);
+  // One byte on the wire.
+  cmd_payment->add_option("--days", payment_days_arg, "Payment days (at most 255)")
+    ->default_val(1)->check(CLI::Range(0, 255));
 
   std::string cross_dest_arg, cross_server_arg;
   uint64_t cross_amount_arg = 0;

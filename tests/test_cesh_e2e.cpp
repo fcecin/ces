@@ -1256,6 +1256,20 @@ BOOST_AUTO_TEST_CASE(AliasPartialPatch) {
   BOOST_CHECK_EQUAL(get.out, "abXdef");
 }
 
+// The days of a bill are one byte on the wire. A larger number fails, and
+// makes no bill.
+BOOST_AUTO_TEST_CASE(PaymentDaysThatDoNotFitFail) {
+  auto dest = makeUnfunded();
+  auto r = run(cmd("payment " + dest.pubHex + " 50000 --days 300"));
+  BOOST_CHECK_NE(r.exitCode, 0);
+  server->_drainLogic();
+  BOOST_CHECK(!server->_accountExists(dest.kp.getPublicKeyAsHash()));
+
+  BOOST_CHECK_EQUAL(run(cmd("payment " + dest.pubHex + " 50000 --days 255")).exitCode, 0);
+  server->_drainLogic();
+  BOOST_CHECK(server->_accountExists(dest.kp.getPublicKeyAsHash()));
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 // ============================================================================
