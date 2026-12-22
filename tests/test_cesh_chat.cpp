@@ -1404,6 +1404,24 @@ BOOST_AUTO_TEST_CASE(Files_WriteShowsEachLine) {
   BOOST_CHECK_EQUAL(printed[0], body);
 }
 
+// The help of a key command is a read: no question, and nothing is saved.
+BOOST_AUTO_TEST_CASE(Keys_HelpAsksNothing) {
+  for (const char* line : {"keys gen --help", "keys add --help"}) {
+    Script s;
+    s.out = "Usage: cesh keys ...\n";
+    s.replies = {Say("", {line})};
+    s.answers = {true};
+    Options o = testOptions();
+    o.walletPath = "/home/u/.cesh/CESH_WALLET";
+    Chat chat(o, s.hooks(), Memory());
+    chat.turn("make me a key");
+    BOOST_CHECK_MESSAGE(s.asks == 0, line);
+    BOOST_REQUIRE_EQUAL(s.ran.size(), 1u);
+    BOOST_CHECK(std::find(s.ran[0].begin(), s.ran[0].end(), "-w") == s.ran[0].end());
+    BOOST_CHECK(shows(s, "Usage: cesh keys ..."));
+  }
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 #ifndef CES_CLIENT_ONLY

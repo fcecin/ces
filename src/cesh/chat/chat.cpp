@@ -1044,7 +1044,11 @@ std::string Chat::runLine(const std::string& raw, const std::string& body, bool 
   {
     auto words = commandWords(args);
     std::string why;
-    if (!words.empty() && words[0] == "keys" && classify(args, &why) != Kind::Refused) {
+    const Kind k = classify(args, &why);
+    // `keys gen --help` is a read that makes no key: it runs as any other read.
+    // The other read, `keys list`, must go through runKeys.
+    const bool help = k == Kind::Read && words.size() > 1 && words[1] != "list";
+    if (!words.empty() && words[0] == "keys" && k != Kind::Refused && !help) {
       std::string r = runKeys(args, line);
       if (!r.empty()) return r;
     }
