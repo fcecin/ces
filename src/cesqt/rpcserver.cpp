@@ -6,6 +6,7 @@
 #include <QMessageBox>
 #include <QJsonArray>
 #include <QPointer>
+#include <QRegularExpression>
 
 #include <cmath>
 #include <cstring>
@@ -214,9 +215,21 @@ static uint64_t toUnits(double credits) {
     std::llround(credits * static_cast<double>(ces::PRICE_UNIT)));
 }
 
+// A browser sends an origin as scheme://host or scheme://host:port. Each other
+// text comes from a program that is not a browser.
+static bool isBrowserOrigin(const QString& origin) {
+  static const QRegularExpression form(QRegularExpression::anchoredPattern(
+    QStringLiteral("[a-z][a-z0-9+.-]*://[^\\s/<>\"']+")));
+  return form.match(origin).hasMatch();
+}
+
 int RpcServer::resolveOrigin(const QString& origin) {
-  if (origin.isEmpty() || origin == QLatin1String("null"))
+  // The person can give any label to a key. Only a label that is an origin
+  // belongs to a site.
+  if (!isBrowserOrigin(origin)) {
+    log("RPC: refused a request that names no web site");
     return -1;
+  }
 
   std::string label = origin.toStdString();
   int idx = bridge_.findByLabel(label);

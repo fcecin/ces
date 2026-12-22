@@ -537,4 +537,20 @@ BOOST_AUTO_TEST_CASE(ATextThatDoesNotFitIsAnError) {
   BOOST_CHECK_MESSAGE(r4.find("\"error\"") != std::string::npos, r4);
 }
 
+// The person can call a key "savings". A program that is not a browser can send
+// any text as its origin, and gets no key with such a name.
+BOOST_AUTO_TEST_CASE(ATextThatIsNoOriginGetsNoKey) {
+  for (const std::string origin : {"savings", "main key", "https://a.example/path",
+                                   "https://<b>a</b>.example", "://a.example"}) {
+    auto resp = rpcCall(rpcPort, origin, "getAccount");
+    BOOST_CHECK_MESSAGE(resp.find("denied") != std::string::npos, origin + ": " + resp);
+    BOOST_CHECK_MESSAGE(resp.find("publicKey") == std::string::npos, origin + ": " + resp);
+  }
+  for (const std::string origin : {"http://localhost:3000", "http://[::1]:3000",
+                                   "chrome-extension://abcdefghijklmnop"}) {
+    auto resp = rpcCall(rpcPort, origin, "getAccount");
+    BOOST_CHECK_MESSAGE(resp.find("publicKey") != std::string::npos, origin + ": " + resp);
+  }
+}
+
 BOOST_AUTO_TEST_SUITE_END()
