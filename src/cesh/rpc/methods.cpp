@@ -413,7 +413,10 @@ json::object fileGet(Session& s, Params& p) {
                      (out.empty() ? " (give \"out_path\" for a large file)" : ""));
   ces::Bytes data;
   DiskGet got;
-  const uint8_t rc = s.file(true, [&](CesFileClient& fc) {
+  // The server takes the price when a read arrives. So only a file with no price
+  // can be read again when the answer is late or lost, and only its first try has
+  // the short limit that keeps time for a second one.
+  const uint8_t rc = s.file(/*readOnly=*/pricePerKb == 0, [&](CesFileClient& fc) {
     data.clear();
     got = out.empty() ? getDiskFile(fc, path, size,
                                     [&](const ces::Bytes& chunk) {

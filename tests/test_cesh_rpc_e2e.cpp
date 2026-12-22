@@ -15,6 +15,7 @@
 #include <ces/l2/compute_handler.h>
 #include <ces/l2/file_client.h>
 #include <ces/l2/file_handler.h>
+#include <ces/l2/ledger_txn.h>
 #include <ces/l2/think_backend.h>
 #include <ces/l2/think_handler.h>
 #include <ces/ramfilestore.h>
@@ -1743,6 +1744,44 @@ BOOST_AUTO_TEST_CASE(CasSealHeadPutAndTargetDeposit) {
     BOOST_CHECK_EQUAL(str(uqSealed2, "remote"), uqCas);
     BOOST_CHECK_EQUAL(unb64(str(rpc->ok("file_get", p({{"path", uqCas}})), "data_b64")), uqBody);
   }
+}
+
+// A read of a file with a price that is answered late is paid one time.
+BOOST_AUTO_TEST_CASE(ALateReadOfAPricedFileIsPaidOneTime) {
+  const std::string remote = home() + "late.txt";
+  const int64_t kPrice = 500'000;
+  rpc->ok("file_put", p({{"path", "late.txt"}, {"data", "one KB or less"}, {"deposit", 10'000'000}}));
+  {
+    CesFileClient fc;
+    CES_REQUIRE_OK(fc.connect("127.0.0.1", server->_rpcBoundPort(), owner));
+    uint64_t price = 0;
+    CES_REQUIRE_OK(fc.setPrice(remote, kPrice, price));
+    fc.disconnect();
+  }
+  auto left = [&] { return server->_l2ProgramAccountBalanceSync(friendKey.getPublicKeyAsHash()); };
+
+  // The ledger must stop after the state query paid its fee and before the read
+  // pays. When it stops too late, the request is fast, and the test tries again.
+  for (int i = 0; i < 50; ++i) {
+    const int64_t before = left();
+    std::atomic<bool> answered{false};
+    std::thread stop([&] {
+      while (left() == before && !answered) std::this_thread::yield();
+      server->_l2Transact([](LedgerTxn&) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+      });
+    });
+    const auto t0 = std::chrono::steady_clock::now();
+    const json::object r = rpc->call("file_get", p({{"path", remote}, {"account", "@1"},
+                                                    {"timeout_ms", 4000}}));
+    const auto took = std::chrono::steady_clock::now() - t0;
+    answered = true;
+    stop.join();
+    server->_drainLogic();
+    BOOST_CHECK_MESSAGE(before - left() < 2 * kPrice, json::serialize(r));
+    if (took > std::chrono::milliseconds(1000)) return;
+  }
+  BOOST_ERROR("the ledger never stopped between the state query and the read");
 }
 
 BOOST_AUTO_TEST_SUITE_END()
