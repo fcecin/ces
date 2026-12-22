@@ -213,6 +213,8 @@ constexpr size_t   kMaxPatternOptionals   = 8u;
 constexpr uint32_t kMaxFullCpuStreak      = 10u;
 constexpr uint32_t kMaxNonIdleResumes     = 2048u;
 constexpr size_t   kMaxResumesPerStep     = 32u;
+// One turn of the loop reads at most this much from the host.
+constexpr size_t   kMaxReadPerTurn        = 256u * 1024u;
 
 constexpr const char* kRegListenerTable = "ces.conn.listener";
 constexpr const char* kRegConnsTable    = "ces.conn.relay.live";
@@ -3043,14 +3045,19 @@ void drain_think(Isolate* iso) {
   }
 }
 
+// Each turn takes at least one reply, also when the timers used its budget. The
+// replies wait outside the heap of the isolate, so a program that takes none
+// would fill the memory of the worker.
 void drain_io_completions(Isolate* iso, StepBudget& step) {
-  while (!iso->io_ready.empty() && !iso->dead && !step.exhausted()) {
+  bool took = false;
+  while (!iso->io_ready.empty() && !iso->dead && !(took && step.exhausted())) {
     drain_think(iso);
     if (iso->dead) return;
     Frame f = std::move(iso->io_ready.front());
     iso->io_ready.pop_front();
     auto it = iso->io_waiters.find(f.corr_id);
     if (it == iso->io_waiters.end()) continue;
+    took = true;
     lua_State* co = it->second.co;
     IoDecoder decode = std::move(it->second.decode);
     iso->io_waiters.erase(it);
@@ -3797,9 +3804,12 @@ void process_rx_frames(Worker& w) {
 
 void read_socket_nonblocking(Worker& w) {
   uint8_t tmp[65536];
-  for (;;) {
+  // Not until the socket is empty: the isolates take their replies between two
+  // turns, and the next poll sees what is left.
+  for (size_t got = 0; got < kMaxReadPerTurn;) {
     ssize_t r = ::read(w.sock_fd, tmp, sizeof(tmp));
     if (r > 0) {
+      got += static_cast<size_t>(r);
       w.rx_buf.insert(w.rx_buf.end(), tmp, tmp + r);
       // Avoid unbounded RX buffering before parsing.
       if (w.rx_buf.size() - w.rx_off >= 256 * 1024) {

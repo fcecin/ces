@@ -1189,4 +1189,63 @@ BOOST_AUTO_TEST_CASE(ARowOfSlowStartsDoesNotEndTheWorker) {
   cc.disconnect();
 }
 
+// The replies of the server wait outside the heap of an isolate. A program whose
+// timers fill each turn of the loop still takes them, so they do not pile up in
+// the memory of the worker.
+BOOST_AUTO_TEST_CASE(RepliesDoNotPileUpInTheWorker) {
+  ScaleServer env([](CesConfig& cfg) { cfg.computeWorkerCount = 1; });
+  env.uploadFile(env.alice, "/p/greedy.lua", R"lua(
+local got, timers = 0, {}
+function on_l2call(memo)
+  if memo == "got" then return tostring(got) end
+  ces.kv:put("k", string.rep("x", 1048576), 1000)
+  for _ = 1, 150 do
+    ces.spawn(function()
+      if #(ces.kv:get("k") or "") == 1048576 then got = got + 1 end
+      if got == 150 then for _, t in ipairs(timers) do ces.cancel(t) end end
+    end)
+  end
+  -- The last task, so all the requests are out when the timers start.
+  ces.spawn(function()
+    for i = 1, 64 do
+      timers[i] = ces.every(1, function()
+        local t = ces.now()
+        while ces.now() - t < 100 do end
+      end)
+    end
+  end)
+  return "started"
+end
+ces.run()
+)lua");
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", env.rpcPort, env.alice));
+  CesComputeClient::ServiceCreateParams p;
+  p.path = "greedy@alice";
+  p.codePath = "/p/greedy.lua";
+  p.initialDeposit = 1'000'000'000;
+  p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::Manual);
+  p.autoStart = true;
+  CesComputeClient::ServiceCreateResult r;
+  CES_REQUIRE_OK(cc.serviceCreate(p, r));
+  BOOST_REQUIRE(env.server->computeHandler()->testInstanceOnWorker(r.pid));
+
+  ces::Bytes rep;
+  CES_REQUIRE_OK(cc.callByName("greedy@alice", 0, {'g', 'o'}, rep));
+  BOOST_REQUIRE_EQUAL(std::string(rep.begin(), rep.end()), "started");
+  uint64_t peak = 0;
+  const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+  while (std::chrono::steady_clock::now() < end) {
+    peak = std::max(peak, env.server->computeHandler()->totalWorkerRssBytes());
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  // REQUIRE: before the fix the program never answers the next call.
+  BOOST_REQUIRE_LT(peak, 80ull * 1024 * 1024);
+  BOOST_CHECK(waitUntil([&] {
+    CES_REQUIRE_OK(cc.callByName("greedy@alice", 0, {'g', 'o', 't'}, rep));
+    return std::string(rep.begin(), rep.end()) == "150";
+  }, kTestWaitLimit, std::chrono::milliseconds(200)));
+  cc.disconnect();
+}
+
 BOOST_AUTO_TEST_SUITE_END()
