@@ -3864,9 +3864,11 @@ void handle_spawn(Worker& w, const uint8_t* body, size_t len) {
   // Hard invariant: JIT must remain off in shared multi-isolate workers so
   // LUA_MASKCOUNT hooks always fire deterministically.
   luaJIT_setmode(L, 0, LUAJIT_MODE_ENGINE | LUAJIT_MODE_OFF);
-  // Keep isolate heaps tight (collect eagerly rather than doubling to 2x).
-  lua_gc(L, LUA_GCSETPAUSE, 120);
-  lua_gc(L, LUA_GCSETSTEPMUL, 250);
+  // Collect when the heap is 1.5 times the live data, and do the full cycle at
+  // once. In small steps, a few large strings (file_read of 1 MB) fill the heap
+  // before a cycle ends, and LuaJIT does not collect when an allocation fails.
+  lua_gc(L, LUA_GCSETPAUSE, 150);
+  lua_gc(L, LUA_GCSETSTEPMUL, 1000000);
 
   Isolate* raw = iso.get();
   w.isolates[inst_id] = std::move(iso);

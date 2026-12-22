@@ -1563,4 +1563,47 @@ ces.run()
   cc.disconnect();
 }
 
+// A micro service can read much more than its memory, one piece at a time.
+BOOST_AUTO_TEST_CASE(ManyLargePiecesFitInASmallHeap) {
+  ScaleServer env([](CesConfig& cfg) { cfg.computeWorkerCount = 1; });
+  // No two places of the file have the same bytes: equal strings are one object.
+  std::string data(1024 * 1024, '\0');
+  uint32_t x = 1;
+  for (char& c : data) { x = x * 1664525u + 1013904223u; c = static_cast<char>(x >> 24); }
+  env.uploadFile(env.alice, "/p/data.bin", data);
+  env.uploadFile(env.alice, "/p/pieces.lua", R"lua(
+function on_l2call(memo)
+  if memo == "read" then
+    local n = 0
+    for i = 1, 40 do
+      local part, err = ces.file_read("/p/data.bin", i * 1000, 900000)
+      if not part then return "error " .. tostring(err) end
+      n = n + #part
+    end
+    return tostring(n / 900000)
+  end
+  local text, piece = "", string.rep("x", 10240)
+  for i = 1, 100 do text = text .. piece end
+  return tostring(#text)
+end
+ces.run()
+)lua");
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", env.rpcPort, env.alice));
+  CesComputeClient::ServiceCreateParams p;
+  p.path = "pieces@alice";
+  p.codePath = "/p/pieces.lua";
+  p.initialDeposit = 50'000'000;
+  p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::Manual);
+  p.autoStart = true;
+  CesComputeClient::ServiceCreateResult r;
+  CES_REQUIRE_OK(cc.serviceCreate(p, r));
+  ces::Bytes rep;
+  CES_REQUIRE_OK(cc.callByName("pieces@alice", 0, {'r', 'e', 'a', 'd'}, rep));
+  BOOST_CHECK_EQUAL(std::string(rep.begin(), rep.end()), "40");
+  CES_REQUIRE_OK(cc.callByName("pieces@alice", 0, {}, rep));
+  BOOST_CHECK_EQUAL(std::string(rep.begin(), rep.end()), "1024000");
+  cc.disconnect();
+}
+
 BOOST_AUTO_TEST_SUITE_END()
