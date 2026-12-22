@@ -8799,6 +8799,11 @@ void CesServer::executeRpc(std::shared_ptr<PendingRpc> pending) {
       [this, pending]() { completeRpc(pending, CES_ERROR_INTERNAL, {}); });
     return;
   }
+  // RUDP finds a channel by its address, and the rpc socket gives an IPv4
+  // source as ::ffff:a.b.c.d.
+  if (addr.is_v4())
+    addr = boost::asio::ip::make_address_v6(boost::asio::ip::v4_mapped,
+                                            addr.to_v4());
   minx::SockAddr peer(addr, pending->port);
   // Channel ID from the OS CSPRNG. rpcTaskIO_ is a single thread, so a
   // function-local random_device is fine. An id that a live session to this

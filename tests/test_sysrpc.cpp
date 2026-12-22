@@ -139,7 +139,8 @@ public:
 
   // Starts the mock server on an ephemeral port. Returns the bound
   // port on success, 0 on failure.
-  uint16_t start() {
+  uint16_t start(const boost::asio::ip::address_v6& bindTo =
+                   boost::asio::ip::address_v6::loopback()) {
     minx_ = std::make_unique<minx::Minx>(
       &listener_, minx::MinxConfig{
         .instanceName = "mock",
@@ -162,7 +163,7 @@ public:
     }
 
     port_ = minx_->openSocket(
-      boost::asio::ip::address_v6::loopback(), 0,  // 0 = ephemeral
+      bindTo, 0,  // 0 = ephemeral
       netIO_, taskIO_);
     if (port_ == 0) return 0;
 
@@ -589,8 +590,8 @@ ces::Bytes buildGatewayInput(uint16_t port,
 
 // Build the gateway VM program bytecode. Reads (port, fileKey,
 // followupKey) from its input buffer, writes the literal host
-// "::1" into a scratch region, and issues sysRpc.
-AssetData buildGatewayProgram() {
+// into a scratch region, and issues sysRpc.
+AssetData buildGatewayProgram(const std::string& hostText = "::1") {
   VmProgram pgm;
 
   // Input layout in cells:
@@ -602,22 +603,22 @@ AssetData buildGatewayProgram() {
   //   cell 16 = port (copied from input cell 0)
   //   cell 20..23 = file head key (copied from input cells 1..4)
   //   cell 24..27 = followup key (copied from input cells 5..8)
-  //   cell 32 = host string "::1" (3 bytes, fits in one cell)
+  //   cell 32 = host string
 
   pgm.copy(16, CESVM_IO_INPUT + 0, 1);
   pgm.copy(20, CESVM_IO_INPUT + 1, 4);
   pgm.copy(24, CESVM_IO_INPUT + 5, 4);
 
-  // Write "::1" into cell 32. writeBytesToIo takes the destination
+  // Write the host into cell 32. writeBytesToIo takes the destination
   // cell index and an ASCII byte buffer.
-  const uint8_t host[3] = {':', ':', '1'};
-  pgm.writeBytesToIo(32, host, 3);
+  pgm.writeBytesToIo(32, reinterpret_cast<const uint8_t*>(hostText.data()),
+                     hostText.size());
 
-  // Fire SYS_RPC. hostCell=Imm(32), hostLen=Imm(3), port=Ref(16)
-  // so the opcode dereferences cell 16 for the actual u16 value.
+  // Fire SYS_RPC. hostCell=Imm(32), port=Ref(16) so the opcode
+  // dereferences cell 16 for the actual u16 value.
   pgm.sysRpc({
     .hostCell = Imm(32),
-    .hostLen  = Imm(3),
+    .hostLen  = Imm(hostText.size()),
     .port     = Ref(16),
     .fileHead = Imm(20),
     .followup = Imm(24),
@@ -819,6 +820,41 @@ BOOST_AUTO_TEST_CASE(LargeRpc_Rot13Double) {
   BOOST_CHECK_MESSAGE(matched, "Response did not match expected. "
                       "got.size()=" << got.size()
                       << " expected.size()=" << expected.size());
+}
+
+// The host of a SYS_RPC can be an IPv4 address.
+BOOST_AUTO_TEST_CASE(SmallRpc_Ipv4Host) {
+  mock->stop();
+  mock = std::make_unique<MockRpcServer>(&rot13DoubleTransform);
+  mockPort = mock->start(boost::asio::ip::address_v6::any());
+  BOOST_REQUIRE(mockPort > 0);
+
+  minx::Hash gatewayKey{}; gatewayKey[0] = 0xC4;
+  CES_REQUIRE_OK(client->createAsset(gatewayKey, buildGatewayProgram("127.0.0.1"), 1));
+  minx::Hash followupKey{}; followupKey[0] = 0xC5;
+  CES_REQUIRE_OK(client->createAsset(followupKey, buildNoopFollowup(), 1));
+
+  minx::Hash fileKey{}; fileKey[0] = 0xC6;
+  const ces::Bytes requestBody(50, 'a');
+  CES_REQUIRE_OK(ramfilePut(*client, fileKey, requestBody.data(), requestBody.size(), 1));
+
+  uint64_t vmError = 0, budgetUsed = 0;
+  ces::Bytes output;
+  CES_REQUIRE_OK(client->runAsset(gatewayKey, 10'000'000,
+                                  buildGatewayInput(mockPort, fileKey, followupKey),
+                                  vmError, budgetUsed, output));
+  BOOST_REQUIRE_EQUAL(vmError, CESVM_OK);
+
+  const ces::Bytes expected = rot13DoubleTransform(requestBody);
+  bool matched = false;
+  for (int i = 0; i < 60 && !matched; ++i) {   // up to about 6 seconds
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    ces::Bytes got;
+    RamfileHeader hdr;
+    matched = ramfileGet(*client, fileKey, got, &hdr, nullptr) == CES_OK &&
+              got == expected;
+  }
+  BOOST_CHECK_MESSAGE(matched, "no response from an IPv4 host");
 }
 
 BOOST_AUTO_TEST_SUITE_END()
