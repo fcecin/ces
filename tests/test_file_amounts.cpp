@@ -312,4 +312,37 @@ BOOST_AUTO_TEST_CASE(ACreateThatFailsOnTheDiskGivesTheDepositBack) {
   make(name);   // the name is free
 }
 
+// A /p/cas/ file that an operator banned keeps its ban when its rent runs out.
+// Only its bytes go.
+BOOST_AUTO_TEST_CASE(TheDailySweepKeepsABan) {
+  const std::string stage = home + "stage.bin";
+  uint64_t bal = 0, cost = 0;
+  CES_REQUIRE_OK(mine.create(stage, 1 << 20, 0, 100'000'000, bal, cost));
+  std::string cas;
+  minx::Hash sha;
+  bool dedup = false;
+  CES_REQUIRE_OK(mine.sealCas(stage, cas, sha, bal, dedup));
+  FileHandler* fh = server->fileHandler();
+  std::array<uint8_t, 32> prog{};
+  BOOST_REQUIRE(fh->readProgramPubkey(cas, prog));
+  BOOST_REQUIRE(fh->quarantineFile(cas, "policy", "test"));
+
+  // The balance is gone, and 1 MB at 6.5 times the price owes rent at once.
+  minx::Hash pk;
+  std::memcpy(pk.data(), prog.data(), pk.size());
+  BOOST_REQUIRE(server->_l2DebitProgramAccountSync(
+      pk, server->_l2ProgramAccountBalanceSync(pk)).ok);
+  fh->_testPinRentBp(65000);
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  fh->sweepQuarantine();
+  fh->_testPinRentBp(0);
+
+  CesFileClient::StatInfo st{};
+  BOOST_CHECK_EQUAL(mine.stat(cas, st), CES_ERROR_QUARANTINED);
+  BOOST_CHECK(!fs::exists(dir / "cesfilestore" / cas.substr(1)));
+  // The same bytes do not come back.
+  CES_REQUIRE_OK(mine.create(stage, 1 << 20, 0, 100'000'000, bal, cost));
+  BOOST_CHECK_EQUAL(mine.sealCas(stage, cas, sha, bal, dedup), CES_ERROR_QUARANTINED);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

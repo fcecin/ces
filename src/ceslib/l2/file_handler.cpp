@@ -6155,6 +6155,19 @@ size_t FileHandler::sweepQuarantine() {
     }
     if (!ttlDead && !rentDead) continue;
 
+    // A ban under /p/cas/ or /p/key/ stays until the TTL, as in gcReclaim. When
+    // only its rent ran out, the content goes and the sidecar stays.
+    if (!ttlDead && isReservedPublicPath(name)) {
+      std::error_code rmec;
+      std::filesystem::remove(cPath, rmec);
+      const uint64_t freed = sc.size;
+      sc.size = 0;
+      if (!writeSidecar(sPath, sc)) continue;
+      std::lock_guard lk(storeMetaMutex_);
+      adjustStoreMeta(this, dir, 0, -static_cast<int64_t>(freed));
+      continue;
+    }
+
     uint64_t size = sc.size;
     std::string ownerHex = hexOf(sc.owner_pubkey.data(), sc.owner_pubkey.size());
     if (ttlDead) refundProgramAccountToOwner(server_, sc);
