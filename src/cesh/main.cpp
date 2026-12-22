@@ -1688,6 +1688,11 @@ int ceshRun(int argc, char* argv[]) {
     da.signerKey   = actorKey;
     da.verbose     = dial_verbose_arg;
     da.raw         = dial_raw_arg;
+    if (!server_key_arg.empty()) {
+      minx::Hash pk{};
+      try { minx::stringToHash(pk, server_key_arg); da.expectedServerPk = pk; }
+      catch (...) { std::cerr << "Error: bad --server-key.\n"; return 1; }
+    }
     if (app.get_subcommand("dial")->count("--line") > 0) {
       // One line out, one line back: no stdin or stdout stream, and a time
       // limit, so a script (or cesh chat) can use it.

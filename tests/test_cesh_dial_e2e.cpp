@@ -776,4 +776,36 @@ BOOST_AUTO_TEST_CASE(UnknownInstanceExits2) {
   ch.pid = -1;
 }
 
+// --server-key pins the server of a dial with a wallet, as it does with
+// --extsign. A wrong key, or text that is not a key, reaches no program.
+BOOST_AUTO_TEST_CASE(ServerKeyPinsAWalletDial) {
+  const std::string path = "/h/" + ownerKey.getPublicKeyHexStr() + "/echo_pin.lua";
+  uploadScript(path,
+    "ces.conn.set_listener({\n"
+    "  on_data = function(conn, data) conn:write(data) end,\n"
+    "})\n"
+    "ces.conn.run()\n");
+  uint64_t pid = launchScript(path);
+  BOOST_REQUIRE(pid > 0);
+  BOOST_REQUIRE(ces::waitInstanceListening(*server, pid));
+
+  auto dial = [&](const std::string& key) {
+    return ces::e2e::runShell(
+      "CESH_WALLET=" + ownerWalletInline(ownerKey) + " timeout -k 3 60 " +
+      ces::e2e::findCeshBinary() + " -l fatal --server localhost --rpc-port " +
+      std::to_string(rpcPort) + " --server-key " + key + " dial " + std::to_string(pid) +
+      " --line ping < /dev/null", 60);
+  };
+  auto right = dial(server->_serverKeyPair().getPublicKeyHexStr());
+  BOOST_CHECK_EQUAL(right.exitCode, 0);
+  BOOST_CHECK_EQUAL(right.out, "ping\n");
+
+  auto wrong = dial(KeyPair().getPublicKeyHexStr());
+  BOOST_CHECK_EQUAL(wrong.exitCode, 1);
+  BOOST_CHECK_MESSAGE(wrong.out.find("connect:") != std::string::npos, wrong.out);
+
+  BOOST_CHECK_EQUAL(dial("nothex").exitCode, 1);
+  killScript(pid);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
