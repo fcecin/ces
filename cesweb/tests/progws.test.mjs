@@ -610,3 +610,38 @@ setInterval(() => {
     cleanup();
   }
 });
+
+test('a visitor over the input rate is slowed down and not cut off', async () => {
+  const { cfg, dir, cleanup } = makeTemp();
+  const fakeRpc = {
+    async ping() { return { status: 'ok', rpcPort: 53831, serverPublicKey: 'bb'.repeat(32) }; },
+    async serviceResolve() {
+      return { exists: true, isService: true, state: 'online', acceptsConn: true, canWake: true, path: '/p/up' };
+    },
+    async close() {},
+  };
+  const resolver = new NodeResolver({ node: cfg.node, rpc: fakeRpc });
+  const serviceProxy = new ServiceProxy({ config: cfg, resolver, rpc: fakeRpc });
+  const progWs = new ProgWsManager({
+    cesh: createFakeDialScript(dir, 'echo'), resolver, serviceProxy, inputBps: 4096, log: () => {},
+  });
+  const gw = createGateway(cfg, { rpc: fakeRpc, resolver, serviceProxy, progWs, log: () => {} });
+  const { port } = await gw.listen();
+  try {
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/service/up/ws`);
+    const got = [];
+    let closed = false;
+    ws.on('message', (d) => got.push(d.length));
+    ws.on('close', () => { closed = true; });
+    await new Promise((resolve, reject) => { ws.on('open', resolve); ws.on('error', reject); });
+    const t0 = Date.now();
+    for (let i = 0; i < 4; i++) ws.send('x'.repeat(3000));       // 12 KB at 4 KB each second
+    while (got.length < 5 && !closed && Date.now() - t0 < 10_000) await new Promise((r) => setTimeout(r, 20));
+    assert.equal(closed, false, 'the visitor must not be cut off');
+    assert.deepEqual(got.slice(1), [3000, 3000, 3000, 3000]);    // got[0] is the handshake
+    ws.close();
+  } finally {
+    await gw.close();
+    cleanup();
+  }
+});

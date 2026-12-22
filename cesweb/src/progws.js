@@ -234,6 +234,7 @@ export class ProgWsManager {
       lastActive: Date.now(),
       winStart: Date.now(),
       winBytes: 0,
+      resumeTimer: null,
       totalIn: 0,
       totalOut: 0,
       timer: null,
@@ -360,7 +361,15 @@ export class ProgWsManager {
       s.winBytes = 0;
     }
     s.winBytes += buf.length;
-    if (s.winBytes > this.inputBps) return this._teardown(s, 'input rate exceeded', true);
+    // Over the rate, read no more until these bytes had their time. The sender waits, as
+    // on a slow line.
+    if (s.winBytes > this.inputBps && !s.resumeTimer) {
+      s.ws.pause();
+      s.resumeTimer = setTimeout(() => {
+        s.resumeTimer = null;
+        s.ws.resume();
+      }, s.winStart + (s.winBytes * 1000) / this.inputBps - now);
+    }
     s.totalIn += buf.length;
     if (s.totalIn > this.maxBytes) return this._teardown(s, 'input limit reached', true);
 
@@ -443,6 +452,10 @@ export class ProgWsManager {
       fn(false, reason, { left: true });
     }
     if (s.timer) clearInterval(s.timer);
+    if (s.resumeTimer) {
+      clearTimeout(s.resumeTimer);
+      s.ws.resume();   // a paused socket does not see the answer to a close
+    }
     const child = s.child;
     s.child = null;
     if (child && child.pid !== undefined && child.exitCode === null && child.signalCode === null) {
