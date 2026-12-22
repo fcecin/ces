@@ -203,4 +203,54 @@ BOOST_AUTO_TEST_CASE(TheFrontPageHasThirtyStories) {
   BOOST_CHECK(page.find("/s4\"") == std::string::npos);
 }
 
+// One dial makes one registration, whatever comes after the line.
+BOOST_FIXTURE_TEST_CASE(OneDialRegistersOneTime, LuaConnFixture) {
+  std::string src = "ces.log = function() end\n" + readExtSource("cwb");
+  auto edit = [&](const std::string& from, const std::string& to) {
+    const size_t at = src.find(from);
+    BOOST_REQUIRE_MESSAGE(at != std::string::npos, from);
+    src.replace(at, from.size(), to);
+  };
+  edit("local function same_instance(source, rpc_port, pubkey)\n",
+       "local function same_instance(source, rpc_port, pubkey)\n"
+       "  CHECKS = (CHECKS or 0) + 1; ces.sleep(500); do return false end\n");
+  edit("No applications are currently registered.",
+       "checks=\" .. (CHECKS or 0) .. \".");
+  const std::string path = "/h/" + ownerKey.getPublicKeyHexStr() + "/cwb.lua";
+  uploadScript(path, src);
+  const uint64_t pid = launchScript(path);
+  BOOST_REQUIRE(waitInstanceListening(*server, pid));
+
+  auto dial = [&](PlexLuaPeer& p) {
+    BOOST_REQUIRE(p.start() != 0);
+    ces::BindDigest bindDigest{};
+    BOOST_REQUIRE(p.bind(rpcPort, userKey, bindDigest));
+    auto r = p.attach(userKey, bindDigest, pid);
+    CES_REQUIRE_RC_EQ(r.status, CES_OK);
+  };
+  auto write = [&](PlexLuaPeer& p, const std::string& s) {
+    BOOST_REQUIRE(peerWrite(p, ces::Bytes(s.begin(), s.end())));
+  };
+  PlexLuaPeer app;
+  dial(app);
+  write(app, "REGISTER|x|/s/x.lua||1\n");
+  for (int i = 0; i < 5; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    write(app, "x");
+  }
+
+  PlexLuaPeer browser;
+  dial(browser);
+  write(browser, "GET / HTTP/1.1\r\n\r\n");
+  std::string page;
+  for (;;) {
+    ces::Bytes chunk;
+    if (peerReadSome(browser, chunk, 65536) == 0) break;
+    page.append(chunk.begin(), chunk.end());
+  }
+  BOOST_CHECK_MESSAGE(page.find("checks=1.") != std::string::npos,
+                      page.substr(page.find("checks=") == std::string::npos
+                                    ? 0 : page.find("checks="), 20));
+}
+
 BOOST_AUTO_TEST_SUITE_END()

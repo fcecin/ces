@@ -124,7 +124,8 @@ local function register(line, pubkey)
   local name, source, description, port =
       line:match("^REGISTER|([^|]+)|([^|]+)|([^|]*)|(%d+)$")
   port = tonumber(port)
-  if not name or #name > 64 or #description > 240 or not port or port < 1 or port > 65535 then
+  if not name or #name > 64 or #source > 512 or source:find("%c") or
+     #description > 240 or not port or port < 1 or port > 65535 then
     return "ERR bad registration"
   end
   if source:sub(1, 3) ~= "/s/" then return "ERR source" end
@@ -140,6 +141,7 @@ end
 ces.conn.set_listener({
   on_open = function(conn) conn.buf = "" end,
   on_data = function(conn, data)
+    if conn.registering then return end       -- one dial, one registration
     conn.buf = (conn.buf or "") .. data
     if #conn.buf > REQUEST_MAX then
       conn:write("ERR request too large\n"); conn:close(); return
@@ -147,6 +149,7 @@ ces.conn.set_listener({
     if conn.buf:sub(1, 9) == "REGISTER|" then
       local line = conn.buf:match("^([^\n]*)\n")
       if line then
+        conn.registering = true
         local pubkey = conn.pubkey
         -- Native client calls yield. Connection callbacks are not coroutines,
         -- so validation must run in a behavior rather than inside on_data.
