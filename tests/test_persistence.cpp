@@ -2139,4 +2139,45 @@ BOOST_AUTO_TEST_CASE(ALargeAliasLogStartsASnapshot) {
   fs::remove_all(pDir, ec);
 }
 
+// The link of an account can outlive its cell, and the id can go to another
+// account. A delete by the first account leaves the cell of the other alone.
+BOOST_AUTO_TEST_CASE(DeleteAliasNeverTakesTheCellOfAnother) {
+  fs::path pDir = makeUniqueTempDir("ces_alias_stale");
+  minx::Hash sPriv;
+  sPriv.fill(0xEE);
+  KeyPair alice, bob;
+  ces::Bytes text(1, 'x');
+  uint32_t aliceId = 0;
+  {
+    CesServer srv(makeTestConfig(pDir, sPriv, 0));
+    srv.start(0);
+    srv._brr(alice.getPublicKeyAsHash(), 1'000'000'000);
+    srv._brr(bob.getPublicKeyAsHash(), 1'000'000'000);
+    srv._drainLogic();
+    CES_REQUIRE_OK(srv.setAlias(alice.getPublicKeyAsHash(), 0, ALIAS_OFF_CONTENT,
+                                text, 0, aliceId));
+    srv.stop();
+  }
+  fs::remove_all(pDir / "aliases");
+  {
+    CesServer srv(makeTestConfig(pDir, sPriv, 0));
+    srv.start(0);
+    srv._drainLogic();
+    BOOST_REQUIRE_EQUAL(srv._aliasIdOf(alice.getPublicKeyAsHash()), aliceId);
+    uint32_t bobId = 0;
+    CES_REQUIRE_OK(srv.setAlias(bob.getPublicKeyAsHash(), 0, ALIAS_OFF_CONTENT,
+                                text, 0, bobId));
+    BOOST_REQUIRE_EQUAL(bobId, aliceId);   // the generator started again
+
+    CES_CHECK_RC_EQ(srv.deleteAlias(alice.getPublicKeyAsHash(), 0),
+                    CES_ERROR_ALIAS_NOT_FOUND);
+    ces::Alias cell;
+    BOOST_REQUIRE(srv.queryAlias(bobId, cell));
+    BOOST_CHECK(cell.getOwner() == Account::getMapKey(bob.getPublicKeyAsHash()));
+    srv.stop();
+  }
+  boost::system::error_code ec;
+  fs::remove_all(pDir, ec);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

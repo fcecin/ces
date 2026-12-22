@@ -3544,7 +3544,10 @@ uint8_t CesServer::deleteAlias(const minx::Hash& originKey,
     return rc;
 
   uint32_t id = origin.data().getAliasId();
-  if (id == 0 || !aliases_.get(id).exists()) {
+  // A stale link can name a cell of another account. It counts as none, as in
+  // setAlias.
+  auto cell = aliases_.get(id);
+  if (id == 0 || !cell.exists() || cell.getOwner() != origin.id) {
     origin.chargeError(errFee);
     return CES_ERROR_ALIAS_NOT_FOUND;
   }
@@ -6637,7 +6640,7 @@ bool CesServer::_l2QueryAccountAliasStringSync(const minx::Hash& accountKey,
     uint32_t aliasId = acc.data().getAliasId();
     if (aliasId == 0) return;
     Alias al{};
-    if (!queryAlias(aliasId, al)) return;
+    if (!queryAlias(aliasId, al) || al.getOwner() != acc.id) return;
     if (al.getOp() != ALIAS_OP_STRING) return;
     const auto& c = al.getContent();
     size_t len = 0;
