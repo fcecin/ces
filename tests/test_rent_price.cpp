@@ -447,4 +447,33 @@ BOOST_AUTO_TEST_CASE(Growth_PaysNothingForTheTimeBefore) {
   fc.disconnect();
 }
 
+// A deposit that does not cover the rent that a file owes would go with the file
+// at its next touch. The server refuses it, and the payer keeps the credits. A
+// deposit that covers the rent saves the file, and takes no rent by itself.
+BOOST_AUTO_TEST_CASE(Deposit_ThatCannotSaveTheFileIsRefused) {
+  fh()->_testPinRentBp(10000);
+  const std::string a = "/h/" + ownerKey.getPublicKeyHexStr() + "/a";
+  const uint64_t hour = rentFor(kMiB, 10000, kHourUs);   // 43690
+  CES_REQUIRE_OK(create(a, kMiB, upfrontAt(kMiB, 10000) + hour));
+  ageFile(a, 10 * kHourUs, 10000);   // it owes ten hours, and can pay one
+
+  CesFileClient fc;
+  fc.setServerPubkey(server->_serverKeyPair().getPublicKeyAsHash());
+  CES_REQUIRE_OK(fc.connect("localhost", rpcPort, ownerKey));
+  const minx::Hash pk = ownerKey.getPublicKeyAsHash();
+  const int64_t before = server->_l2ProgramAccountBalanceSync(pk);
+  uint64_t bal = 0;
+  BOOST_CHECK_EQUAL(fc.deposit(a, 5 * hour, bal), CES_ERROR_INSUFFICIENT_BALANCE);
+  BOOST_CHECK_GT(server->_l2ProgramAccountBalanceSync(pk),
+                 before - static_cast<int64_t>(hour));
+
+  CES_REQUIRE_OK(fc.deposit(a, 20 * hour, bal));
+  BOOST_CHECK_EQUAL(bal, 21 * hour);
+  CesFileClient::StatInfo info;
+  CES_REQUIRE_OK(fc.stat(a, info));
+  BOOST_CHECK_LE(info.fileBalance, 11 * hour);
+  BOOST_CHECK_GE(info.fileBalance + 50, 11 * hour);
+  fc.disconnect();
+}
+
 BOOST_AUTO_TEST_SUITE_END()

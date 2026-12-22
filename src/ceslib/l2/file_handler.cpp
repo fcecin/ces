@@ -2391,10 +2391,11 @@ struct DepositOutcome { uint8_t status; uint64_t balance; };
 
 // DEPOSIT core: credit a file's program account, charged via `bill`. One body,
 // one strand transaction (dedup + debit + credit + balance, atomic).
-// When `targetBalance` is provided, computes accrued rent without deleting an
-// overdue file, credits only the shortfall needed to reach `*targetBalance`
-// net of accrued rent (capped at `amount`), and settles accrued rent atomically
-// when the post-credit balance covers it.
+// It never deletes an overdue file. It refuses a deposit that does not cover the
+// rent that the file owes, because the next touch deletes that file.
+// When `targetBalance` is provided, credits only the shortfall needed to reach
+// `*targetBalance` net of accrued rent (capped at `amount`), and settles
+// accrued rent atomically when the post-credit balance covers it.
 DepositOutcome depositCore(CesServer* server, const std::string& name,
                            uint64_t amount, const L2Billing& bill,
                            std::optional<uint64_t> targetBalance = std::nullopt) {
@@ -2415,7 +2416,7 @@ DepositOutcome depositCore(CesServer* server, const std::string& name,
 
   const uint64_t now = getMicrosSinceEpoch();
   const uint64_t indexNow = server->fileHandler()->rentIndex();
-  const uint64_t owed = (targetBalance && !isServerZone(sc.name) && sc.type != kFileTypeKv)
+  const uint64_t owed = (!isServerZone(sc.name) && sc.type != kFileTypeKv)
                             ? owedRentOf(sc, cfg.feeFileRent, now, indexNow)
                             : 0;
   minx::Hash prog{};
@@ -2433,10 +2434,12 @@ DepositOutcome depositCore(CesServer* server, const std::string& name,
       toCredit = (wantGross > curBal)
                      ? std::min<uint64_t>(amount, wantGross - curBal)
                      : 0;
-      if (owed > 0 && addAmounts(curBal, toCredit) < owed) {
-        status = CES_ERROR_INSUFFICIENT_BALANCE;
-        return;
-      }
+    }
+    // Credits that a call in flight holds for the file count as its own, as in
+    // chargeRentOrDelete.
+    if (addAmounts(addAmounts(curBal, toCredit), heldFor(server, sc)) < owed) {
+      status = CES_ERROR_INSUFFICIENT_BALANCE;
+      return;
     }
     const uint64_t cost = addAmounts(cfg.feeQuery, toCredit);
     L2ChargeResult c = bill(t, cost);

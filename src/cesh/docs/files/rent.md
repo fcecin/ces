@@ -24,6 +24,8 @@ pays:
   file. After that, the path gives `CES_ERROR_FILE_NOT_FOUND`.
 - Anyone can deposit into any file (`cesh file deposit`). Only the owner can
   withdraw. Thus keeping a file alive is something anyone can do.
+- A deposit that does not cover the rent that the file owes already gives
+  `CES_ERROR_INSUFFICIENT_BALANCE` and takes nothing.
 - A reader pays a read fee per KB, and the owner's price per KB if the
   owner set one (`cesh file set-price`). The owner does not pay its own
   price.
