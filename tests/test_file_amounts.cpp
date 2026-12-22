@@ -390,4 +390,29 @@ BOOST_AUTO_TEST_CASE(NobodyMakesAFileInsideAStore) {
   CES_CHECK_OK(theirs.create("/p/board.kv.txt", 1, 0, 1'000'000, a, b));   // a neighbor is no child
 }
 
+// A kv file has no balance that pays rent, so it takes no deposit. The payer
+// keeps the credits. A key of the store takes one.
+BOOST_AUTO_TEST_CASE(AKvFileTakesNoDeposit) {
+  const std::string source = home + "src.lua", kv = home + "a.kv";
+  make(source);
+  FileExecReq r = req(kKvCreate, kv, owner);
+  r.sourceName = source;
+  CES_REQUIRE_OK(exec(r));
+  r = req(kKvPut, kv, owner);
+  r.sourceName = source;
+  r.key = {'k'};
+  r.value = {'v'};
+  r.amount = 1000;
+  CES_REQUIRE_OK(exec(r));
+
+  const minx::Hash pk = other.getPublicKeyAsHash();
+  const int64_t before = server->_l2ProgramAccountBalanceSync(pk);
+  uint64_t bal = 0;
+  BOOST_CHECK_EQUAL(theirs.deposit(kv, 500'000'000, bal), CES_ERROR_BAD_INPUT);
+  BOOST_CHECK_GT(server->_l2ProgramAccountBalanceSync(pk), before - 100'000'000);
+  CES_CHECK_OK(theirs.kvDeposit(kv, {'k'}, 5000, bal));
+  BOOST_CHECK_EQUAL(bal, 6000u);
+  BOOST_CHECK_EQUAL(theirs.deposit("/s/index.html", 1000, bal), CES_ERROR_BAD_INPUT);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

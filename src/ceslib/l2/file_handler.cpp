@@ -2408,6 +2408,10 @@ DepositOutcome depositCore(CesServer* server, const std::string& name,
   if (!readSidecar(sPath, sc)) return { CES_ERROR_FILE_NOT_FOUND, 0 };
   if (sc.quarantined)
     return { isReservedPublicPath(name) ? CES_ERROR_QUARANTINED : CES_ERROR_FILE_NOT_FOUND, 0 };
+  // The keys of a kv file pay their own rent (KV_DEPOSIT), and a generated /s/
+  // page has no account. Credits here would pay for nothing.
+  if (!hasProgramAccount(sc.type) || !sidecarHasProgramAccount(sc))
+    return { CES_ERROR_BAD_INPUT, 0 };
 
   const uint64_t now = getMicrosSinceEpoch();
   const uint64_t indexNow = server->fileHandler()->rentIndex();

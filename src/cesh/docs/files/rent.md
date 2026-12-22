@@ -18,6 +18,8 @@ pays:
   more.
 - The rent price follows how full the server's store is. An empty store
   costs much less than a full one.
+- A key-value store has no balance of its own. Each key has one (see
+  [Key-value store](../lua/store.md)).
 - When the balance cannot pay the rent that is owed, the server deletes the
   file. After that, the path gives `CES_ERROR_FILE_NOT_FOUND`.
 - Anyone can deposit into any file (`cesh file deposit`). Only the owner can
