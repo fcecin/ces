@@ -240,12 +240,9 @@ void dispatchThink(std::shared_ptr<CesPlexRequest> req, ces::Bytes pre,
     drainThenFinish(req, reply, textLen, CES_ERROR_BAD_INPUT);
     return;
   }
-  auto text = std::make_shared<ces::Bytes>(textLen);
-  boost::asio::async_read(
-    *req->stream, boost::asio::buffer(*text),
-    [req, reply, text, textHash, path, flags, chat, self](
-        const boost::system::error_code& ec, std::size_t) {
-      if (ec) return;   // stream dead
+  req->readBody(textLen,
+    [req, reply, textHash, path, flags, chat, self](
+        std::shared_ptr<ces::Bytes> text) {
       minx::Hash got = ces::sha256(text->data(), text->size());
       if (std::memcmp(got.data(), textHash.data(), 32) != 0) {
         reply->finish(CES_ERROR_BAD_INPUT);

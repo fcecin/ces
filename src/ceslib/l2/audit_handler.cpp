@@ -2077,12 +2077,9 @@ void AuditHandler::serve(std::shared_ptr<minx::RudpStream> stream,
       return;
     }
 
-    auto scriptBytes = std::make_shared<ces::Bytes>(scriptLen);
-    boost::asio::async_read(
-        *req->stream, boost::asio::buffer(*scriptBytes),
-        [self, req, reply, signer, scriptBytes, scriptHash](
-            const boost::system::error_code& ec, std::size_t) {
-          if (ec) return;
+    req->readBody(scriptLen,
+        [self, req, reply, signer, scriptHash](
+            std::shared_ptr<ces::Bytes> scriptBytes) {
           if (self->stopped_.load()) {
             reply->finish(CES_ERROR_DISABLED);
             return;

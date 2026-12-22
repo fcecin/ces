@@ -201,6 +201,35 @@ void CesPlexRequest::respondAndClose(uint8_t status, ces::Bytes preamble) {
   stream.reset();
 }
 
+namespace {
+
+void readBodyStep(std::shared_ptr<CesPlexRequest> req, size_t len,
+                  std::shared_ptr<ces::Bytes> body,
+                  std::function<void(std::shared_ptr<ces::Bytes>)> done) {
+  const size_t have = body->size();
+  if (have == len) { done(std::move(body)); return; }
+  // The first step is small, and each next one is as large as what came.
+  const size_t step = std::min(len - have, std::max<size_t>(have, 4096));
+  body->resize(have + step);
+  auto& stream = *req->stream;
+  const auto into = boost::asio::buffer(body->data() + have, step);
+  boost::asio::async_read(
+    stream, into,
+    [req = std::move(req), len, body = std::move(body), done = std::move(done)]
+    (const boost::system::error_code& ec, std::size_t) mutable {
+      if (ec) return;   // stream dead
+      readBodyStep(std::move(req), len, std::move(body), std::move(done));
+    });
+}
+
+} // namespace
+
+void CesPlexRequest::readBody(
+    size_t len, std::function<void(std::shared_ptr<ces::Bytes>)> done) {
+  readBodyStep(shared_from_this(), len, std::make_shared<ces::Bytes>(),
+               std::move(done));
+}
+
 CesPlexReplyStream::CesPlexReplyStream(std::shared_ptr<CesPlexRequest> req)
   : req_(std::move(req)) {}
 

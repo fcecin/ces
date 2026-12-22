@@ -6,6 +6,7 @@
 
 #define BOOST_TEST_DYN_LINK
 #include "test_common.h"
+#include "test_compute_wait.h"
 #include "test_e2e_common.h"
 
 #include <ces/l2/file_client.h>
@@ -15,7 +16,10 @@
 #include <ces/server.h>
 
 #include <chrono>
+#include <fstream>
 #include <thread>
+
+#include <unistd.h>
 
 using namespace ces;
 
@@ -230,6 +234,57 @@ BOOST_FIXTURE_TEST_CASE(ACopyOfAReadGetsNoData, L2EdgeFixture) {
   BOOST_CHECK(copy.empty());
   cpc.disconnect();
   fc.disconnect();
+}
+
+// A body that a client promises and does not send takes no memory of the server.
+// The key needs no account to promise one.
+BOOST_AUTO_TEST_CASE(APromisedBodyTakesNoMemory) {
+  blog::init();
+  blog::set_level(blog::fatal);
+  const fs::path dir = makeUniqueTempDir("promise");
+  minx::Hash priv;
+  priv.fill(0xA8);
+  CesConfig cfg = makeTestConfig(dir, priv, std::numeric_limits<uint64_t>::max());
+  cfg.rpcPort = 0;
+  cfg.rpcAutoPort = true;
+  cfg.cesplexMounts = {{"/ces/think/1", "builtin:think"}};
+  cfg.thinkMaxInputBytes = 256u << 20;
+  {
+    CesServer server(cfg);
+    BOOST_REQUIRE(server.start(0) > 0);
+    CesPlexClient plex;
+    plex.setServerPubkey(server._serverKeyPair().getPublicKeyAsHash());
+    CES_REQUIRE_OK(plex.connect("localhost", server._rpcBoundPort(), "/ces/think/1", KeyPair()));
+
+    constexpr uint8_t kVerbThink = 1;
+    ces::Bytes pre;
+    ces::Buffer::put<uint32_t>(pre, CES_NONCELESS);
+    ces::Buffer::put<uint32_t>(pre, cfg.thinkMaxInputBytes);   // the length of the text
+    pre.insert(pre.end(), 32, 0);                              // its hash
+    const auto env = plex.buildEnvelope(kVerbThink, pre);
+
+    auto rss = [] {
+      std::ifstream f("/proc/self/statm");
+      size_t pages = 0, resident = 0;
+      f >> pages >> resident;
+      return resident * static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    };
+    const size_t before = rss();
+    // Sends the head only, and waits 3 s for an answer that cannot come.
+    std::thread waiting([&] {
+      ces::Bytes out;
+      plex.channel()->driveStreamVerb(kVerbThink, env, {}, nullptr, std::chrono::seconds(3),
+                                      std::chrono::seconds(3), 0, out);
+    });
+    const bool grew = waitUntil([&] { return rss() > before + (64u << 20); },
+                                std::chrono::seconds(2));
+    waiting.join();
+    BOOST_CHECK_MESSAGE(!grew, "the server took the memory of a body that did not come");
+    plex.disconnect();
+    server.stop();
+  }
+  boost::system::error_code ec;
+  fs::remove_all(dir, ec);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

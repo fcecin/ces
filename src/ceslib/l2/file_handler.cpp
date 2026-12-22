@@ -2227,13 +2227,9 @@ void dispatchWrite(std::shared_ptr<ReqCtx> ctx, ces::Bytes pre) {
   uint32_t reqNonce = ctx->reqNonce;
   uint64_t sigHash = ctx->reqSigHash;
   int64_t errFee = static_cast<int64_t>(reqServer(ctx)->_config().getFeeError());
-  auto body = std::make_shared<ces::Bytes>(length);
-
-  boost::asio::async_read(
-    *ctx->stream, boost::asio::buffer(*body),
-    [ctx, offset, contentHash, name, signer, reqNonce, sigHash, errFee, body]
-    (const boost::system::error_code& ec, std::size_t) {
-      if (ec) return;   // stream dead
+  ctx->readBody(length,
+    [ctx, offset, contentHash, name, signer, reqNonce, sigHash, errFee]
+    (std::shared_ptr<ces::Bytes> body) {
       minx::Hash got = ces::sha256(body->data(), body->size());
       if (std::memcmp(got.data(), contentHash.data(), 32) != 0) {
         sendErrorAndLoop(ctx, CES_ERROR_INTERNAL); return;
@@ -2967,13 +2963,9 @@ void dispatchAppend(std::shared_ptr<ReqCtx> ctx, ces::Bytes pre) {
   uint32_t reqNonce = ctx->reqNonce;
   uint64_t sigHash = ctx->reqSigHash;
   int64_t errFee = static_cast<int64_t>(reqServer(ctx)->_config().getFeeError());
-  auto body = std::make_shared<ces::Bytes>(length);
-
-  boost::asio::async_read(
-    *ctx->stream, boost::asio::buffer(*body),
-    [ctx, contentHash, name, signer, reqNonce, sigHash, errFee, body]
-    (const boost::system::error_code& ec, std::size_t) {
-      if (ec) return;
+  ctx->readBody(length,
+    [ctx, contentHash, name, signer, reqNonce, sigHash, errFee]
+    (std::shared_ptr<ces::Bytes> body) {
       minx::Hash got = ces::sha256(body->data(), body->size());
       if (std::memcmp(got.data(), contentHash.data(), 32) != 0) {
         sendErrorAndLoop(ctx, CES_ERROR_INTERNAL); return;

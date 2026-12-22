@@ -4917,8 +4917,8 @@ void dispatchCall(std::shared_ptr<ReqCtx> ctx, ces::Bytes pre) {
 
   // Consume the memo body before any check that could loop, so the wire stays
   // in sync (mirrors file WRITE). memoLen == 0 is a valid bare paid call.
-  auto memo = std::make_shared<ces::Bytes>(memoLen);
-  auto finish = [ctx, pid, value, memo, memoHash]() {
+  ctx->readBody(memoLen, [ctx, pid, value, memoHash](
+                             std::shared_ptr<ces::Bytes> memo) {
     minx::Hash got = ces::sha256(memo->data(), memo->size());
     if (std::memcmp(got.data(), memoHash.data(), 32) != 0) {
       sendErrorAndLoop(ctx, CES_ERROR_INTERNAL); return;
@@ -4949,14 +4949,7 @@ void dispatchCall(std::shared_ptr<ReqCtx> ctx, ces::Bytes pre) {
                                               std::move(blob), ctx);
     if (rc != CES_OK) { sendErrorAndLoop(ctx, rc); return; }
     // Deferred: completeL2Call responds on ctx and loops to the next verb.
-  };
-  if (memoLen == 0) { finish(); return; }
-  boost::asio::async_read(
-    *ctx->stream, boost::asio::buffer(*memo),
-    [finish](const boost::system::error_code& ec, std::size_t) {
-      if (ec) return;   // stream dead
-      finish();
-    });
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -5504,8 +5497,8 @@ void dispatchCallByName(std::shared_ptr<ReqCtx> ctx, ces::Bytes pre) {
     ctx->errorAndClose(CES_ERROR_BAD_INPUT); return;
   }
 
-  auto memo = std::make_shared<ces::Bytes>(memoLen);
-  auto finish = [ctx, target, value, memo, memoHash]() {
+  ctx->readBody(memoLen, [ctx, target, value, memoHash](
+                             std::shared_ptr<ces::Bytes> memo) {
     minx::Hash got = ces::sha256(memo->data(), memo->size());
     if (std::memcmp(got.data(), memoHash.data(), 32) != 0) {
       sendErrorAndLoop(ctx, CES_ERROR_INTERNAL); return;
@@ -5572,14 +5565,7 @@ void dispatchCallByName(std::shared_ptr<ReqCtx> ctx, ces::Bytes pre) {
           deliverToPid(pid);
         },
         std::move(chargeCallFee), std::move(refundCallFee));
-  };
-  if (memoLen == 0) { finish(); return; }
-  boost::asio::async_read(
-      *ctx->stream, boost::asio::buffer(*memo),
-      [finish](const boost::system::error_code& ec, std::size_t) {
-        if (ec) return;
-        finish();
-      });
+  });
 }
 
 } // namespace

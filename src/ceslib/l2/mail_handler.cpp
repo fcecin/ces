@@ -89,8 +89,8 @@ void dispatchSend(std::shared_ptr<CesPlexRequest> req, ces::Bytes pre,
   }
   // Consume the body before any check that could loop, so the wire stays in
   // sync (mirrors compute CALL). textLen == 0 is a valid empty-body message.
-  auto text = std::make_shared<ces::Bytes>(textLen);
-  auto finish = [req, to, subject, path, text, textHash, self]() {
+  req->readBody(textLen, [req, to, subject, path, textHash, self](
+                             std::shared_ptr<ces::Bytes> text) {
     minx::Hash got = ces::sha256(text->data(), text->size());
     if (std::memcmp(got.data(), textHash.data(), 32) != 0) {
       req->error(CES_ERROR_INTERNAL);
@@ -100,14 +100,7 @@ void dispatchSend(std::shared_ptr<CesPlexRequest> req, ces::Bytes pre,
     uint8_t status = self->mailSubmit(
         signer, to, subject, std::string(text->begin(), text->end()), path);
     req->respond(status, {});
-  };
-  if (textLen == 0) { finish(); return; }
-  boost::asio::async_read(
-    *req->stream, boost::asio::buffer(*text),
-    [finish](const boost::system::error_code& ec, std::size_t) {
-      if (ec) return;   // stream dead
-      finish();
-    });
+  });
 }
 
 }  // namespace

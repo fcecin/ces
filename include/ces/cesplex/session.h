@@ -101,6 +101,12 @@ struct CesPlexRequest : std::enable_shared_from_this<CesPlexRequest> {
   // looping would desync the stream.
   void respondAndClose(uint8_t status, ces::Bytes preamble = {});
   void errorAndClose(uint8_t status) { respondAndClose(status); }
+
+  // Read the `len` bytes of the request body and give them to `done`, on the
+  // stream's executor. The buffer grows with the bytes that come. `done` does
+  // not run when the stream ends first.
+  void readBody(size_t len,
+                std::function<void(std::shared_ptr<ces::Bytes> body)> done);
 };
 
 // A streamed reply for one op. The reply wire is
