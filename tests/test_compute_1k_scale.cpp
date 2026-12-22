@@ -2160,4 +2160,62 @@ ces.run()
   cc.disconnect();
 }
 
+// A service with more work in line than one turn of CPU is busy, and no runaway.
+// Each caller waits and gets the answer.
+BOOST_AUTO_TEST_CASE(AQueueOfWorkDoesNotEndAService) {
+  ScaleServer env([](CesConfig& cfg) { cfg.computeWorkerCount = 1; });
+  env.uploadFile(env.alice, "/p/busy.lua", R"lua(
+local function work(ms)
+  local t = ces.now()
+  while ces.now() - t < ms * 1000 do end
+end
+function on_l2call(memo)
+  if memo == "short" then
+    work(20)
+  else                                        -- a long job, in parts of 35 ms
+    for _ = 1, 15 do work(35) ces.sleep(0) end
+  end
+  return "done"
+end
+ces.run()
+)lua");
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", env.rpcPort, env.alice));
+  CesComputeClient::ServiceCreateParams p;
+  p.path = "busy@alice";
+  p.codePath = "/p/busy.lua";
+  p.initialDeposit = 100'000'000;
+  p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::Manual);
+  p.autoStart = true;
+  CesComputeClient::ServiceCreateResult r;
+  CES_REQUIRE_OK(cc.serviceCreate(p, r));
+  BOOST_REQUIRE(env.server->computeHandler()->testInstanceOnWorker(r.pid));
+
+  const std::pair<std::string, size_t> rounds[] = {{"short", 60}, {"long", 4}};
+  for (const auto& [memo, callers] : rounds) {
+    BOOST_TEST_CONTEXT(memo) {
+      std::vector<std::unique_ptr<CesComputeClient>> clients;
+      for (size_t i = 0; i < callers; ++i) {
+        clients.push_back(std::make_unique<CesComputeClient>());
+        CES_REQUIRE_OK(clients.back()->connect("127.0.0.1", env.rpcPort, env.visitor));
+      }
+      std::atomic<size_t> done{0};
+      std::vector<std::thread> threads;
+      for (size_t i = 0; i < callers; ++i)
+        threads.emplace_back([&, i, m = ces::Bytes(memo.begin(), memo.end())] {
+          ces::Bytes rep;
+          if (clients[i]->callByName("busy@alice", 0, m, rep) == CES_OK &&
+              std::string(rep.begin(), rep.end()) == "done")
+            ++done;
+        });
+      for (auto& t : threads) t.join();
+      BOOST_CHECK_EQUAL(done.load(), callers);
+      for (auto& c : clients) c->disconnect();
+    }
+  }
+  BOOST_CHECK(runSync(env.server->_rpcTaskIOExecutor(),
+                      [&] { return env.server->computeHandler()->instanceExists(r.pid); }));
+  cc.disconnect();
+}
+
 BOOST_AUTO_TEST_SUITE_END()

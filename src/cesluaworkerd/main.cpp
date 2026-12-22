@@ -393,6 +393,9 @@ struct LuaTimer {
 struct ReadyCoro {
   lua_State* co = nullptr;
   int nargs = 0;
+  // An event from outside made it ready (a call, a gossip, a timer), and not
+  // another task of the program (ces.spawn, ch:send).
+  bool outside = false;
 };
 
 struct Channel {
@@ -3409,6 +3412,7 @@ void resume_coro(Isolate* iso, lua_State* co, int nargs, uint64_t budget_ns) {
 struct StepBudget {
   uint64_t deadline_ns = 0;
   size_t resumes = 0;
+  bool outside = false;   // a task ran for an event from outside
   bool time_up() const { return thread_cpu_ns() >= deadline_ns; }
   bool exhausted() const { return resumes >= kMaxResumesPerStep || time_up(); }
 };
@@ -3594,7 +3598,7 @@ void drain_gossip(Isolate* iso) {
       lua_setfield(co, -2, "msgid");
       lua_pushlstring(co, reinterpret_cast<const char*>(b + 3 * WIRE_KEY_LEN), WIRE_KEY_LEN);
       lua_setfield(co, -2, "dest");
-      iso->ready.push_back({co, 2});
+      iso->ready.push_back({co, 2, true});
     });
   }
 }
@@ -3629,7 +3633,7 @@ void start_l2call(Isolate* iso, const Frame& f) {
     lua_setfield(co, -2, "value");
     lua_pushnumber(co, static_cast<lua_Number>(callId));
     lua_setfield(co, -2, "callid");
-    iso->ready.push_back({co, 2});
+    iso->ready.push_back({co, 2, true});
   });
 }
 
@@ -3691,7 +3695,7 @@ void fire_due_timers(Isolate* iso, uint64_t now, StepBudget& step) {
       lua_State* rco = iso->timers[i].resume_co;
       iso->timers[i].active = false;
       iso->timers[i].resume_co = nullptr;
-      if (iso->coro_refs.count(rco)) iso->ready.push_back({rco, 0});
+      if (iso->coro_refs.count(rco)) iso->ready.push_back({rco, 0, true});
       continue;
     }
     int ref = iso->timers[i].ref;
@@ -3753,9 +3757,12 @@ void drain_chan_timeouts(Isolate* iso, uint64_t now, StepBudget& step) {
   }
 }
 
+// Runs the ready tasks until the budget of the turn is used, and at least one,
+// so that a connection that sends without end does not hold up the calls.
 void drain_ready(Isolate* iso, StepBudget& step) {
+  bool took = false;
   while (!iso->ready.empty() && !iso->dead) {
-    if (step.exhausted()) {
+    if (took && step.exhausted()) {
       // Defer remaining ready coroutines to the next round-robin pass so
       // sibling isolates, KILL frames, and TAG_WORKER_STATS never starve.
       return;
@@ -3763,6 +3770,8 @@ void drain_ready(Isolate* iso, StepBudget& step) {
     ReadyCoro rc = iso->ready.front();
     iso->ready.pop_front();
     if (!iso->coro_refs.count(rc.co)) continue;
+    if (rc.outside) step.outside = true;
+    took = true;
     // Always give each coroutine its own full quantum_ns (never kill innocent
     // coroutines merely for straddling a step boundary).
     resume_coro(iso, rc.co, rc.nargs);
@@ -3781,13 +3790,17 @@ void step_isolate(Isolate* iso) {
   drain_io_completions(iso, step);
   drain_inbox(iso, step);
   drain_conn_advance(iso, step);
+  // Each resume up to here was for a timer, a reply, a message or a connection.
+  step.outside = step.resumes > 0;
   drain_gossip(iso);
   drain_l2call(iso);
   drain_ready(iso, step);
   if (iso->dead) return;
+  // Both guards below end a program that feeds itself. A turn that served events
+  // from outside does not count: what is left then is a queue.
   // A program that makes a new task in each task never gets idle, and does so
   // little in each step that the streak below does not see it.
-  if (iso->ready.empty()) {
+  if (iso->ready.empty() || step.outside) {
     iso->ready_busy_ns = 0;
   } else if ((iso->ready_busy_ns += thread_cpu_ns() - start_ns) >=
              kMaxFullCpuStreak * iso->quantum_ns) {
@@ -3795,10 +3808,9 @@ void step_isolate(Isolate* iso) {
     mark_dead(iso, EXIT_REASON_CPU, "cpu quantum exceeded (runaway coroutine loop)");
     return;
   }
-  // Detect sustained 100%-CPU continuous burn across consecutive passes
-  // without ever going idle, while letting legitimate multi-coro bursts finish.
+  // Full turns in a row, without ever going idle.
   bool stillBusy = !iso->ready.empty() || !iso->conn_advance.empty();
-  if (step.time_up() && stillBusy) {
+  if (step.time_up() && stillBusy && !step.outside) {
     if (++iso->full_cpu_streak >= kMaxFullCpuStreak) {
       host_log(iso, 4, "isolate sustained CPU saturation");
       mark_dead(iso, EXIT_REASON_CPU, "cpu quantum exceeded (sustained saturation)");
