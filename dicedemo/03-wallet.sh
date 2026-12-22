@@ -31,7 +31,7 @@ echo
 echo "--- wallet contents (priv (pub)) ---"
 "${CESH_BIN}" -r "${WALLET}" keys list --public
 echo
-echo "@1's pubkey above should match the house pubkey from 01-setup.sh:"
+echo "@1's pubkey above should match the server pubkey from 01-setup.sh:"
 echo "  ${SERVER_PUB}"
 echo
 echo "slot @0 = client (dice player)"

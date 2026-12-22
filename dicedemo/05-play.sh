@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Place a bet and roll. Two-step:
-#   1. transfer BET from client (@0) to the house (server pubkey)
+#   1. transfer BET from client (@0) to the house (the program key of dice)
 #   2. dial the dice instance, send `play`, then `quit` to close
 # Dice reads `lastXferAmount` for the bet, flips a fair coin via
 # ces.random_bytes, and either pays 2×BET back (heads) or keeps it
@@ -37,11 +37,25 @@ if [ -z "${INSTANCE}" ]; then
 fi
 echo "dice instance id: ${INSTANCE}"
 
+HOUSE=$( "${CESH_BIN}" \
+  -r "${WALLET}" \
+  --server localhost:${CES_PORT} \
+  --rpc-port ${CES_RPC_PORT} \
+  -a @0 \
+  -q \
+  compute stat "${INSTANCE}" \
+  | sed -n 's/.*"programPubkey":"\([0-9a-f]\{64\}\)".*/\1/p' )
+if [ -z "${HOUSE}" ]; then
+  echo "error: cannot read the program key of dice." >&2
+  exit 1
+fi
+echo "house: ${HOUSE}"
+
 "${CESH_BIN}" \
   -r "${WALLET}" \
   --server localhost:${CES_PORT} \
   -a @0 \
-  transfer "${SERVER_PUB}" "${BET}"
+  transfer "${HOUSE}" "${BET}"
 
 echo
 echo "--- dialing dice ---"
@@ -61,11 +75,11 @@ echo "client (@0):"
   --server localhost:${CES_PORT} \
   query @0
 echo
-echo "house (@1, server's account — auto-topped to 2^62 each boot):"
+echo "house (the program account of dice):"
 "${CESH_BIN}" \
   -r "${WALLET}" \
   --server localhost:${CES_PORT} \
-  query @1
+  query "${HOUSE}"
 
 echo
 echo "run ./05-play.sh [BET] again to bet again. when done: ./99-stop-server.sh"

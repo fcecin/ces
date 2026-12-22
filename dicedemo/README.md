@@ -18,14 +18,12 @@ lives in `./workspace/` and is fully self-contained.
   instance. `cesh dial <id>` is the front-end; the program-side
   speaks via `ces.conn.set_listener` + `conn:write`.
 - **The Lua API** — `ces.account_read`, `ces.transfer`,
-  `ces.random_bytes`, `ces.owner_pubkey`, `ces.bucket_new` (the
+  `ces.random_bytes`, `ces.program_pubkey`, `ces.bucket_new` (the
   capacity-billed replay-protection cache).
-- **The "server as bottomless house" pattern** — `/s/` programs run
-  with the server's account as their source of funds. The server's
-  account is auto-topped to `2^62` (half of `INT64_MAX`, so incoming
-  transfers can't overflow signed addition) every boot and excluded
-  from totalCredits; structurally, the operator can never run out
-  of "money" to pay out winners. Credits are a fairness-meter.
+- **The program account as the house** — each `/s/` file has an account
+  with a key of its own. Bets go into it, and winnings come out of it.
+  The server fills it up to `ext_local_budget` (1000 credits) at each
+  boot and each day.
 
 ## Prerequisites
 
@@ -47,7 +45,7 @@ command at the end.
 | 2 | `./02-start-server.sh` | Launch `ces` in the background with all knobs as CLI flags (no TOML). Logs to `./workspace/server.log`. Verify `extension launched dice` is in the tail. |
 | 3 | `./03-wallet.sh` | Build the demo wallet — slot `@0` is a fresh client key (the dice player), slot `@1` is the server's privkey (so cesh can act as the bottomless donor). |
 | 4 | `./04-fund.sh` | Transfer 1B raw credits (~10 user-credits) from `@1` (server) to `@0` (client) with `--open`. No special "operator credit" command needed — the server is just another account in the wallet. |
-| 5 | `./05-play.sh` | Find the dice instance id, transfer 100 raw credits from `@0` to the house (= server pubkey), dial dice, send `play` then `quit`. Re-run to bet again. |
+| 5 | `./05-play.sh` | Find the dice instance id and its program key (the house), transfer 100 raw credits from `@0` to the house, dial dice, send `play` then `quit`. Re-run to bet again. |
 | 99 | `./99-stop-server.sh` | Kill the server. Workspace is left in place for inspection. |
 
 ## Expected output

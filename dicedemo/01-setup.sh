@@ -24,6 +24,6 @@ export SERVER_PUB="${SERVER_PUB}"
 EOF
 
 echo "workspace:                ${WORKSPACE}"
-echo "server pubkey (= house):  ${SERVER_PUB}"
+echo "server pubkey:            ${SERVER_PUB}"
 echo
 echo "next: ./02-start-server.sh"

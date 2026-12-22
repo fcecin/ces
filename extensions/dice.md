@@ -2,16 +2,17 @@
 
 Fair-coin double-or-nothing, shipped as a CES extension.
 
-The server's own pubkey is the **house**. Bets are placed by
+The program account of the file is the **house**. It has a key of its
+own, and not the key of the server. Bets are placed by
 transferring credits to the house, then typing `play` over a dial
 session — the bet amount is whatever you just transferred. The
 program flips a fair coin via `ces.random_bytes`; on heads it
-transfers `2N` back to the player from the server's account, on
+transfers `2N` back to the player from the house, on
 tails it keeps the deposit. 50/50, 0 house edge.
 
-The server's account is auto-topped to near `INT64_MAX` every boot,
-so the house is structurally bottomless — the dice game is a free
-amusement, not an income source.
+The server fills the house up to `ext_local_budget` (1000 credits)
+at each boot and each day. The house refuses a play that it cannot
+pay two times.
 
 ---
 
@@ -89,9 +90,9 @@ cesh -r $WALLET --server $SRV --rpc-port $RPC \
   compute instances /s/dice.lua
 # → 1
 
-# 4. House pubkey is the server's own pubkey. cesh dial's greeting
-#    prints it; you can also fetch it via:
-cesh -r $WALLET --server $SRV server-info | grep serverPubKey
+# 4. The house is the program key of dice. cesh dial's greeting
+#    prints it, and so does the ProgramKey line of:
+cesh -r $WALLET --server $SRV --rpc-port $RPC compute stat 1
 
 # 5. Bet N: transfer N to house, then dial and play
 cesh -r $WALLET --server $SRV transfer <house-pub> 100 --open
