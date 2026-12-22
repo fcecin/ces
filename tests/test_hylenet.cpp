@@ -228,27 +228,6 @@ uint64_t waitForInstance(ExtNode& n, const std::string& srcPath) {
   return 0;
 }
 
-// Make all nodes mutual CES peers over /ces/peer/1 (the hyle transport) and wait for a full mesh.
-void meshPeers(std::vector<std::unique_ptr<ExtNode>>& nodes) {
-  const int N = static_cast<int>(nodes.size());
-  const auto v6lo = boost::asio::ip::address(boost::asio::ip::address_v6::loopback());
-  for (int i = 0; i < N; i++)
-    for (int j = 0; j < N; j++)
-      if (i != j)
-        nodes[i]->server->_testAddPeerWithRpc(
-            nodes[j]->pub, "[::1]:" + std::to_string(nodes[j]->rpcPort), v6lo, nodes[j]->rpcPort);
-  for (auto& n : nodes) n->server->peerHandler()->reconcileNow();
-  bool meshed = false;
-  for (int t = 0; t < 200 && !meshed; t++) {
-    meshed = true;
-    for (int i = 0; i < N && meshed; i++)
-      for (int j = 0; j < N && meshed; j++)
-        if (i != j && !nodes[i]->server->peerHandler()->isLinked(nodes[j]->pub)) meshed = false;
-    if (!meshed) std::this_thread::sleep_for(std::chrono::milliseconds(50));
-  }
-  BOOST_REQUIRE_MESSAGE(meshed, "the nodes did not form a full peer mesh");
-}
-
 // Poll the dialed nodes until all commit to `target` (proves consensus carried votes over the
 // mesh), then require a common height where every node reports the same AppHash (BFT safety).
 void pollCommitAndAgree(std::vector<Line>& ls, uint64_t target) {

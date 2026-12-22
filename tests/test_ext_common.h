@@ -14,6 +14,7 @@
 #include <ces/account.h>
 #include <ces/keys.h>
 #include <ces/server.h>
+#include <ces/l2/peer_handler.h>
 
 #include <boost/asio/ip/address.hpp>
 #include <boost/test/unit_test.hpp>
@@ -24,6 +25,7 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace ces {
 namespace exttest {
@@ -147,6 +149,27 @@ inline void fundGossipCorridor(ExtNode& from, ExtNode& to, int64_t reserve) {
   from.server->_testAddPeerWithRpc(
     to.pub, "[::1]:" + std::to_string(to.mainPort), v6lo, to.mainPort);
   to.server->_brr(from.pub, reserve);
+}
+
+// Make all nodes mutual CES peers over /ces/peer/1 and wait for a full mesh.
+inline void meshPeers(std::vector<std::unique_ptr<ExtNode>>& nodes) {
+  const int N = static_cast<int>(nodes.size());
+  const auto v6lo = boost::asio::ip::address(boost::asio::ip::address_v6::loopback());
+  for (int i = 0; i < N; i++)
+    for (int j = 0; j < N; j++)
+      if (i != j)
+        nodes[i]->server->_testAddPeerWithRpc(
+            nodes[j]->pub, "[::1]:" + std::to_string(nodes[j]->rpcPort), v6lo, nodes[j]->rpcPort);
+  for (auto& n : nodes) n->server->peerHandler()->reconcileNow();
+  bool meshed = false;
+  for (int t = 0; t < 200 && !meshed; t++) {
+    meshed = true;
+    for (int i = 0; i < N && meshed; i++)
+      for (int j = 0; j < N && meshed; j++)
+        if (i != j && !nodes[i]->server->peerHandler()->isLinked(nodes[j]->pub)) meshed = false;
+    if (!meshed) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+  BOOST_REQUIRE_MESSAGE(meshed, "the nodes did not form a full peer mesh");
 }
 
 inline void stopExt(ExtNode& n) {

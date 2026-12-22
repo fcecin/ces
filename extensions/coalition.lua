@@ -494,8 +494,13 @@ local function ensure_coal_payloads()
   coal.vouch_payload   = build_vouch(me, fp, ph, sv)
   coal.confirm_payload = build_confirm(me, fp, vh, ph, sc)
 end
--- Help a lagging member complete the committed fp by re-sending my signed attestations.
+-- The members that I answered since my last tick.
+local answered = {}
+-- Help a lagging member complete the committed fp by re-sending my signed attestations. One time
+-- in a tick: a formed member answers my votes in the same way, so the answers would never end.
 local function resend_committed(to)
+  if answered[to] then return end
+  answered[to] = true
   ensure_coal_payloads()
   if coal and coal.vouch_payload then send_payload(to, coal.vouch_payload) end
   if coal and coal.confirm_payload then send_payload(to, coal.confirm_payload) end
@@ -834,6 +839,7 @@ end
 
 local function tick()
   stat.ticks = stat.ticks + 1
+  answered = {}
   local peers = refresh_peers()
   local mypubs = {}
   for _, p in ipairs(peers) do if p.pubkey then mypubs[#mypubs + 1] = p.pubkey end end
