@@ -490,7 +490,7 @@ struct Instance : std::enable_shared_from_this<Instance> {
   // clientPort; freed back to the pool on death.
   uint16_t rpcPort = 0;
   uint64_t startedAtUs = 0;
-  uint64_t lastTickUs = 0;              // supervisor's last-charged wall time
+  uint64_t lastTickUs = 0;              // supervisor's last-charged time (monoMicros)
   uint64_t upfrontDeposit = 0;
   // CPU + RSS monitoring. Sampled each supervisor tick from
   // /proc/<pid>/stat + /proc/<pid>/statm. CPU is in basis points of
@@ -499,7 +499,7 @@ struct Instance : std::enable_shared_from_this<Instance> {
   // saturating its core. cpuBasisPoints reflects usage between the
   // last two samples, not cumulative since launch.
   uint64_t lastCpuTicks = 0;            // utime+stime at last sample (clock ticks)
-  uint64_t lastSampleUs = 0;            // wall-clock at last sample
+  uint64_t lastSampleUs = 0;            // time of the last sample (monoMicros)
   uint32_t cpuBasisPoints = 0;          // 0..10000, of one core
   uint64_t cpuNsUnbilled = 0;           // worker isolate: CPU since the last bill
   uint64_t rssBytes = 0;                // resident pages × page size, last sample
@@ -521,7 +521,7 @@ struct Instance : std::enable_shared_from_this<Instance> {
   // One whose caller is gone stays here, because the program goes on with it.
   std::set<uint64_t> runningCalls;
   uint64_t pendingDebit = 0;
-  uint64_t lastDebitFlushUs = 0;
+  uint64_t lastDebitFlushUs = 0;        // (monoMicros)
   uint64_t lastKnownBalance = 0;
   // Outbound frame queue. Kept serial: when empty and caller wants
   // to write, we start async_write of the new head; completion pops
@@ -832,6 +832,15 @@ bool readProcSample(pid_t pid, ProcSample& out) {
     out.rssBytes = residentPages * static_cast<uint64_t>(ps);
   }
   return true;
+}
+
+// Monotonic microseconds, for the time that the supervisor bills. A step of the
+// wall clock must not change what a program pays.
+uint64_t monoMicros() {
+  return static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::microseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+          .count());
 }
 
 // Sample the instance's process and refresh cpuBasisPoints + rssBytes.
@@ -3140,7 +3149,7 @@ void allocateAndSpawnInstance(
     inst->memMax = svcOpts->memMax;
   }
   inst->lastActiveUs = now;
-  inst->lastDebitFlushUs = now;
+  inst->lastDebitFlushUs = monoMicros();
   {
     std::array<uint8_t, 32> tmpOwner{};
     uint64_t bal = 0;
@@ -3274,8 +3283,7 @@ void allocateAndSpawnInstance(
       }
       inst->peer = st->peer;
       inst->startedAtUs = st->now;
-      inst->lastTickUs = st->now;
-      inst->lastSampleUs = st->now;
+      inst->lastTickUs = inst->lastSampleUs = monoMicros();
       inst->lastCpuTicks = 0;
 
       // Commit the reserved port to the instance: killByPid now
@@ -3773,14 +3781,7 @@ void handleWorkerFrame(std::shared_ptr<WorkerProc> w) {
   }
   if (tag == kWorkerTagStats) {
     if (payloadLen < 12) return;
-    auto monoUsNow = []() -> uint64_t {
-      return static_cast<uint64_t>(
-          std::chrono::duration_cast<std::chrono::microseconds>(
-              std::chrono::steady_clock::now().time_since_epoch())
-              .count());
-    };
-    uint64_t nowMono = monoUsNow();
-    uint64_t now = getMicrosSinceEpoch();
+    uint64_t nowMono = monoMicros();
     uint64_t deltaUs = (w->lastStatsMonoUs > 0 && nowMono > w->lastStatsMonoUs)
                            ? (nowMono - w->lastStatsMonoUs)
                            : 500'000ULL;
@@ -3803,7 +3804,7 @@ void handleWorkerFrame(std::shared_ptr<WorkerProc> w) {
                          (static_cast<__uint128_t>(deltaUs) * 1000ULL);
         inst.cpuBasisPoints = static_cast<uint32_t>(bp > 10000 ? 10000 : bp);
         inst.cpuNsUnbilled += cpuNs;
-        inst.lastSampleUs = now;
+        inst.lastSampleUs = nowMono;
       }
     }
     refreshPoolMemUsedBytes(H);
@@ -3938,10 +3939,7 @@ std::shared_ptr<WorkerProc> spawnWorkerProc(ComputeHandler& H) {
           return;
         }
         w->connected = true;
-        w->lastStatsMonoUs = static_cast<uint64_t>(
-            std::chrono::duration_cast<std::chrono::microseconds>(
-                std::chrono::steady_clock::now().time_since_epoch())
-                .count());
+        w->lastStatsMonoUs = monoMicros();
         LOGINFO << "worker shard ready"
                 << VAR(w->workerId) << VAR(w->ospid);
         startWorkerReader(w);
@@ -4026,11 +4024,8 @@ void allocateAndSpawnOnWorker(
   inst->tier = svcOpts.tier;
   inst->memMax = svcOpts.memMax;
   inst->startedAtUs = now;
-  inst->lastTickUs = now;
-  inst->lastSampleUs = now;
-  inst->lastDebitFlushUs = now;
   inst->lastActiveUs = now;
-  inst->lastDebitFlushUs = now;
+  inst->lastTickUs = inst->lastSampleUs = inst->lastDebitFlushUs = monoMicros();
   {
     std::array<uint8_t, 32> tmpOwner{};
     uint64_t bal = 0;
@@ -4543,10 +4538,7 @@ bool flushInstanceDebit(ComputeHandler& H, Instance& inst, uint64_t now,
 }
 
 void checkWorkerWatchdog(ComputeHandler& H) {
-  uint64_t nowMono = static_cast<uint64_t>(
-      std::chrono::duration_cast<std::chrono::microseconds>(
-          std::chrono::steady_clock::now().time_since_epoch())
-          .count());
+  uint64_t nowMono = monoMicros();
   // idleCheckTick runs this each second. After a longer gap (the daily kv sweep
   // keeps this strand busy) the reports of the workers can still wait in the
   // sockets, so count from now. The first run counts from now too.
@@ -4580,7 +4572,7 @@ void checkWorkerWatchdog(ComputeHandler& H) {
 
 void hibernateInstance(ComputeHandler& H, std::shared_ptr<Instance> inst) {
   if (!inst || inst->hibernating) return;
-  uint64_t now = getMicrosSinceEpoch();
+  uint64_t now = monoMicros();
   uint64_t pid = inst->pid;
   // Flush any coalesced pending debit before putting the Activation to sleep.
   if (!flushInstanceDebit(H, *inst, now)) {
@@ -4688,7 +4680,7 @@ void supervisorTick(ComputeHandler& H, bool forceFlush = false) {
   CesServer* server = H.server_;
   if (!server) return;
   const auto& cfg = server->_config();
-  uint64_t now = getMicrosSinceEpoch();
+  uint64_t now = monoMicros();
   checkWorkerWatchdog(H);
 
   // Discounted rates for this tick. The metrics pulse refreshes the
@@ -5799,7 +5791,7 @@ void ComputeHandler::flushPendingDebits() {
   if (!ex) return;
   runSync(ex, [&]() {
     if (stopped_.load()) return;
-    uint64_t now = getMicrosSinceEpoch();
+    uint64_t now = monoMicros();
     for (auto& [pid, inst] : instances_) {
       if (inst && inst->pendingDebit > 0) {
         flushInstanceDebit(*this, *inst, now);
