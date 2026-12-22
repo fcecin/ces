@@ -267,6 +267,8 @@ BOOST_AUTO_TEST_CASE(DescribeAction_InCreditsAndShortKeys) {
   const std::string k = "0056a1f5011af1f7f0cdc2cf7de9a6787bfa48d41027ad0c4dfcda0b7040ca68";
   BOOST_CHECK_EQUAL(describeAction({"--server", "x:1", "transfer", "--open", k, "200000000"}),
                     "Send 2 credits from @0 to 0056a1f5…ca68, opening its account if it has none");
+  BOOST_CHECK_EQUAL(describeAction({"transfer", "fabi", "500000000", "--actor=@1"}),
+                    "Send 5 credits from @1 to fabi");
   BOOST_CHECK_EQUAL(describeAction({"-a", "@1", "transfer", "@0", "100000000"}),
                     "Send 1 credit from @1 to @0");
   // An option's value is not an argument: the deposit is not the local file.

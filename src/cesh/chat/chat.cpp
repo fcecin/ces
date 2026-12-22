@@ -278,6 +278,7 @@ std::string describeAction(const std::vector<std::string>& args) {
   bool open = false;
   for (size_t i = 0; i < args.size(); ++i) {
     if ((args[i] == "-a" || args[i] == "--actor") && i + 1 < args.size()) actor = args[i + 1];
+    else if (args[i].rfind("--actor=", 0) == 0) actor = args[i].substr(8);
     if (args[i] == "--open") open = true;
   }
   auto w = commandWords(args);
