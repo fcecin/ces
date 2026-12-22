@@ -146,6 +146,7 @@ export class ProgWsManager {
 
     const resolved = await this.resolver.resolveService(target);
     if (resolved.busy) return { ok: false, status: 503, reason: 'gateway rpc busy' };
+    if (resolved.poor) return { ok: false, status: 402, reason: 'gateway out of credits' };
     if (resolved.nodeDown) return { ok: false, status: 502, reason: 'backend unreachable' };
     if (!resolved.found || !resolved.info || !resolved.info.exists) {
       return { ok: false, status: 404, reason: 'service not found' };

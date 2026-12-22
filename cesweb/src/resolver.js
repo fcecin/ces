@@ -213,7 +213,9 @@ export class NodeResolver {
         return result;
       } catch (err) {
         const busy = Boolean(err && err.code === 'RPC_BUSY');
-        const result = { found: false, node: this.node, info: null, nodeDown: true, busy };
+        // The server answered, and the key of the gateway cannot pay the lookup.
+        const poor = Boolean(err && err.code === 'INSUFFICIENT_BALANCE');
+        const result = { found: false, node: this.node, info: null, nodeDown: !poor, busy, poor };
         if (this.serviceGen === startGen && !busy) {
           this.serviceNegCache.set(target, result, this.negTtlMs, this.now());
         }

@@ -892,6 +892,14 @@ export class ServiceProxy {
     if (resolved.busy) {
       return { ok: false, status: 503, kind: 'busy', detail: 'Gateway RPC worker is at capacity.' };
     }
+    if (resolved.poor) {
+      return {
+        ok: false,
+        status: 402,
+        heading: 'Gateway Out of Credits',
+        detail: 'The gateway wallet does not have enough credits to reach this service.',
+      };
+    }
     if (resolved.nodeDown) {
       return { ok: false, status: 502, heading: 'Backend Unreachable', detail: 'The CES node did not respond.' };
     }

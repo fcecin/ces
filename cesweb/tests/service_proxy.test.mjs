@@ -878,3 +878,24 @@ test('a service that started a moment ago gets the request; one with no listener
     cleanup();
   }
 });
+
+test('an empty gateway wallet is not called a dead node', async () => {
+  const { cfg, cleanup } = makeTempConfig();
+  const fakeRpc = {
+    async serviceResolve() {
+      throw new RpcError('INSUFFICIENT_BALANCE', 'service_resolve: CES_ERROR_INSUFFICIENT_BALANCE', true);
+    },
+    async close() {},
+  };
+  const gw = createGateway(cfg, { rpc: fakeRpc, log: () => {} });
+  const { port } = await gw.listen();
+  try {
+    const r = await rawHttpRequest(port, { path: '/service/blog/' });
+    assert.equal(r.status, 402);
+    assert.match(r.body.toString(), /Gateway Out of Credits/);
+    assert.doesNotMatch(r.body.toString(), /did not respond/);
+  } finally {
+    await gw.close();
+    cleanup();
+  }
+});
