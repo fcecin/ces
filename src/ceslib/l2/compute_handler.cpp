@@ -4108,8 +4108,8 @@ void allocateAndSpawnOnWorker(
 // Charge the bound signer `cost` (with NONCELESS dedup) in one atomic
 // _l2Transact. Returns the status + whether this was a replay; the verb then
 // runs its `after` body inline. allowMissingOrigin lets a no-account signer read
-// public verbs for free (cross-server discovery). reqNonce==0 opts out of dedup
-// (LAUNCH).
+// public verbs for free (cross-server discovery). LAUNCH and the paid calls
+// refuse a replay, because the salt of the envelope tells two real ones apart.
 struct SignerChargeResult { uint8_t status; bool duplicate; };
 SignerChargeResult chargeSignerSync(CesServer* server, const ces::PublicKey& signer,
                                     int64_t cost, uint32_t reqNonce, uint64_t sigHash,
@@ -4245,18 +4245,14 @@ void dispatchLaunch(std::shared_ptr<ReqCtx> ctx, ces::Bytes pre) {
       });
   };
 
-  // LAUNCH is non-idempotent (each call mints a fresh instance), and the
-  // NONCELESS sig-dedup can't survive a channel reselect anyway, so opt
-  // out of it: pass reqNonce=0 ("no dedup, no nonce ordering") instead of
-  // the wire CES_NONCELESS. Every LAUNCH is then independently
-  // fee-validated and spawns — a same-name relaunch is a real second
-  // instance, charged, not a dedup-skipped freebie that still spawns.
+  // Each LAUNCH starts and pays for a new instance, also for the same name.
   auto chg = chargeSignerSync(
     reqServer(ctx), signer,
     static_cast<int64_t>(reqServer(ctx)->discountFee(FeeKind::Query, cfg.feeQuery)),
-    /*reqNonce=*/0, ctx->reqSigHash,
+    CES_NONCELESS, ctx->reqSigHash,
     static_cast<int64_t>(cfg.getFeeError()), /*allowMissingOrigin=*/false);
-  after(chg.status, chg.duplicate);
+  after(chg.duplicate ? static_cast<uint8_t>(CES_ERROR_WRONG_NONCE) : chg.status,
+        chg.duplicate);
 }
 
 // ---------------------------------------------------------------------------
@@ -4859,17 +4855,16 @@ void dispatchCall(std::shared_ptr<ReqCtx> ctx, ces::Bytes pre) {
     if (H->instances_.find(pid) == H->instances_.end()) {
       sendErrorAndLoop(ctx, CES_ERROR_COMPUTE_INSTANCE_NOT_FOUND); return;
     }
-    // Per-op fee, like every compute verb. CALL is non-idempotent (each call
-    // escrows and delivers a fresh memo), so like LAUNCH it opts out of the
-    // NONCELESS sig-dedup: reqNonce=0, a resent envelope is a real,
-    // independently charged second call. The fee is not refunded on
-    // no-handler / timeout; only the escrowed `value` is.
+    // Per-op fee, like every compute verb. A copy of a call must not pay `value`
+    // again. The fee is not refunded on no-handler / timeout; only the escrowed
+    // `value` is.
     const auto& cfg = server->_config();
     auto chg = chargeSignerSync(
       server, ctx->bound.boundPubkey,
       static_cast<int64_t>(server->discountFee(FeeKind::Query, cfg.feeQuery)),
-      /*reqNonce=*/0, ctx->reqSigHash,
+      CES_NONCELESS, ctx->reqSigHash,
       static_cast<int64_t>(cfg.getFeeError()), /*allowMissingOrigin=*/false);
+    if (chg.duplicate) { sendErrorAndLoop(ctx, CES_ERROR_WRONG_NONCE); return; }
     if (chg.status != CES_OK) { sendErrorAndLoop(ctx, chg.status); return; }
     minx::Hash signer = ctx->bound.boundPubkey.getHash();
     ces::Bytes blob;   // [u64 pid BE][memo]: the provider-ABI the syscall builds
@@ -5456,8 +5451,9 @@ void dispatchCallByName(std::shared_ptr<ReqCtx> ctx, ces::Bytes pre) {
     auto chargeCallFee = [server, ctx, queryFee, errFee, charged]() -> uint8_t {
       auto chg = chargeSignerSync(
           server, ctx->bound.boundPubkey, queryFee,
-          /*reqNonce=*/0, ctx->reqSigHash, errFee, /*allowMissingOrigin=*/false);
-      if (chg.status == CES_OK && !chg.duplicate && queryFee > 0) *charged = true;
+          CES_NONCELESS, ctx->reqSigHash, errFee, /*allowMissingOrigin=*/false);
+      if (chg.duplicate) return CES_ERROR_WRONG_NONCE;
+      if (chg.status == CES_OK && queryFee > 0) *charged = true;
       return chg.status;
     };
     auto refundCallFee = [server, ctx, queryFee, charged]() {

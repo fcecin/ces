@@ -944,4 +944,45 @@ BOOST_AUTO_TEST_CASE(TheSignExampleOfTheManualSignsNoTransfer) {
   BOOST_CHECK(!forged.fromBytes(wire, PublicKey(origin)));   // true = the server takes it
 }
 
+// The same signed call two times on one channel is a copy, because a client signs
+// each call with a new salt. The copy pays nothing.
+BOOST_AUTO_TEST_CASE(CallVerb_ACopyOnTheSameChannelPaysNothing) {
+  const std::string path = "/h/" + myHex() + "/once.lua";
+  const auto progPk = deploy(path, "function on_l2call() end\nces.run()\n");
+  const uint64_t pid = launch(path);
+  std::this_thread::sleep_for(std::chrono::milliseconds(800));
+
+  CesPlexClient cpc;
+  cpc.setServerPubkey(server->_serverKeyPair().getPublicKeyAsHash());
+  CES_REQUIRE_OK(cpc.connect("localhost", rpcPort, "/ces/compute/1", ownerKey));
+  constexpr uint8_t kCall = 0x06, kCallByName = 0x0e;
+  constexpr size_t kReplyPre = 4 + 32;   // [u32 length][32 hash] of an empty reply
+  for (uint8_t verb : {kCall, kCallByName}) {
+    BOOST_TEST_CONTEXT("verb " << int(verb)) {
+      ces::Bytes pre;
+      ces::Buffer::put<uint32_t>(pre, CES_NONCELESS);
+      if (verb == kCall) {
+        ces::Buffer::put<uint64_t>(pre, pid);
+      } else {
+        ces::Buffer::put<uint16_t>(pre, static_cast<uint16_t>(path.size()));
+        pre.insert(pre.end(), path.begin(), path.end());
+      }
+      ces::Buffer::put<uint64_t>(pre, V);
+      ces::Buffer::put<uint32_t>(pre, 0);   // no memo
+      const ces::Bytes noMemo;
+      const minx::Hash h = ces::sha256(noMemo.data(), noMemo.size());
+      pre.insert(pre.end(), h.begin(), h.end());
+      const auto env = cpc.buildEnvelope(verb, pre);
+
+      const int64_t before = balanceOf(progPk);
+      ces::Bytes resp;
+      CES_CHECK_OK(cpc.driveVerb(verb, env, kReplyPre, nullptr, resp));
+      CES_CHECK_RC_EQ(cpc.driveVerb(verb, env, kReplyPre, nullptr, resp),
+                      CES_ERROR_WRONG_NONCE);
+      BOOST_CHECK_EQUAL(balanceOf(progPk), before + (int64_t)V);
+    }
+  }
+  cpc.disconnect();
+}
+
 BOOST_AUTO_TEST_SUITE_END()

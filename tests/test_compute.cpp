@@ -976,11 +976,10 @@ BOOST_AUTO_TEST_CASE(ComputeLaunchAcceptTimeoutIsClean) {
 // Standalone: each LAUNCH is independently charged (not NONCELESS-deduped).
 // ---------------------------------------------------------------------------
 //
-// Regression for C4. Two LAUNCHes of the same source on one channel carry
-// an identical signature (preamble = [CES_NONCELESS][name]). The old code
-// dedup-skipped the second's query fee while still spawning it; LAUNCH now
-// opts out of the dedup, so the signer's account is debited feeQuery on
-// BOTH launches. Discount is pinned off so feeQuery is exact.
+// Regression for C4. Two LAUNCHes of the same source on one channel are two
+// operations: the salt of the envelope gives each one its own signature. So the
+// signer's account is debited feeQuery on BOTH launches. Discount is pinned off
+// so feeQuery is exact.
 BOOST_AUTO_TEST_CASE(LaunchIsNotDeduped) {
   fs::path tmp = makeUniqueTempDir("compute_e2e_launch_charge");
 
