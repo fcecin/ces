@@ -1140,8 +1140,10 @@ int ceshRun(int argc, char* argv[]) {
   // `cesh dial` only talks /ces/lua/1 on --rpc-port; it never opens a
   // CesClient session and so doesn't need the main server endpoint.
   // Skip the resolver to allow `--server localhost` (no :port). peer-info
-  // resolves its own positional <server>, so it skips this too.
-  if (!cmd_dial->parsed() && !cmd_peer_info->parsed()) {
+  // resolves its own positional <server>, so it skips this too. `keys` talks
+  // to no server, and bootstrap resolves the one that it picks.
+  if (!cmd_dial->parsed() && !cmd_peer_info->parsed() && !cmd_keys->parsed() &&
+      !cmd_bootstrap->parsed()) {
     try {
       if (useProxy) {
         proxy_endpoint = ces::Resolver::resolveTcp(proxy_arg);

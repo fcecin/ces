@@ -1503,6 +1503,19 @@ BOOST_AUTO_TEST_CASE(BareAliasShowsHelp) {
   assertContains(r.out, "run");
 }
 
+// The key commands talk to no server, so the name of the server does not matter.
+BOOST_AUTO_TEST_CASE(KeysNeedNoServer) {
+  for (const std::string c : {"keys list -p", "keys export", "keys gen 1 -w offline.dat"}) {
+    auto r = run(cmd("--server no_port_here " + c));
+    BOOST_CHECK_MESSAGE(r.exitCode == 0, c << ": " << r.out);
+    assertNotContains(r.out, "Resolve error", c);
+  }
+  // A command that needs the server still says it.
+  auto q = run(cmd("--server no_port_here query @0"));
+  BOOST_CHECK_EQUAL(q.exitCode, 1);
+  assertContains(q.out, "Resolve error");
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 // ============================================================================
