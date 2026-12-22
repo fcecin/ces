@@ -225,7 +225,7 @@ public:
         minx::Rudp::KEY_V0,
         [this](const minx::SockAddr& p, uint64_t key,
                const minx::Bytes& payload) {
-          if (rudp_) rudp_->onPacket(p, key, payload, nowMicros());
+          if (rudp_) rudp_->onPacket(p, key, payload, getMonotonicMicros());
         });
       minx_->setExtensionHandler(std::move(stdExt).build());
     }
@@ -296,7 +296,7 @@ public:
     auto fut = run->get_future();
     auto helloOut = std::make_shared<ServerHello>();
     boost::asio::post(taskIO_, [this, want, helloOut, run]() {
-      rudp_->tick(nowMicros());
+      rudp_->tick(getMonotonicMicros());
       stream_ = std::make_shared<minx::RudpStream>(taskIO_.get_executor());
       if (!rudp_->registerChannel(peer_, channel_, stream_)) {
         run->set_value("rudp registerChannel failed");
@@ -899,7 +899,7 @@ private:
     tickTimer_->async_wait(
       [this](const boost::system::error_code& ec) {
         if (ec || !rudp_) return;
-        rudp_->tick(nowMicros());
+        rudp_->tick(getMonotonicMicros());
         scheduleTick();
       });
   }

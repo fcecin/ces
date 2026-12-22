@@ -41,12 +41,6 @@ constexpr uint8_t kVerbAttach       = 0x01;
 constexpr uint8_t kVerbAttachByName = 0x02;
 constexpr uint32_t kMaxGreeting     = 1u << 20;
 
-uint64_t nowMicros() {
-  return static_cast<uint64_t>(
-    std::chrono::duration_cast<std::chrono::microseconds>(
-      std::chrono::system_clock::now().time_since_epoch()).count());
-}
-
 class NoopMinxListener : public minx::MinxListener {};
 
 class LuaRudpListener : public minx::Rudp::Listener {
@@ -252,7 +246,7 @@ public:
           minx::Rudp::KEY_V0,
           [this](const minx::SockAddr& p, uint64_t key,
                  const minx::Bytes& payload) {
-            if (rudp_) rudp_->onPacket(p, key, payload, nowMicros());
+            if (rudp_) rudp_->onPacket(p, key, payload, getMonotonicMicros());
           });
       minx_->setExtensionHandler(std::move(stdExt).build());
     }
@@ -382,7 +376,7 @@ public:
     boost::asio::post(
         taskIO_,
         [this, state, peer, chId, signer, expectedServerKey, bindAt]() {
-          rudp_->tick(nowMicros());
+          rudp_->tick(getMonotonicMicros());
           state->timer = std::make_shared<boost::asio::steady_timer>(taskIO_);
           state->armTimer(bindAt);
 
@@ -583,7 +577,7 @@ private:
     t->expires_after(std::chrono::milliseconds(10));
     t->async_wait([this, t](const boost::system::error_code& ec) {
       if (ec || !rudp_ || t != tickTimer_) return;
-      rudp_->tick(nowMicros());
+      rudp_->tick(getMonotonicMicros());
       scheduleTick();
     });
   }

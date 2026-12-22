@@ -355,10 +355,6 @@ constexpr auto kCancelPoll = std::chrono::milliseconds(100);
 constexpr uint32_t kMaxStreamFrame = 1024 * 1024;   // one reply frame
 constexpr auto kConnectTimeout = std::chrono::seconds(10);
 
-uint64_t nowMicros() {
-  return getMonotonicMicros();
-}
-
 class NoopMinxListener : public minx::MinxListener {};
 
 // Outbound-only Rudp::Listener: forwards onSend to the local Minx,
@@ -882,9 +878,6 @@ private:
       [rudp = rudp_, exec = taskIO_.get_executor(), peer = peer_,
        ch = channel_, closeBefore = std::move(closeBefore_), protocol = protocol_,
        signer = *signerKey_, expected, run, attempt]() {
-        // Seed Rudp's clock before registerChannel so the fresh channel
-        // isn't idle-GC'd on the next tick.
-        rudp->tick(nowMicros());
         // Free a prior (errored) channel's per-peer slot before binding the
         // new one. RST frees the slot now and tells the peer to drop its
         // side (a no-op if the stream already ended). Skipped on the initial
@@ -1132,7 +1125,7 @@ public:
         minx::Rudp::KEY_V0,
         [this](const minx::SockAddr& p, uint64_t key,
                const minx::Bytes& payload) {
-          if (rudp_) rudp_->onPacket(p, key, payload, nowMicros());
+          if (rudp_) rudp_->onPacket(p, key, payload, getMonotonicMicros());
         });
       minx_->setExtensionHandler(std::move(stdExt).build());
     }
@@ -1252,7 +1245,7 @@ private:
     tickTimer_->async_wait(
       [this](const boost::system::error_code& ec) {
         if (ec || !rudp_) return;
-        rudp_->tick(nowMicros());
+        rudp_->tick(getMonotonicMicros());
         scheduleTick();
       });
   }
