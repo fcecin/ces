@@ -3247,7 +3247,7 @@ async function lookupFile(){const p=$('#fileLookupPath').value.trim();if(!p){toa
 /* billing */
 async function loadBilling(){
   if(!wsOk){let d;try{d=await api('/api/netbill');}catch(e){return;}renderBilling(d);}
-  if(!billReady){try{const cfg=await api('/api/config');$('#billFees').innerHTML=feeRows(FEES_NET);fillFees(cfg.knobs,FEES_NET);billReady=true;}catch(e){}}}
+  try{const cfg=await api('/api/config');if(!billReady){$('#billFees').innerHTML=feeRows(FEES_NET);billReady=true;}fillFees(cfg.knobs,FEES_NET);}catch(e){}}
 function renderBilling(d){
   if(!d.active){$('#billTbl').innerHTML='';$('#billNote').textContent='Channel metering inactive — the rpc port (CesPlex) is disabled.';}
   else{
@@ -3327,30 +3327,43 @@ const FEES_FILE=[['fee_file_rent','feeFileRent','Rent / byte-day'],['fee_file_wr
 const FEES_COMPUTE=[['fee_compute_slot_sec','feeComputeSlotSec','Slot / sec'],['fee_compute_cpu_sec','feeComputeCpuSec','CPU / core-sec'],['fee_compute_rss_byte_day','feeComputeRssByteDay','RSS / byte-day'],['fee_compute_net_byte','feeComputeNetByte','Net / byte'],['fee_bucket_byte_sec','feeBucketByteSec','Bucket / byte-sec']];
 // Render a fee-editor group; input id = fee_<camel>, config key shown in mono.
 function feeRows(fields){return fields.map(f=>`<div class="row" style="align-items:center;gap:8px;margin-bottom:6px"><label style="width:210px"><div class="mono">${f[0]}</div><div class="muted" style="font-size:11px">${f[2]}</div></label><input type="number" min="0" class="addr" id="fee_${f[1]}" style="flex:1"></div>`).join('');}
-function fillFees(knobs,fields){fields.forEach(f=>{const el=$('#fee_'+f[1]);if(el)el.value=knobs[f[1]];});}
-// Apply one fee group: POST each key, optionally run `extra`, then reload its tab.
+// Show the live values. A field that the operator changed and did not apply stays.
+// `dataset.live` is the last value of the server.
+function fillFees(knobs,fields){fields.forEach(f=>{const el=$('#fee_'+f[1]);if(!el)return;const v=String(knobs[f[1]]);
+  if(el.dataset.live===undefined||el.value===el.dataset.live)el.value=v;el.dataset.live=v;});}
+// Apply one fee group: POST each key that the operator changed, optionally run
+// `extra`, then reload its tab. The other keys are not sent, because this page can
+// be older than the live values.
 async function applyFeeGroup(fields,btnId,stateId,reloadFn,extra){
   const b=$('#'+btnId),s=$('#'+stateId);b.disabled=true;const t=b.textContent;b.textContent='Applying…';s.textContent='';
   try{
-    for(const f of fields){const v=$('#fee_'+f[1]).value||'0';const r=await post('/api/config_set',{key:f[0],value:v});if(!r.ok)throw new Error(r.error||f[0]);}
+    for(const f of fields){const el=$('#fee_'+f[1]),v=el.value;if(v===el.dataset.live)continue;
+      if(v==='')throw new Error(f[0]+' is empty');
+      const r=await post('/api/config_set',{key:f[0],value:v});if(!r.ok)throw new Error(r.error||f[0]);el.dataset.live=v;}
     if(extra)await extra();
     s.textContent='✓ applied';s.style.color='var(--accent)';toast('applied — export to persist','ok');reloadFn&&reloadFn();
-  }catch(e){s.textContent='failed';s.style.color='var(--danger)';toast('apply failed','err');}
+  }catch(e){s.textContent='failed';s.style.color='var(--danger)';toast('apply failed: '+e.message,'err');}
   finally{b.disabled=false;b.textContent=t;}
 }
-// Editor inputs fill once per page load (and persist their DOM values across tab
-// switches); the live stats/multipliers around them refresh on the tab's tick,
-// but a refresh must never clobber what the operator is typing.
+// The editor rows are made once per page load (and persist their DOM values across
+// tab switches). Their values follow the server on the tab's tick (fillFees), but a
+// refresh must never clobber what the operator is typing.
 let feesReady=false,billReady=false,fileReady=false,computeReady=false;
 async function loadConfig(){let d;try{d=await api('/api/config');}catch(e){return;}
   $('#cfgKnobs').innerHTML=Object.entries(d.knobs).map(([k,v])=>`<tr><td>${esc(k)}</td><td class="num">${fmtNum(v)}</td></tr>`).join('');
   $('#cfgMinDiff').value=d.knobs.minDifficulty;
   loadHello();}
 async function loadFees(){let d;try{d=await api('/api/config');}catch(e){return;}
-  if(!feesReady){$('#feesBase').innerHTML=feeRows(FEES_BASE);fillFees(d.knobs,FEES_BASE);$('#cfgDiscToggle').checked=!!d.feeDiscountEnabled;feesReady=true;}
+  const t=$('#cfgDiscToggle'),disc=String(!!d.feeDiscountEnabled);
+  if(!feesReady){$('#feesBase').innerHTML=feeRows(FEES_BASE);feesReady=true;}
+  fillFees(d.knobs,FEES_BASE);
+  if(t.dataset.live===undefined||String(t.checked)===t.dataset.live)t.checked=!!d.feeDiscountEnabled;
+  t.dataset.live=disc;
   $('#feesMult').innerHTML=Object.entries(d.multipliers).map(([k,v])=>gaugeHtml(k,v)).join('');
   $('#feesDiscNote').textContent=d.feeDiscountEnabled?'Discount enabled: idle → cheaper, saturated → full price.':'Discount disabled: every fee pinned at full price (100%).';}
-async function applyBaseFees(){applyFeeGroup(FEES_BASE,'feesBaseBtn','feesBaseState',()=>{feesReady=false;loadFees();},async()=>{await post('/api/config_set',{key:'fee_discount_enabled',value:$('#cfgDiscToggle').checked?'1':'0'});});}
+async function applyBaseFees(){applyFeeGroup(FEES_BASE,'feesBaseBtn','feesBaseState',loadFees,async()=>{const t=$('#cfgDiscToggle');
+  if(String(t.checked)===t.dataset.live)return;
+  await post('/api/config_set',{key:'fee_discount_enabled',value:t.checked?'1':'0'});t.dataset.live=String(t.checked);});}
 async function applyNetFees(){applyFeeGroup(FEES_NET,'billFeesBtn','billFeesState',null);}
 async function applyFileFees(){applyFeeGroup(FEES_FILE,'fileFeesBtn','fileFeesState',null);}
 async function applyComputeFees(){applyFeeGroup(FEES_COMPUTE,'computeFeesBtn','computeFeesState',null);}
@@ -3368,10 +3381,11 @@ async function loadFile(){let fs,cfg;try{fs=await api('/api/filestore');cfg=awai
     $('#fileStats').innerHTML=[['Files',fmtNum(fs.totalFiles)],['Bytes used',fmtBytes(fs.totalBytes)],['Capacity',fs.maxBytes>0?fmtBytes(fs.maxBytes):'∞'],['Used',fs.maxBytes>0?pct.toFixed(1)+'%':'—']].map(c=>`<div class="card wide"><h3>${c[0]}</h3><div class="stat">${c[1]}</div></div>`).join('');
     $('#fileOff').textContent='';
   }else{$('#fileStats').innerHTML='';$('#fileOff').innerHTML='<b>File handler not mounted.</b> Wire <span class="mono">"/ces/file/1" = "builtin:file"</span> in <span class="mono">[cesplex_mounts]</span> and restart.';}
-  if(!fileReady){$('#fileFees').innerHTML=feeRows(FEES_FILE);fillFees(cfg.knobs,FEES_FILE);
+  if(!fileReady){$('#fileFees').innerHTML=feeRows(FEES_FILE);
     if(fs.enabled){$('#fileCapEdit').innerHTML=capEditorHtml('cesFileStoreMaxBytes','capFileMax','applyFileCap');$('#capFileMax').value=fs.maxBytes;}
     else $('#fileCapEdit').innerHTML='<p class="hint">file handler not mounted — wire <span class="mono">/ces/file/1 = builtin:file</span> in <span class="mono">[cesplex_mounts]</span> and restart.</p>';
     fileReady=true;}
+  fillFees(cfg.knobs,FEES_FILE);
   $('#fileCap').innerHTML=[['store dir',esc(fs.dir||'—')]].map(r=>`<tr><td class="mono">${r[0]}</td><td class="num">${r[1]}</td></tr>`).join('');
   const fq=fs.quarantine||[];
   const fqSec=$('#fileQuarSec');
@@ -3391,10 +3405,11 @@ function renderCompute(cp,cfg){
     $('#computeTrunc').textContent=cp.truncated?('showing top '+cp.instances.length+' of '+fmtNum(cp.totalInstances)+' live instances'):'';
     $('#computeOff').textContent='';
   }else{$('#computeStats').innerHTML='';$('#computeTbl').innerHTML='';$('#computeTrunc').textContent='';$('#computeOff').innerHTML='<b>Compute handler not mounted.</b> Wire <span class="mono">"/ces/compute/1" = "builtin:compute"</span> (plus file) in <span class="mono">[cesplex_mounts]</span>, set <span class="mono">computeMaxInstances</span> &gt; 0, and restart.';}
-  if(!computeReady){$('#computeFees').innerHTML=feeRows(FEES_COMPUTE);fillFees(cfg.knobs,FEES_COMPUTE);
+  if(!computeReady){$('#computeFees').innerHTML=feeRows(FEES_COMPUTE);
     if(cp.enabled){$('#computeCapEdit').innerHTML=capEditorHtml('computeMaxInstances','capCompMax','applyComputeCap');$('#capCompMax').value=cp.maxInstances;}
     else $('#computeCapEdit').innerHTML='<p class="hint">compute handler not mounted — wire <span class="mono">/ces/compute/1 = builtin:compute</span> in <span class="mono">[cesplex_mounts]</span> and restart.</p>';
     computeReady=true;}
+  fillFees(cfg.knobs,FEES_COMPUTE);
   const k=cfg.knobs;
   $('#computeCap').innerHTML=[['computePortBase',k.computePortBase],['computePortCount',k.computePortCount],['computeClientPoolSize',k.computeClientPoolSize],['processMemMax',fmtBytes(cp.processMemMax)],['computeWorkerCount',k.computeWorkerCount?k.computeWorkerCount:'auto'],['computeMicroMemMax',fmtBytes(k.computeMicroMemMax)],['computeMicroQuantumMs',k.computeMicroQuantumMs+' ms'],['computeMemBudget',k.computeMemBudget?fmtBytes(k.computeMemBudget):('auto'+(cp.memBudgetBytes?' ('+fmtBytes(cp.memBudgetBytes)+')':''))],['computeCpuBudgetPct',k.computeCpuBudgetPct?(k.computeCpuBudgetPct+'%'):'no ceiling']].map(r=>`<tr><td class="mono">${r[0]}</td><td class="num">${typeof r[1]==='number'?fmtNum(r[1]):r[1]}</td></tr>`).join('');}
 async function applyMinDiff(){const b=$('#cfgMinDiffBtn');b.disabled=true;b.textContent='Applying…';$('#cfgMinDiffState').textContent='';

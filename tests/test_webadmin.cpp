@@ -663,4 +663,13 @@ BOOST_AUTO_TEST_CASE(TheExportedConfigIsForItsOwnerOnly) {
                        std::filesystem::perms::owner_write));
 }
 
+// "Apply" sends only the prices that the operator changed. A page that is older
+// than the live values does not put the old ones back, and an empty field is not 0.
+BOOST_AUTO_TEST_CASE(ApplyFeesSendsOnlyWhatChanged) {
+  const std::string page = httpReq(port, "GET", "/").body;
+  BOOST_CHECK(has(page, "if(v===el.dataset.live)continue;"));
+  BOOST_CHECK(has(page, "if(String(t.checked)===t.dataset.live)return;"));
+  BOOST_CHECK(!has(page, "$('#fee_'+f[1]).value||'0'"));
+}
+
 BOOST_AUTO_TEST_SUITE_END()
