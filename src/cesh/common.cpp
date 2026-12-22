@@ -203,6 +203,21 @@ std::string accountJson(const std::string& keyHex, int64_t balance, uint32_t non
   return o;
 }
 
+std::string assetJson(const std::string& queryId, const HashPrefix& owner,
+                      uint16_t balance, uint32_t price, const AssetData& content) {
+  auto flag = [](bool on) { return on ? "true" : "false"; };
+  std::string o = "{\"queryId\":\"" + jesc(queryId) + "\"";
+  o += ",\"owner\":\"" + jesc(hashPrefixToString(owner)) + "\"";
+  o += ",\"days\":" + std::to_string(assetDays(balance));
+  o += std::string(",\"private\":") + flag(isAssetPrivate(balance));
+  o += std::string(",\"assetOwned\":") + flag(isAssetOwned(balance));
+  o += std::string(",\"immutable\":") + flag(isAssetImmutable(balance));
+  o += std::string(",\"ownerPays\":") + flag(isAssetOwnerPays(balance));
+  o += ",\"price\":" + std::to_string(price);
+  o += ",\"contentHex\":\"" + ces::bytesToHex(content) + "\"}";
+  return o;
+}
+
 std::string kvInfoJson(const std::vector<ServerInfoEntry>& entries) {
   std::string o = "{";
   for (size_t i = 0; i < entries.size(); ++i)

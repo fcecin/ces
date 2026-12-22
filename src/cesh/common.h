@@ -24,6 +24,8 @@ std::string powDelayText(unsigned minutes);
 std::string accountJson(const std::string& keyHex, int64_t balance, uint32_t nonce,
                         const ces::HashPrefix& lastXferDest, uint64_t lastXferAmount,
                         uint32_t lastXferTime);
+std::string assetJson(const std::string& queryId, const ces::HashPrefix& owner,
+                      uint16_t balance, uint32_t price, const ces::AssetData& content);
 std::string kvInfoJson(const std::vector<ces::ServerInfoEntry>& entries);
 std::string keyNameJson(const std::string& name, bool found, const minx::Hash& key);
 std::string fileStatJson(const std::string& remote, const ces::CesFileClient::StatInfo& info);

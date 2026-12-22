@@ -1196,6 +1196,12 @@ int ceshRun(int argc, char* argv[]) {
       std::cerr << "Peer-Info Failed: " << errorString(rc) << "\n";
       return 1;
     }
+    if (g_quiet) {
+      std::cout << "{\"count\":" << count << ",\"found\":" << (found ? "true" : "false")
+                << ",\"pubkey\":\"" << (found ? minx::hashToString(pk) : "")
+                << "\",\"address\":\"" << (found ? jesc(addr) : "") << "\"}\n";
+      return 0;
+    }
     print_header("Peer slot " + std::to_string(peer_info_id_arg));
     print_field("peers total", std::to_string(count));
     print_field("found", found ? std::string("yes") : std::string("no"));
@@ -1513,20 +1519,7 @@ int ceshRun(int argc, char* argv[]) {
           return 1;
         }
         if (g_quiet) {
-          std::cout << "{\"queryId\":\"" << jesc(asset_id_arg)
-                    << "\",\"owner\":\"" << jesc(hashPrefixToString(owner))
-                    << "\",\"days\":" << assetDays(balance)
-                    << ",\"private\":"
-                    << (isAssetPrivate(balance) ? "true" : "false")
-                    << ",\"assetOwned\":"
-                    << (isAssetOwned(balance) ? "true" : "false")
-                    << ",\"immutable\":"
-                    << (isAssetImmutable(balance) ? "true" : "false")
-                    << ",\"ownerPays\":"
-                    << (isAssetOwnerPays(balance) ? "true" : "false")
-                    << ",\"price\":" << price
-                    << ",\"contentHex\":\"" << ces::bytesToHex(content)
-                    << "\"}\n";
+          std::cout << assetJson(asset_id_arg, owner, balance, price, content) << "\n";
         } else {
           std::string flagsStr;
           if (isAssetPrivate(balance))   flagsStr += " private";
@@ -2099,6 +2092,18 @@ int ceshRun(int argc, char* argv[]) {
                                 asset_run_nonceless,
                                 allowance);
       uint64_t allowanceUsed = cc.getLastRunAssetAllowanceUsed();
+      if (g_quiet) {
+        if (rc != CES_OK) {
+          std::cerr << "Asset run failed: " << errorString(rc) << " (vmError " << vmError
+                    << " " << vmErrorString(vmError) << ")\n";
+          return 1;
+        }
+        std::cout << "{\"vmError\":" << vmError
+                  << ",\"budgetUsed\":" << budgetUsed
+                  << ",\"allowanceUsed\":" << allowanceUsed
+                  << ",\"outputHex\":\"" << ces::bytesToHex(output) << "\"}\n";
+        return 0;
+      }
       // The server counts the allowance only when there is a limit.
       const std::string allowanceText =
         allowance == std::numeric_limits<uint64_t>::max()
@@ -2244,6 +2249,11 @@ int ceshRun(int argc, char* argv[]) {
       uint8_t rc = cc.queryAssetSigned(aid, 0, vec);
       if (rc == CES_OK && !vec.empty()) {
         const auto& a = vec[0];
+        if (g_quiet) {
+          std::cout << assetJson(asset_id_arg, a.ownerId, a.balance, a.price, a.content)
+                    << "\n";
+          return 0;
+        }
         std::string flagsStr;
         if (isAssetPrivate(a.balance))   flagsStr += " private";
         if (isAssetOwned(a.balance))     flagsStr += " asset-owned";
@@ -2336,7 +2346,9 @@ int ceshRun(int argc, char* argv[]) {
         print_header("File Downloaded");
         print_field("Key", file_key_arg);
         print_field("Size", std::to_string(fileData.size()) + " bytes");
-        if (mismatch)
+        if (mismatch && g_quiet)
+          std::cerr << "Warning: SHA256 mismatch (file may be dirty)\n";
+        else if (mismatch)
           print_field("WARNING", "SHA256 mismatch (file may be dirty)");
         std::cout << "Success.\n";
       } else {
@@ -3653,6 +3665,12 @@ int ceshRun(int argc, char* argv[]) {
       std::vector<AccountEntry> vec;
       uint8_t rc = cc.queryAccountSigned(Account::getMapKey(t), 0, vec);
       if (rc == CES_OK && !vec.empty()) {
+        if (g_quiet) {
+          const auto& a = vec[0];
+          std::cout << accountJson(minx::hashToString(a.key), a.balance, a.nonce,
+                                   a.lastXferDest, a.lastXferAmount, a.lastXferTime) << "\n";
+          return 0;
+        }
         print_header("Account (Signed)");
         print_field("Key", minx::hashToString(vec[0].key));
         print_field("Balance", std::to_string(vec[0].balance));

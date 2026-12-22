@@ -1463,6 +1463,28 @@ BOOST_AUTO_TEST_CASE(ABadInTokenIsAnError) {
   assertNotContains(hex.out, "SIGABRT");
 }
 
+// -q prints the data of each paid query as JSON, and the reason of a failed run.
+BOOST_AUTO_TEST_CASE(QuietPaidCommandsPrintTheirData) {
+  auto account = run(cmd("-q squery " + fundedPubHex()));
+  BOOST_CHECK_EQUAL(account.exitCode, 0);
+  assertContains(account.out, "\"balance\":");
+
+  BOOST_REQUIRE_EQUAL(run(cmd("asset create quietasset --hexcontent 0001 --days 10")).exitCode, 0);
+  wait_net();
+  auto asset = run(cmd("-q asset squery quietasset"));
+  BOOST_CHECK_EQUAL(asset.exitCode, 0);
+  assertContains(asset.out, "\"contentHex\":\"0001");
+
+  auto good = run(cmd("-q asset run quietasset --budget 10000000"));
+  BOOST_CHECK_EQUAL(good.exitCode, 0);
+  assertContains(good.out, "\"vmError\":0");
+  assertNotContains(good.out, "Success", "quiet stdout is data only");
+
+  auto bad = run(cmd("-q asset run nosuchasset --budget 10000000"));
+  BOOST_CHECK_EQUAL(bad.exitCode, 1);
+  assertContains(bad.out, "CES_ERROR_");
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 // ============================================================================
