@@ -2683,6 +2683,11 @@ int ceshRun(int argc, char* argv[]) {
             putBytes.assign(std::istreambuf_iterator<char>(in),
                             std::istreambuf_iterator<char>());
         }
+        if (putFileSize == 0 && putBytes.empty()) {
+          std::cerr << "Error: " << (df_local_arg == "-" ? "stdin" : df_local_arg)
+                    << " is empty. A file has at least 1 byte.\n";
+          return 1;
+        }
       }
 
       L2Target tgt;

@@ -569,4 +569,22 @@ BOOST_AUTO_TEST_CASE(PutOfAFileLargerThanTheMemory) {
   assertContains(r.out, "CES_ERROR_STORE_FULL");
 }
 
+// An empty input is an error before any request. The old file keeps its content,
+// and gets no deposit.
+BOOST_AUTO_TEST_CASE(PutOfAnEmptyInputPaysNothing) {
+  auto local = writeTempFile(tempDir, "old.txt", "the old content");
+  BOOST_REQUIRE_EQUAL(
+    runShell(cmd("file put " + local + " /p/old.txt --deposit 5000000")).exitCode, 0);
+  auto balance = [&] {
+    return std::stoull(extractField(runShell(cmd("file stat /p/old.txt")).out, "Balance"));
+  };
+  const uint64_t before = balance();
+
+  auto r = runShell(cmd("file put - /p/old.txt --deposit 1000000") + " < /dev/null");
+  BOOST_CHECK_EQUAL(r.exitCode, 1);
+  assertContains(r.out, "is empty");
+  BOOST_CHECK_LE(balance(), before);
+  BOOST_CHECK_EQUAL(runShell(cmd("file get /p/old.txt")).out, "the old content");
+}
+
 BOOST_AUTO_TEST_SUITE_END()

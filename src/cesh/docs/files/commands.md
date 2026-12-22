@@ -25,7 +25,8 @@ other commands look only at the server: they cannot check a local file, and
 you do not need to check it first.
 
 `file put -` reads the content from stdin, which must be a pipe or a file,
-not a terminal. A shell can give the content in place:
+not a terminal. A file has at least 1 byte, so an empty input is an error.
+A shell can give the content in place:
 
 ```
 cesh file put - hello.lua <<END
