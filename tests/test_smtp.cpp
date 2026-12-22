@@ -183,6 +183,50 @@ BOOST_AUTO_TEST_CASE(RejectsCrlfInjectionInEnvelope) {
   BOOST_CHECK(err2.find("control character") != std::string::npos);
 }
 
+// SMTP has one line end, CR LF. A text with lone LF or CR goes out with CR LF,
+// and a dot alone on a line does not end the mail.
+BOOST_AUTO_TEST_CASE(Submit_TextLinesEndInCrlf) {
+  boost::asio::io_context io;
+  tcp::acceptor acc(io, tcp::endpoint(tcp::v4(), 0));
+  std::string raw;
+  std::thread relay([&] {
+    try {
+      tcp::socket s(io);
+      acc.accept(s);
+      boost::asio::streambuf b;
+      MockSmtp::say(s, "220 mock");
+      for (;;) {
+        const std::string l = MockSmtp::line(s, b);
+        if (l == "DATA") {
+          MockSmtp::say(s, "354 go");
+          const size_t n = boost::asio::read_until(s, b, "\r\n.\r\n");
+          raw.assign(boost::asio::buffers_begin(b.data()),
+                     boost::asio::buffers_begin(b.data()) + n);
+          b.consume(n);
+          MockSmtp::say(s, "250 queued");
+        } else if (l == "QUIT") {
+          MockSmtp::say(s, "221 bye");
+          break;
+        } else {
+          MockSmtp::say(s, "250 ok");
+        }
+      }
+    } catch (...) {
+    }
+  });
+  SmtpConfig cfg;
+  cfg.host = "127.0.0.1";
+  cfg.port = acc.local_endpoint().port();
+  cfg.from = "relay@ces";
+  std::string err;
+  const bool ok = smtpSend(cfg, "u@example.com", "S",
+                           "one\ntwo\n.\nfour\r\nfive\rsix", nullptr, &err);
+  relay.join();
+  BOOST_CHECK_MESSAGE(ok, "smtpSend failed: " << err);
+  BOOST_CHECK(raw.find("one\r\ntwo\r\n..\r\nfour\r\nfive\r\nsix\r\n") !=
+              std::string::npos);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 #endif  // CES_MAIL

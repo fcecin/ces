@@ -50,6 +50,24 @@ std::string b64wrapped(const std::string& in) {
   return out;
 }
 
+// The text with each line end (CR LF, a lone LF or a lone CR) as CR LF, the
+// only one that SMTP allows (RFC 5321, 2.3.8).
+std::string crlfLines(const std::string& text) {
+  std::string out;
+  out.reserve(text.size() + text.size() / 32 + 2);
+  for (size_t i = 0; i < text.size(); ++i) {
+    if (text[i] == '\r') {
+      out += "\r\n";
+      if (i + 1 < text.size() && text[i + 1] == '\n') ++i;
+    } else if (text[i] == '\n') {
+      out += "\r\n";
+    } else {
+      out.push_back(text[i]);
+    }
+  }
+  return out;
+}
+
 // SMTP dot-stuffing: any line beginning with '.' gets a doubled leading dot so
 // it is not mistaken for the end-of-DATA terminator.
 std::string dotStuff(const std::string& msg) {
@@ -106,8 +124,9 @@ bool cmd(Stream& s, boost::asio::streambuf& buf, const std::string& line,
 // Assemble the RFC 5322 message (a MIME multipart/mixed when an attachment is
 // present, otherwise a plain text body).
 std::string buildMessage(const SmtpConfig& cfg, const std::string& to,
-                         const std::string& subject, const std::string& body,
+                         const std::string& subject, const std::string& text,
                          const MailAttachment* attachment) {
+  const std::string body = crlfLines(text);
   const std::string headers =
     "From: " + cfg.from + "\r\n" +
     "To: " + to + "\r\n" +
