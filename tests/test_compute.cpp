@@ -935,11 +935,12 @@ BOOST_AUTO_TEST_CASE(ComputeLaunchAcceptTimeoutIsClean) {
   server->_drainLogic();
 
   // Source file, funded so the upfront commitment fee clears.
+  uint64_t outBal = 0;
   {
     CesFileClient fc;
     fc.setServerPubkey(server->_serverKeyPair().getPublicKeyAsHash());
     CES_REQUIRE_OK(fc.connect("localhost", rpcPort, ownerKey));
-    uint64_t outBal = 0, outCost = 0;
+    uint64_t outCost = 0;
     CES_REQUIRE_OK(fc.create(ownerPath, /*size=*/1, /*pricePerKb=*/0,
                              /*deposit=*/1'000'000,
                              outBal, outCost));
@@ -964,6 +965,17 @@ BOOST_AUTO_TEST_CASE(ComputeLaunchAcceptTimeoutIsClean) {
   std::vector<CesComputeClient::InstanceInfo> ids;
   CES_REQUIRE_OK(cc.instances(ownerPath, ids));
   BOOST_CHECK_EQUAL(ids.size(), 0u);
+
+  // No program ran, so the upfront fee is back in the balance of the file.
+  {
+    CesFileClient fc;
+    fc.setServerPubkey(server->_serverKeyPair().getPublicKeyAsHash());
+    CES_REQUIRE_OK(fc.connect("localhost", rpcPort, ownerKey));
+    CesFileClient::StatInfo info;
+    CES_REQUIRE_OK(fc.stat(ownerPath, info));
+    BOOST_CHECK_EQUAL(info.fileBalance, outBal);
+    fc.disconnect();
+  }
 
   cc.disconnect();
   server->stop();

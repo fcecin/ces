@@ -4301,8 +4301,11 @@ void dispatchLaunch(std::shared_ptr<ReqCtx> ctx, ces::Bytes pre) {
     allocateAndSpawnInstance(
       reqServer(ctx), name, ownerPk, upfront, now, /*internal=*/false, std::move(launchSlot),
       std::move(portLease), std::move(rpcPortLease),
-      [ctx, now](uint64_t pid) {
+      [ctx, now, name, upfront](uint64_t pid) {
         if (pid == 0) {
+          // The child never got the program, so the host did not honor the
+          // commitment.
+          if (upfront > 0) fhCreditBalance(reqServer(ctx), name, upfront);
           sendErrorAndLoop(ctx, CES_ERROR_INTERNAL); return;
         }
         ces::Bytes resp;
@@ -6497,7 +6500,8 @@ void ComputeHandler::ensureServiceRunning(
       /*internal=*/privileged, std::move(launchSlot),
       std::move(portLease), std::move(rpcPortLease),
       [finishWake = std::move(finishWake)](uint64_t pid) mutable {
-        finishWake(pid, /*hostFailure=*/false);
+        // No pid means that the child never got the program.
+        finishWake(pid, /*hostFailure=*/pid == 0);
       }, &opts);
 }
 
