@@ -476,6 +476,11 @@ struct Isolate {
   size_t l2call_active() const {
     return l2call_q.size() + l2call_wait.size() + l2call_co.size();
   }
+  // A call that can go on. A call that comes before the program is ready (ces.run)
+  // waits, because the main chunk can still be above its on_l2call.
+  bool l2call_ready() const {
+    return spawn_ack_sent && (!l2call_q.empty() || !l2call_go_q.empty());
+  }
   // The first call always fits, so no call is refused for ever.
   bool l2call_fits(size_t charge) const {
     if (l2call_active() >= kMaxL2CallQFrames) return false;
@@ -3601,6 +3606,7 @@ void start_l2call(Isolate* iso, const Frame& f) {
 
 void drain_l2call(Isolate* iso) {
   constexpr size_t H = 8 + 8 + 32 + 4;
+  if (!iso->l2call_ready()) return;
   while (!iso->l2call_q.empty() && !iso->dead) {
     Frame f = std::move(iso->l2call_q.front());
     iso->l2call_q.pop_front();
@@ -4089,7 +4095,7 @@ int compute_poll_timeout_ms(const Worker& w) {
   for (const auto& [id, iso] : w.isolates) {
     if (iso->dead) return 0;
     if (!iso->ready.empty() || !iso->conn_advance.empty() || !iso->io_ready.empty() ||
-        !iso->l2call_q.empty() || !iso->l2call_go_q.empty() || !iso->gossip_q.empty() ||
+        iso->l2call_ready() || !iso->gossip_q.empty() ||
         !iso->think_q.empty() || (iso->recv_waiter && !iso->inbox.empty())) {
       return 0;
     }
@@ -4342,7 +4348,7 @@ int main(int argc, char** argv) {
       if (iso->dead) continue;
       if (iso->hibernating || !iso->timers.empty() || !iso->chan_waiters.empty() ||
           !iso->ready.empty() || !iso->conn_advance.empty() || !iso->io_ready.empty() ||
-          !iso->l2call_q.empty() || !iso->l2call_go_q.empty() || !iso->gossip_q.empty() ||
+          iso->l2call_ready() || !iso->gossip_q.empty() ||
           !iso->think_q.empty() || (iso->recv_waiter && !iso->inbox.empty())) {
         dueIds.push_back(id);
       }

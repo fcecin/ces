@@ -1822,4 +1822,51 @@ ces.run()
   cc.disconnect();
 }
 
+// A call that comes while the main chunk of a service still runs waits for
+// ces.run, as the call that woke the service does.
+BOOST_AUTO_TEST_CASE(ACallDuringTheStartWaitsForTheProgram) {
+  ScaleServer env([](CesConfig& cfg) {
+    cfg.computeMaxInstances = 4;
+    cfg.computeWorkerCount = 1;
+  });
+  env.uploadFile(env.alice, "/p/slowstart.lua", R"lua(
+ces.sleep(400)   -- stands for a program that loads something first
+function on_l2call() return "ready" end
+ces.run()
+)lua");
+
+  CesComputeClient cc, vc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", env.rpcPort, env.alice));
+  CES_REQUIRE_OK(vc.connect("127.0.0.1", env.rpcPort, env.visitor));
+  CesComputeClient::ServiceCreateParams p;
+  p.path = "slow@alice";
+  p.codePath = "/p/slowstart.lua";
+  p.initialDeposit = 20'000'000;
+  p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::WakeOnCall);
+  p.autoStart = true;
+  CesComputeClient::ServiceCreateResult cr;
+  CES_REQUIRE_OK(cc.serviceCreate(p, cr));   // the worker process is up now
+  bool wasRunning = false;
+  CES_REQUIRE_OK(cc.serviceStop("slow@alice", wasRunning));
+  BOOST_REQUIRE(waitInstanceGone(*env.server, cr.pid));
+
+  uint8_t rc1 = CES_ERROR_INTERNAL;
+  ces::Bytes rep1;
+  std::thread first([&] { rc1 = cc.callByName("slow@alice", 0, {}, rep1); });
+  CesComputeClient::ServiceResolveInfo ri;
+  const bool online = waitUntil([&] {
+    return vc.resolve("slow@alice", ri) == CES_OK &&
+           ri.state == static_cast<uint8_t>(ServiceRunState::Online);
+  });
+  ces::Bytes rep2;
+  const uint8_t rc2 = vc.callByName("slow@alice", 1000, {}, rep2);
+  first.join();
+  BOOST_REQUIRE(online);
+  CES_CHECK_OK(rc1);
+  CES_CHECK_OK(rc2);
+  BOOST_CHECK_EQUAL(std::string(rep2.begin(), rep2.end()), "ready");
+  cc.disconnect();
+  vc.disconnect();
+}
+
 BOOST_AUTO_TEST_SUITE_END()
