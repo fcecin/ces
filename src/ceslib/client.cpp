@@ -604,6 +604,9 @@ uint8_t CesClient::createAsset(const Hash& assetId, const AssetData& content,
   Hash myFullKey = keyPair_.getPublicKeyAsHash();
   HashPrefix myId = Account::getMapKey(myFullKey);
 
+  // The day field has 12 bits.
+  days = std::min<uint16_t>(days, 0x0FFF);
+
   CesCreateAsset req;
   req.ownerId = myFullKey;
   req.serverId = getServerId();
@@ -632,7 +635,8 @@ uint8_t CesClient::createAssetRange(const Hash& firstKey, uint32_t count,
   req.reqNonce = reqNonce;
   req.firstKey = firstKey;
   req.count = count;
-  req.days = days;
+  // The higher bits are flags on the wire.
+  req.days = std::min<uint16_t>(days, 0x0FFF);
   return sendSigned(req, createAssetRangeGen_, createAssetRangeResultCode_, [&] {
     return createAssetRangeResultNonce_ == reqNonce &&
            createAssetRangeResultOriginId_ == myId;

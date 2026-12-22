@@ -960,4 +960,29 @@ BOOST_FIXTURE_TEST_CASE(CreateAssetRange, CesFixture) {
                     static_cast<uint8_t>(CES_ERROR_BAD_INPUT));
 }
 
+// A day count that does not fit the 12-bit field is capped. It does not wrap,
+// and it sets no flag: 4096 wraps to 0, and 10000 has the immutable bit.
+BOOST_FIXTURE_TEST_CASE(DaysOverTheFieldAreCapped, CesFixture) {
+  server->_brr(clientKey.getPublicKeyAsHash(), 1'000'000'000'000);
+  server->_drainLogic();
+  auto raw = [&](const minx::Hash& key) {
+    HashPrefix owner{};
+    AssetData content{};
+    uint16_t bal = 0;
+    uint32_t price = 0;
+    BOOST_REQUIRE_EQUAL(client->queryAsset(key, owner, content, bal, price), CES_OK);
+    return bal;
+  };
+
+  minx::Hash one{};
+  one[0] = 0x51;
+  BOOST_REQUIRE_EQUAL(client->createAsset(one, AssetData{}, 4096), CES_OK);
+  BOOST_CHECK_EQUAL(raw(one), 0x0FFF);
+
+  minx::Hash first{};
+  for (int i = 0; i < 24; ++i) first[i] = static_cast<uint8_t>(0x60 + i);
+  BOOST_REQUIRE_EQUAL(client->createAssetRange(first, 2, 10000), CES_OK);
+  BOOST_CHECK_EQUAL(raw(first), 0x0FFF);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
