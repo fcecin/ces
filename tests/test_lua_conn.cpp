@@ -890,4 +890,42 @@ BOOST_FIXTURE_TEST_CASE(AVisitorThatReadsNothingIsDropped, SmallBudgetLuaConnFix
   BOOST_CHECK_EQUAL(std::string(got.begin(), got.end()), "ping");
 }
 
+// A direct caller who takes nothing does not hold the memory of the program: at the
+// limit his connection ends, and the program goes on.
+BOOST_FIXTURE_TEST_CASE(ADirectCallerWhoTakesNothingIsDropped, PayoutLuaConnFixture) {
+  const std::string path = "/h/" + ownerKey.getPublicKeyHexStr() + "/direct_flood.lua";
+  uploadScript(path,
+    "local mb = string.rep('x', 1048576)\n"
+    "ces.conn.set_listener({ on_data = function(conn, data)\n"
+    "  if data ~= 'flood' then conn:write(data) return end\n"
+    "  for _ = 1, 7 do conn:write(mb) end\n"
+    "  ces.sleep(700)\n"              // now a write waits for the caller
+    "  for _ = 1, 7 do conn:write(mb) end\n"
+    "end })\n"
+    "ces.run()\n");
+  const uint64_t instId = launchScript(path);
+  BOOST_REQUIRE(waitInstanceListening(*server, instId));
+  const uint16_t port = server->computeHandler()->testInstanceRpcPort(instId);
+  BOOST_REQUIRE(port != 0);
+
+  PlexLuaPeer deaf, other;
+  ces::BindDigest d1{}, d2{};
+  BOOST_REQUIRE(deaf.start() != 0);
+  BOOST_REQUIRE(other.start() != 0);
+  BOOST_REQUIRE(deaf.bind(port, userKey, d1, std::chrono::seconds(3), "/ces/luarpc/1"));
+  BOOST_REQUIRE(other.bind(port, userKey, d2, std::chrono::seconds(3), "/ces/luarpc/1"));
+
+  BOOST_REQUIRE(peerWrite(deaf, ces::Bytes{'f', 'l', 'o', 'o', 'd'}));
+  // Nobody reads from `deaf`. Its stream sees the end of the channel by itself.
+  BOOST_CHECK(waitUntil([&] {
+    return runSync(deaf.taskIO().get_executor(),
+                   [&] { return !deaf.stream()->is_open(); });
+  }, std::chrono::seconds(20)));
+
+  BOOST_REQUIRE(peerWrite(other, ces::Bytes{'p', 'i', 'n', 'g'}));
+  ces::Bytes got;
+  BOOST_REQUIRE(peerReadExact(other, got, 4, std::chrono::seconds(10)));
+  BOOST_CHECK_EQUAL(std::string(got.begin(), got.end()), "ping");
+}
+
 BOOST_AUTO_TEST_SUITE_END()

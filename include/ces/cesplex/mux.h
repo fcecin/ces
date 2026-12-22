@@ -130,7 +130,8 @@ struct CesPlexHost {
 // reply finishes draining into Rudp's sendBuf, then HS_CLOSE fires (or
 // after 3 s in which the peer acks nothing). 0 here would equal
 // closeChannel(), an RST, which loses any final bytes the user has not
-// ACKed yet.
+// ACKed yet. The time starts only when no write waits for the reader, so a
+// reader that takes nothing needs close().
 inline constexpr auto kRudpStreamCloseTimeout = std::chrono::seconds(3);
 
 // -----------------------------------------------------------------------

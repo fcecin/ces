@@ -107,6 +107,19 @@ boost::asio::io_context* g_luarpc_io = nullptr;
 // reading cannot grow the instance's memory without bound: past this the conn is
 // closed (mirrors CesPlex evicting a channel that can't keep up).
 constexpr size_t kLuaRpcMaxQueuedBytes = 8 * 1024 * 1024;
+// What a queued write takes besides its bytes, about.
+constexpr size_t kLuaRpcWriteOverhead = 64;
+
+// The most that waits in all direct conns together, as anybody can open many: a
+// quarter of the memory that this program may use.
+size_t luarpc_max_held() {
+  static const size_t v = [] {
+    rlimit r{};
+    const bool known = ::getrlimit(RLIMIT_AS, &r) == 0 && r.rlim_cur != RLIM_INFINITY;
+    return known ? static_cast<size_t>(r.rlim_cur / 4) : size_t{64} * 1024 * 1024;
+  }();
+  return v;
+}
 
 struct LuaRpcConn {
   std::shared_ptr<minx::RudpStream> stream;
@@ -116,9 +129,22 @@ struct LuaRpcConn {
   bool closeAfterWrites = false;
   size_t queuedBytes = 0;           // sum of writeQ payloads; bounded by the cap
   std::array<uint8_t, 4096> readBuf{};
+  size_t held() const { return queuedBytes + writeQ.size() * kLuaRpcWriteOverhead; }
 };
 std::map<uint64_t, std::shared_ptr<LuaRpcConn>> g_luarpc_conns;  // strand-only
 uint64_t g_luarpc_next_id = 1;                                   // strand-only
+size_t g_luarpc_held = 0;                                        // strand-only: the sum of held()
+
+// Take a conn out of the map, and free what waits for it.
+void luarpc_forget(uint64_t id) {
+  auto it = g_luarpc_conns.find(id);
+  if (it == g_luarpc_conns.end()) return;
+  auto c = it->second;
+  g_luarpc_held -= c->held();
+  c->writeQ.clear();
+  c->queuedBytes = 0;
+  g_luarpc_conns.erase(it);
+}
 
 // Per-channel resource usage the endpoint's ChannelMeter reports (endpoint
 // strand); the run() loop drains it into a one-way TAG_NET_USAGE frame to the
@@ -163,12 +189,13 @@ void luarpc_drain_writes(uint64_t id, std::shared_ptr<LuaRpcConn> c) {
   auto buf = std::make_shared<std::string>(std::move(c->writeQ.front()));
   c->writeQ.pop_front();
   c->queuedBytes -= buf->size();
+  g_luarpc_held -= buf->size() + kLuaRpcWriteOverhead;
   boost::asio::async_write(*c->stream, boost::asio::buffer(*buf),
     [id, c, buf](const boost::system::error_code& ec, std::size_t) {
       c->writing = false;
       if (ec) {
         if (!c->closing) luarpc_push({LuaRpcEvent::Type::Closed, id, {}, {}});
-        g_luarpc_conns.erase(id);
+        luarpc_forget(id);
         return;
       }
       luarpc_drain_writes(id, c);
@@ -183,7 +210,7 @@ void luarpc_start_read(uint64_t id, std::shared_ptr<LuaRpcConn> c) {
     [id, c](const boost::system::error_code& ec, std::size_t n) {
       if (ec) {
         if (!c->closing) luarpc_push({LuaRpcEvent::Type::Closed, id, {}, {}});
-        g_luarpc_conns.erase(id);
+        luarpc_forget(id);
         return;
       }
       LuaRpcEvent e{LuaRpcEvent::Type::Data, id, {}, {}};
@@ -193,6 +220,19 @@ void luarpc_start_read(uint64_t id, std::shared_ptr<LuaRpcConn> c) {
     });
 }
 
+// End a conn whose reader is too slow, and tell the program.
+void luarpc_drop_slow(uint64_t id, std::shared_ptr<LuaRpcConn> c) {
+  if (!c->closing) luarpc_push({LuaRpcEvent::Type::Closed, id, {}, {}});
+  c->closing = true;
+  luarpc_forget(id);
+  c->stream->shutdown(ces::kRudpStreamCloseTimeout);
+  // shutdown() waits for the write in flight, and a reader that takes nothing never
+  // ends that one. So close the stream in any case after the same time.
+  auto timer = std::make_shared<boost::asio::steady_timer>(
+      *g_luarpc_io, ces::kRudpStreamCloseTimeout);
+  timer->async_wait([timer, c](const boost::system::error_code&) { c->stream->close(); });
+}
+
 // Called from Lua → hop to the endpoint strand to enqueue + send.
 void luarpc_conn_write(uint64_t id, std::string bytes) {
   if (!g_luarpc_io) return;
@@ -200,17 +240,23 @@ void luarpc_conn_write(uint64_t id, std::string bytes) {
     [id, bytes = std::move(bytes)]() mutable {
       auto it = g_luarpc_conns.find(id);
       if (it == g_luarpc_conns.end() || it->second->closing) return;
-      auto& c = it->second;
+      auto c = it->second;
       // Backpressure: a peer that stopped reading must not grow us without
       // bound. Past the cap, close the conn instead of queueing more.
       if (c->queuedBytes + bytes.size() > kLuaRpcMaxQueuedBytes) {
-        c->closing = true;
-        c->stream->shutdown(ces::kRudpStreamCloseTimeout);
+        luarpc_drop_slow(id, c);
         return;
       }
       c->queuedBytes += bytes.size();
+      g_luarpc_held += bytes.size() + kLuaRpcWriteOverhead;
       c->writeQ.push_back(std::move(bytes));
       luarpc_drain_writes(id, c);
+      while (g_luarpc_held > luarpc_max_held()) {
+        auto worst = std::max_element(
+            g_luarpc_conns.begin(), g_luarpc_conns.end(),
+            [](const auto& a, const auto& b) { return a.second->held() < b.second->held(); });
+        luarpc_drop_slow(worst->first, worst->second);
+      }
     });
 }
 
@@ -360,6 +406,7 @@ public:
       }
       if (!greeting.empty()) {
         c->queuedBytes += greeting.size();
+        g_luarpc_held += greeting.size() + kLuaRpcWriteOverhead;
         c->writeQ.push_back(std::move(greeting));
         luarpc_drain_writes(id, c);
       }
