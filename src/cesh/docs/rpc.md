@@ -46,7 +46,9 @@ The requests of one key on one `server` run one at a time, in the order that you
 send them, so signed operations have no nonce race. The requests of another key
 or another server run at the same time, and their replies come in any order.
 `mine` and `lua_http` run beside the other requests of their key; `lua_http`
-runs up to 8 concurrent requests per `(server, key)`.
+runs up to 8 concurrent requests per `(server, key)`. The `mine` requests for
+one server run one at a time, also with different keys, because they share one
+dataset of 2 GiB.
 
 The program keeps at most 32 sessions. An idle one closes its connections after
 a minute, and the next request opens them again. After a restart of the server,
@@ -125,7 +127,7 @@ the next request connects again.
 | `BAD_JSON`, `BAD_REQUEST`, `LINE_TOO_LONG` | The line is not a request |
 | `UNKNOWN_METHOD`, `BAD_PARAMS` | The method or a param is wrong |
 | `NO_WALLET`, `BAD_WALLET` | A method that signs has no `wallet`, or the file or the `account` is wrong |
-| `SERVER_KEY_MISMATCH` | The server has another key than `server_key` |
+| `SERVER_KEY_MISMATCH` | The server has another key than `server_key`, or than at the first contact of this process with the address. When the new key is right, `close_sessions` forgets the old one |
 | `LOCAL_FILE`, `TOO_BIG` | A local file failed, or the file/response is larger than `max_bytes` / `max_response_bytes` |
 | `NOT_VERIFIED`, `UNTIMELY` | The server did not take a mined share. `UNTIMELY` with `pre_exec` true: the server started a short time ago and takes no share yet, so nothing was mined. The `message` says for how many minutes |
 

@@ -70,8 +70,9 @@ public:
                 uint64_t& creditAmount, uint64_t& time);
 
   /**
-   * Query the state of a given account.
-   * @return CES_OK, CES_ERROR_NOT_FOUND, or CES_ERROR_TIMEOUT/INTERNAL
+   * Query the state of a given account (unsigned, free). A key with no account
+   * gives CES_OK, and all values are zero.
+   * @return CES_OK or CES_ERROR_TIMEOUT/INTERNAL
    */
   uint8_t queryAccount(const ces::HashPrefix& accountMapKey, int64_t& balance,
                        uint32_t& nonce,
