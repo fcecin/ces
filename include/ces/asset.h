@@ -4,6 +4,8 @@
 #include <ces/types.h>
 #include <logkv/autoser.h>
 
+#include <algorithm>
+
 namespace ces {
 
 using AssetData = std::array<uint8_t, 210>;
@@ -19,21 +21,33 @@ using AssetData = std::array<uint8_t, 210>;
  * - HashPrefix owner
  * - uint16_t balance (bit-packed prepaid-days counter plus flag bits;
  *   see assetDays() / isAsset* in types.h)
- * - uint32_t price (whole credits; multiply by PRICE_UNIT for internal units)
+ * - uint32_t price (whole credits; multiply by PRICE_UNIT for internal units),
+ *   with the foreign mark in its top bit
  *
  * content carries the AssetData payload.
+ *
+ * The foreign mark says that the owner did not write this content. Anyone can
+ * give an asset to an account, so a program with the mark does not act for its
+ * owner. A change of the owner sets it. A full update that the owner signs
+ * clears it. A fast update keeps it, because the log does not have the content.
  */
 struct Asset {
 
   Asset() : ownerId_{}, content_{}, balance_(0), price_(0) {}
 
+  // `storedPrice` is the price with the foreign mark, as it is on disk.
   Asset(HashPrefix ownerId, const AssetData& content, uint16_t balance,
-        uint32_t price)
-      : ownerId_(ownerId), content_(content), balance_(balance), price_(price) {}
+        uint32_t storedPrice)
+      : ownerId_(ownerId), content_(content), balance_(balance),
+        price_(storedPrice) {}
 
-  void setOwnerId(HashPrefix ownerId) { ownerId_ = ownerId; }
+  void setOwnerId(HashPrefix ownerId) {
+    if (ownerId != ownerId_)
+      setForeign(true);
+    ownerId_ = ownerId;
+  }
   void setOwnerId(const Hash& ownerFullKey) {
-    ownerId_ = getHashPrefix(ownerFullKey);
+    setOwnerId(getHashPrefix(ownerFullKey));
   }
   HashPrefix getOwnerId() const { return ownerId_; }
 
@@ -41,11 +55,21 @@ struct Asset {
   // owns another one is only the first 8 bytes of a key, and anyone can take
   // the ones of an account.
   HashPrefix principal() const {
-    return isAssetOwned(balance_) ? HashPrefix{} : ownerId_;
+    return isAssetOwned(balance_) || isForeign() ? HashPrefix{} : ownerId_;
   }
 
-  void setPrice(uint32_t price) { price_ = price; }
-  uint32_t getPrice() const { return price_; }
+  void setPrice(uint32_t price) {
+    price_ = (price_ & ASSET_FOREIGN) | std::min(price, ASSET_PRICE_MAX);
+  }
+  uint32_t getPrice() const { return price_ & ASSET_PRICE_MAX; }
+
+  void setForeign(bool foreign) {
+    price_ = getPrice() | (foreign ? ASSET_FOREIGN : 0);
+  }
+  bool isForeign() const { return (price_ & ASSET_FOREIGN) != 0; }
+
+  void setStoredPrice(uint32_t storedPrice) { price_ = storedPrice; }
+  uint32_t getStoredPrice() const { return price_; }
 
   void setBalance(uint16_t balance) { balance_ = balance; }
   uint16_t getBalance() const { return balance_; }
@@ -132,7 +156,7 @@ struct serializer<ces::Asset> {
       if (ces::Asset::_logkvStoreSnapshot()) {
         writer.write(obj.getOwnerId());
         writer.write(obj.getBalance());
-        writer.write(obj.getPrice());
+        writer.write(obj.getStoredPrice());
         writer.write(obj.getContent());
         return writer.bytes_processed();
       }
@@ -150,7 +174,7 @@ struct serializer<ces::Asset> {
         case SerMode::Full:
           writer.write(obj.getOwnerId());
           writer.write(obj.getBalance());
-          writer.write(obj.getPrice());
+          writer.write(obj.getStoredPrice());
           writer.write(obj.getContent());
           break;
         case SerMode::Content:
@@ -158,7 +182,7 @@ struct serializer<ces::Asset> {
           break;
         case SerMode::Meta:
           writer.write(obj.getOwnerId());
-          writer.write(obj.getPrice());
+          writer.write(obj.getStoredPrice());
           break;
         case SerMode::Balance:
           writer.write(obj.getBalance());
@@ -221,7 +245,7 @@ struct serializer<ces::Asset> {
         reader.read(owner);
         reader.read(price);
         obj.setOwnerId(owner);
-        obj.setPrice(price);
+        obj.setStoredPrice(price);
         break;
       }
       case SerMode::Balance: {

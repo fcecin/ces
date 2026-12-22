@@ -86,6 +86,7 @@ void Assets::ActiveAsset::setBalance(uint16_t newBalance) {
 void Assets::ActiveAsset::updateFull(const HashPrefix& newOwner,
                                      const AssetData& content, uint32_t price) {
   persistWithMode(Asset::SerMode::Full, [&](Asset& a) {
+    a.setForeign(false);
     a.setOwnerId(newOwner);
     a.setContent(content);
     a.setPrice(price);

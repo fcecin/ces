@@ -915,8 +915,8 @@ public:
   // The account this run may spend from WITHOUT an allowance check:
   // SYS_OWNER_TRANSFER and SYS_WITHDRAW debit it, SYS_DEPOSIT credits
   // it, and checkAssetWriteAuth lets the run rewrite its assets. It is a
-  // CAPABILITY (a consenting principal), not merely a provenance record,
-  // even though today it happens to equal the boot asset's current owner.
+  // CAPABILITY (a consenting principal), not merely a provenance record. It
+  // is zero when the owner of the boot asset did not write its content.
   //
   // SECURITY: this is a loaded gun. Any code path that reaches an
   // allowance-exempt syscall spends this account, and the caller may be
@@ -924,7 +924,8 @@ public:
   // syscalls itself; the field is only sound when the party it names has
   // genuinely consented to this exact bytecode. In CES_RUN_ASSET that
   // holds because deploying the asset IS the consent, and the deployer
-  // wrote the gate. /b/dice (buildDiceVmProgram in server.cpp) is the
+  // wrote the gate. An asset that another account gave or sold to its owner
+  // has no principal (Asset::principal). /b/dice (buildDiceVmProgram in server.cpp) is the
   // reference: it collects the bet with a hostx (abort-on-failure)
   // SYS_DEPOSIT before it can ever reach the SYS_WITHDRAW payout, so an
   // underfunded caller aborts the run instead of winning house money.

@@ -136,4 +136,129 @@ BOOST_AUTO_TEST_CASE(AManagedProgramSpendsNobody) {
   checkSpendsNobody(keyOf(2), "managed");
 }
 
+// Each way to make an account the owner of a program that it did not write.
+BOOST_AUTO_TEST_CASE(AGiftedProgramSpendsNobody) {
+  const minx::Hash me = attacker.getPublicKeyAsHash();
+  const AssetData drain = paysItsCaller();
+
+  create(attacker, attackerId, keyOf(1), drain);
+  CES_REQUIRE_OK(server->giveAsset(me, keyOf(1), victimId, 0));
+  checkSpendsNobody(keyOf(1), "give");
+
+  create(attacker, attackerId, keyOf(2), drain);
+  CES_REQUIRE_OK(server->updateAssetMeta(me, keyOf(2), victimId, 0, 0));
+  checkSpendsNobody(keyOf(2), "update of the owner");
+
+  create(attacker, attackerId, keyOf(3), AssetData{});
+  CES_REQUIRE_OK(server->updateAsset(me, keyOf(3), victimId, drain, 0, 0));
+  checkSpendsNobody(keyOf(3), "update of the content and the owner");
+
+  create(attacker, victimId, keyOf(4), drain);
+  checkSpendsNobody(keyOf(4), "create for another owner");
+
+  create(attacker, attackerId, keyOf(5), drain);
+  CES_REQUIRE_OK(server->updateAssetMeta(me, keyOf(5), attackerId, 1, 0));
+  CES_REQUIRE_OK(server->buyAsset(victim.getPublicKeyAsHash(), keyOf(5), PRICE_UNIT, 0));
+  checkSpendsNobody(keyOf(5), "sale");
+
+  // The victim runs the attacker's program, which makes one for the victim.
+  create(attacker, attackerId, keyOf(6), writesItsInput(Write::Create));
+  run(victim, keyOf(6), inputOf(keyOf(7), drain));
+  checkSpendsNobody(keyOf(7), "create in a run of the victim");
+
+  // The victim runs the attacker's program, which changes the victim's own.
+  create(victim, victimId, keyOf(8), AssetData{});
+  create(attacker, attackerId, keyOf(9), writesItsInput(Write::Update));
+  run(victim, keyOf(9), inputOf(keyOf(8), drain));
+  BOOST_CHECK(server->_adminQueryAsset(keyOf(8)).content == drain);
+  checkSpendsNobody(keyOf(8), "update in a run of the victim");
+
+  for (uint8_t k : {1, 2, 3, 4, 5, 7, 8})
+    BOOST_CHECK_MESSAGE(server->_adminQueryAsset(keyOf(k)).owner == victimId, int(k));
+}
+
+// The account of the server is one of them.
+BOOST_AUTO_TEST_CASE(AGiftedProgramDoesNotSpendTheServer) {
+  const minx::Hash serverKey = server->_serverKeyPair().getPublicKeyAsHash();
+  create(attacker, attackerId, keyOf(1), paysItsCaller());
+  CES_REQUIRE_OK(server->giveAsset(attacker.getPublicKeyAsHash(), keyOf(1),
+                                   Account::getMapKey(serverKey), 0));
+  const int64_t before = server->_balanceOf(serverKey), mine = bal(attacker);
+  run(attacker, keyOf(1));
+  BOOST_CHECK_EQUAL(server->_balanceOf(serverKey), before);
+  BOOST_CHECK_LT(bal(attacker), mine);
+}
+
+// The new owner of a program makes it act with a full update.
+BOOST_AUTO_TEST_CASE(ANewOwnerTakesTheProgramWithAnUpdate) {
+  const minx::Hash him = victim.getPublicKeyAsHash();
+  create(attacker, attackerId, keyOf(1), AssetData{});
+  CES_REQUIRE_OK(server->giveAsset(attacker.getPublicKeyAsHash(), keyOf(1), victimId, 0));
+  CES_REQUIRE_OK(server->updateAssetFast(him, keyOf(1), paysItsCaller(), 0));
+  checkSpendsNobody(keyOf(1), "fast update");
+  CES_REQUIRE_OK(server->updateAsset(him, keyOf(1), victimId, paysItsCaller(), 0, 0));
+  int64_t before = bal(victim);
+  run(attacker, keyOf(1));
+  BOOST_CHECK_EQUAL(bal(victim), before - 1000);
+
+  // A change of the price, a gift to itself or a fast update keeps it.
+  CES_REQUIRE_OK(server->updateAssetMeta(him, keyOf(1), victimId, 5, 0));
+  CES_REQUIRE_OK(server->giveAsset(him, keyOf(1), victimId, 0));
+  CES_REQUIRE_OK(server->updateAssetFast(him, keyOf(1), paysItsCaller(), 0));
+  before = bal(victim);
+  run(attacker, keyOf(1));
+  BOOST_CHECK_EQUAL(bal(victim), before - 1000);
+}
+
+// A program of the owner writes another one of its programs.
+BOOST_AUTO_TEST_CASE(AWriteThatActsForTheOwnerKeepsIt) {
+  create(victim, victimId, keyOf(1), AssetData{});
+  create(victim, victimId, keyOf(2), writesItsInput(Write::Update));
+  run(attacker, keyOf(2), inputOf(keyOf(1), paysItsCaller()));
+  const int64_t before = bal(victim);
+  run(attacker, keyOf(1));
+  BOOST_CHECK_EQUAL(bal(victim), before - 1000);
+}
+
+// From the log, and then from the snapshot.
+BOOST_AUTO_TEST_CASE(ARestartKeepsWhoAProgramActsFor) {
+  create(victim, victimId, keyOf(1), paysItsCaller());
+  create(attacker, attackerId, keyOf(2), paysItsCaller());
+  CES_REQUIRE_OK(server->giveAsset(attacker.getPublicKeyAsHash(), keyOf(2), victimId, 0));
+  create(attacker, attackerId, keyOf(3), paysItsCaller());
+  CES_REQUIRE_OK(server->giveAsset(attacker.getPublicKeyAsHash(), keyOf(3), victimId, 0));
+  CES_REQUIRE_OK(server->updateAsset(victim.getPublicKeyAsHash(), keyOf(3), victimId, paysItsCaller(), 7, 0));
+  create(victim, victimId, keyOf(4), AssetData{});
+  create(attacker, attackerId, keyOf(5), writesItsInput(Write::Update));
+  run(victim, keyOf(5), inputOf(keyOf(4), paysItsCaller()));
+  for (bool snapshot : {false, true}) {
+    BOOST_TEST_CONTEXT("snapshot " << snapshot) {
+      server->stop();
+      if (snapshot) server->_save();
+      start();
+      const int64_t before = bal(victim);
+      run(attacker, keyOf(1));
+      BOOST_CHECK_EQUAL(bal(victim), before - 1000);
+      checkSpendsNobody(keyOf(2), "give");
+      checkSpendsNobody(keyOf(4), "update in a run of the victim");
+      run(attacker, keyOf(3));
+      BOOST_CHECK_EQUAL(bal(victim), before - 2000);
+      BOOST_CHECK_EQUAL(server->_adminQueryAsset(keyOf(3)).price, 7u);
+    }
+  }
+}
+
+// No price reaches the bit that marks a program of another writer.
+BOOST_AUTO_TEST_CASE(APriceStaysAPrice) {
+  const minx::Hash me = victim.getPublicKeyAsHash();
+  create(victim, victimId, keyOf(1), paysItsCaller());
+  for (uint32_t price : {0x7FFFFFFFu, 0x80000000u, 0xFFFFFFFFu}) {
+    CES_REQUIRE_OK(server->updateAssetMeta(me, keyOf(1), victimId, price, 0));
+    BOOST_CHECK_GE(server->_adminQueryAsset(keyOf(1)).price, 0x7FFFFFFFu);
+    const int64_t before = bal(victim);
+    run(attacker, keyOf(1));
+    BOOST_CHECK_EQUAL(bal(victim), before - 1000);
+  }
+}
+
 BOOST_AUTO_TEST_SUITE_END()

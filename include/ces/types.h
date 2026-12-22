@@ -436,6 +436,12 @@ inline bool isAssetOwned(uint16_t balance) { return balance & 0x4000; }
 inline bool isAssetImmutable(uint16_t balance) { return balance & 0x2000; }
 inline bool isAssetOwnerPays(uint16_t balance) { return balance & 0x1000; }
 inline uint16_t assetDays(uint16_t balance) { return balance & 0x0FFF; }
+
+// The top bit of the stored price of an asset marks content that its owner did
+// not write (Asset::isForeign). No account can hold that many credits, so a
+// price stops below it.
+constexpr uint32_t ASSET_FOREIGN = 0x80000000u;
+constexpr uint32_t ASSET_PRICE_MAX = ASSET_FOREIGN - 1;
 inline uint16_t assetBalance(uint16_t days, bool priv,
                              bool assetOwned = false,
                              bool immutable = false,

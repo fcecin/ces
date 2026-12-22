@@ -228,6 +228,11 @@ Syscall builtins mirror the CesVM syscall ABI one to one (see
 parameters take a region (or any expression yielding a cell index);
 value-typed parameters take any expression.
 
+The program owner is the owner of the program's asset, when that owner wrote
+the program. A program that you got from another account (a gift or a sale)
+has no program owner, and the calls that name it fail, until you sign a full
+update of the asset (`cesh asset update`).
+
 | builtin | args |
 |---|---|
 | `read_account(pfx)` | pfx: 1-cell account prefix; yields balance, nonce lands in `arg1` |

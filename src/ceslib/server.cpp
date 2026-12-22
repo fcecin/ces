@@ -761,6 +761,7 @@ public:
                    assetBalance(static_cast<uint16_t>(storeDays), priv,
                                 /*aowned=*/false, immut,
                                 isAssetOwnerPays(days)), 0);
+    newAsset.setForeign(caller_ != programOwnerPrefix_);
     server_.assets_->getObjects().emplace(key, newAsset);
     return CES_OK;
   }
@@ -825,6 +826,8 @@ public:
     if (authRc != CES_OK) return authRc;
     maybeSaveAsset(key);
     it->second.setContent(content);
+    if (it->second.getOwnerId() != programOwnerPrefix_)
+      it->second.setForeign(true);
     return CES_OK;
   }
 
@@ -2852,7 +2855,8 @@ uint8_t CesServer::createAsset(const minx::Hash& originKey,
   if (assetId == minx::Hash{})
     return CES_ERROR_BAD_INPUT;
 
-  ActiveAccount origin = accounts_.get(Account::getMapKey(originKey));
+  const HashPrefix originId = Account::getMapKey(originKey);
+  ActiveAccount origin = accounts_.get(originId);
   if (!origin.exists())
     return CES_ERROR_ORIGIN_NOT_FOUND;
 
@@ -2887,6 +2891,7 @@ uint8_t CesServer::createAsset(const minx::Hash& originKey,
                  assetBalance(static_cast<uint16_t>(storeDays), priv,
                               /*aowned=*/false, immut,
                               isAssetOwnerPays(balance)), 0);
+  newAsset.setForeign(ownerId != originId);
   Asset::SerModeGuard guard(Asset::SerMode::Full);
   assets_->update(assetId, newAsset);
 
@@ -4891,12 +4896,12 @@ bool CesServer::fireAccountHook(const minx::Hash& accountKey, uint16_t wantOp,
     code.assign(content.begin(), content.end());
     selfAssetKey = triggerKey;
     ceiling = ces::Buffer::peekLE<uint64_t>(sc.data() + 32);
-    // A WATCH whose trigger the account itself owns AT FIRE TIME is
-    // consented code (same trust statement as inline): it runs with the
-    // account as principal. Foreign immutable code never gets a principal —
-    // installing a stranger's watch grants it the refill ceiling, never the
-    // authority to act as the account.
-    if (!wantGate && trigger.data().getOwnerId() == peek.id)
+    // A WATCH whose trigger acts for the account AT FIRE TIME is consented
+    // code (same trust statement as inline): it runs with the account as
+    // principal. Foreign code never gets a principal. Installing a stranger's
+    // watch grants it the refill ceiling, never the authority to act as the
+    // account, also when the stranger gives the trigger to the account.
+    if (!wantGate && trigger.data().principal() == peek.id)
       principal = peek.id;
   }
   // A GATE runs as a PURE PREDICATE: no refill and no principal, so it has no

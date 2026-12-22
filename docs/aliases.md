@@ -298,6 +298,10 @@ it and never from who authored it:
 - Pointer hook on someone else's immutable asset: NO principal. Installing
   a stranger's code grants it the ceiling, never the authority to act as
   you.
+- Program asset (CES_RUN_ASSET, a scheduled run, a pointer WATCH): principal
+  = the owner of the asset, when that owner wrote the content. An asset that
+  another account gave, sold or created for you has NO principal until you
+  sign a full `CES_UPDATE_ASSET` of it. A managed asset has none.
 - Every GATE: NO principal (purity).
 - `CES_RUN_ASSET`: principal = the boot asset's owner (pre-existing
   semantics: deploying the asset is consent; the dice house pattern).

@@ -507,6 +507,58 @@ BOOST_FIXTURE_TEST_CASE(ForeignImmutableWatchHasNoPrincipal, CesFixture) {
   BOOST_CHECK_EQUAL(window[0], static_cast<uint8_t>('m'));   // no principal
 }
 
+// It gets no principal when its owner gives it to the account that set the watch.
+BOOST_FIXTURE_TEST_CASE(GiftedWatchHasNoPrincipal, CesFixture) {
+  KeyPair b, c;
+  server->_brr(b.getPublicKeyAsHash(), 1'000'000'000);
+  server->_brr(c.getPublicKeyAsHash(), 1'000'000'000);
+  server->_drainLogic();
+  uint32_t bId = patchOwn(*server, b, ALIAS_OFF_OP,
+                          opBytes(ALIAS_OP_NONE, str("mail")));
+  HashPrefix myId = getMyId();
+  patchOwn(*server, b, ALIAS_OFF_EDITOR, ces::Bytes(myId.begin(), myId.end()));
+
+  // Immutable library watch owned by C.
+  VmProgram w;
+  w.sysRefill({.amount = Imm(100'000'000)});
+  w.set(Imm(20), Imm('C'));
+  w.sysWriteAlias({.aliasId = Imm(bId),
+                   .offset = Imm(ALIAS_OFF_CONTENT),
+                   .len = Imm(1),
+                   .srcPtr = Imm(20)});
+  w.term();
+  minx::Hash trigger;
+  trigger.fill(0x76);
+  HashPrefix cPfx = Account::getMapKey(c.getPublicKeyAsHash());
+  BOOST_REQUIRE_EQUAL(
+    server->createAsset(c.getPublicKeyAsHash(), cPfx, trigger,
+                        w.buildBootBlock(),
+                        assetBalance(2, false, false, /*immut=*/true, false),
+                        0),
+    static_cast<int>(CES_OK));
+  server->_drainLogic();
+
+  ces::Bytes sidecar(trigger.begin(), trigger.end());
+  ces::Bytes ceil = u64le(200'000'000);
+  sidecar.insert(sidecar.end(), ceil.begin(), ceil.end());
+  uint32_t aId = 0;
+  CES_REQUIRE_OK(client->writeAlias(
+    0, ALIAS_OFF_OP, opBytes(ALIAS_OP_HOOK_WATCH, sidecar), aId));
+
+  CES_REQUIRE_OK(server->giveAsset(c.getPublicKeyAsHash(), trigger, myId, 0));
+  server->_drainLogic();
+
+  int64_t nb = 0;
+  CES_REQUIRE_OK(client->transfer(b.getPublicKeyAsHash(), 1'000'000, nb));
+  server->_drainLogic();
+
+  ces::Bytes window;
+  bool found = false;
+  CES_REQUIRE_OK(client->readAlias(bId, ALIAS_OFF_CONTENT, 1, window, found));
+  BOOST_REQUIRE(found);
+  BOOST_CHECK_EQUAL(window[0], static_cast<uint8_t>('m'));   // no principal
+}
+
 // An editor rewriting a pointer-hook's content re-runs the target check with
 // the EDITOR as setter: pointing at a ghost or at someone else's mutable
 // asset rejects; an immutable target passes.

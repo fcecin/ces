@@ -33,6 +33,7 @@ public:
     void setOwner(const HashPrefix& newOwner);
     void setBalance(uint16_t newBalance);
 
+    // The current owner signed this update.
     void updateFull(const HashPrefix& newOwner, const AssetData& content,
                     uint32_t price);
     void transferOwnership(const HashPrefix& newOwner);
