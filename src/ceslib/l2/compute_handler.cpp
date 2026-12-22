@@ -517,6 +517,9 @@ struct Instance : std::enable_shared_from_this<Instance> {
   std::shared_ptr<boost::asio::steady_timer> hibernateTimer;
   uint32_t activeConnCount = 0;  // mirrored by activeConns.size()
   std::set<uint64_t> activeConns;
+  // The paid calls that the program works on, from the start to the reply frame.
+  // One whose caller is gone stays here, because the program goes on with it.
+  std::set<uint64_t> runningCalls;
   uint64_t pendingDebit = 0;
   uint64_t lastDebitFlushUs = 0;
   uint64_t lastKnownBalance = 0;
@@ -4615,7 +4618,8 @@ void idleCheckTick(ComputeHandler& H) {
   checkWorkerWatchdog(H);
   if (H.instances_.empty()) return;
 
-  // Never hibernate an Activation with an in-flight paid L2 call.
+  // Never hibernate an Activation with an in-flight paid L2 call, or one that
+  // still works on a call whose caller is gone (runningCalls).
   std::set<uint64_t> busyPids;
   for (const auto& [callId, pl2] : H.pendingL2_) busyPids.insert(pl2.pid);
 
@@ -4625,7 +4629,8 @@ void idleCheckTick(ComputeHandler& H) {
   for (auto& [pid, inst] : H.instances_) {
     if (!inst->isService || inst->hibernating) continue;
     if (inst->wakePolicy != static_cast<uint8_t>(ServiceWakePolicy::WakeOnCall)) continue;
-    if (!inst->activeConns.empty() || busyPids.count(pid)) continue;
+    if (!inst->activeConns.empty() || !inst->runningCalls.empty() ||
+        busyPids.count(pid)) continue;
 
     if (inst->idleSleepS > 0 &&
         now >= inst->lastActiveUs + uint64_t(inst->idleSleepS) * 1'000'000ULL) {
@@ -6776,6 +6781,7 @@ void ComputeHandler::l2Result(uint64_t pid, uint64_t callId, uint8_t status) {
     // call gave its credits back, so it must not run.
     if (live) it->second.delivered = true;   // wait for the reply frame to settle
     if (auto inst = instances_.find(pid); inst != instances_.end()) {
+      if (live) inst->second->runningCalls.insert(callId);
       ces::Bytes b;
       ces::Buffer::put<uint64_t>(b, callId);
       b.push_back(live ? 1 : 0);
@@ -6792,6 +6798,11 @@ void ComputeHandler::l2Result(uint64_t pid, uint64_t callId, uint8_t status) {
 }
 
 void ComputeHandler::l2Reply(uint64_t pid, uint64_t callId, const uint8_t* data, size_t len) {
+  // The program is done with the call, also when nobody waits for the answer. The
+  // idle time counts from here.
+  if (auto inst = instances_.find(pid);
+      inst != instances_.end() && inst->second->runningCalls.erase(callId) > 0)
+    inst->second->lastActiveUs = getMicrosSinceEpoch();
   auto it = pendingL2_.find(callId);
   // Already settled, or a call of another instance.
   if (it == pendingL2_.end() || it->second.pid != pid) return;

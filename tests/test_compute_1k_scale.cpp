@@ -1869,4 +1869,62 @@ ces.run()
   vc.disconnect();
 }
 
+// The idle time of a service counts from the end of its last paid call. A call
+// whose caller hung up counts until the program is done with it.
+BOOST_AUTO_TEST_CASE(ALongCallKeepsAServiceAwake) {
+  ScaleServer env([](CesConfig& cfg) {
+    cfg.computeMaxInstances = 4;
+    cfg.computeWorkerCount = 1;
+  });
+  env.uploadFile(env.alice, "/p/job.lua", R"lua(
+local done = 0
+function on_l2call(memo)
+  if memo == "done?" then return tostring(done) end
+  ces.sleep(5000)
+  done = done + 1
+  return "ok"
+end
+ces.run()
+)lua");
+
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", env.rpcPort, env.alice));
+  CesComputeClient::ServiceCreateParams p;
+  p.path = "job@alice";
+  p.codePath = "/p/job.lua";
+  p.initialDeposit = 50'000'000;
+  p.idleSleepS = 3;            // shorter than the job
+  p.autoStart = true;
+  CesComputeClient::ServiceCreateResult r;
+  CES_REQUIRE_OK(cc.serviceCreate(p, r));
+
+  const ces::Bytes work{'w', 'o', 'r', 'k'}, ask{'d', 'o', 'n', 'e', '?'};
+  auto done = [&] {
+    ces::Bytes rep;
+    CES_REQUIRE_OK(cc.callByName("job@alice", 0, ask, rep));
+    return std::string(rep.begin(), rep.end());
+  };
+
+  // The caller waits for the answer. The idle check runs each second.
+  ces::Bytes rep;
+  CES_REQUIRE_OK(cc.callByName("job@alice", 0, work, rep));
+  std::this_thread::sleep_for(std::chrono::milliseconds(1600));
+  BOOST_CHECK_EQUAL(done(), "1");
+
+  // The caller hangs up after one second. The program goes on with the job.
+  CesComputeClient leaver;
+  CES_REQUIRE_OK(leaver.connect("127.0.0.1", env.rpcPort, env.visitor));
+  std::thread t([&] {
+    ces::Bytes none;
+    leaver.callByName("job@alice", 1000, work, none);
+  });
+  std::this_thread::sleep_for(std::chrono::seconds(1));
+  leaver.cancel();
+  t.join();
+  std::this_thread::sleep_for(std::chrono::milliseconds(4800));
+  BOOST_CHECK_EQUAL(done(), "2");
+  leaver.disconnect();
+  cc.disconnect();
+}
+
 BOOST_AUTO_TEST_SUITE_END()
