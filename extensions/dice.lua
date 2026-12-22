@@ -140,7 +140,8 @@ end
 -- (chips on the table), NOT your CES account balance. `balance` reports it;
 -- `play` spends it. Shared so the two can never disagree.
 -- A deposit's single-use identity: the player's key plus the ledger time of
--- their transfer. A fresh transfer has a new time, hence a new playable key.
+-- their transfer. The time is in whole seconds, so handle_play waits for the end
+-- of the second: a transfer after a play then always has a new time.
 local function deposit_key(pubkey, t)
   return pubkey .. tostring(t)
 end
@@ -197,9 +198,14 @@ local function stat_note(line)
   while #r > RECENT_MAX do table.remove(r, 1) end
 end
 
+-- Returns true when it is too early to play the deposit (see deposit_key).
 local function handle_play(conn)
   local n, why, xfer_time = pending_bet(conn)
   if n == 0 then send_line(conn, why); return end
+
+  -- While the second of this deposit runs, the next transfer can get the same
+  -- time. It would look already played, and its credits would be lost.
+  if math.floor(ces.now() / 1000000) <= xfer_time then return true end
 
   local payout = n * 2
 
@@ -306,7 +312,15 @@ local function handle_line(conn, line)
   end
 
   if line == "play" then
-    play_q:send({ conn = conn })
+    -- The next line of this dial waits for the result, so a `quit` right after
+    -- `play` does not close the dial before the result is out.
+    local done = ces.chan()
+    local early
+    repeat
+      play_q:send({ conn = conn, done = done })
+      early = done:recv(60000)
+      if early then ces.sleep(250) end
+    until not early
     return
   end
 
@@ -341,7 +355,7 @@ ces.spawn(function()
   while true do
     local req, err = play_q:recv(60000)
     if err == "closed" then return end
-    if req then handle_play(req.conn) end
+    if req then req.done:send(handle_play(req.conn) or false) end
   end
 end)
 

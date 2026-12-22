@@ -348,4 +348,44 @@ BOOST_AUTO_TEST_CASE(ABetThatTheHouseCannotPayGoesBack) {
   peer.closeStream();
 }
 
+// A player who bets again as soon as the result is there loses no bet. The ledger
+// dates a transfer in whole seconds, so two deposits can have the same time.
+BOOST_AUTO_TEST_CASE(BetsInTheSameSecondAllPlay) {
+  ServerOps ops(*server);
+  PlexLuaPeer peer;
+  PlexLineReader rd(peer);
+  const minx::Hash house = diceSetup(*this, peer, rd);
+  const minx::Hash userPub = userKey.getPublicKeyAsHash();
+
+  // Begin at the start of a second, so that the bets fall into one second.
+  const uint64_t sec = getMicrosSinceEpoch() / 1'000'000;
+  BOOST_REQUIRE(waitUntil([&] { return getMicrosSinceEpoch() / 1'000'000 > sec; },
+                          kTestWaitLimit, std::chrono::milliseconds(1)));
+  for (int i = 0; i < 3; ++i) {
+    CES_REQUIRE_OK(ops.deposit(userPub, house, kBet));
+    const std::string r = playOnce(peer, rd);
+    BOOST_CHECK_MESSAGE(r.find("heads") != std::string::npos ||
+                        r.find("tails") != std::string::npos,
+                        "bet " << i << " was not played: " << r);
+  }
+  peer.closeStream();
+}
+
+// A script sends `play` and `quit` together. The result comes before the end.
+BOOST_AUTO_TEST_CASE(TheResultComesBeforeTheQuit) {
+  ServerOps ops(*server);
+  PlexLuaPeer peer;
+  PlexLineReader rd(peer);
+  const minx::Hash house = diceSetup(*this, peer, rd);
+  CES_REQUIRE_OK(ops.deposit(userKey.getPublicKeyAsHash(), house, kBet));
+
+  BOOST_REQUIRE(sendCmd(peer, "play\nquit\n"));
+  const std::string result = rd.nextLine();
+  BOOST_CHECK_MESSAGE(result.find("heads") != std::string::npos ||
+                      result.find("tails") != std::string::npos,
+                      "the first line after play is: " << result);
+  BOOST_CHECK_EQUAL(rd.nextLine(), "bye");
+  peer.closeStream();
+}
+
 BOOST_AUTO_TEST_SUITE_END()
