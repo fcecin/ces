@@ -71,6 +71,9 @@ export class FileCache {
     this.cacheDir = opts.cacheDir;
     this.blobsDir = path.join(this.cacheDir, 'blobs');
     this.maxBytes = (opts.cacheMb ?? 256) * 1024 * 1024;
+    // An entry is two files, a blob and its meta.json, so it takes 8 KB of disk also
+    // when its content is one byte.
+    this.maxEntries = Math.floor(this.maxBytes / 8192);
     this.untrustedMaxFileBytes = opts.untrustedMaxFileBytes ??
       Math.min(32 * 1024 * 1024, Math.floor(this.maxBytes / 4));
     this.resolver = opts.resolver;
@@ -221,10 +224,15 @@ export class FileCache {
     try { fs.unlinkSync(entry.metaPath); } catch {}
   }
 
+  _overLimit() {
+    return this.totalBytes + this.reservedBytes > this.maxBytes ||
+      this.entries.size > this.maxEntries;
+  }
+
   _evictIfNeeded(protectedPath) {
-    if (this.totalBytes + this.reservedBytes <= this.maxBytes) return;
+    if (!this._overLimit()) return;
     for (const key of [...this.entries.keys()]) {
-      if (this.totalBytes + this.reservedBytes <= this.maxBytes) break;
+      if (!this._overLimit()) break;
       if (key === protectedPath) continue;
       this._removeEntry(key);
     }

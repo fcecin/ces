@@ -597,3 +597,27 @@ test('an update gets the time of a first copy, and a file that grew over the lim
     cleanup();
   }
 });
+
+test('the cache counts the files on the disk, not only their content', async () => {
+  const { cfg, dir, cleanup } = makeTemp();
+  const fakeRpc = {
+    async fileStat(_node, p) { return { remote: p, size: 1, pricePerKb: 0, modifiedUs: 1000000 }; },
+    async fileGet(_node, params) {
+      fs.writeFileSync(params.out_path, 'x');
+      return { remote: params.path, size: 1, pricePerKb: 0, modifiedUs: 1000000 };
+    },
+    async close() {},
+  };
+  const resolver = new NodeResolver({ node: cfg.node, rpc: fakeRpc });
+  const cache = new FileCache({ cacheDir: dir, cacheMb: 1, resolver, rpc: fakeRpc, log: () => {} });
+  try {
+    for (let i = 0; i < 300; i++) assert.equal((await cache.get(`/p/${i}`)).ok, true);
+    // 1 MB of disk is 256 blocks of 4 KB, and an entry takes two.
+    assert.ok(cache.entries.size <= 128, `${cache.entries.size} entries in a cache of 1 MB`);
+    assert.ok(fs.readdirSync(path.join(dir, 'blobs')).length <= 256);
+    assert.equal(cache.entries.has('/p/299'), true, 'the newest file stays');
+  } finally {
+    cache.close();
+    cleanup();
+  }
+});
