@@ -673,7 +673,12 @@ local function on_msg(from, payload)
     end
     if state ~= "collecting" then return end
     if not att.S_set[origin] then return end        -- not my roster -> foreign, ignore
-    if fp ~= att.fp then fault("vouch fingerprint mismatch") end
+    -- A vote has no date, so a relayed one for another roster can be old. Only the origin itself,
+    -- over its own link, says that it stands for another roster now.
+    if fp ~= att.fp then
+      if from == origin then fault("vouch fingerprint mismatch") end
+      return
+    end
     if not local_admit(origin, fresh_heard(now_ms())) then fault("vouch from inadmissible member") end
     att.vouches[origin] = true
     advance()
@@ -726,7 +731,10 @@ local function on_msg(from, payload)
     end
     if state ~= "collecting" then return end
     if not att.S_set[origin] then return end
-    if fp ~= att.fp then fault("confirm fingerprint mismatch") end
+    if fp ~= att.fp then   -- as for a vouch
+      if from == origin then fault("confirm fingerprint mismatch") end
+      return
+    end
     if not local_admit(origin, fresh_heard(now_ms())) then fault("confirm from inadmissible member") end
     -- A CONFIRM attests the sender saw the full vouch set; its vhash must match the one
     -- over the complete roster. A mismatch here is a divergent view, not equivocation.
