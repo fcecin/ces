@@ -7096,7 +7096,7 @@ void CesServer::handleGossip(const CesGossip& req, const SockAddr& addr,
         }
         // toSelf: nothing credited, the delivered amount burns
         gossipSinkCount_.fetch_add(1, std::memory_order_relaxed);
-        LOGINFO << "gossip sink" << SVAR(minx::hashToString(req.dest))
+        LOGDEBUG << "gossip sink" << SVAR(minx::hashToString(req.dest))
                 << VAR(collectable) << VAR(skim) << VAR(delivered)
                 << VAR(toSelf);
         gossipSeen_.put(mid, GossipCharge{senderPfx, skim});
@@ -7148,7 +7148,7 @@ void CesServer::handleGossip(const CesGossip& req, const SockAddr& addr,
     recordDedup(sigHash);
     gossipRecvCount_.fetch_add(1, std::memory_order_relaxed);
     reply(CES_OK, charge);                       // leg 1
-    LOGINFO << "gossip recv" << SVAR(minx::hashToString(req.msgId))
+    LOGDEBUG << "gossip recv" << SVAR(minx::hashToString(req.msgId))
             << VAR(collectable) << VAR(skim) << VAR(plan.fanned) << VAR(charge);
     deliverGossipLocal(req.authorId, req.originId, req.msgId, req.dest, req.msg);
     dispatchGossipFanout(req.authorId, req.msgId, req.dest, req.msg, plan);
