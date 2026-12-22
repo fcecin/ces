@@ -7,14 +7,20 @@
  */
 
 #include "test_e2e_common.h"
+#include <minx/minx.h>
+#include <boost/asio/executor_work_guard.hpp>
+#include <boost/asio/io_context.hpp>
 
 #include <array>
 #include <csignal>
 #include <fstream>
+#include <memory>
 #include <regex>
 #include <sstream>
 #include <string>
+#include <sys/stat.h>
 #include <sys/wait.h>
+#include <thread>
 
 using namespace ces::e2e;
 
@@ -489,6 +495,23 @@ BOOST_AUTO_TEST_CASE(AnAssetCannotMakeTheWindowOpenAFile) {
   }
   kill(pid, SIGKILL);
   BOOST_CHECK_MESSAGE(ready, "cesqt does not come up with this asset in its list");
+}
+
+// An amount in credits becomes the nearest unit. 0.29, 0.57 and 1.13 are a
+// little too small in a double, and a bill takes only its exact amount.
+BOOST_AUTO_TEST_CASE(AnAmountIsNotCut) {
+  const std::string dest = fundedKey.getPublicKeyHexStr();
+  const std::pair<const char*, int64_t> cases[] = {
+    {"0.29", 29'000'000}, {"0.57", 57'000'000}, {"1.13", 113'000'000}, {"0.5", 50'000'000}};
+  for (const auto& [text, units] : cases) {
+    server->_drainLogic();
+    const int64_t before = server->_balanceOf(fundedKey.getPublicKeyAsHash());
+    auto resp = rpcCall(rpcPort, testOrigin, "transfer",
+      "{\"dest\":\"" + dest + "\",\"amount\":" + text + "}");
+    BOOST_CHECK_MESSAGE(resp.find("newBalance") != std::string::npos, resp);
+    server->_drainLogic();
+    BOOST_CHECK_EQUAL(server->_balanceOf(fundedKey.getPublicKeyAsHash()) - before, units);
+  }
 }
 
 BOOST_AUTO_TEST_SUITE_END()

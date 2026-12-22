@@ -7,6 +7,8 @@
 #include <QJsonArray>
 #include <QPointer>
 
+#include <cmath>
+
 #include "console.h"
 
 RpcServer::RpcServer(RpcWalletBridge bridge, ConsoleWidget* console,
@@ -190,6 +192,13 @@ static bool isOriginLabel(const std::string& label) {
   return label == "null" || label.find("://") != std::string::npos;
 }
 
+// The units of an amount that a page gives in credits. 0.29 credits are
+// 28999999.999999996 units in a double, so take the nearest unit.
+static uint64_t toUnits(double credits) {
+  return static_cast<uint64_t>(
+    std::llround(credits * static_cast<double>(ces::PRICE_UNIT)));
+}
+
 int RpcServer::resolveOrigin(const QString& origin) {
   if (origin.isEmpty() || origin == QLatin1String("null"))
     return -1;
@@ -339,8 +348,7 @@ QJsonObject RpcServer::dispatch(const QJsonObject& request, int keyIndex) {
     if (dest.isEmpty() || amount <= 0)
       return errorResult(-32602, "Missing 'dest' or 'amount' parameter");
 
-    uint64_t intAmount = static_cast<uint64_t>(
-      amount * static_cast<double>(ces::PRICE_UNIT));
+    uint64_t intAmount = toUnits(amount);
 
     return executeOnServer(keyIndex, [&](ces::CesClient& client) {
       minx::Hash destKey;
@@ -426,8 +434,7 @@ QJsonObject RpcServer::dispatch(const QJsonObject& request, int keyIndex) {
     if (assetKey.isEmpty() || maxPrice <= 0)
       return errorResult(-32602, "Missing 'key' or 'maxPrice' parameter");
 
-    uint64_t intPrice = static_cast<uint64_t>(
-      maxPrice * static_cast<double>(ces::PRICE_UNIT));
+    uint64_t intPrice = toUnits(maxPrice);
 
     return executeOnServer(keyIndex, [&](ces::CesClient& client) {
       minx::Hash aid = parseAssetKey(assetKey);
@@ -461,8 +468,7 @@ QJsonObject RpcServer::dispatch(const QJsonObject& request, int keyIndex) {
     if (dest.isEmpty() || server.isEmpty() || amount <= 0)
       return errorResult(-32602, "Missing 'dest', 'server', or 'amount'");
 
-    uint64_t intAmount = static_cast<uint64_t>(
-      amount * static_cast<double>(ces::PRICE_UNIT));
+    uint64_t intAmount = toUnits(amount);
 
     return executeOnServer(keyIndex, [&](ces::CesClient& client) {
       minx::Hash destKey;
