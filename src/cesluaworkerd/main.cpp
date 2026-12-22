@@ -520,10 +520,11 @@ struct Worker {
     uint32_t len = static_cast<uint32_t>(kWorkerFrameHdrLen + body_len);
     size_t wireLen = 4 + size_t(len);
     Isolate* iso = nullptr;
-    // Only host-triggered mandatory replies (1:1 bounded by inbound host frames)
-    // bypass the per-isolate TX cap. All script-initiated frames (conn:write,
-    // gossip, mail, set_listener, api_call, manifest) are strictly capped so
-    // an isolate cannot grow tx_q unboundedly outside its AllocBudget.
+    // Only frames that the host bounds bypass the per-isolate TX cap: a reply to
+    // each of its calls, and one CONN_CLOSE for each connection that it opened.
+    // All other frames (conn:write, gossip, mail, set_listener, api_call,
+    // manifest) are strictly capped so an isolate cannot grow tx_q unboundedly
+    // outside its AllocBudget.
     const bool isMandatoryReply =
         (tag == TAG_L2_CALL_REPLY || tag == TAG_L2_CALL_RESULT ||
          tag == TAG_CONN_CLOSE);
@@ -2312,9 +2313,16 @@ int lua_ces_conn_close(lua_State* L) {
   rawget_field(L, 1, "__sid");
   uint64_t id = static_cast<uint64_t>(lua_tonumber(L, -1));
   lua_pop(L, 1);
-  std::vector<uint8_t> body;
-  put_u64(body, id);
-  iso->worker->enqueue_frame(iso->inst_id, TAG_CONN_CLOSE, 0, body.data(), body.size());
+  // This frame passes the TX cap, so it never goes out for a table that the
+  // program made itself.
+  push_conn_table(L, id);
+  const bool open = lua_istable(L, -1);
+  lua_pop(L, 1);
+  if (open) {
+    std::vector<uint8_t> body;
+    put_u64(body, id);
+    iso->worker->enqueue_frame(iso->inst_id, TAG_CONN_CLOSE, 0, body.data(), body.size());
+  }
   lua_pushboolean(L, 1);
   lua_setfield(L, 1, "closed");
   remove_conn(L, id);

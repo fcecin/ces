@@ -2292,4 +2292,71 @@ ces.run()
   cc.disconnect();
 }
 
+// conn.close sends a frame for an open connection only. A program that calls it
+// with tables of its own does not fill the queue that all services share.
+BOOST_AUTO_TEST_CASE(ACloseOfAMadeUpConnectionSendsNothing) {
+  uploadFile(alice, "/p/flood.lua", R"lua(
+local close
+ces.conn.set_listener({
+  on_open = function(conn) close = conn.close end,
+  on_data = function(conn) conn:write("ok") end,
+})
+function on_l2call()
+  for _ = 1, 400 do
+    for _ = 1, 5000 do close({ __sid = 1 }) end
+    ces.sleep(0)
+  end
+  return "done"
+end
+ces.run()
+)lua");
+  uploadFile(alice, "/p/calm.lua", "function on_l2call() return 'calm' end\nces.run()\n");
+
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", rpcPort, alice));
+  for (const std::string name : {"flood", "calm"}) {
+    CesComputeClient::ServiceCreateParams p;
+    p.path = name + "@alice";
+    p.codePath = "/p/" + name + ".lua";
+    p.initialDeposit = 20'000'000;
+    p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::Manual);
+    p.autoStart = true;
+    CesComputeClient::ServiceCreateResult cr;
+    CES_REQUIRE_OK(cc.serviceCreate(p, cr));
+    BOOST_REQUIRE(server->computeHandler()->testInstanceOnWorker(cr.pid));
+  }
+  BOOST_REQUIRE_EQUAL(server->computeHandler()->workerProcessCount(), 1u);
+  // One real connection gives the program the function.
+  std::string greeting, recv;
+  CES_REQUIRE_OK(attachByNameExchange(visitor, "flood@alice", "hi", greeting, recv));
+  BOOST_REQUIRE_EQUAL(recv, "ok");
+
+  std::atomic<bool> ended{false};
+  std::thread caller([&] {
+    CesComputeClient c;
+    if (c.connect("127.0.0.1", rpcPort, visitor) == CES_OK) {
+      ces::Bytes r;
+      (void)c.callByName("flood@alice", 0, {}, r);
+      c.disconnect();
+    }
+    ended = true;
+  });
+  uint64_t peak = 0;
+  long long slowest = 0;
+  while (!ended) {
+    const auto t0 = std::chrono::steady_clock::now();
+    ces::Bytes rep;
+    CES_CHECK_OK(cc.callByName("calm@alice", 0, {}, rep));
+    slowest = std::max<long long>(slowest,
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count());
+    peak = std::max(peak, server->computeHandler()->totalWorkerRssBytes());
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  caller.join();
+  BOOST_CHECK_LT(slowest, 2000);
+  BOOST_CHECK_LT(peak, 64ull * 1024 * 1024);
+  cc.disconnect();
+}
+
 BOOST_AUTO_TEST_SUITE_END()
