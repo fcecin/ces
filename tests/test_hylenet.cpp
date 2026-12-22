@@ -274,7 +274,9 @@ struct NetChain {
   std::vector<Line> ls;
   std::vector<uint64_t> pids;
 
-  NetChain(int n, int nv = -1, uint64_t rentRate = 0, uint64_t feeEntry = 10, uint64_t maxStateBytes = 0)
+  // A later line of a config wins, so extraConf can change each setting.
+  NetChain(int n, int nv = -1, uint64_t rentRate = 0, uint64_t feeEntry = 10,
+           uint64_t maxStateBytes = 0, const std::string& extraConf = "")
       : N(n), numVal((nv < 0 || nv > n) ? n : nv) {
     const std::string bin = ces::e2e::findBinary("cesluajitd");
     std::string vhex;
@@ -286,7 +288,7 @@ struct NetChain {
       "rent_rate = " + std::to_string(rentRate) + "\nrip_bounty = 10\n"
       "credit_autofill_ceiling = 100000000\nrefill_rate = 10000000\n"
       "max_state_bytes = " + std::to_string(maxStateBytes) + "\n"
-      "member_cap = 16\nmember_floor = 1\nautostart = 1\n";
+      "member_cap = 16\nmember_floor = 1\nautostart = 1\n" + extraConf;
     for (int i = 0; i < N; i++) {
       auto nn = std::make_unique<ExtNode>();
       startExtNode(*nn, i, bin, "hylenet", conf);
@@ -820,6 +822,40 @@ BOOST_AUTO_TEST_CASE(NetJoinerReassemblesMultiPieceState) {
     BOOST_REQUIRE_MESSAGE(!e.empty(), "the follower is missing synced entry " + name);
     BOOST_TEST((field(e, "payload") == want));  // 40 KiB payload, byte-exact
   }
+}
+
+// A node that restarts has nothing. With the shipped settings it gets the chain back from its
+// peers, also when they do not have the first blocks any more.
+BOOST_AUTO_TEST_CASE(NetRestartedNodeComesBackToAnOldChain) {
+  NetChain nc(4, -1, 0, 10, 0, "block_retention = 8\nblock_pace_ms = 20\n");
+  hyle::KeyPair u = nc.buyHyle(100000);
+  BOOST_REQUIRE(submitApplied(nc.ls[0],
+      encEntry(hyle::services::make_entry_put(u, sv("old"), 0, 0, sv("x"), nc.cv()))));
+  auto height = [&](int n) { return std::stoull(nc.cmd(n, "height").substr(3)); };
+  // Past the first snapshot (256), so that block 1 is gone on each node.
+  BOOST_REQUIRE(waitUntil([&] { return height(0) > 300; }, std::chrono::seconds(120),
+                          std::chrono::milliseconds(100)));
+
+  // Restart the program of node 3.
+  CesServer& s3 = *nc.nodes[3]->server;
+  nc.ls[3].peer->stop();
+  CesComputeClient cc;
+  cc.setServerPubkey(s3._serverKeyPair().getPublicKeyAsHash());
+  CES_REQUIRE_OK(cc.connect("localhost", nc.nodes[3]->rpcPort, s3._serverKeyPair()));
+  CES_REQUIRE_OK(cc.kill(nc.pids[3]));
+  uint64_t startedAt = 0;
+  CES_REQUIRE_OK(cc.launch("/s/hylenet.lua", nc.pids[3], startedAt));
+  cc.disconnect();
+  BOOST_REQUIRE(waitInstanceListening(s3, nc.pids[3]));
+  nc.ls[3] = Line{};
+  nc.ls[3].open(*nc.nodes[3], nc.pids[3]);
+
+  // "err no_chain" until the settings arrive.
+  BOOST_REQUIRE(waitUntil([&] { return nc.cmd(3, "height").rfind("ok ", 0) == 0; }));
+  BOOST_REQUIRE_MESSAGE(waitUntil([&] { return height(3) > 300; }, std::chrono::seconds(60),
+                                  std::chrono::milliseconds(100)),
+                        "the restarted node never came back");
+  BOOST_TEST(!nc.waitEntryOwned(3, "old", u.pub).empty());
 }
 
 BOOST_AUTO_TEST_SUITE_END()

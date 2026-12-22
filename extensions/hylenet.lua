@@ -125,7 +125,7 @@ local function do_start()
     credit_autofill_ceiling = num("credit_autofill_ceiling", 0),
     refill_rate  = num("refill_rate", 0),
     block_retention   = num("block_retention", 1024),
-    snapshot_interval = num("snapshot_interval", 0),
+    snapshot_interval = num("snapshot_interval", 256),
   }
   if not ok then
     last_err = tostring(err)
@@ -400,7 +400,8 @@ local function build_panel()
             mene.field({ name = "sudo_ttl_secs", kind = "number",
                          label = "sudo timeout secs (0=never)", value = num("sudo_ttl_secs", 0) }),
             mene.field({ name = "snapshot_interval", kind = "number",
-                         label = "snapshot every N blocks (0=off)", value = num("snapshot_interval", 0) }),
+                         label = "snapshot every N blocks (0=off: a restarted node cannot come back)",
+                         value = num("snapshot_interval", 256) }),
             mene.field({ name = "block_retention", kind = "number",
                          label = "blocks kept in RAM", value = num("block_retention", 1024) }),
             mene.field({ name = "autostart", kind = "number",
@@ -525,7 +526,10 @@ local spec = {
     "max_state_bytes = 0",
     "# a pending sudo proposal past this age cannot execute and is cleared. 0 = never.",
     "sudo_ttl_secs = 0",
-    "snapshot_interval = 0",
+    "# a snapshot of the state every N blocks. A node that restarts, or that is voted in, starts",
+    "# with nothing and needs a snapshot of its peers. 0 = off: it can come back only while the",
+    "# chain has fewer blocks than block_retention.",
+    "snapshot_interval = 256",
     "block_retention = 1024",
     "",
   }, "\n"),

@@ -454,7 +454,9 @@ int lua_ces_hyle_net_start(lua_State* L) {
   hyle::services::NodeOptions opts;
   opts.block_pace_ms     = hyle_cfg_u64(L, "block_pace_ms", 1000);
   opts.block_retention   = hyle_cfg_u64(L, "block_retention", 1024);
-  opts.snapshot_interval = hyle_cfg_u64(L, "snapshot_interval", 0);
+  // The chain is in RAM only, so a node that restarts starts at height 0 and needs a snapshot from
+  // its peers. With 0 it can come back only while the peers still have block 1.
+  opts.snapshot_interval = hyle_cfg_u64(L, "snapshot_interval", 256);
   opts.mempool_capacity  = static_cast<std::size_t>(hyle_cfg_u64(L, "mempool_capacity", 8192));
   g_hyle_net_pace_ms = opts.block_pace_ms;
   g_hyle_net_timeout_ms = hyle_cfg_u64(L, "consensus_timeout_ms", 1000);  // no-activity round timeout
