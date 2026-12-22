@@ -22,6 +22,10 @@ cluster-relevant peers (confirmed members plus pending adds), it stops and waits
 for the links to come up. Adding more while waiting would just pile on excess
 peers, since linking lags pointing.
 
+A server that is in the peer table only because it sent proof of work is no peer
+yet, because the mesh opens no link with it. The clusterer points at it like at
+any other candidate.
+
 It is otherwise add-only, with ONE scoped exception: a peer the clusterer ITSELF
 added that, after a long settle window (`dud_timeout_ms`, default 24h), never
 became a real cluster member is a dud, and the clusterer reclaims it

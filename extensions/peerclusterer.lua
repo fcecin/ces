@@ -131,9 +131,20 @@ local stat = { ticks = 0, adds = 0, culls = 0, last = "init", core = 0, peers = 
 
 local function now_ms() return math.floor(ces.now() / 1000) end
 
+-- My peers: those that this host added, and those that proved their key. An entry that
+-- only the other side's proof of work made is no peer yet: the mesh opens no link with
+-- it. So it does not count, and it can be added like any other candidate.
+local function my_peers()
+  local out = {}
+  for _, p in ipairs(ces.peers() or {}) do
+    if p.outbound or p.verified then out[#out + 1] = p end
+  end
+  return out
+end
+
 -- My current pheromone: my peer list, each entry flagged if I have heard it.
 local function my_frame()
-  return encode_peers(ces.peers() or {}, opts.gossip_cap, heard)
+  return encode_peers(my_peers(), opts.gossip_cap, heard)
 end
 
 -- Inbound pheromone: a peer's gossiped peer list. Hearing it confirms `from` is
@@ -158,7 +169,7 @@ end)
 -- The tick: gossip my list, refresh my own view, make one move.
 local function tick()
   stat.ticks = stat.ticks + 1
-  local peers = ces.peers() or {}
+  local peers = my_peers()
   stat.peers = #peers
 
   -- Record my own neighborhood, every peer's address, and per-peer lifetime

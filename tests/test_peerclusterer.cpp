@@ -368,4 +368,33 @@ BOOST_AUTO_TEST_CASE(ReclaimsOwnDud) {
   stopAll(nodes);
 }
 
+// A server that only sent work here is no member yet. It is added like any candidate.
+BOOST_AUTO_TEST_CASE(AnInboundServerCanJoin) {
+  blog::init();
+  blog::set_level(blog::fatal);
+  const std::string childBin = ces::e2e::findBinary("cesluajitd");
+  const std::string extSrc = readSource();
+
+  std::vector<Node> nodes(3);
+  for (int i = 0; i < 3; ++i) startNode(nodes[i], i, childBin, extSrc, confFor(3));
+  wait_net();
+  nodes[0].server->_upsertPeerForTest(
+    nodes[2].pub, "[::1]:" + std::to_string(nodes[2].mainPort), 100);
+  auto added = [&] {
+    for (const auto& p : nodes[0].server->_peerSnapshot())
+      if (p.ckey == nodes[2].pub) return p.outbound;
+    return false;
+  };
+  BOOST_REQUIRE(!added());
+  linkSeed(nodes, {{0, 1}, {1, 2}});   // node 1 tells node 0 about node 2
+
+  bool ok = false;
+  for (int t = 0; t < 150 && !ok; ++t) {   // up to 15 s
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    ok = added();
+  }
+  BOOST_CHECK_MESSAGE(ok, "node 0 counts node 2 as a member and never adds it");
+  stopAll(nodes);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
