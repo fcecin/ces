@@ -382,13 +382,18 @@ MineResult mineOnce(CesClient& client, int extraDifficulty,
   if (progressCallback && chunkIters > 0) {
     // Bounded-window search so a long solve reports live progress. mine()
     // returns nullopt when a window is exhausted (continue, next window) OR on a
-    // ticket/engine failure (returns ~instantly without hashing); distinguish by
-    // the call's wall time and bail after a few instant failures.
+    // failure. A server that is gone is a failure after some seconds, so ask for
+    // the ticket first. Any other failure returns ~instantly without hashing;
+    // distinguish by the call's wall time and bail after a few instant failures.
     // MinxProveWork is move-constructible but not move-assignable (const member),
     // so populate the optional with emplace (construction), never assignment.
     uint64_t nonce = 0;
     int instantFails = 0;
     while (ces::notInterrupted()) {
+      if (!client.ensureServerTicket()) {
+        if (ces::interrupted()) break;
+        return {false, 0, -1};
+      }
       auto t0 = std::chrono::steady_clock::now();
       auto found = client.mine(extraDifficulty, appData, numThreads, nonce,
                                chunkIters);

@@ -1683,6 +1683,41 @@ BOOST_AUTO_TEST_CASE(OutboundPeersAreKeptBeforeInboundMiners) {
   bfs::remove_all(dir, ec);
 }
 
+// A server that goes away ends the search for a solution. It is not a window with
+// no solution: the peer miner would go on with a dead peer for ever.
+BOOST_AUTO_TEST_CASE(ASearchEndsWhenTheServerIsGone) {
+  struct GoneAfterOneAnswer : TicketCheckingPeer {
+    std::atomic<int> infos{0};
+    void incomingGetInfo(const minx::SockAddr& addr,
+                         const minx::MinxGetInfo& msg) override {
+      if (infos.fetch_add(1) > 0) return;
+      minx->sendInfo(addr, minx::MinxInfo{msg.version, /*gpassword=*/0,
+                                          msg.gpassword, 1,
+                                          kp.getPublicKeyAsHash(), minx::Bytes(8)});
+    }
+  } peer;
+  ces::KeyPair me;
+  CesClient client(testServerEp(peer.port), /*useDataset=*/false);
+  client.setKey(me);
+  BOOST_REQUIRE(client.start(0));
+  BOOST_REQUIRE(client.connect());
+  client.setTries(1);
+  client.setRetryIntervalMs(100);
+
+  struct TooManyWindows {};
+  int windows = 0;
+  MineResult r;
+  try {
+    r = mineOnce(client, 0, {}, 1, nullptr,
+                 [&](uint64_t) { if (++windows == 5) throw TooManyWindows{}; }, 256);
+  } catch (const TooManyWindows&) {}
+  BOOST_CHECK_EQUAL(windows, 0);
+  BOOST_CHECK(!r.success);
+  BOOST_CHECK_EQUAL(r.status, -1);
+  BOOST_CHECK_GT(peer.infos.load(), 1);
+  client.stop();
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 // Resolver::fillHost — give an advertised peer address a routable host from the
