@@ -899,3 +899,29 @@ test('an empty gateway wallet is not called a dead node', async () => {
     cleanup();
   }
 });
+
+test('the page cache counts the addresses that it keeps', async () => {
+  const { cfg, cleanup } = makeTempConfig({ mem_cache_mb: 1 });
+  const fakeRpc = {
+    async serviceResolve() {
+      return { exists: true, isService: true, state: 'online', acceptsConn: true, canWake: true, path: '/p/x' };
+    },
+    async luaHttp() {
+      return { response_b64: httpResp('HTTP/1.1 200 OK', { 'Cache-Control': 'max-age=3600', 'Content-Length': '0' }) };
+    },
+    async close() {},
+  };
+  const gw = createGateway(cfg, { rpc: fakeRpc, log: () => {} });
+  const { port } = await gw.listen();
+  try {
+    for (let i = 0; i < 100; i++) {
+      const r = await rawHttpRequest(port, { path: `/service/x/?${i}${'a'.repeat(14_000)}` });
+      assert.equal(r.status, 200);
+    }
+    const kept = [...gw.serviceProxy.memCache.map.keys()].reduce((n, k) => n + k.length, 0);
+    assert.ok(kept <= 1024 * 1024, `the keys alone have ${kept} bytes in a cache of 1 MB`);
+  } finally {
+    await gw.close();
+    cleanup();
+  }
+});

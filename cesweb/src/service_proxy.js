@@ -1193,7 +1193,8 @@ export class ServiceProxy {
               parsed,
               varyAccept,
               accept: reqAccept,
-              size: parsed.body.length + parsed.headerBytes + 128,
+              // All that this keeps in memory: the key and the Accept header can be 16 KB.
+              size: parsed.body.length + parsed.headerBytes + storeKey.length + reqAccept.length + 1024,
               expiresAt: this.now() + ttlMs,
             });
           }
