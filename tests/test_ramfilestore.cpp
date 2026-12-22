@@ -706,4 +706,19 @@ BOOST_FIXTURE_TEST_CASE(FundWithAnOldScanFundsEachChunk, CesFixture) {
     BOOST_CHECK_EQUAL(assetDays(server->_adminQueryAsset(k).balance), 31);
 }
 
+// A put on a taken name fails before it pays for a chunk.
+BOOST_FIXTURE_TEST_CASE(PutOnATakenNamePaysNothing, CesFixture) {
+  minx::Hash key; key.fill(0); key[0] = 0xD7;
+  ces::Bytes data(500, 0x11);
+  CES_REQUIRE_OK(ramfilePut(*client, key, data.data(), data.size(), 30));
+
+  int64_t before = 0, after = 0;
+  uint32_t nonce = 0;
+  CES_REQUIRE_OK(client->queryAccount(getMyId(), before, nonce));
+  CES_CHECK_RC_EQ(ramfilePut(*client, key, data.data(), data.size(), 30),
+                  CES_ERROR_ASSET_EXISTS);
+  CES_REQUIRE_OK(client->queryAccount(getMyId(), after, nonce));
+  BOOST_CHECK_EQUAL(after, before);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

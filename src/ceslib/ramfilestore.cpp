@@ -214,10 +214,15 @@ uint8_t ramfilePut(CesClient& client, const minx::Hash& headKey,
                 uint16_t days,
                 const uint8_t* metadata, size_t metaLen,
                 std::function<void(size_t, size_t)> progress) {
+  // The head goes last. A key that is taken must fail before the chunks are paid.
+  AssetData taken;
+  uint8_t rc = fetchAsset(client, headKey, taken);
+  if (rc == CES_OK) return CES_ERROR_ASSET_EXISTS;
+  if (rc != CES_ERROR_ASSET_NOT_FOUND) return rc;
+
   // Create the chunk chain (backward, so each chunk knows its successor).
   std::vector<minx::Hash> chunkKeys;
-  uint8_t rc = createChunkChain(client, data, dataLen, days,
-                                minx::Hash{}, chunkKeys);
+  rc = createChunkChain(client, data, dataLen, days, minx::Hash{}, chunkKeys);
   if (rc != CES_OK) return rc;
 
   const size_t numChunks = chunkKeys.size();
