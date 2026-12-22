@@ -1268,9 +1268,11 @@ void Chat::cutOldest(size_t keepBytes) {
   if (cut == 0 && !tooBig) return;
   dropFront(cut);
   // The turn that was cut goes on from the note.
+  // It has the user's line: that was the oldest message, so it went first.
   messages_.insert(messages_.begin(),
                    Message{"user", "[chat] the older part of this turn was cut; it did not fit in the "
-                                   "model's window", "", "", ""});
+                                   "model's window. The user's line was:\n" + cap(asked_, 2000),
+                           "", "", ""});
   for (auto& t : turns_) ++t;
   turns_.insert(turns_.begin(), 0);
 }
@@ -1295,6 +1297,7 @@ void Chat::turn(const std::string& userLine) {
     return;
   }
   messages_.push_back({"user", userLine, "", "", ""});
+  asked_ = userLine;
   declined_ = false;
   if (isOwn) {
     // The user's own command runs as it is, as in a terminal, with no model

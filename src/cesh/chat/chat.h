@@ -268,6 +268,7 @@ private:
   std::vector<Message> messages_;
   int64_t spent_ = 0;   // raw units of the model calls of this chat
   bool declined_ = false;   // the user said no in this turn
+  std::string asked_;       // the line of the user in this turn
   // The last line ran and succeeded, and its output went to the user (not a
   // manual page): a reply of such lines, with no words, ends the turn.
   bool ok_ = false;

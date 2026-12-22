@@ -1079,6 +1079,7 @@ BOOST_AUTO_TEST_CASE(Compaction_CutsAResultThatAloneIsTooBig) {
   chat.turn("read big.txt");
   BOOST_REQUIRE_EQUAL(s.prompts.size(), 2u);
   BOOST_CHECK(has(s.prompts[1], "[chat] the older part of this turn was cut"));
+  BOOST_CHECK(has(s.prompts[1], "The user's line was:\nread big.txt"));
   BOOST_CHECK(has(s.prompts[1], "[... the start was cut]\nline "));
   BOOST_CHECK(has(s.prompts[1], "line 3999\n"));
   BOOST_CHECK(!has(s.prompts[1], "line 0\n"));
