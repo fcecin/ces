@@ -703,7 +703,8 @@ int ceshRun(int argc, char* argv[]) {
                       "Remote path (starts with /h/, /f/, or /p/ — or bare "
                       "name, auto-prepended with /h/<signer>/)")->required();
   cmd_dfp->add_option("--deposit", df_deposit_arg,
-                      "Initial credits to deposit into the file's balance. "
+                      "Deposit into the file's balance, in raw units "
+                      "(1 credit = 100000000 raw). "
                       "On CREATE: defaults to the 15-min upfront rent. "
                       "On re-upload of an existing file: always added as a "
                       "top-up DEPOSIT.");
@@ -722,10 +723,11 @@ int ceshRun(int argc, char* argv[]) {
   auto* cmd_dfd = cmd_dfile->add_subcommand(
     "deposit", "Credit a file's balance");
   cmd_dfd->add_option("remote", df_remote_arg, "Remote path")->required();
-  cmd_dfd->add_option("amount", df_amount_arg, "Amount")->required();
+  cmd_dfd->add_option("amount", df_amount_arg,
+                      "Amount in raw units (1 credit = 100000000 raw)")->required();
   auto* opt_dftarget = cmd_dfd->add_option(
     "--target", df_target_arg,
-    "Top up only the gap up to this target balance (capped at amount)");
+    "Top up only the gap up to this target balance in raw units (capped at amount)");
 
   auto* cmd_dfseal = cmd_dfile->add_subcommand(
     "seal", "Atomically promote a flat staging file to ownerless /p/cas/<sha256>");
@@ -734,12 +736,14 @@ int ceshRun(int argc, char* argv[]) {
   auto* cmd_dfw = cmd_dfile->add_subcommand(
     "withdraw", "Withdraw from a file's balance (owner only)");
   cmd_dfw->add_option("remote", df_remote_arg, "Remote path")->required();
-  cmd_dfw->add_option("amount", df_amount_arg, "Amount")->required();
+  cmd_dfw->add_option("amount", df_amount_arg,
+                      "Amount in raw units (1 credit = 100000000 raw)")->required();
 
   auto* cmd_dfsp = cmd_dfile->add_subcommand(
     "set-price", "Set per-kilobyte read price (owner only)");
   cmd_dfsp->add_option("remote", df_remote_arg, "Remote path")->required();
-  cmd_dfsp->add_option("price", df_price_arg, "Credits per 1024 bytes")
+  cmd_dfsp->add_option("price", df_price_arg,
+                       "Price of 1024 bytes in raw units (1 credit = 100000000 raw)")
     ->required();
 
   // ---- compute subcommands (L2 compute, via --rpc-port) ----
@@ -800,7 +804,8 @@ int ceshRun(int argc, char* argv[]) {
   cmd_ccall->add_option("target", compute_call_target_arg,
                         "Numeric pid or service target (e.g. lobby@alice)")->required();
   cmd_ccall->add_option("value", compute_value_arg,
-                        "Credits to pay (may be 0)")->required();
+                        "Amount to pay in raw units (1 credit = 100000000 raw; may be 0)")
+    ->required();
   cmd_ccall->add_option("--in", compute_in_arg,
                         "Memo (repeatable): text, text:T, hex:XX, file:path")
     ->each(computeInAppender)->take_all();

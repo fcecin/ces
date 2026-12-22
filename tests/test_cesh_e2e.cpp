@@ -1485,6 +1485,15 @@ BOOST_AUTO_TEST_CASE(QuietPaidCommandsPrintTheirData) {
   assertContains(bad.out, "CES_ERROR_");
 }
 
+// Each option that takes raw units says so.
+BOOST_AUTO_TEST_CASE(TheHelpOfRawAmountsNamesTheUnit) {
+  for (const std::string c : {"file put", "file deposit", "file withdraw", "file set-price", "compute call"}) {
+    auto r = run(cmd(c + " --help"));
+    BOOST_CHECK_EQUAL(r.exitCode, 0);
+    assertContains(r.out, "raw", c);
+  }
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 // ============================================================================
