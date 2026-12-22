@@ -35,6 +35,8 @@ constexpr uint8_t kVerbDelete   = 0x08;
 constexpr uint8_t kVerbAppend   = 0x09;
 constexpr uint8_t kVerbResize   = 0x0a;
 constexpr uint8_t kVerbKvDeposit = 0x10;  // fund a key in a kv-store (any signer)
+constexpr uint8_t kVerbSeal      = 0x13;  // atomic promote to ownerless /p/cas/<sha256>
+constexpr uint8_t kVerbHeadPut   = 0x14;  // signed mutable head /p/key/<pub>/<label>
 
 constexpr const char* kFileProto = "/ces/file/1";
 
@@ -198,12 +200,17 @@ uint8_t CesFileClient::stat(const std::string& name, StatInfo& outInfo) {
 
 // ---- DEPOSIT ----
 uint8_t CesFileClient::deposit(const std::string& name,
-                               uint64_t amount, uint64_t& outFileBalance) {
+                               uint64_t amount, uint64_t& outFileBalance,
+                               std::optional<uint64_t> targetBalance) {
   ces::Bytes pre;
   ces::Buffer::put<uint32_t>(pre, CES_NONCELESS);
   ces::Buffer::put<uint64_t>(pre, amount);
   ces::Buffer::put<uint16_t>(pre, static_cast<uint16_t>(name.size()));
   pre.insert(pre.end(), name.begin(), name.end());
+  if (targetBalance) {
+    ces::Buffer::put<uint8_t>(pre, uint8_t{1});
+    ces::Buffer::put<uint64_t>(pre, *targetBalance);
+  }
   auto env = impl_->chan->buildEnvelope(kVerbDeposit, pre);
 
   ces::Bytes resp, body;
@@ -211,6 +218,61 @@ uint8_t CesFileClient::deposit(const std::string& name,
                                      nullptr, nullptr, {}, resp, body);
   if (rc != CES_OK) return rc;
   outFileBalance = ces::Buffer::peek<uint64_t>(resp.data());
+  return CES_OK;
+}
+
+// ---- SEAL_CAS (atomic promote to ownerless /p/cas/<sha256>) ----
+uint8_t CesFileClient::sealCas(const std::string& sourceName,
+                               std::string& outCasPath,
+                               minx::Hash& outSha256,
+                               uint64_t& outFileBalance,
+                               bool& outDeduplicated) {
+  ces::Bytes pre;
+  ces::Buffer::put<uint32_t>(pre, CES_NONCELESS);
+  ces::Buffer::put<uint8_t>(pre, uint8_t{0x01});  // flags: CAS promote
+  ces::Buffer::put<uint16_t>(pre, static_cast<uint16_t>(sourceName.size()));
+  pre.insert(pre.end(), sourceName.begin(), sourceName.end());
+  auto env = impl_->chan->buildEnvelope(kVerbSeal, pre);
+
+  ces::Bytes resp, body;
+  uint8_t rc = impl_->chan->driveVerb(kVerbSeal, env, /*fixedPre=*/1 + 32 + 8,
+                                     nullptr, nullptr, {}, resp, body);
+  if (rc != CES_OK) return rc;
+  outDeduplicated = (resp[0] != 0);
+  std::memcpy(outSha256.data(), resp.data() + 1, 32);
+  outFileBalance = ces::Buffer::peek<uint64_t>(resp.data() + 33);
+  outCasPath = "/p/cas/" + minx::hashToString(outSha256);
+  return CES_OK;
+}
+
+// ---- HEAD_PUT (signed mutable head /p/key/<pubkey>/<label>) ----
+uint8_t CesFileClient::headPut(const std::string& name,
+                               uint64_t seqMs,
+                               uint64_t deposit,
+                               uint64_t targetBalance,
+                               const Signature& signature,
+                               const ces::Bytes& payload,
+                               bool& outUpdated,
+                               uint64_t& outSeqMs,
+                               uint64_t& outFileBalance) {
+  ces::Bytes pre;
+  ces::Buffer::put<uint32_t>(pre, CES_NONCELESS);
+  ces::Buffer::put<uint64_t>(pre, seqMs);
+  ces::Buffer::put<uint64_t>(pre, deposit);
+  ces::Buffer::put<uint64_t>(pre, targetBalance);
+  ces::Buffer::put<uint32_t>(pre, static_cast<uint32_t>(payload.size()));
+  pre.insert(pre.end(), signature.begin(), signature.end());
+  ces::Buffer::put<uint16_t>(pre, static_cast<uint16_t>(name.size()));
+  pre.insert(pre.end(), name.begin(), name.end());
+  auto env = impl_->chan->buildEnvelope(kVerbHeadPut, pre);
+
+  ces::Bytes resp, body;
+  uint8_t rc = impl_->chan->driveVerb(kVerbHeadPut, env, /*fixedPre=*/1 + 8 + 8,
+                                     nullptr, nullptr, payload, resp, body);
+  if (rc != CES_OK) return rc;
+  outUpdated = (resp[0] != 0);
+  outSeqMs = ces::Buffer::peek<uint64_t>(resp.data() + 1);
+  outFileBalance = ces::Buffer::peek<uint64_t>(resp.data() + 9);
   return CES_OK;
 }
 

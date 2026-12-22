@@ -367,4 +367,52 @@ BOOST_AUTO_TEST_CASE(ChunkedPutGetAboveOneMB) {
   BOOST_CHECK_EQUAL(readFileStr(dst), body);
 }
 
+BOOST_AUTO_TEST_CASE(SealCasAndTargetDeposit) {
+  const std::string body = "shared ownerless public commons payload";
+  auto local = writeTempFile(tempDir, "commons.txt", body);
+
+  // Direct create under reserved /p/cas/ or /p/key/ must fail with BAD_NAME.
+  auto bad1 = runShell(cmd("file put " + local + " /p/cas/bad"));
+  BOOST_CHECK_NE(bad1.exitCode, 0);
+  auto bad2 = runShell(cmd("file put " + local + " /p/key/bad"));
+  BOOST_CHECK_NE(bad2.exitCode, 0);
+
+  // Stage in home zone and atomically seal into /p/cas/<sha256>.
+  auto stagePath = "/h/" + fundedPubHex() + "/stage_commons.bin";
+  auto r1 = runShell(cmd("file put " + local + " " + stagePath + " --deposit 5000000"));
+  BOOST_REQUIRE_EQUAL(r1.exitCode, 0);
+  auto r2 = runShell(cmd("file seal " + stagePath));
+  BOOST_REQUIRE_EQUAL(r2.exitCode, 0);
+  auto casPath = extractField(r2.out, "Remote");
+  BOOST_REQUIRE(casPath.rfind("/p/cas/", 0) == 0);
+  BOOST_CHECK_EQUAL(extractField(r2.out, "Deduplicated"), "no");
+
+  // Staging file is removed; CAS file is ownerless (all zeros) and readable.
+  auto stStage = runShell(cmd("file stat " + stagePath));
+  BOOST_CHECK_NE(stStage.exitCode, 0);
+  auto stCas = runShell(cmd("file stat " + casPath));
+  BOOST_REQUIRE_EQUAL(stCas.exitCode, 0);
+  BOOST_CHECK_EQUAL(extractField(stCas.out, "Owner"), std::string(64, '0'));
+  BOOST_CHECK_EQUAL(extractField(stCas.out, "Price/KB"), "0");
+
+  // Original creator can no longer delete or withdraw from ownerless CAS file.
+  auto rmBad = runShell(cmd("file rm " + casPath));
+  BOOST_CHECK_NE(rmBad.exitCode, 0);
+  auto wdBad = runShell(cmd("file withdraw " + casPath + " 1000"));
+  BOOST_CHECK_NE(wdBad.exitCode, 0);
+
+  // Third party can deposit up to target balance cleanly without over-filling.
+  auto dep1 = runShell(cmdW(secondWalletHex, "file deposit " + casPath + " 10000000 --target 8000000"));
+  BOOST_REQUIRE_EQUAL(dep1.exitCode, 0);
+  uint64_t bal1 = std::stoull(extractField(dep1.out, "Balance"));
+  BOOST_CHECK_GE(bal1, 7900000ULL);
+  BOOST_CHECK_LE(bal1, 8000000ULL);
+
+  // Second target deposit at or below current balance deposits 0 extra.
+  auto dep2 = runShell(cmdW(secondWalletHex, "file deposit " + casPath + " 10000000 --target 8000000"));
+  BOOST_REQUIRE_EQUAL(dep2.exitCode, 0);
+  uint64_t bal2 = std::stoull(extractField(dep2.out, "Balance"));
+  BOOST_CHECK_LE(bal2, bal1);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

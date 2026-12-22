@@ -1415,4 +1415,144 @@ ces.run()
   rpc->ok("service_destroy", p({{"target", "tweb@owner"}}));
 }
 
+BOOST_AUTO_TEST_CASE(CasSealHeadPutAndTargetDeposit) {
+  // 1. builtin_info("file") advertises cas, head, and depositTarget.
+  json::object fi = rpc->ok("builtin_info", p({{"name", "file"}}));
+  BOOST_CHECK_EQUAL(str(fi, "cas"), "1");
+  BOOST_CHECK_EQUAL(str(fi, "head"), "1");
+  BOOST_CHECK_EQUAL(str(fi, "depositTarget"), "1");
+
+  // 2. Direct file_put to /p/cas/ or /p/key/ fails closed with BAD_NAME.
+  rpc->err("file_put", p({{"path", "/p/cas/squat"}, {"data", "junk"}, {"deposit", 2000000}}),
+           "BAD_NAME", true);
+  rpc->err("file_put", p({{"path", "/p/key/squat"}, {"data", "junk"}, {"deposit", 2000000}}),
+           "BAD_NAME", true);
+
+  // 3. Stage + file_seal promotes atomically to ownerless /p/cas/<sha256>.
+  const std::string body = "hello ownerless cas world";
+  const std::string wantSha = minx::hashToString(
+      ces::sha256(reinterpret_cast<const uint8_t*>(body.data()), body.size()));
+  const std::string stage1 = home() + "stage_cas_1.bin";
+  rpc->ok("file_put", p({{"path", stage1}, {"data", body}, {"deposit", 4000000}}));
+  json::object s1 = rpc->ok("file_seal", p({{"path", stage1}}));
+  BOOST_CHECK_EQUAL(str(s1, "remote"), "/p/cas/" + wantSha);
+  BOOST_CHECK_EQUAL(str(s1, "sha256"), wantSha);
+  BOOST_CHECK(!s1.at("deduplicated").as_bool());
+  const int64_t bal1 = num(s1, "balance");
+  BOOST_CHECK_GT(bal1, 0);
+
+  // Staging file was deleted; CAS entry is ownerless and cannot be deleted.
+  rpc->err("file_stat", p({{"path", stage1}}), "FILE_NOT_FOUND", true);
+  json::object st = rpc->ok("file_stat", p({{"path", "/p/cas/" + wantSha}}));
+  BOOST_CHECK_EQUAL(str(st, "owner"), std::string(64, '0'));
+  BOOST_CHECK_EQUAL(num(st, "pricePerKb"), 0);
+  rpc->err("file_delete", p({{"path", "/p/cas/" + wantSha}}), "NOT_OWNER", true);
+
+  // 4. Friend seals identical content -> deduplicates & merges staging balance.
+  const std::string stage2 = "/h/" + friendKey.getPublicKeyHexStr() + "/stage_cas_2.bin";
+  rpc->ok("file_put", p({{"account", "@1"}, {"path", stage2}, {"data", body}, {"deposit", 3000000}}));
+  json::object s2 = rpc->ok("file_seal", p({{"account", "@1"}, {"path", stage2}}));
+  BOOST_CHECK_EQUAL(str(s2, "remote"), "/p/cas/" + wantSha);
+  BOOST_CHECK(s2.at("deduplicated").as_bool());
+  BOOST_CHECK_GT(num(s2, "balance"), bal1);
+  rpc->err("file_stat", p({{"account", "@1"}, {"path", stage2}}), "FILE_NOT_FOUND", true);
+
+  // 5. file_deposit with target_balance caps deposit at target.
+  const int64_t target = num(s2, "balance") + 2000000;
+  json::object td1 = rpc->ok("file_deposit", p({{"account", "@1"},
+                                                {"path", "/p/cas/" + wantSha},
+                                                {"amount", 10000000},
+                                                {"target_balance", target}}));
+  BOOST_CHECK_LE(num(td1, "balance"), target);
+  BOOST_CHECK_GE(num(td1, "balance"), target - 100000);
+  const int64_t afterTd1 = num(td1, "balance");
+  json::object td2 = rpc->ok("file_deposit", p({{"account", "@1"},
+                                                {"path", "/p/cas/" + wantSha},
+                                                {"amount", 10000000},
+                                                {"target_balance", target}}));
+  BOOST_CHECK_LE(num(td2, "balance"), afterTd1);
+
+  // 6. Signed mutable head /p/key/<owner_pub>/profile submitted by friend (@1)!
+  auto signHead = [&](const KeyPair& kp, const std::string& label, uint64_t seqMs,
+                      const std::string& pl) -> std::string {
+    const std::string pubHex = kp.getPublicKeyHexStr();
+    const std::string shaHex = minx::hashToString(
+        ces::sha256(reinterpret_cast<const uint8_t*>(pl.data()), pl.size()));
+    const std::string canon = "CESH1|" + pubHex + "|" + label + "|" +
+                              std::to_string(seqMs) + "|" + shaHex;
+    auto sig = kp.signData(canon.data(), canon.size());
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(sig.size() * 2);
+    for (uint8_t b : sig) {
+      out.push_back(kHex[b >> 4]);
+      out.push_back(kHex[b & 0xF]);
+    }
+    return out;
+  };
+
+  const uint64_t nowMs = static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::system_clock::now().time_since_epoch()).count());
+  const std::string headPath = "/p/key/" + owner.getPublicKeyHexStr() + "/profile";
+  const std::string pl1 = "{\"servers\":[\"a.example:53830\"]}";
+  const std::string sig1 = signHead(owner, "profile", nowMs, pl1);
+
+  // Invalid signature (signed by wrong key) fails with BAD_INPUT.
+  const std::string badSig = signHead(friendKey, "profile", nowMs, pl1);
+  rpc->err("file_head_put", p({{"account", "@1"}, {"path", headPath}, {"seq_ms", nowMs},
+                               {"deposit", 2000000}, {"sig", badSig}, {"data", pl1}}),
+           "BAD_INPUT", true);
+
+  // Future timestamp > 24h ahead fails with BAD_INPUT.
+  const uint64_t farFuture = nowMs + 100'000'000ULL;
+  rpc->err("file_head_put", p({{"account", "@1"}, {"path", headPath}, {"seq_ms", farFuture},
+                               {"deposit", 2000000},
+                               {"sig", signHead(owner, "profile", farFuture, pl1)},
+                               {"data", pl1}}),
+           "BAD_INPUT", true);
+
+  // Third party (@1) carries and funds owner's signed head cleanly!
+  json::object h1 = rpc->ok("file_head_put", p({{"account", "@1"}, {"path", headPath},
+                                                {"seq_ms", nowMs}, {"deposit", 3000000},
+                                                {"sig", sig1}, {"data", pl1}}));
+  BOOST_CHECK(h1.at("updated").as_bool());
+  BOOST_CHECK_EQUAL(static_cast<uint64_t>(num(h1, "seq_ms")), nowMs);
+
+  // Head is readable via ordinary file_get as a self-verifying JSON envelope.
+  json::object hg = rpc->ok("file_get", p({{"path", headPath}}));
+  BOOST_CHECK_EQUAL(str(hg, "owner"), std::string(64, '0'));
+  json::object env = json::parse(unb64(str(hg, "data_b64"))).as_object();
+  BOOST_CHECK_EQUAL(str(env, "pubkey"), owner.getPublicKeyHexStr());
+  BOOST_CHECK_EQUAL(str(env, "label"), "profile");
+  BOOST_CHECK_EQUAL(unb64(str(env, "payload_b64")), pl1);
+  BOOST_CHECK_EQUAL(str(env, "sig"), sig1);
+
+  // Equal head -> idempotent updated=false.
+  json::object hSame = rpc->ok("file_head_put", p({{"account", "@1"}, {"path", headPath},
+                                                   {"seq_ms", nowMs}, {"deposit", 1000000},
+                                                   {"target_balance", 5000000},
+                                                   {"sig", sig1}, {"data", pl1}}));
+  BOOST_CHECK(!hSame.at("updated").as_bool());
+
+  // Older seq_ms -> rejected with STALE_HEAD.
+  const uint64_t olderMs = nowMs - 1000;
+  rpc->err("file_head_put", p({{"path", headPath}, {"seq_ms", olderMs}, {"deposit", 1000000},
+                               {"sig", signHead(owner, "profile", olderMs, pl1)},
+                               {"data", pl1}}),
+           "STALE_HEAD", true);
+
+  // Newer seq_ms -> updated=true!
+  const uint64_t newerMs = nowMs + 1000;
+  const std::string pl2 = "{\"servers\":[\"b.example:53830\"]}";
+  json::object h2 = rpc->ok("file_head_put", p({{"path", headPath}, {"seq_ms", newerMs},
+                                                {"deposit", 1000000},
+                                                {"sig", signHead(owner, "profile", newerMs, pl2)},
+                                                {"data", pl2}}));
+  BOOST_CHECK(h2.at("updated").as_bool());
+  json::object hg2 = rpc->ok("file_get", p({{"path", headPath}}));
+  json::object env2 = json::parse(unb64(str(hg2, "data_b64"))).as_object();
+  BOOST_CHECK_EQUAL(unb64(str(env2, "payload_b64")), pl2);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

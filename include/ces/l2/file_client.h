@@ -108,8 +108,36 @@ public:
                minx::Hash& outRangeHash,
                std::optional<uint64_t> maxPricePerKb = std::nullopt);
 
+  // Deposit up to `amount` into a file's program account. When `targetBalance`
+  // is set, the server rolls rent forward and deposits only the shortfall up
+  // to `*targetBalance` (capped at `amount`), preventing concurrent over-fill.
   uint8_t deposit(const std::string& name,
-                  uint64_t amount, uint64_t& outFileBalance);
+                  uint64_t amount, uint64_t& outFileBalance,
+                  std::optional<uint64_t> targetBalance = std::nullopt);
+
+  // Atomically promote an owned flat staging file to server-enforced ownerless
+  // content-addressed storage at `/p/cas/<sha256>` (owner = 0000...0000,
+  // price = 0, fresh program account). Deletes the staging file on success.
+  uint8_t sealCas(const std::string& sourceName,
+                  std::string& outCasPath,
+                  minx::Hash& outSha256,
+                  uint64_t& outFileBalance,
+                  bool& outDeduplicated);
+
+  // Submit a signed mutable head at `/p/key/<64-hex-pubkey>/<label>`. Any
+  // signer may submit and pay its rent; the server verifies the signature of
+  // `<pubkey>` (65-byte native ces::Signature: 1-byte SigType + 64-byte raw)
+  // and accepts strictly newer `(seqMs, sha256)` heads (or deposits up to
+  // `targetBalance` idempotently when equal).
+  uint8_t headPut(const std::string& name,
+                  uint64_t seqMs,
+                  uint64_t deposit,
+                  uint64_t targetBalance,
+                  const Signature& signature,
+                  const ces::Bytes& payload,
+                  bool& outUpdated,
+                  uint64_t& outSeqMs,
+                  uint64_t& outFileBalance);
 
   // Fund a single key in a kv-store ("anyone funds any entry there"): adds
   // `amount` to that key's rent balance. Any signer, no owner check. The key

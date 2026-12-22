@@ -643,6 +643,7 @@ int ceshRun(int argc, char* argv[]) {
   std::string df_local_arg, df_remote_arg;
   uint64_t df_deposit_arg = 0;
   uint64_t df_amount_arg = 0;
+  uint64_t df_target_arg = 0;
   uint64_t df_price_arg = 0;
 
   auto* cmd_dfp = cmd_dfile->add_subcommand("put", "Upload a file");
@@ -672,6 +673,13 @@ int ceshRun(int argc, char* argv[]) {
     "deposit", "Credit a file's balance");
   cmd_dfd->add_option("remote", df_remote_arg, "Remote path")->required();
   cmd_dfd->add_option("amount", df_amount_arg, "Amount")->required();
+  auto* opt_dftarget = cmd_dfd->add_option(
+    "--target", df_target_arg,
+    "Top up only the gap up to this target balance (capped at amount)");
+
+  auto* cmd_dfseal = cmd_dfile->add_subcommand(
+    "seal", "Atomically promote a flat staging file to ownerless /p/cas/<sha256>");
+  cmd_dfseal->add_option("remote", df_remote_arg, "Staging remote path")->required();
 
   auto* cmd_dfw = cmd_dfile->add_subcommand(
     "withdraw", "Withdraw from a file's balance (owner only)");
@@ -2602,14 +2610,49 @@ int ceshRun(int argc, char* argv[]) {
       if (cmd_dfd->parsed()) {
         std::string remote = normalizePath(df_remote_arg);
         uint64_t newBal = 0;
-        uint8_t drc = cfc.deposit(remote, df_amount_arg, newBal);
+        std::optional<uint64_t> targetOpt;
+        if (opt_dftarget->count() > 0) targetOpt = df_target_arg;
+        uint8_t drc = cfc.deposit(remote, df_amount_arg, newBal, targetOpt);
         if (drc != CES_OK) {
           std::cerr << "Error: deposit failed: " << errorString(drc) << "\n";
           return 1;
         }
+        if (g_quiet) {
+          std::cout << "{\"remote\":\"" << jesc(remote)
+                    << "\",\"balance\":" << newBal << "}\n";
+          return 0;
+        }
         print_header("File Deposit");
         print_field("Remote", remote);
         print_field("Balance", newBal);
+        std::cout << std::endl;
+        return 0;
+      }
+
+      // ---- seal (atomic CAS promote to /p/cas/<sha256>) ----
+      if (cmd_dfseal->parsed()) {
+        std::string remote = normalizePath(df_remote_arg);
+        std::string casPath;
+        minx::Hash sha{};
+        uint64_t newBal = 0;
+        bool dedup = false;
+        uint8_t src = cfc.sealCas(remote, casPath, sha, newBal, dedup);
+        if (src != CES_OK) {
+          std::cerr << "Error: seal failed: " << errorString(src) << "\n";
+          return 1;
+        }
+        if (g_quiet) {
+          std::cout << "{\"remote\":\"" << jesc(casPath)
+                    << "\",\"sha256\":\"" << minx::hashToString(sha)
+                    << "\",\"balance\":" << newBal
+                    << ",\"deduplicated\":" << (dedup ? "true" : "false") << "}\n";
+          return 0;
+        }
+        print_header("File Sealed (CAS)");
+        print_field("Remote", casPath);
+        print_field("SHA-256", minx::hashToString(sha));
+        print_field("Balance", newBal);
+        print_field("Deduplicated", dedup ? "yes" : "no");
         std::cout << std::endl;
         return 0;
       }

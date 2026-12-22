@@ -434,12 +434,72 @@ json::object fileGet(Session& s, Params& p) {
 json::object fileDeposit(Session& s, Params& p) {
   const std::string path = pathParam(s, p);
   const uint64_t amount = p.num("amount");
+  std::optional<uint64_t> targetBalance;
+  if (p.has("target_balance")) targetBalance = p.num("target_balance");
   p.done();
   uint64_t left = 0;
   check("file_deposit", s.file(false, [&](CesFileClient& fc) {
-    return fc.deposit(path, amount, left);
+    return fc.deposit(path, amount, left, targetBalance);
   }));
   return {{"remote", path}, {"balance", left}};
+}
+
+json::object fileSeal(Session& s, Params& p) {
+  const std::string path = pathParam(s, p);
+  p.done();
+  std::string casPath;
+  minx::Hash sha{};
+  uint64_t left = 0;
+  bool dedup = false;
+  check("file_seal", s.file(false, [&](CesFileClient& fc) {
+    return fc.sealCas(path, casPath, sha, left, dedup);
+  }));
+  return {{"remote", casPath},
+          {"sha256", minx::hashToString(sha)},
+          {"balance", left},
+          {"deduplicated", dedup}};
+}
+
+json::object fileHeadPut(Session& s, Params& p) {
+  const std::string path = pathParam(s, p);
+  const uint64_t seqMs = p.num("seq_ms", 1);
+  const uint64_t deposit = p.num("deposit", 0);
+  const uint64_t targetBalance = p.num("target_balance", 0);
+  const std::string sigHex = p.str("sig");
+  if (!p.has("data") && !p.has("data_b64"))
+    badParams("give \"data\" or \"data_b64\"");
+  const ces::Bytes payload = p.bytes("data", "data_b64");
+  p.done();
+  if (payload.empty() || payload.size() > 4096)
+    badParams("head payload must be 1..4096 bytes");
+  if (sigHex.size() != 130 && sigHex.size() != 128)
+    badParams("\"sig\" must be 130 hex characters (65-byte ces::Signature) or 128 hex characters (Ed25519)");
+  ces::Signature sig{};
+  auto hexVal = [](char c) -> int {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+  };
+  const size_t dstOff = (sigHex.size() == 128) ? 1 : 0;
+  if (dstOff == 1) sig[0] = static_cast<uint8_t>(ces::SigType::ED25519);
+  const size_t nBytes = sigHex.size() / 2;
+  for (size_t i = 0; i < nBytes; ++i) {
+    int hi = hexVal(sigHex[i * 2]);
+    int lo = hexVal(sigHex[i * 2 + 1]);
+    if (hi < 0 || lo < 0) badParams("\"sig\" contains non-hex characters");
+    sig[dstOff + i] = static_cast<uint8_t>((hi << 4) | lo);
+  }
+  bool updated = false;
+  uint64_t outSeq = 0, outBal = 0;
+  check("file_head_put", s.file(false, [&](CesFileClient& fc) {
+    return fc.headPut(path, seqMs, deposit, targetBalance, sig, payload,
+                      updated, outSeq, outBal);
+  }));
+  return {{"remote", path},
+          {"updated", updated},
+          {"seq_ms", outSeq},
+          {"balance", outBal}};
 }
 
 json::object fileDelete(Session& s, Params& p) {
@@ -894,6 +954,8 @@ const std::vector<Method>& methods() {
     {"file_get",           fileGet,          true,   60'000},
     {"file_stat",          fileStat,         true,   15'000},
     {"file_deposit",       fileDeposit,      true,   15'000},
+    {"file_seal",          fileSeal,         true,   30'000},
+    {"file_head_put",      fileHeadPut,      true,   15'000},
     {"file_delete",        fileDelete,       true,   15'000},
     {"service_create",     serviceCreate,    true,   30'000},
     {"service_resolve",    serviceResolve,   true,   15'000},
