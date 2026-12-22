@@ -314,6 +314,10 @@ std::string contentToDisplayString(const AssetData& data) {
       isText = false;
     len++;
   }
+  // Only zeros can follow the text. Any other byte is content too, and the text
+  // alone would hide it.
+  if (std::any_of(data.begin() + len, data.end(), [](uint8_t c) { return c != 0; }))
+    isText = false;
   if (len > 0 && isText)
     return std::string(reinterpret_cast<const char*>(data.data()), len);
 

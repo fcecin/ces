@@ -22,6 +22,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -379,6 +380,20 @@ BOOST_AUTO_TEST_CASE(Wallet_KeyWith0xInFront) {
   // A compressed public key has 66 characters too, and starts with 02 or 03.
   BOOST_CHECK_THROW(w.addKey("02" + secp.getPublicKeyHexStr()), std::runtime_error);
   BOOST_CHECK_EQUAL(w.size(), 2);
+}
+
+// Text with only zeros after it is shown as text. With any other byte after it, the
+// full content is shown as hex, so nothing is hidden.
+BOOST_AUTO_TEST_CASE(AssetContent_DisplayHidesNothing) {
+  ces::AssetData d{};
+  std::memcpy(d.data(), "score", 5);
+  BOOST_CHECK_EQUAL(ces::contentToDisplayString(d), "score");
+  d[7] = 0x2A;
+  const std::string shown = ces::contentToDisplayString(d);
+  BOOST_CHECK_EQUAL(shown.size(), 420u);
+  BOOST_CHECK_EQUAL(shown.substr(0, 16), "73636f726500002a");
+  d.fill('x');   // text up to the last byte
+  BOOST_CHECK_EQUAL(ces::contentToDisplayString(d), std::string(210, 'x'));
 }
 
 BOOST_AUTO_TEST_SUITE_END()
