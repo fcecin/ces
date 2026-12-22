@@ -7800,6 +7800,17 @@ bool CesServer::_removePeer(const minx::Hash& ckey) {
   return removed;
 }
 
+void CesServer::_setPeerRefused(const minx::Hash& ckey, bool refused) {
+  std::lock_guard lock(peerTableMutex_);
+  if (refused) refusedPeers_.insert(ckey);
+  else refusedPeers_.erase(ckey);
+}
+
+bool CesServer::_isPeerRefused(const minx::Hash& ckey) {
+  std::lock_guard lock(peerTableMutex_);
+  return refusedPeers_.count(ckey) > 0;
+}
+
 uint32_t CesServer::griefPeer(const minx::Hash& ckey, uint32_t amount) {
   if (amount == 0) amount = 1;
   uint32_t result = 0;
@@ -8380,6 +8391,13 @@ void CesServer::loadPeerData() {
   try {
     if (!std::filesystem::exists(path)) return;
     auto tbl = toml::parse_file(path);
+    if (auto keys = tbl["refused"].as_array())
+      for (auto& k : *keys)
+        if (auto hex = k.value<std::string>(); hex && hex->size() == 64) {
+          minx::Hash h{};
+          minx::stringToHash(h, *hex);
+          refusedPeers_.insert(h);
+        }
     if (auto peers = tbl["peers"].as_array()) {
       for (auto& p : *peers) {
         if (auto t = p.as_table()) {
@@ -8451,6 +8469,15 @@ void CesServer::savePeerData() {
   try {
     std::ostringstream f;
     f << "# CES peer data (auto-generated, top peers by inbound PoW)\n\n";
+    if (!refusedPeers_.empty()) {
+      f << "# Removed by the operator. No extension adds them again.\nrefused = [";
+      const char* sep = "";
+      for (const auto& k : refusedPeers_) {
+        f << sep << '"' << minx::hashToString(k) << '"';
+        sep = ", ";
+      }
+      f << "]\n\n";
+    }
     for (auto& pe : sorted) {
       f << "[[peers]]\n";
       f << "key = \"" << minx::hashToString(pe.ckey) << "\"\n";

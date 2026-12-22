@@ -1268,6 +1268,7 @@ void WebAdminSession::route(const std::string& method, const std::string& path,
                       hexOfHash(info.serverKey) +
                       " — check the key; not added") + "}";
         }
+        server._setPeerRefused(key, false);
         if (!server._addOutboundPeer(key, address))
           return std::string("{\"error\":") +
                  jstr("this peer is banned at the moment, or the address is not host:port"
@@ -1284,6 +1285,8 @@ void WebAdminSession::route(const std::string& method, const std::string& path,
         respondJson("{\"error\":\"key must be 64 hex chars\"}");
         return;
       }
+      // First, so that no extension adds the peer again in between.
+      server_._setPeerRefused(key, true);
       bool removed = server_._removePeer(key);
       respondJson(std::string("{\"ok\":") + (removed ? "true" : "false") +
                   ",\"message\":" + jstr(removed ? "peer removed" : "peer not found") + "}");

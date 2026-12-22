@@ -171,6 +171,9 @@ re-learnable from any fresh sighting. A seed is heard again at once, so a
 node whose seed was down finds it later. The registry is bounded (10k
 records); at save time it prunes to the healthiest if over.
 
+A peer that you remove in the dashboard stays out, also after a restart:
+the server refuses it to all extensions. Add it by hand to take it back.
+
 ---
 
 ## Files

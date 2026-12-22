@@ -2433,6 +2433,30 @@ BOOST_AUTO_TEST_CASE(ABannedPeerIsNotAddedAgain) {
   bfs::remove_all(dir, ec);
 }
 
+// A key that the operator removed stays refused over a restart, until he takes it back.
+BOOST_AUTO_TEST_CASE(ARemovedPeerStaysRefused) {
+  bfs::path dir = makeUniqueTempDir("ces_refused");
+  minx::Hash priv; priv.fill(0xDA);
+  const CesConfig cfg = makePeeringConfig(dir, priv);
+  minx::Hash bad; bad.fill(0x61);
+  minx::Hash good; good.fill(0x62);
+  {
+    CesServer srv(cfg);
+    srv._addOutboundPeer(bad, "10.0.3.1:5000");
+    srv._addOutboundPeer(good, "10.0.3.2:5000");
+    srv._setPeerRefused(bad, true);
+    BOOST_REQUIRE(srv._removePeer(bad));
+  }
+  CesServer again(cfg);
+  BOOST_CHECK(again._isPeerRefused(bad));
+  BOOST_CHECK(!again._isPeerRefused(good));
+  BOOST_CHECK_EQUAL(again._peerSnapshot().size(), 1u);
+  again._setPeerRefused(bad, false);
+  BOOST_CHECK(!again._isPeerRefused(bad));
+  boost::system::error_code ec;
+  bfs::remove_all(dir, ec);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 // Resolver::fillHost — give an advertised peer address a routable host from the

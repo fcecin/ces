@@ -1371,6 +1371,11 @@ public:
                         bool pinned = true);
   // Remove a peer entirely. Returns true if an entry was erased.
   bool _removePeer(const minx::Hash& ckey);
+  // The keys that the operator removed in the dashboard. ces.add_peer refuses them, so
+  // no extension brings such a peer back. An add in the dashboard takes the key out.
+  // peerdata.toml keeps them: the next savePeerData writes a change.
+  void _setPeerRefused(const minx::Hash& ckey, bool refused);
+  bool _isPeerRefused(const minx::Hash& ckey);
 
   // Raise a peer's grief by `amount` (called by extensions via ces.grief_peer).
   // At peerGriefBanThreshold the peer is banned for peerBanSecs. An expired ban is
@@ -2676,6 +2681,7 @@ private:
 
   std::mutex peerTableMutex_;
   std::vector<PeerEntry> peerTable_;
+  std::set<minx::Hash> refusedPeers_;   // see _setPeerRefused; under peerTableMutex_
   void upsertPeer(const minx::Hash& ckey, const std::string& address,
                    uint64_t inboundCredit);
 

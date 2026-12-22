@@ -207,4 +207,31 @@ end
   stopExt(b);
 }
 
+// A peer that the operator removes stays out.
+BOOST_AUTO_TEST_CASE(ARemovedPeerDoesNotComeBack) {
+  blog::init();
+  blog::set_level(blog::fatal);
+  const std::string childBin = ces::e2e::findBinary("cesluajitd");
+  ExtNode a, b;
+  startExtNode(b, 1, childBin, "", "");
+  startExtNode(a, 0, childBin, "discovery",
+    "seeds = localhost:" + std::to_string(b.mainPort) +
+    "\ncrawl_ms = 200\nmaint_ms = 300\nprobe_ms = 1000\nactive_target = 20"
+    "\nmin_peer_target = 0\npeer_min_credit = 0\nsave_ms = 600000\n",
+    /*computePorts=*/16);
+  bool found = false;
+  for (int t = 0; t < 150 && !found; ++t) {   // up to 15 s
+    found = peerSet(a.server.get()).count(b.pub) > 0;
+    if (!found) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
+  BOOST_REQUIRE_MESSAGE(found, "discovery never promoted B");
+
+  a.server->_setPeerRefused(b.pub, true);                        // as the dashboard does
+  BOOST_REQUIRE(a.server->_removePeer(b.pub));
+  std::this_thread::sleep_for(std::chrono::seconds(3));          // ten rounds, B is alive
+  BOOST_CHECK_MESSAGE(peerSet(a.server.get()).count(b.pub) == 0, "B is back");
+  stopExt(a);
+  stopExt(b);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
