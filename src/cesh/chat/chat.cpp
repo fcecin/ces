@@ -954,7 +954,8 @@ std::string Chat::runFile(const std::string& verb, const std::string& name, cons
     what += "a new file";
   }
   show(echo("write " + name));
-  show("```\n" + body + "```");
+  // As it is: markdown hides a line that starts with three backticks.
+  output(body);
   if (!confirm(what + ". Run it?")) return declined(head);
   const fs::path tmp = dir / ("." + name + ".tmp");
   {

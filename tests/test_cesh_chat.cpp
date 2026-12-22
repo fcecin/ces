@@ -1386,6 +1386,24 @@ BOOST_AUTO_TEST_CASE(Files_AFullDiskKeepsTheOldFile) {
   BOOST_CHECK(has(chat.transcript(), "the file could not be written"));
 }
 
+// The user sees each line of a file before the yes, also one that looks like a
+// fence of markdown.
+BOOST_AUTO_TEST_CASE(Files_WriteShowsEachLine) {
+  auto dir = makeUniqueTempDir("chatfence");
+  const std::string body = "--[[ notes\n```]] hidden()\nces.run()\n";
+  Script s;
+  s.replies = {writes("", "a.lua", body), "ok"};
+  Options o = testOptions();
+  o.scratchDir = dir.string();
+  std::vector<std::string> printed;
+  Hooks h = s.hooks();
+  h.output = [&](const std::string& t) { printed.push_back(t); };
+  Chat chat(o, h, Memory());
+  chat.turn("write it");
+  BOOST_REQUIRE_EQUAL(printed.size(), 1u);
+  BOOST_CHECK_EQUAL(printed[0], body);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 #ifndef CES_CLIENT_ONLY
