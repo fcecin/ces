@@ -23,6 +23,8 @@
 #include <ces/l2/file_client.h>
 #include <ces/l2/file_handler.h>      // FileHandler::readProgramPubkey
 
+#include <boost/asio/io_context.hpp>
+#include <boost/asio/ip/udp.hpp>
 #include <boost/asio/post.hpp>
 #include <boost/test/unit_test.hpp>
 
@@ -162,6 +164,16 @@ struct LuaRpcFixture {
 // outbound clients must fail permanently.
 struct LuaNoPortFixture : LuaRpcFixture {
   LuaNoPortFixture() : LuaRpcFixture(0) {}
+};
+
+// Another socket that has a port while it lives.
+struct BusyUdpPort {
+  boost::asio::io_context io;
+  boost::asio::ip::udp::socket socket{io, boost::asio::ip::udp::v6()};
+  explicit BusyUdpPort(uint16_t port) {
+    socket.set_option(boost::asio::ip::v6_only(false));
+    socket.bind({boost::asio::ip::udp::v6(), port});
+  }
 };
 
 // Each program may map at most 64 MB. The cap counts what the runtime
@@ -890,6 +902,45 @@ BOOST_FIXTURE_TEST_CASE(ProgramFileClient, LuaRpcFixture) {
   int64_t bal = 0;
   waitUntil([&] { bal = balanceOf(beaconPk); return bal >= 78; });
   BOOST_CHECK_EQUAL(bal, 78);
+}
+
+// A port that is busy for a moment does not cut a program off for ever.
+BOOST_FIXTURE_TEST_CASE(ABusyPortIsTriedAgain, LuaRpcFixture) {
+  const std::string path = "/h/" + ownerKey.getPublicKeyHexStr() + "/busyport.bin";
+  deploy(path,
+    "function on_l2call()\n"
+    "  local fc, err = ces.file_client('127.0.0.1:" + std::to_string(rpcPort) + "')\n"
+    "  if not fc then return tostring(err) end\n"
+    "  fc:close()\n"
+    "  return 'open'\n"
+    "end\n"
+    "ces.run()\n");
+  const uint64_t pid = launch(path);
+  const uint16_t port = server->computeHandler()->testInstanceRpcPort(pid);
+  BOOST_REQUIRE(port != 0);
+  {
+    BusyUdpPort other(port);
+    BOOST_CHECK_EQUAL(callText(pid, ""), "networking disabled: instance has no rpc port");
+  }
+  BOOST_CHECK_EQUAL(callText(pid, ""), "open");
+}
+
+// The port of a listener is busy at its start. The program opens it later.
+BOOST_FIXTURE_TEST_CASE(AListenerOpensItsBusyPortLater, LuaRpcFixture) {
+  const std::string path = "/h/" + ownerKey.getPublicKeyHexStr() + "/latelisten.bin";
+  deploy(path,
+    "ces.conn.set_listener{on_data = function() end}\n"
+    "function on_l2call() return 'up' end\n"
+    "ces.run()\n");
+  // An instance takes the two lowest free ports of the range.
+  const uint16_t port = server->_config().computePortBase + 1;
+  {
+    BusyUdpPort other(port);
+    const uint64_t pid = launch(path);
+    BOOST_REQUIRE_EQUAL(server->computeHandler()->testInstanceRpcPort(pid), port);
+    BOOST_REQUIRE_EQUAL(callText(pid, ""), "up");
+  }
+  BOOST_CHECK(waitUntil([&] { return !udpPortFree(port); }, std::chrono::seconds(20)));
 }
 
 // file_client verbs called from a coroutine must offload to the client worker

@@ -621,6 +621,21 @@ int lua_ces_exit(lua_State* /*L*/) {
 // dispatch each. Calling it is what turns a program into a server. Returns
 // only when the IPC socket dies. Pre-luarpc programs that call ces.conn.run
 // behave exactly as before (the bridge half just stays empty).
+// A listener whose port was busy tries again each second. Returns the time to
+// the next try, -1 when none is due.
+int luarpc_reopen_ms() {
+  if (!g_luarpc_listening.load(std::memory_order_relaxed) ||
+      g_luarpc_endpoint || g_rpc_port == 0)
+    return -1;
+  static uint64_t next_us = 0;
+  const uint64_t now = timer_now_us();
+  if (now >= next_us) {
+    next_us = now + 1'000'000;
+    luarpc_ensure_endpoint();
+  }
+  return g_luarpc_endpoint ? -1 : 1000;
+}
+
 int lua_ces_run(lua_State* L) {
   static bool manifest_sent = false;
   if (!manifest_sent) { manifest_sent = true; send_manifest_from_global(L); }
@@ -692,6 +707,8 @@ int lua_ces_run(lua_State* L) {
                        gossip_ready() || !g_peer_q.empty() ||
                        !g_l2call_q.empty() || !g_l2call_go_q.empty();
     int pollMs = workPending ? 0 : next_timer_timeout_ms();
+    const int reopenMs = luarpc_reopen_ms();
+    if (reopenMs >= 0 && (pollMs < 0 || pollMs > reopenMs)) pollMs = reopenMs;
     if (!workPending && g_ext_ui_watch && g_ext_panel_ref != LUA_NOREF) {
       // The change-detect tick needs the loop to wake at its cadence even when
       // the program has no timers of its own (next_timer_timeout_ms may be -1).

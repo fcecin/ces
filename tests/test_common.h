@@ -51,6 +51,19 @@ inline boost::asio::ip::udp::endpoint testServerEp(uint16_t port) {
   return {boost::asio::ip::address_v6::loopback(), port};
 }
 
+inline bool udpPortFree(uint16_t port) {
+  int fd = ::socket(AF_INET6, SOCK_DGRAM, 0);
+  if (fd < 0) return false;
+  int off = 0;
+  ::setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &off, sizeof(off));
+  sockaddr_in6 a{};
+  a.sin6_family = AF_INET6;
+  a.sin6_port = htons(port);
+  bool ok = ::bind(fd, reinterpret_cast<sockaddr*>(&a), sizeof(a)) == 0;
+  ::close(fd);
+  return ok;
+}
+
 // Base of `count` contiguous free UDP ports for a feature needing a fixed RANGE
 // (compute_port_base): bind(0) yields one port, not a contiguous block. Scans
 // below the Linux ephemeral floor (16384..32768) so the OS won't hand the range
@@ -62,22 +75,10 @@ inline boost::asio::ip::udp::endpoint testServerEp(uint16_t port) {
 inline uint16_t findFreeUdpPortRange(uint16_t count, uint16_t regionLo = 16384,
                                      uint16_t regionHi = 32768) {
   if (count == 0) return 0;
-  auto portFree = [](uint16_t port) -> bool {
-    int fd = ::socket(AF_INET6, SOCK_DGRAM, 0);
-    if (fd < 0) return false;
-    int off = 0;
-    ::setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &off, sizeof(off));
-    sockaddr_in6 a{};
-    a.sin6_family = AF_INET6;
-    a.sin6_port = htons(port);
-    bool ok = ::bind(fd, reinterpret_cast<sockaddr*>(&a), sizeof(a)) == 0;
-    ::close(fd);
-    return ok;
-  };
   for (uint32_t base = regionLo; base + count <= regionHi;) {
     bool all = true;
     for (uint32_t p = base; p < base + count; ++p) {
-      if (!portFree(static_cast<uint16_t>(p))) { all = false; base = p + 1; break; }
+      if (!udpPortFree(static_cast<uint16_t>(p))) { all = false; base = p + 1; break; }
     }
     if (all) return static_cast<uint16_t>(base);
   }

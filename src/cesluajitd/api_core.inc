@@ -458,6 +458,14 @@ std::unique_ptr<ces::CesPlexEndpoint> g_luarpc_endpoint;
 
 void luarpc_ensure_endpoint() {
   if (g_luarpc_endpoint || g_rpc_port == 0) return;
+  // Keep nothing of an endpoint that did not open, so the next use tries again.
+  auto failed = [](const std::string& why) {
+    static bool told = false;
+    if (!std::exchange(told, true)) host_log(3, why);
+    g_luarpc_endpoint.reset();
+    g_luarpc_host.reset();
+    g_luarpc_signer.reset();
+  };
   try {
     ces::Hash priv{};
     std::memcpy(priv.data(), g_program_privkey, 32);
@@ -500,14 +508,13 @@ void luarpc_ensure_endpoint() {
         std::map<std::string, ces::CesPlexHandler*>{
             {"/ces/luarpc/1", &g_luaRpcHandler}},
         std::move(minxCfg), std::move(rudpCfg));
+    if (!g_luarpc_endpoint->listening())
+      return failed("rpc port " + std::to_string(g_rpc_port) + " is busy");
     g_luarpc_io = &g_luarpc_endpoint->io();
     g_luarpc_rudp = g_luarpc_endpoint->rudp();
     g_luarpc_meter = g_luarpc_endpoint->meter();
   } catch (const std::exception& e) {
-    host_log(3, std::string("rpc endpoint setup failed: ") + e.what());
-    g_luarpc_endpoint.reset();
-    g_luarpc_host.reset();
-    g_luarpc_signer.reset();
+    failed(std::string("rpc endpoint setup failed: ") + e.what());
   }
 }
 }  // namespace
