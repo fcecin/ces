@@ -852,6 +852,27 @@ BOOST_FIXTURE_TEST_CASE(AGossipBudgetAboveTheBalanceKeepsTheProgram, LuaRpcFixtu
   BOOST_CHECK(server->fileHandler()->readProgramPubkey(path, pk));
 }
 
+// An address that does not resolve gives the same error in the main chunk and
+// in a task.
+BOOST_FIXTURE_TEST_CASE(ABadAddressGivesOneError, LuaRpcFixture) {
+  const std::string path = "/h/" + ownerKey.getPublicKeyHexStr() + "/badaddr.bin";
+  deploy(path,
+    "local K = ces.program_pubkey()\n"
+    "local function errs()\n"
+    "  local out = {}\n"
+    "  for _, r in ipairs({ {ces.ping('noport')}, {ces.peer_info('noport', 0)},\n"
+    "      {ces.remote_account_read('noport', K)}, {ces.remote_transfer('noport', K, 1)},\n"
+    "      {ces.remote_cross_transfer('noport', K, 1, 'a:1')}, {ces.conn.connect('noport', K)} }) do\n"
+    "    out[#out + 1] = (r[1] == nil and r[2] == 'address resolve failed') and 'R' or tostring(r[2])\n"
+    "  end\n"
+    "  return table.concat(out)\n"
+    "end\n"
+    "local main = errs()\n"
+    "function on_l2call() return main .. ' ' .. errs() end\n"
+    "ces.run()\n");
+  BOOST_CHECK_EQUAL(callText(launch(path), ""), "RRRRRR RRRRRR");
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 // ===========================================================================

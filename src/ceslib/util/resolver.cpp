@@ -3,6 +3,7 @@
 #include <ces/client.h>
 
 #include <boost/asio/io_context.hpp>
+#include <boost/asio/post.hpp>
 #include <boost/asio/steady_timer.hpp>
 
 #include <chrono>
@@ -48,6 +49,25 @@ boost::asio::ip::udp::endpoint
 Resolver::resolveUdp(const std::string& host, uint16_t port) {
   return *doResolve<boost::asio::ip::udp::resolver>(
            host, std::to_string(port)).begin();
+}
+
+void Resolver::resolveUdpAsync(
+  boost::asio::io_context& ioc, const std::string& hostPort,
+  std::function<void(std::optional<boost::asio::ip::udp::endpoint>)> done) {
+  using udp = boost::asio::ip::udp;
+  const auto pos = hostPort.find_last_of(':');
+  if (pos == std::string::npos) {
+    boost::asio::post(ioc, [done = std::move(done)] { done(std::nullopt); });
+    return;
+  }
+  auto res = std::make_shared<udp::resolver>(ioc);
+  res->async_resolve(
+    unbracket(hostPort.substr(0, pos)), hostPort.substr(pos + 1),
+    [res, done = std::move(done)](const boost::system::error_code& ec,
+                                  udp::resolver::results_type found) {
+      if (ec || found.empty()) done(std::nullopt);
+      else done(found.begin()->endpoint());
+    });
 }
 
 boost::asio::ip::tcp::endpoint

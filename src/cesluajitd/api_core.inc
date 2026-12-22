@@ -288,6 +288,7 @@ struct LuaRpcConnectResult {
 
 // The Lua error text for a failed connect.
 const char* luarpc_connect_error(uint8_t status) {
+  if (status == ces::CES_ERROR_BAD_INPUT) return "address resolve failed";
   if (status == ces::CES_ERROR_PROTO_REJECTED) return "bind rejected or wrong peer";
   if (status == ces::CES_ERROR_TIMEOUT) return "connect timeout";
   return "connect failed (network)";

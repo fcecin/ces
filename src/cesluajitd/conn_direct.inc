@@ -232,6 +232,15 @@ void dispatch_luarpc_event(lua_State* L, LuaRpcEvent e) {
   (void)L;
 }
 
+// An address as the Rudp has it: IPv4 as mapped IPv6.
+static minx::SockAddr rudp_peer(const boost::asio::ip::udp::endpoint& ep) {
+  auto a = ep.address();
+  if (a.is_v4()) {
+    a = boost::asio::ip::make_address_v6(boost::asio::ip::v4_mapped, a.to_v4());
+  }
+  return minx::SockAddr(a, ep.port());
+}
+
 // ces.conn.connect(addr, server_pubkey(32) [, timeout_ms]) → conn | nil, err.
 // Dials a remote (or this) lua host's /ces/luarpc/1 out the instance's OWN rpc
 // socket — the only outbound path (the relay is inbound-only: the server brings
@@ -260,20 +269,7 @@ int lua_ces_conn_connect(lua_State* L) {
       "networking permanently disabled (this instance has no rpc port)");
     return 2;
   }
-  minx::SockAddr peer;
-  try {
-    auto ep = ces::Resolver::resolveUdp(std::string(addr, alen));
-    auto a = ep.address();
-    if (a.is_v4()) {
-      a = boost::asio::ip::make_address_v6(
-            boost::asio::ip::v4_mapped, a.to_v4());
-    }
-    peer = minx::SockAddr(a, ep.port());
-  } catch (const std::exception&) {
-    lua_pushnil(L);
-    lua_pushstring(L, "address resolve failed");
-    return 2;
-  }
+  const std::string where(addr, alen);
   std::array<uint8_t, 32> expectPk{};
   std::memcpy(expectPk.data(), spk, 32);
 
@@ -283,21 +279,28 @@ int lua_ces_conn_connect(lua_State* L) {
   if (io_yieldable(L)) {
     lua_State* co = L;
     g_parked.insert(co);
-    boost::asio::post(*g_luarpc_io, [peer, expectPk, co, timeoutMs]() {
-      luarpc_do_connect(peer, expectPk, [co](LuaRpcConnectResult res) {
-        {
-          std::lock_guard<std::mutex> lk(g_luarpc_mx);
-          g_connect_done.push_back(ConnectDelivery{co, std::move(res)});
-        }
-        if (g_luarpc_wakefd >= 0) {
-          uint64_t one = 1;
-          ssize_t w = ::write(g_luarpc_wakefd, &one, sizeof(one));
-          (void)w;
-        }
-      }, timeoutMs);
-    });
+    auto finish = [co](LuaRpcConnectResult res) {
+      {
+        std::lock_guard<std::mutex> lk(g_luarpc_mx);
+        g_connect_done.push_back(ConnectDelivery{co, std::move(res)});
+      }
+      if (g_luarpc_wakefd >= 0) {
+        uint64_t one = 1;
+        ssize_t w = ::write(g_luarpc_wakefd, &one, sizeof(one));
+        (void)w;
+      }
+    };
+    ces::Resolver::resolveUdpAsync(
+      *g_luarpc_io, where, [expectPk, finish, timeoutMs](auto ep) {
+        if (ep) luarpc_do_connect(rudp_peer(*ep), expectPk, finish, timeoutMs);
+        else finish({ces::CES_ERROR_BAD_INPUT, 0, {}});
+      });
     return lua_yield(L, 0);
   }
+
+  boost::asio::ip::udp::endpoint ep;
+  if (!resolveAddr(where, ep)) return deliverUnresolved()(L);
+  const minx::SockAddr peer = rudp_peer(ep);
 
   // Main chunk (cannot yield): block on the round-trip -- the degenerate case.
   // It waits for the one outcome of the attempt: luarpc_do_connect always

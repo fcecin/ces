@@ -10,8 +10,10 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 
+#include <boost/asio/io_context.hpp>
 #include <boost/asio/ip/address.hpp>
 #include <boost/asio/ip/tcp.hpp>
 #include <boost/asio/ip/udp.hpp>
@@ -32,6 +34,12 @@ public:
   // Separate-args variant. Same semantics minus the split.
   static boost::asio::ip::udp::endpoint resolveUdp(const std::string& host,
                                                     uint16_t port);
+
+  // The same with the lookup off the caller's thread. `done` runs on `ioc`,
+  // with nothing when `hostPort` does not resolve.
+  static void resolveUdpAsync(
+    boost::asio::io_context& ioc, const std::string& hostPort,
+    std::function<void(std::optional<boost::asio::ip::udp::endpoint>)> done);
 
   // TCP counterparts of the above.
   static boost::asio::ip::tcp::endpoint resolveTcp(const std::string& hostPort);
