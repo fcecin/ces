@@ -475,4 +475,23 @@ BOOST_FIXTURE_TEST_CASE(PatchBoundsAndTargets, AliasFixture) {
   BOOST_CHECK_EQUAL(out.getContent()[3], static_cast<uint8_t>('d'));
 }
 
+// Zeros in the editor field mean "no editor". They do not name the account whose
+// prefix is all zeros.
+BOOST_FIXTURE_TEST_CASE(NoEditorIsNotTheZeroAccount, AliasFixture) {
+  KeyPair a;
+  const minx::Hash zeroKey{};
+  fund(a.getPublicKeyAsHash(), 1'000'000);
+  fund(zeroKey, 1'000'000);
+  uint32_t id = 0, idZero = 0;
+  CES_CHECK_OK(setAlias(a.getPublicKeyAsHash(), ces::ALIAS_OP_STRING,
+                        str("owner data"), id));
+
+  CES_CHECK_RC_EQ(patchAlias(zeroKey, id, ces::ALIAS_OFF_CONTENT, str("other"), idZero),
+                  CES_ERROR_NOT_OWNER);
+  ces::Alias out;
+  BOOST_REQUIRE(server->queryAlias(id, out));
+  BOOST_CHECK_EQUAL(out.getContent()[0], static_cast<uint8_t>('o'));
+  BOOST_CHECK_EQUAL(out.getContent()[1], static_cast<uint8_t>('w'));
+}
+
 BOOST_AUTO_TEST_SUITE_END()

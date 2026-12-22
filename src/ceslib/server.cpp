@@ -3383,7 +3383,9 @@ uint8_t CesServer::setAlias(const minx::Hash& originKey, uint32_t aliasId,
       return CES_ERROR_ALIAS_NOT_FOUND;
     if (existing.getOwner() == origin.id)
       patchFloor = ALIAS_PATCH_MIN_OWNER;
-    else if (existing.getEditor() == origin.id)
+    // An all-zero editor is "no grant", never the account at the zero prefix.
+    else if (existing.getEditor() != HashPrefix{} &&
+             existing.getEditor() == origin.id)
       patchFloor = ALIAS_PATCH_MIN_EDITOR;
     else
       return CES_ERROR_NOT_OWNER;
