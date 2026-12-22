@@ -432,4 +432,17 @@ BOOST_AUTO_TEST_CASE(AnotherServerKeyStopsThePut) {
   BOOST_CHECK_EQUAL(runShell(cmd("--server-key " + right + " " + put)).exitCode, 0);
 }
 
+// A put of a new version leaves 15 minutes of rent for the whole file, however
+// many times it runs. A file with a balance of 0 goes at its next use.
+BOOST_AUTO_TEST_CASE(EachPutLeavesRentForTheWholeFile) {
+  auto local = writeTempFile(tempDir, "page.html", std::string(100'000, 'x'));
+  const uint64_t quarterHour = 100'000 / 96;   // 1041
+  for (int i = 0; i < 6; ++i) {
+    auto r = runShell(cmd("file put " + local + " /p/page.html"));
+    BOOST_REQUIRE_EQUAL(r.exitCode, 0);
+    const uint64_t balance = std::stoull(extractField(r.out, "Balance"));
+    BOOST_CHECK_MESSAGE(balance + 1 >= quarterHour, "put " << i << " leaves " << balance);
+  }
+}
+
 BOOST_AUTO_TEST_SUITE_END()

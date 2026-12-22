@@ -85,11 +85,12 @@ DiskPut putDiskFileChunks(const std::function<CesClient&()>& getMain, CesFileCli
   const uint8_t src = fc.stat(remote, info);
   if (src == CES_OK) {
     if (!serverZone) {
-      // Top up for the write cost of the new content and the upfront rent on any
-      // growth. The upfront is burned, so it counts two times: the burn, and a
-      // 15-min float that the new bytes live on. An explicit deposit comes on top.
+      // Top up for the write cost, the upfront rent on any growth (burned), and a
+      // 15-min rent float for the whole file, which also pays the rent during the
+      // upload. An explicit deposit comes on top.
       const uint64_t grow = totalSize > info.size ? totalSize - info.size : 0;
-      const uint64_t need = writeCost + upfrontRent(grow, feeFileRent) * 2;
+      const uint64_t need = writeCost + upfrontRent(grow, feeFileRent) +
+                            upfrontRent(totalSize, feeFileRent);
       const uint64_t topUp = (need > info.fileBalance ? need - info.fileBalance : 0) + deposit;
       uint64_t newBal = 0;
       if (topUp > 0) {
