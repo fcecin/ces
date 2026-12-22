@@ -499,6 +499,49 @@ BOOST_AUTO_TEST_CASE(TimerBodyIsCoroutineYieldsAndSkipsIfBusy) {
   peer.closeStream();
 }
 
+// The data of a connection keeps its order when a call blocks between two frames.
+BOOST_AUTO_TEST_CASE(ABlockingCallKeepsTheOrderOfTheData) {
+  const std::string scriptPath =
+    "/h/" + ownerKey.getPublicKeyHexStr() + "/h_order.lua";
+  const std::string src =
+    "local got = ''\n"
+    "local function spin(ms) local t = ces.now() while ces.now() - t < ms * 1000 do end end\n"
+    "ces.conn.set_listener({ on_data = function(conn, data)\n"
+    "  if data == 'go' then\n"
+    "    ces.spawn(function()\n"
+    "      conn:write('1') spin(700)\n"          // 'A' comes now and stays in the pipe
+    "      pcall(ces.load, 't/none.lua')\n"      // reads 'A'
+    "      conn:write('2') spin(700)\n"          // 'B' comes now and stays in the pipe
+    "    end)\n"
+    "    return\n"
+    "  end\n"
+    "  got = got .. data\n"
+    "  if #got == 2 then conn:write(got) end\n"
+    "end })\n"
+    "ces.run()\n";
+  uploadScript(scriptPath, src);
+  uint64_t instId = launchScript(scriptPath);
+  BOOST_REQUIRE(instId > 0);
+  BOOST_REQUIRE(waitInstanceListening(*server, instId));
+
+  PlexLuaPeer peer;
+  BOOST_REQUIRE(peer.start() != 0);
+  ces::BindDigest bindDigest{};
+  BOOST_REQUIRE(peer.bind(rpcPort, userKey, bindDigest));
+  auto r = peer.attach(userKey, bindDigest, instId);
+  CES_REQUIRE_RC_EQ(r.status, CES_OK);
+
+  ces::Bytes got;
+  BOOST_REQUIRE(peerWrite(peer, ces::Bytes{'g', 'o'}));
+  BOOST_REQUIRE(peerReadExact(peer, got, 1, kTestWaitLimit));   // "1"
+  BOOST_REQUIRE(peerWrite(peer, ces::Bytes{'A'}));
+  BOOST_REQUIRE(peerReadExact(peer, got, 1, kTestWaitLimit));   // "2"
+  BOOST_REQUIRE(peerWrite(peer, ces::Bytes{'B'}));
+  BOOST_REQUIRE(peerReadExact(peer, got, 2, kTestWaitLimit));
+  BOOST_CHECK_EQUAL(std::string(got.begin(), got.end()), "AB");
+  peer.closeStream();
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 // ===========================================================================

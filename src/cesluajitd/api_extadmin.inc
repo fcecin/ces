@@ -713,14 +713,12 @@ int lua_ces_run(lua_State* L) {
     if (pfds[0].revents & POLLIN) {
       Frame f;
       if (!read_frame(f)) return 0;
-      if (f.tag == TAG_CONN_OPENED || f.tag == TAG_CONN_DATA_IN ||
-          f.tag == TAG_CONN_CLOSED) {
-        if (!dispatch_conn_frame(L, std::move(f))) return 0;
-      } else if (f.tag == TAG_EXT_REQ || f.tag == TAG_EXT_CONFIG ||
-                 f.tag == TAG_EXT_UI_WATCH) {
+      if (f.tag == TAG_EXT_REQ || f.tag == TAG_EXT_CONFIG ||
+          f.tag == TAG_EXT_UI_WATCH) {
         if (!dispatch_ext_frame(L, std::move(f))) return 0;
       } else {
-        route_to_queue(std::move(f));   // DELIVER → g_inbox, API_REPLY → reply_q
+        // The top of the loop takes it, after the older frames of its queue.
+        route_to_queue(std::move(f));
       }
     }
   }
