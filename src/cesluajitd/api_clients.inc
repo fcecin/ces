@@ -857,13 +857,16 @@ void install_ces_api(lua_State* L) {
   lua_pushcfunction(L, guarded<lua_ces_sleep>);         lua_setfield(L, -2, "sleep");
   lua_pushcfunction(L, guarded<lua_ces_exit>);          lua_setfield(L, -2, "exit");
   lua_pushcfunction(L, guarded<lua_chan_new>);          lua_setfield(L, -2, "chan");
-  // ces.chan metatable (methods + __gc), created once.
+  // ces.chan metatable, created once. It is locked, and the methods have their
+  // own table, so a program cannot call __gc.
   luaL_newmetatable(L, kChanMT);
-  lua_pushvalue(L, -1); lua_setfield(L, -2, "__index");
+  lua_newtable(L);
   lua_pushcfunction(L, guarded<lua_chan_send>);  lua_setfield(L, -2, "send");
   lua_pushcfunction(L, guarded<lua_chan_recv>);  lua_setfield(L, -2, "recv");
   lua_pushcfunction(L, guarded<lua_chan_close>); lua_setfield(L, -2, "close");
+  lua_setfield(L, -2, "__index");
   lua_pushcfunction(L, lua_chan_gc);             lua_setfield(L, -2, "__gc");
+  lua_pushboolean(L, 0);                         lua_setfield(L, -2, "__metatable");
   lua_pop(L, 1);
   lua_pushcfunction(L, guarded<lua_ces_client_recv>);   lua_setfield(L, -2, "client_recv");
   lua_pushcfunction(L, guarded<lua_ces_client_send>);   lua_setfield(L, -2, "client_send");

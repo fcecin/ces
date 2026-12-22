@@ -685,4 +685,17 @@ BOOST_AUTO_TEST_CASE(AWaitKeepsItsChannel) {
   BOOST_CHECK_EQUAL(runAndCollect("keepchan", src), "kept");
 }
 
+// A program cannot reach the finalizer of a channel.
+BOOST_AUTO_TEST_CASE(TheFinalizerIsHidden) {
+  const std::string src = R"LUA(
+    local pfx = ces.client_recv()
+    local ch = ces.chan()
+    ch:send(7)
+    ces.client_send(pfx, tostring(ch.__gc) .. ":" .. tostring(getmetatable(ch)) ..
+                         ":" .. tostring(ch:recv(0)))
+    ces.run()
+  )LUA";
+  BOOST_CHECK_EQUAL(runAndCollect("chanmt", src), "nil:false:7");
+}
+
 BOOST_AUTO_TEST_SUITE_END()
