@@ -9,12 +9,14 @@
 #define BOOST_TEST_DYN_LINK
 #include "test_common.h"
 #include "test_e2e_common.h"   // ces::e2e::findBinary
+#include "man/manual.h"
 
 #include <ces/account.h>
 #include <ces/buffer.h>
 #include <ces/cesvm.h>
 #include <ces/client.h>
 #include <ces/keys.h>
+#include <ces/protocol.h>
 #include <ces/ramfilestore.h>          // ces::sha256
 #include <ces/server.h>
 #include <ces/cesplex/session.h>
@@ -902,6 +904,44 @@ BOOST_AUTO_TEST_CASE(CallVerb_NoHandler_PayeeNeverCredited_EscrowRefunded) {
   BOOST_CHECK_MESSAGE(ok, "escrow refund wrong: signer " << signerBalance()
                           << " want " << (sBefore - fee) << ", payee "
                           << balanceOf(progPk) << " want " << pBefore);
+}
+
+// The program of the manual page about signatures does not sign a payment from
+// its own account, whatever text the caller gives.
+BOOST_AUTO_TEST_CASE(TheSignExampleOfTheManualSignsNoTransfer) {
+  const ces::man::Page* page = ces::man::Manual::builtin().find("lua/crypto");
+  BOOST_REQUIRE(page);
+  const size_t from = page->body.find("```lua\n") + 7;
+  const std::string src = page->body.substr(from, page->body.find("\n```", from) - from + 1);
+  BOOST_REQUIRE(src.find("ces.sign(") != std::string::npos);
+  const std::string path = "/h/" + myHex() + "/notary.lua";
+  const auto progPk = deploy(path, src);
+  const uint64_t pid = launch(path);
+  std::this_thread::sleep_for(std::chrono::milliseconds(800));
+
+  minx::Hash origin;
+  std::memcpy(origin.data(), progPk.data(), 32);
+  KeyPair thief;
+  CesOpenTransfer req;
+  req.originId = origin;
+  req.serverId = Account::getMapKey(server->_serverKeyPair().getPublicKeyAsHash());
+  req.reqNonce = CES_NONCELESS;
+  req.destKey = thief.getPublicKeyAsHash();
+  req.amount = 1'000'000'000;
+  req.time = getMicrosSinceEpoch();
+  minx::Bytes wire = req.toBytes(thief);        // the program's signature replaces this one
+  const size_t bodyLen = wire.size() - SIG_SIZE;
+
+  ces::Bytes reply;
+  BOOST_REQUIRE_EQUAL(
+    callVerb(pid, 0, "sign " + std::string(wire.data(), bodyLen), reply), CES_OK);
+  BOOST_REQUIRE_EQUAL(reply.size(), 2 * SIG_SIZE);
+  auto nib = [](uint8_t c) { return uint8_t(c <= '9' ? c - '0' : c - 'a' + 10); };
+  for (size_t i = 0; i < SIG_SIZE; ++i)
+    wire[bodyLen + i] = char(nib(reply[2 * i]) << 4 | nib(reply[2 * i + 1]));
+
+  CesOpenTransfer forged;
+  BOOST_CHECK(!forged.fromBytes(wire, PublicKey(origin)));   // true = the server takes it
 }
 
 BOOST_AUTO_TEST_SUITE_END()
