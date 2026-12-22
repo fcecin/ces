@@ -279,6 +279,34 @@ BOOST_AUTO_TEST_CASE(PeerNotMountedWhenNotWired) {
   boost::system::error_code ec; fs::remove_all(d, ec);
 }
 
+// A peer whose main port does not answer the probe keeps a link that works.
+// The gate takes its dial at any time, so a drop here would only make the link
+// go down and up at each reconcile.
+BOOST_AUTO_TEST_CASE(AnUnreachablePeerKeepsItsLink) {
+  KeyPair peerKey;
+  minx::Hash peerHash = peerKey.getPublicKeyAsHash();
+  server->_testAddPeerWithRpc(
+    peerHash, "127.0.0.1:0",
+    boost::asio::ip::make_address("127.0.0.1"), 0);
+
+  CesPlexClient c;
+  c.setServerPubkey(server->_serverKeyPair().getPublicKeyAsHash());
+  CES_REQUIRE_OK(c.connect("localhost", rpcPort, ces::CES_PEER_PROTO, peerKey));
+  BOOST_REQUIRE(pollLinked(server.get(), peerHash, true));
+
+  // A new address clears `reachable`, as a failed probe does.
+  server->_upsertPeerForTest(peerHash, "127.0.0.1:9", 0);
+  BOOST_REQUIRE(!server->_isPeerReachable(peerHash));
+  BOOST_REQUIRE(server->_isPeerByKey(peerHash));
+  server->peerHandler()->reconcileNow();
+  BOOST_CHECK(server->peerHandler()->isLinked(peerHash));
+
+  // It is not dialed while it does not answer.
+  for (const auto& t : server->_peerLinkTargets())
+    if (t.ckey == peerHash) BOOST_CHECK(!t.dialable);
+  c.disconnect();
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 // ---------------------------------------------------------------------------

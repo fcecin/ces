@@ -7457,15 +7457,15 @@ std::vector<PeerLinkTarget> CesServer::_peerLinkTargets() {
   std::lock_guard lock(peerTableMutex_);
   out.reserve(peerTable_.size());
   for (const auto& p : peerTable_) {
-    // Only reachable peers are mesh targets. An unreachable peer (the peer
-    // miner flips this on probe failure) drops out of the set, so the
-    // reconcile tears its link down; it reappears when reachable again.
-    if (!p.reachable) continue;
     if (p.bannedUntil != 0 && minx::getSecsSinceEpoch() < p.bannedUntil) continue;
     if (!p.outbound && !p.verified) continue;
     PeerLinkTarget t;
     t.ckey = p.ckey;
-    t.dialable = (p.rpcPort != 0) && !p.resolvedIP.is_unspecified();
+    // The peer miner clears `reachable` when the main port of the peer does
+    // not answer a probe. We do not dial such a peer. A link with it stays: it
+    // proves that the peer is there, and its keepalive ends a dead one.
+    t.dialable =
+      p.reachable && (p.rpcPort != 0) && !p.resolvedIP.is_unspecified();
     if (t.dialable) {
       // The rpc RUDP socket is IPv6 dual-stack (v6_only=false), so it reports a
       // v4 peer's address in v4-mapped form (::ffff:a.b.c.d). Dial a v4 peer
