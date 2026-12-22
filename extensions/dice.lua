@@ -127,6 +127,9 @@ local function greeting_text()
     "  `cesh transfer N <house-pubkey>`), then type `play` here.",
     "  heads pays 2N, tails pays 0. each transfer is one bet.",
     "",
+    "  do not bet your full balance. the ledger deletes an account at 0,",
+    "  and the bet is lost with it. leave 1000000 raw units (0.01 credits).",
+    "",
   }
   for _, l in ipairs(HELP_LINES) do lines[#lines + 1] = l end
   lines[#lines + 1] = ""
@@ -150,6 +153,10 @@ local function pending_bet(conn)
   local acc, err = ces.account_read(conn.pubkey)
   if not acc then return 0, "account read failed: " .. tostring(err), nil end
 
+  if acc.balance <= 0 then
+    return 0, "your account has no credits. the ledger deletes an account at 0 " ..
+              "and the record of its last transfer, so there is no bet to play.", nil
+  end
   if acc.last_xfer_dest ~= HOUSE_PREFIX then
     return 0, "nothing deposited. transfer credits to the house, then `play`.", nil
   end

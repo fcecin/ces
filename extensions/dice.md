@@ -113,6 +113,11 @@ Inside the dial, `help`, `balance`, `quit` work as expected.
   that the house cannot pay goes back to your account when you type
   `play`. Only zero-amount transfers (`< 1`) are rejected — those
   would have been just-the-fee donations.
+- **Do not bet your full balance.** The program reads the bet from
+  your account. The ledger deletes an account that reaches 0, and
+  then nobody can play the bet or give it back. Leave 1000000 raw
+  units (0.01 credits) for the bill of the dial and the daily fee.
+  `dice2` takes the bet with a paid call and has no such limit.
 - **Deposit must postdate the dice instance.** Server restart
   resets the freshness floor; pre-restart deposits get
   `your last payment predates this dice instance`.

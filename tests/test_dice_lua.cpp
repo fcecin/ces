@@ -398,4 +398,28 @@ BOOST_AUTO_TEST_CASE(ALineWithNoEndClosesTheDial) {
   peer.closeStream();
 }
 
+// A bet of the full balance cannot be played, because the ledger deletes the account.
+// The program says so, and the greeting warns of it.
+BOOST_AUTO_TEST_CASE(ABetOfTheFullBalanceIsExplained) {
+  BOOST_CHECK(readDiceSource().find("do not bet your full balance") != std::string::npos);
+
+  ServerOps ops(*server);
+  PlexLuaPeer peer;
+  PlexLineReader rd(peer);
+  const minx::Hash house = diceSetup(*this, peer, rd);
+  const minx::Hash userPub = userKey.getPublicKeyAsHash();
+  // The bill of the dial can move the balance one time in a minute, so read it again
+  // when the transfer does not fit.
+  const uint64_t fee = server->_config().feeTx;
+  uint8_t rc = CES_ERROR_INTERNAL;
+  for (int i = 0; i < 5 && rc != CES_OK; ++i)
+    rc = ops.deposit(userPub, house, static_cast<uint64_t>(ops.balance(userPub)) - fee);
+  CES_REQUIRE_OK(rc);
+  BOOST_REQUIRE_EQUAL(ops.balance(userPub), 0);
+
+  const std::string r = playOnce(peer, rd);
+  BOOST_CHECK_MESSAGE(r.find("your account has no credits") != std::string::npos, r);
+  peer.closeStream();
+}
+
 BOOST_AUTO_TEST_SUITE_END()
