@@ -851,7 +851,7 @@ public:
     maybeSaveAsset(key);
     if (newOwner != it->second.getOwnerId())
       it->second.setBalance(clearOwnerPays(it->second.getBalance()));
-    it->second.setOwnerId(newOwner);
+    setAssetOwner(it->second, newOwner);
     it->second.setPrice(price);
     return CES_OK;
   }
@@ -889,7 +889,7 @@ public:
         saturatingAddBalance(sellerIt->second.getBalance(), realPrice));
     }
     maybeSaveAsset(key);
-    it->second.setOwnerId(caller_);
+    setAssetOwner(it->second, caller_);
     it->second.setPrice(0);
     return CES_OK;
   }
@@ -903,7 +903,7 @@ public:
     maybeSaveAsset(key);
     if (newOwner != it->second.getOwnerId())
       it->second.setBalance(clearOwnerPays(it->second.getBalance()));
-    it->second.setOwnerId(newOwner);
+    setAssetOwner(it->second, newOwner);
     it->second.setPrice(0);
     return CES_OK;
   }
@@ -1134,6 +1134,15 @@ private:
   }
   void maybeSaveAsset(const minx::Hash& key) {
     if (saveAssetFn_) saveAssetFn_(key);
+  }
+
+  // An asset that keeps the asset-owned flag in the hands of an account belongs
+  // to each program whose key starts with the 8 bytes of the account.
+  void setAssetOwner(Asset& asset, const HashPrefix& newOwner) {
+    asset.setOwnerId(newOwner);
+    if (newOwner == caller_ || newOwner == programOwnerPrefix_ ||
+        server_.accounts_->find(newOwner) != server_.accounts_->end())
+      asset.leaveProgram();
   }
 
   // Owner-pays spends the credits of the caller after the run, outside its
@@ -3203,6 +3212,7 @@ uint8_t CesServer::setAssetOwnerPays(const minx::Hash& originKey,
     return CES_ERROR_NOT_OWNER;
   }
 
+  asset.leaveProgram();   // the owner signed, so it is an account
   uint16_t bal = asset.getBalance();
   asset.setBalance(assetBalance(assetDays(bal), isAssetPrivate(bal),
                                 isAssetOwned(bal), isAssetImmutable(bal),
@@ -3274,6 +3284,7 @@ uint8_t CesServer::buyAsset(const minx::Hash& originKey,
   accounts_.checkFlush();
 
   asset.transferOwnership(Account::getMapKey(originKey));
+  asset.leaveProgram();
 
   assets_.checkFlush(totalCost);
   checkAutoSnapshot();

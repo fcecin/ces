@@ -68,6 +68,16 @@ struct Asset {
   }
   bool isForeign() const { return (price_ & ASSET_FOREIGN) != 0; }
 
+  // An account gets the asset of a program, which wrote its content and flags.
+  // So the asset does not act for the account, or spend its credits.
+  void leaveProgram() {
+    if (!isAssetOwned(balance_))
+      return;
+    balance_ = assetBalance(assetDays(balance_), isAssetPrivate(balance_),
+                            /*assetOwned=*/false, isAssetImmutable(balance_));
+    setForeign(true);
+  }
+
   void setStoredPrice(uint32_t storedPrice) { price_ = storedPrice; }
   uint32_t getStoredPrice() const { return price_; }
 

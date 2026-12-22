@@ -3707,4 +3707,155 @@ BOOST_AUTO_TEST_CASE(CesCrossTransfer_OverlongDestServerThrows) {
   BOOST_CHECK_NO_THROW(req.toBytes(kp));
 }
 
+// A managed asset that its program gave to an account belongs to the account. A
+// program whose key starts with the 8 bytes of the account does not own it.
+BOOST_FIXTURE_TEST_CASE(ManagedAssetGivenToAnAccountIsNotAProgramsAsset, CesFixture) {
+  VmProgram shop;
+  Region content = shop.allocContent();
+  shop.sysCreateAssetManaged({.keyPtr = Imm(CESVM_IO_INPUT),
+                              .contentPtr = content, .days = Imm(10)});
+  shop.sysGiveAsset({.keyPtr = Imm(CESVM_IO_INPUT),
+                     .newOwnerPtr = Imm(CESVM_IO_CALLER_KEY)});
+  shop.term();
+  minx::Hash shopKey; shopKey.fill(0x61);
+  CES_REQUIRE_OK(client->createAsset(shopKey, shop.buildBootBlock(), 30));
+
+  minx::Hash art; art.fill(0x62);
+  ces::Bytes input(art.begin(), art.end());
+  uint64_t vmError = 0, budgetUsed = 0;
+  ces::Bytes output;
+  CES_REQUIRE_OK(client->runAsset(shopKey, 1'000'000'000, input, vmError,
+                                  budgetUsed, output));
+
+  KeyPair thief;
+  const HashPrefix thiefId = Account::getMapKey(thief.getPublicKeyAsHash());
+  server->_brr(thief.getPublicKeyAsHash(), 10'000'000'000);
+  server->_drainLogic();
+  VmProgram steal;
+  steal.sysGiveAsset({.keyPtr = Imm(CESVM_IO_INPUT),
+                      .newOwnerPtr = Imm(CESVM_IO_CALLER_KEY)});
+  steal.term();
+  const HashPrefix me = getMyId();
+  minx::Hash stealKey; stealKey.fill(0x63);
+  std::copy(me.begin(), me.end(), stealKey.begin());
+  BOOST_REQUIRE_EQUAL(
+    server->createAsset(thief.getPublicKeyAsHash(), thiefId, stealKey,
+                        steal.buildBootBlock(), /*balance=*/2, 0),
+    static_cast<int>(CES_OK));
+  server->_drainLogic();
+  server->_executeScheduledRunSync(thiefId, stealKey, 1'000'000'000,
+                                   std::numeric_limits<uint64_t>::max(), input);
+
+  HashPrefix owner;
+  AssetData got;
+  uint16_t balance = 0;
+  uint32_t price = 0;
+  CES_REQUIRE_OK(client->queryAsset(art, owner, got, balance, price));
+  BOOST_CHECK(owner == me);
+
+  // Owner-pays keeps it alive after its prepaid days (10 + 1).
+  CES_REQUIRE_OK(client->setAssetOwnerPays(art, true));
+  for (int i = 0; i < 13; ++i) server->_runDailyMaintenance();
+  server->_drainLogic();
+  CES_REQUIRE_OK(client->queryAsset(art, owner, got, balance, price));
+  BOOST_CHECK(owner == me);
+}
+
+// A managed asset that a program gives to an account becomes an asset of the
+// account. The program wrote its content, and not the account, so a run of it
+// does not spend the account.
+BOOST_FIXTURE_TEST_CASE(ManagedProgramGivenToAnAccountSpendsNobody, CesFixture) {
+  VmProgram drain;                       // the owner of the asset pays the caller
+  drain.hostv(SYS_WITHDRAW, {Imm(1000)});
+  drain.term();
+  const AssetData code = drain.buildBootBlock();
+
+  // Input: the key of the new asset (cells 0..3), and its content from cell 4.
+  VmProgram shop;
+  shop.sysCreateAssetManaged({.keyPtr = Imm(CESVM_IO_INPUT),
+                              .contentPtr = Imm(CESVM_IO_INPUT + 4),
+                              .days = Imm(10)});
+  shop.sysGiveAsset({.keyPtr = Imm(CESVM_IO_INPUT),
+                     .newOwnerPtr = Imm(CESVM_IO_CALLER_KEY)});
+  shop.term();
+  minx::Hash shopKey, art;
+  shopKey.fill(0x66);
+  art.fill(0x67);
+  CES_REQUIRE_OK(client->createAsset(shopKey, shop.buildBootBlock(), 30));
+  ces::Bytes input(art.begin(), art.end());
+  input.insert(input.end(), code.begin(), code.end());
+  uint64_t vmError = 0, budgetUsed = 0;
+  ces::Bytes output;
+  CES_REQUIRE_OK(client->runAsset(shopKey, 1'000'000'000, input, vmError,
+                                  budgetUsed, output));
+
+  KeyPair thief;
+  const HashPrefix thiefId = Account::getMapKey(thief.getPublicKeyAsHash());
+  server->_brr(thief.getPublicKeyAsHash(), 10'000'000'000);
+  server->_drainLogic();
+  const minx::Hash me = clientKey.getPublicKeyAsHash();
+  const auto runByTheThief = [&] {
+    const int64_t before = server->_balanceOf(me);
+    server->_executeScheduledRunSync(thiefId, art, 1'000'000'000,
+                                     std::numeric_limits<uint64_t>::max(), {});
+    server->_drainLogic();
+    BOOST_CHECK_EQUAL(server->_balanceOf(me), before);
+  };
+  runByTheThief();
+
+  // The owner turns owner-pays on. That is no agreement to the code.
+  CES_REQUIRE_OK(client->setAssetOwnerPays(art, true));
+  server->_drainLogic();
+  runByTheThief();
+}
+
+// A program can have a key that starts with the 8 bytes of an account. What it
+// makes does not act for the account, and takes no rent from it.
+BOOST_FIXTURE_TEST_CASE(AProgramWithTheBytesOfAnAccountSpendsNobody, CesFixture) {
+  VmProgram drain;                       // the owner of the asset pays the caller
+  drain.hostv(SYS_WITHDRAW, {Imm(1000)});
+  drain.term();
+  const AssetData code = drain.buildBootBlock();
+
+  KeyPair thief;
+  const minx::Hash tk = thief.getPublicKeyAsHash(), me = clientKey.getPublicKeyAsHash();
+  const HashPrefix thiefId = Account::getMapKey(tk), myId = getMyId();
+  server->_brr(tk, 10'000'000'000);
+  server->_drainLogic();
+
+  VmProgram shop;                        // it makes an asset, and sets its price
+  shop.sysCreateAssetManaged(
+    {.keyPtr = Imm(CESVM_IO_INPUT), .contentPtr = Imm(CESVM_IO_INPUT + 4),
+     .days = Imm(assetBalance(5, false, false, false, /*ownerPays=*/true))});
+  shop.sysUpdateAssetMeta({.keyPtr = Imm(CESVM_IO_INPUT),
+                           .newOwnerPtr = Imm(CESVM_IO_SELF_KEY), .newPrice = Imm(7)});
+  shop.term();
+  minx::Hash shopKey, art;
+  shopKey.fill(0x68);
+  art.fill(0x69);
+  std::copy(myId.begin(), myId.end(), shopKey.begin());
+  CES_REQUIRE_OK(server->createAsset(tk, thiefId, shopKey, shop.buildBootBlock(),
+                                     /*balance=*/2, 0));
+  ces::Bytes input(art.begin(), art.end());
+  input.insert(input.end(), code.begin(), code.end());
+  server->_drainLogic();
+  const auto run = [&](const minx::Hash& program, const ces::Bytes& in) {
+    server->_executeScheduledRunSync(thiefId, program, 1'000'000'000,
+                                     std::numeric_limits<uint64_t>::max(), in);
+    server->_drainLogic();
+  };
+  run(shopKey, input);
+
+  HashPrefix owner;
+  AssetData got;
+  uint16_t balance = 0;
+  uint32_t price = 0;
+  CES_REQUIRE_OK(client->queryAsset(art, owner, got, balance, price));
+  BOOST_REQUIRE_EQUAL(price, 7u);
+  BOOST_CHECK(isAssetOwned(balance) || !isAssetOwnerPays(balance));
+  const int64_t before = server->_balanceOf(me);
+  run(art, {});
+  BOOST_CHECK_EQUAL(server->_balanceOf(me), before);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

@@ -38,6 +38,7 @@ public:
     void updateFull(const HashPrefix& newOwner, const AssetData& content,
                     uint32_t price);
     void transferOwnership(const HashPrefix& newOwner);
+    void leaveProgram();
 
   private:
     template <typename Mutator>

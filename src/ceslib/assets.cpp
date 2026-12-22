@@ -103,4 +103,9 @@ void Assets::ActiveAsset::transferOwnership(const HashPrefix& newOwner) {
   }
 }
 
+void Assets::ActiveAsset::leaveProgram() {
+  if (isAssetOwned(getBalance()))
+    persistWithMode(Asset::SerMode::Full, [](Asset& a) { a.leaveProgram(); });
+}
+
 } // namespace ces
