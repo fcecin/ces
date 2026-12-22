@@ -5333,9 +5333,11 @@ void CesServer::incomingProveWork(const SockAddr& addr,
       Account newAccount(msg.ckey, creditAmount, 0);
       accounts_.createAccount(mapKey, newAccount);
     } else {
-      if (acc.balance() < 0)
-        return;
       actualBeneficiaryFullKey = acc.data().getKey(mapKey);
+      // A transfer can name a key that nobody has, with the first 8 bytes of
+      // another one. The work of the miner does not go to such an account.
+      if (acc.balance() < 0 || actualBeneficiaryFullKey != msg.ckey)
+        return;
       acc.credit(creditAmount);
     }
 

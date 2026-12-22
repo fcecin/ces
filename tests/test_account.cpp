@@ -770,4 +770,21 @@ BOOST_AUTO_TEST_CASE(OnlyAnAppliedRequestSetsThePresence) {
   BOOST_CHECK_EQUAL(server->_presenceReverseSize(), one);
 }
 
+// A transfer can name any 32 bytes, so an account can have the first 8 bytes of
+// a key and belong to nobody. The work of the miner does not go to it.
+BOOST_AUTO_TEST_CASE(AMadeUpKeyGetsNoMinedCredits) {
+  KeyPair paula(KeyAlgo::ED25519), other(KeyAlgo::ED25519);
+  const minx::Hash pk = paula.getPublicKeyAsHash(), ok = other.getPublicKeyAsHash();
+  minx::Hash madeUp = pk;
+  madeUp[31] ^= 0x01;
+  int64_t left = 0;
+  CES_REQUIRE_OK(client->openTransfer(madeUp, 1, left));
+  const minx::SockAddr addr(boost::asio::ip::address_v6::loopback(), 40000);
+  for (const minx::Hash& key : {pk, ok})
+    server->incomingProveWork(addr, minx::MinxProveWork{0, 0, 0, key, {}, 0, 0, {}, {}}, 20);
+  server->_drainLogic();
+  BOOST_CHECK_EQUAL(server->_balanceOf(madeUp), 1);
+  BOOST_CHECK_GT(server->_balanceOf(ok), 0);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
