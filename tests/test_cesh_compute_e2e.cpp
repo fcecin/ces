@@ -247,4 +247,36 @@ BOOST_AUTO_TEST_CASE(CallReplyToAFileThatCannotBeWritten) {
   assertContains(r.out, "pong:hi", "the paid reply");
 }
 
+// A create and an upgrade that also start the service: when only the start
+// fails, cesh says that the service is there and does not run.
+BOOST_AUTO_TEST_CASE(AFailedStartTellsHowTheServiceIs) {
+  const std::string home = "/h/" + ownerHex() + "/";
+  const std::string echo = "function on_l2call(m) return m end\nces.run()\n";
+  uploadScript(home + "v1.lua", echo);
+  uploadScript(home + "v2.lua", echo);
+
+  RunResult poor = ceshCompute("service create " + home + "poor --code " + home +
+                               "v1.lua --deposit 1000 --start");
+  BOOST_CHECK_EQUAL(poor.exitCode, 1);
+  assertContains(poor.out, "CES_ERROR_COMPUTE_FUND_TOO_LOW");
+  assertContains(poor.out, home + "poor exists");
+  assertContains(poor.out, "does not run");
+
+  RunResult made = ceshCompute("service create " + home + "shop --code " + home +
+                               "v1.lua --deposit 6000 --start");
+  BOOST_REQUIRE_MESSAGE(made.exitCode == 0, made.out);
+  {
+    CesFileClient fc;
+    fc.setServerPubkey(server->_serverKeyPair().getPublicKeyAsHash());
+    CES_REQUIRE_OK(fc.connect("localhost", rpcPort, ownerKey));
+    uint64_t left = 0;
+    CES_REQUIRE_OK(fc.withdraw(home + "shop", 2500, left));
+    fc.disconnect();
+  }
+  RunResult up = ceshCompute("service upgrade " + home + "shop --code " + home + "v2.lua");
+  BOOST_CHECK_EQUAL(up.exitCode, 1);
+  assertContains(up.out, home + "v2.lua", "the code did change");
+  assertContains(up.out, "does not run");
+}
+
 BOOST_AUTO_TEST_SUITE_END()

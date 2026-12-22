@@ -3011,6 +3011,24 @@ int ceshRun(int argc, char* argv[]) {
       }
 
       if (cmd_csvc->parsed()) {
+        // One code stands for two steps when the command also starts the service.
+        // The first step can be done, so say how the service is now.
+        auto showStateAfterFailure = [&](const std::string& target) {
+          CesComputeClient::ServiceResolveInfo now;
+          if (cc2.resolve(target, now) != CES_OK || !now.exists || !now.isService ||
+              now.ownerPubkey != actorKey.getPublicKeyAsHash())
+            return;
+          std::cerr << "The service " << termSafe(now.path) << " exists, with the code "
+                    << termSafe(now.codePath) << ". ";
+          if (now.pid != 0)
+            std::cerr << "It runs with the pid " << now.pid << ".\n";
+          else
+            std::cerr << "It does not run now. When the cause is gone, start it with "
+                         "cesh compute service start " << termSafe(now.path) << "\n";
+          if (now.lowBalance)
+            std::cerr << "Its wallet has too few credits for a start; add some with "
+                         "cesh file deposit " << termSafe(now.path) << " <raw>\n";
+        };
         if (cmd_csvc_create->parsed()) {
           CesComputeClient::ServiceCreateParams p;
           p.path = (svc_target_arg.rfind("/", 0) == 0)
@@ -3047,6 +3065,9 @@ int ceshRun(int argc, char* argv[]) {
           uint8_t src = cc2.serviceCreate(p, res);
           if (src != CES_OK) {
             std::cerr << "SERVICE_CREATE Failed: " << errorString(src) << "\n";
+            // Something was at the path before: this command made nothing.
+            if (p.autoStart && src != CES_ERROR_PATH_CONFLICT && src != CES_ERROR_FILE_EXISTS)
+              showStateAfterFailure(p.path);
             return 1;
           }
           if (g_quiet) {
@@ -3136,6 +3157,7 @@ int ceshRun(int argc, char* argv[]) {
           uint8_t src = cc2.serviceUpdate(p, res);
           if (src != CES_OK) {
             std::cerr << "SERVICE_UPDATE Failed: " << errorString(src) << "\n";
+            if (p.restart) showStateAfterFailure(p.target);
             return 1;
           }
           if (g_quiet) {
@@ -3185,6 +3207,7 @@ int ceshRun(int argc, char* argv[]) {
           uint8_t src = cc2.serviceUpdate(p, res);
           if (src != CES_OK) {
             std::cerr << "SERVICE_UPDATE Failed: " << errorString(src) << "\n";
+            if (p.restart) showStateAfterFailure(p.target);
             return 1;
           }
           if (g_quiet) {
