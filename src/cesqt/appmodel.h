@@ -119,6 +119,10 @@ struct TrackedAsset {
       if (c < 32 || c > 126) { isText = false; break; }
       len++;
     }
+    // Only zeros can follow a name. With any other byte it is another asset,
+    // and the name alone would hide that.
+    for (int i = len; i < raw.size(); ++i)
+      if (raw[i] != '\0') isText = false;
     if (len > 0 && isText)
       return QString::fromLatin1(raw.data(), len);
     return assetKey;
