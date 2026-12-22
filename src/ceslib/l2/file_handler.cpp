@@ -285,7 +285,7 @@ uint8_t validateCesFileName(const std::string& name) {
     size_t len = i - start;
     if (len == 0) return CES_ERROR_BAD_NAME; // empty component
     if (len > 255) return CES_ERROR_BAD_NAME; // filesystem limit
-    // The last part also names the sidecar, which adds its suffix.
+    // The last part also names the sidecar.
     if (i == n && len > 255 - sidecarSuffixLen) return CES_ERROR_BAD_NAME;
     // Reject any component starting with '.' - one check covers ".", "..",
     // and dotfiles, blocking traversal and hidden entries.
@@ -1892,10 +1892,12 @@ struct ServiceSidecarInit {
 // CREATE core, shared by both adapters and createService; runs after the async
 // zone gate. Off-strand: path/cap/GC/upfront checks, keypair gen, file + sidecar
 // write. One transaction: dedup, charge (feeQuery + initialDeposit), account mint.
+// `payer` gets the deposit back when the disk work fails (nullptr: nobody paid).
 CreateOutcome createCore(CesServer* server, const std::string& name,
                          uint64_t size, uint64_t pricePerKb,
                          uint64_t initialDeposit, const minx::Hash& caller,
-                         const L2Billing& bill, uint8_t type = kFileTypeFlat,
+                         const L2Billing& bill, const minx::Hash* payer,
+                         uint8_t type = kFileTypeFlat,
                          const ServiceSidecarInit* svcInit = nullptr) {
   if (isReservedPublicPath(name)) return { CES_ERROR_BAD_NAME, 0, 0 };
   const auto& cfg = server->_config();
@@ -1948,24 +1950,44 @@ CreateOutcome createCore(CesServer* server, const std::string& name,
   auto cPath = resolveContentPath(cfg.cesFileStoreDir, name);
   auto sPath = resolveSidecarPath(cfg.cesFileStoreDir, name);
   std::error_code ec;
+  // The disk work comes after the charge. When it fails, the deposit goes back:
+  // only this call knows the key of the new account.
+  auto fail = [&]() -> CreateOutcome {
+    std::error_code rm;
+    if (kvBacked) {
+      std::lock_guard<std::mutex> lk(server->fileHandler()->kv_->mutex);
+      server->fileHandler()->kv_->dropKeyLocked(cPath.string());
+      std::filesystem::remove_all(cPath, rm);
+    } else {
+      std::filesystem::remove(cPath, rm);
+    }
+    if (initialDeposit > 0) {
+      server->_l2Transact([&](ces::LedgerTxn& t) {
+        const int64_t left = t.balance(progPub);
+        if (left > 0) t.debitAccount(progPub, static_cast<uint64_t>(left));
+        if (payer) t.credit(*payer, static_cast<int64_t>(initialDeposit));
+      });
+    }
+    return { CES_ERROR_INTERNAL, 0, 0 };
+  };
   std::filesystem::create_directories(cPath.parent_path(), ec);
-  if (ec) return { CES_ERROR_INTERNAL, 0, 0 };
+  if (ec) return fail();
   if (kvBacked) {
     // kv and service content is a directory: the driver creates it, logkv uses it.
     std::filesystem::create_directory(cPath, ec);
-    if (ec) return { CES_ERROR_INTERNAL, 0, 0 };
-    std::lock_guard<std::mutex> lk(server->fileHandler()->kv_->mutex);
-    // GC removes a store's directory and leaves its handle in the cache.
-    server->fileHandler()->kv_->dropKeyLocked(cPath.string());
-    if (!kvStoreOpenLocked(server, cfg.cesFileStoreDir, name)) {
-      std::filesystem::remove_all(cPath, ec);
-      return { CES_ERROR_INTERNAL, 0, 0 };
+    if (ec) return fail();
+    bool opened = false;
+    {
+      std::lock_guard<std::mutex> lk(server->fileHandler()->kv_->mutex);
+      // GC removes a store's directory and leaves its handle in the cache.
+      server->fileHandler()->kv_->dropKeyLocked(cPath.string());
+      opened = kvStoreOpenLocked(server, cfg.cesFileStoreDir, name) != nullptr;
     }
+    if (!opened) return fail();
   } else {
-    { std::ofstream f(cPath, std::ios::binary | std::ios::trunc);
-      if (!f) return { CES_ERROR_INTERNAL, 0, 0 }; }
+    if (!std::ofstream(cPath, std::ios::binary | std::ios::trunc)) return fail();
     std::filesystem::resize_file(cPath, size, ec);
-    if (ec) return { CES_ERROR_INTERNAL, 0, 0 };
+    if (ec) return fail();
   }
 
   Sidecar s{};
@@ -1991,11 +2013,7 @@ CreateOutcome createCore(CesServer* server, const std::string& name,
   s.created_us = getMicrosSinceEpoch();
   s.modified_us = s.created_us;
   markRentCharged(s, s.created_us, server->fileHandler()->rentIndex());
-  if (!writeSidecar(sPath, s)) {
-    if (kvBacked) std::filesystem::remove_all(cPath, ec);
-    else          std::filesystem::remove(cPath, ec);
-    return { CES_ERROR_INTERNAL, 0, 0 };
-  }
+  if (!writeSidecar(sPath, s)) return fail();
   if (serverZone && type == kFileTypeService) {
     topUpProgramAccountToCap(server, s);
   }
@@ -2043,11 +2061,13 @@ void dispatchCreate(std::shared_ptr<ReqCtx> ctx, ces::Bytes pre) {
     if (zoneRc != CES_OK) { sendErrorAndLoop(ctx, zoneRc); return; }
 
     const auto& cfg = reqServer(ctx)->_config();
+    const minx::Hash signer = ctx->bound.boundPubkey.getHash();
     CreateOutcome out = createCore(
       reqServer(ctx), name, size, pricePerKb, initialDeposit,
-      ctx->bound.boundPubkey.getHash(),
+      signer,
       signerBilling(ctx->bound.boundPubkey, ctx->reqNonce, ctx->reqSigHash,
-                    static_cast<int64_t>(cfg.getFeeError())));
+                    static_cast<int64_t>(cfg.getFeeError())),
+      &signer);
     if (out.status != CES_OK) { sendErrorAndLoop(ctx, out.status); return; }
     ces::Bytes pre;
     ces::Buffer::put<uint64_t>(pre, out.fileBalance);
@@ -3941,7 +3961,7 @@ void execCreate(CesServer* server, FileExecReq req,
       srcProg, metered);
     CreateOutcome out = createCore(
       server, req.name, req.size, req.pricePerKb, req.initialDeposit,
-      hashOf(req.ownerPubkey), bill);
+      hashOf(req.ownerPubkey), bill, metered ? &srcProg : nullptr);
     if (sourceInsufficient && metered) deleteExhaustedSource(server, req.sourceName);
     FileExecResp r; r.status = out.status; r.fileBalance = out.fileBalance;
     boost::asio::post(cbEx, [cb, r]() { cb(r); });
@@ -4067,7 +4087,7 @@ void execKvCreate(CesServer* server, FileExecReq req,
       srcProg, metered);
     CreateOutcome out = createCore(
       server, req.name, /*size=*/0, req.pricePerKb, req.initialDeposit,
-      hashOf(req.ownerPubkey), bill, kFileTypeKv);
+      hashOf(req.ownerPubkey), bill, metered ? &srcProg : nullptr, kFileTypeKv);
     if (sourceInsufficient && metered) deleteExhaustedSource(server, req.sourceName);
     FileExecResp r; r.status = out.status; r.fileBalance = out.fileBalance;
     boost::asio::post(cbEx, [cb, r]() { cb(r); });
@@ -6843,7 +6863,7 @@ void FileHandler::createService(ServiceCreateReq req,
             req.initialDeposit, callerHash,
             signerBilling(req.signer, req.reqNonce, req.reqSigHash,
                           static_cast<int64_t>(cfg.getFeeError())),
-            kFileTypeService, &init);
+            &callerHash, kFileTypeService, &init);
         ServiceCreateResp resp;
         resp.status = out.status;
         resp.costDebited = out.costDebited;

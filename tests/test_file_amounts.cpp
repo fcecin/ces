@@ -293,4 +293,23 @@ BOOST_AUTO_TEST_CASE(ALongNameTakesNoDeposit) {
   CES_CHECK_OK(mine.create(home + std::string(255, 'd') + "/x", 1, 0, 100'000'000, a, b));
 }
 
+// The disk work of a CREATE comes after the charge. When it fails, the deposit
+// goes back, and the name is free.
+BOOST_AUTO_TEST_CASE(ACreateThatFailsOnTheDiskGivesTheDepositBack) {
+  const std::string name = home + "full.txt";
+  auto credits = [&] {
+    return server->_l2ProgramAccountBalanceSync(owner.getPublicKeyAsHash());
+  };
+  const int64_t before = credits();
+  uint64_t a = 0, b = 0;
+  uint8_t rc = CES_OK;
+  {
+    FullDisk full;
+    rc = mine.create(name, 1, 0, 1'000'000'000, a, b);
+  }
+  BOOST_CHECK_EQUAL(rc, CES_ERROR_INTERNAL);
+  BOOST_CHECK_GT(credits(), before - 100'000'000);
+  make(name);   // the name is free
+}
+
 BOOST_AUTO_TEST_SUITE_END()
