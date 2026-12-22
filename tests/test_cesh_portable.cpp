@@ -240,4 +240,23 @@ BOOST_AUTO_TEST_CASE(PlatformHelpers_BasicInvariants) {
   BOOST_CHECK(hint.find("CESH_SERVER=example.org:53830") != std::string::npos);
 }
 
+// The error about a key that cannot be read never shows the key. The error goes
+// to logs, to the caller of `cesh rpc` and into the conversation of `cesh chat`.
+BOOST_AUTO_TEST_CASE(Wallet_ErrorDoesNotShowTheKey) {
+  TempDirGuard tmp("cesh_port_badkey");
+  const sfs::path wp = tmp.path / "wallet.txt";
+  const std::string good = "00" + ces::KeyPair().getPrivateKeyHexStr();
+  const std::string priv = ces::KeyPair().getPrivateKeyHexStr();
+  // A tab before the label, a byte order mark, one character too much.
+  const std::vector<std::string> lines = {
+    "00" + priv + "\tsavings", std::string("\xEF\xBB\xBF") + "00" + priv, "00" + priv + "0"};
+  for (const std::string& line : lines) {
+    std::ofstream(wp, std::ios::trunc) << good << "\n" << line << "\n";
+    const CeshResult r = ceshCapture({"-r", wp.string(), "keys", "list"});
+    BOOST_CHECK_NE(r.code, 0);
+    BOOST_CHECK_MESSAGE((r.out + r.err).find(priv) == std::string::npos, r.err);
+    BOOST_CHECK_MESSAGE(r.err.find("@1") != std::string::npos, r.err);
+  }
+}
+
 BOOST_AUTO_TEST_SUITE_END()

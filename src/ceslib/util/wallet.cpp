@@ -200,7 +200,11 @@ void Wallet::addKeyUnique(const std::string& key, const std::string& label) {
   try {
     (void)loadKey(key);
   } catch (const std::exception&) {
-    throw std::runtime_error("invalid wallet key: \"" + key + "\"");
+    // The text is a private key with a small mistake. The error goes to logs and
+    // to `cesh chat`, so it says which key it is, and never shows it.
+    throw std::runtime_error("invalid wallet key at @" + std::to_string(keys_.size()) + ": it has " +
+                             std::to_string(key.size()) +
+                             " characters, and a key is 64 or 66 hex characters");
   }
   if (std::find(keys_.begin(), keys_.end(), key) == keys_.end()) {
     keys_.push_back(key);
