@@ -10,6 +10,7 @@
 
 #include <ces/extension_manager.h>
 #include <ces/l2/compute_handler.h>
+#include <ces/l2/file_handler.h>
 #include <ces/webadmin.h>
 
 #include <boost/asio.hpp>
@@ -84,7 +85,7 @@ ces.run()
 // startExtNode deploys from the extensions/ catalog; panel tests deploy inline
 // sources instead, so this mirrors it with the source passed directly.
 void startPanelNode(ExtNode& n, int idx, const std::string& name,
-                    const std::string& source) {
+                    const std::string& source, uint16_t computePorts = 0) {
   n.dir = makeUniqueTempDir("extpanel_" + std::to_string(idx));
   minx::Hash priv;
   priv.fill(static_cast<uint8_t>(0x61 + idx));
@@ -107,8 +108,8 @@ void startPanelNode(ExtNode& n, int idx, const std::string& name,
   cfg.feeDiscountEnabled = false;
   cfg.computeMaxInstances = 4;
   cfg.feeComputeSlotSec = 0;
-  cfg.computePortBase = 0;
-  cfg.computePortCount = 0;
+  cfg.computePortBase = computePorts ? findFreeUdpPortRange(computePorts) : 0;
+  cfg.computePortCount = computePorts;
   cfg.cesComputeChildBinary = ces::e2e::findBinary("cesluajitd");
   cfg.cesComputeWorkDir = (n.dir / "cescompute").string();
   cfg.extensions = { name };
@@ -408,6 +409,51 @@ BOOST_AUTO_TEST_CASE(ShippedExtensionPanelsRender) {
     BOOST_TEST_MESSAGE(std::string(name) + " frame: " + frame.substr(0, 120));
     BOOST_TEST(frame.find("\"type\":\"render\"") != std::string::npos);
   }
+}
+
+// A callback of ces.extension_admin gets "busy" from a client that a task
+// uses. The task waits in paid calls that take 3 s each.
+BOOST_AUTO_TEST_CASE(ACallbackDoesNotShareAClientWithATask) {
+  const std::string src = R"LUA(
+    local cc
+    function on_l2call() ces.sleep(3000) return "late" end
+    ces.spawn(function()
+      local addr = "127.0.0.1:" .. ces.server_info().rpc_port
+      local c, mine
+      repeat                                  -- until the program key has credit
+        ces.sleep(50)
+        c = ces.compute_client(addr)
+        mine = c and c:instances("/s/shared.lua")
+        if c and not mine then c:close() end
+      until mine and mine[1]
+      cc = c
+      while true do cc:call(mine[1].pid, 0, "x") ces.sleep(20) end
+    end)
+    ces.extension_admin{ status = function()
+      if not cc then return { r = "no client" } end
+      local r, err = cc:stat(1)
+      return { r = tostring(r) .. ":" .. tostring(err) }
+    end }
+    ces.run()
+  )LUA";
+  ExtNode n;
+  startPanelNode(n, 5, "shared", src, /*computePorts=*/8);
+  std::array<uint8_t, 32> pk{};
+  BOOST_REQUIRE(waitUntil([&] {
+    return n.server->fileHandler()->readProgramPubkey("/s/shared.lua", pk); }));
+  minx::Hash prog{};
+  std::memcpy(prog.data(), pk.data(), 32);
+  n.server->_brr(prog, 1'000'000'000);
+
+  std::string r;
+  const bool busy = waitUntil([&] {
+    std::vector<std::pair<std::string, std::string>> kv;
+    if (!extensionStatus(n.server.get(), "shared", kv) || kv.empty()) return false;
+    r = kv[0].second;
+    return r == "nil:busy";
+  }, std::chrono::seconds(15), std::chrono::milliseconds(100));
+  BOOST_CHECK_MESSAGE(busy, "status got " << r);
+  stopExt(n);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

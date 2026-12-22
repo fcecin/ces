@@ -172,12 +172,13 @@ int client_call(lua_State* L, Map& reg, OffloadJob job) {
   uint64_t id = client_handle_id(L, 1);
   auto it = reg.find(id);
   if (it == reg.end()) return client_push_closed(L);
+  // A worker uses this client now, so no other call can, on any thread.
+  if (it->second.inflight) {
+    lua_pushnil(L);
+    lua_pushstring(L, "busy");
+    return 2;
+  }
   if (io_yieldable(L)) {
-    if (it->second.inflight) {
-      lua_pushnil(L);
-      lua_pushstring(L, "busy");
-      return 2;
-    }
     it->second.inflight = true;
     g_parked.insert(L);
     g_pool_client.ensure(g_client_pool_size);
