@@ -1286,4 +1286,39 @@ BOOST_AUTO_TEST_CASE(AuthenticAssetHashIsTheCodeThatRuns) {
   BOOST_CHECK(std::memcmp(got[0].content.data(), want.data(), 32) == 0);
 }
 
+// Gossip that a program never takes does not pile up in it. This program works in its
+// main chunk, and only ces.run() takes gossip out.
+BOOST_AUTO_TEST_CASE(UnreadGossipDoesNotGrowTheProgram) {
+  const std::string path =
+    "/h/" + ownerKey.getPublicKeyHexStr() + "/no_loop.lua";
+  uploadScript(path, "while true do ces.client_recv() end\n", 5'000'000'000ULL);
+  const uint64_t instId = launchScript(path);
+  BOOST_REQUIRE(instId > 0);
+  BOOST_REQUIRE(waitInstanceConnected(*server, instId));
+  auto* h = server->computeHandler();
+  const auto rss = [&]() -> uint64_t {
+    h->testForceTick();
+    for (const auto& s : h->snapshot())
+      if (s.pid == instId) return s.rssBytes;
+    return 0;
+  };
+  std::this_thread::sleep_for(std::chrono::milliseconds(500));
+  const uint64_t before = rss();
+  BOOST_REQUIRE_GT(before, 0u);
+
+  const minx::Hash key{};
+  const ces::Bytes msg(1024, 'x');
+  for (int i = 0; i < 100; ++i) {     // the pause lets the program read each batch
+    runSync(server->_rpcTaskIOExecutor(), [&] {
+      for (int j = 0; j < 500; ++j)
+        h->deliverGossip(key, key, key, key, msg.data(), msg.size());
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(500));
+  const uint64_t after = rss();
+  BOOST_REQUIRE_GT(after, 0u);        // it still runs
+  BOOST_CHECK_LT(after, before + 8u * 1024 * 1024);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

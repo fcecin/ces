@@ -190,6 +190,7 @@ constexpr uint32_t kWorkerFrameHdrLen  = 8 + 1 + 2;  // inst_id + tag + corr
 constexpr uint32_t kWorkerMaxFrameLen  = kIpcMaxFrameLen + 8;
 constexpr size_t   kThinkPromptMax     = kIpcMaxFrameLen - 3 - 2 - 4 - 2 - 1024;
 constexpr uint64_t kStatsIntervalNs       = 500'000'000ULL;  // 500 ms
+constexpr uint64_t kSlowStartNs           = 5'000'000'000ULL;  // the server waits as long for a start
 // The time of on_sleep(). It writes the state of the program, and each put waits
 // for the disk, behind the puts of the others that fall asleep now.
 constexpr uint64_t kGracefulSleepUs       = 5'000'000ULL;
@@ -431,6 +432,7 @@ struct Isolate {
 
   // Limits & telemetry
   uint64_t quantum_ns = 50'000'000ULL;
+  uint64_t born_ns = mono_now_ns();
   uint64_t slice_deadline_ns = 0;  // CLOCK_THREAD_CPUTIME_ID deadline
   uint64_t cpu_ns_delta = 0;
   uint32_t full_cpu_streak = 0;
@@ -484,10 +486,18 @@ struct Isolate {
   std::deque<ReadyCoro> ready;
   std::map<lua_State*, ChanWaiter> chan_waiters;
 
+  bool main_sleeps() const {
+    return main_co && std::any_of(timers.begin(), timers.end(), [&](const LuaTimer& t) {
+      return t.active && t.resume_co == main_co;
+    });
+  }
+  // Connections, gossip and ces.every wait until the program is ready (ces.run),
+  // as in cesluajitd: the main chunk can still load what their callbacks use.
+  bool conn_ready() const { return spawn_ack_sent && !conn_advance.empty(); }
   // Another on_gossip can start. A small isolate gets a quarter of its heap for
   // these tasks, at 4 KiB for each one.
   bool gossip_ready() const {
-    return !gossip_q.empty() &&
+    return spawn_ack_sent && !gossip_q.empty() &&
            gossip_co.size() < std::clamp<size_t>(budget.max_bytes / 16384, 8,
                                                  kMaxGossipTasks);
   }
@@ -3570,7 +3580,7 @@ void conn_advance(Isolate* iso, uint64_t id, StepBudget& step) {
 }
 
 void drain_conn_advance(Isolate* iso, StepBudget& step) {
-  while (!iso->conn_advance.empty() && !iso->dead && !step.exhausted()) {
+  while (iso->conn_ready() && !iso->dead && !step.exhausted()) {
     uint64_t id = iso->conn_advance.front();
     iso->conn_advance.pop_front();
     conn_advance(iso, id, step);
@@ -3704,6 +3714,7 @@ void fire_due_timers(Isolate* iso, uint64_t now, StepBudget& step) {
       if (iso->coro_refs.count(rco)) iso->ready.push_back({rco, 0, true});
       continue;
     }
+    if (!iso->spawn_ack_sent) continue;   // ces.every waits for ces.run
     int ref = iso->timers[i].ref;
     if (!iso->timers[i].busy_co) {
       lua_State* co = nullptr;
@@ -3790,6 +3801,10 @@ void step_isolate(Isolate* iso) {
   const uint64_t start_ns = thread_cpu_ns();
   StepBudget step{start_ns + iso->quantum_ns, 0};
   uint64_t now = wall_now_us();
+  // A main chunk that still sleeps after the slow start, as a loop with no ces.run
+  // does, counts as ready. One that waits for the server still loads its data.
+  if (!iso->spawn_ack_sent && iso->main_sleeps() && mono_now_ns() - iso->born_ns >= kSlowStartNs)
+    emit_spawn_ack_if_needed(iso, SPAWN_STATUS_OK);
   fire_due_timers(iso, now, step);
   drain_chan_timeouts(iso, now, step);
   drain_think(iso, step);
@@ -3815,7 +3830,7 @@ void step_isolate(Isolate* iso) {
     return;
   }
   // Full turns in a row, without ever going idle.
-  bool stillBusy = !iso->ready.empty() || !iso->conn_advance.empty();
+  bool stillBusy = !iso->ready.empty() || iso->conn_ready();
   if (step.time_up() && stillBusy && !step.outside) {
     if (++iso->full_cpu_streak >= kMaxFullCpuStreak) {
       host_log(iso, 4, "isolate sustained CPU saturation");
@@ -4161,7 +4176,7 @@ int compute_poll_timeout_ms(const Worker& w) {
 
   for (const auto& [id, iso] : w.isolates) {
     if (iso->dead) return 0;
-    if (!iso->ready.empty() || !iso->conn_advance.empty() || !iso->io_ready.empty() ||
+    if (!iso->ready.empty() || iso->conn_ready() || !iso->io_ready.empty() ||
         iso->l2call_ready() || iso->gossip_ready() ||
         !iso->think_q.empty() || (iso->recv_waiter && !iso->inbox.empty())) {
       return 0;
@@ -4178,7 +4193,8 @@ int compute_poll_timeout_ms(const Worker& w) {
       consider_us(iso->sleep_deadline_us);
     }
     for (const auto& t : iso->timers) {
-      if (t.active) consider_us(t.next_us);
+      // A due ces.every that waits for ces.run must not wake the loop.
+      if (t.active && (t.resume_co || iso->spawn_ack_sent)) consider_us(t.next_us);
     }
     for (const auto& kv : iso->chan_waiters) {
       consider_us(kv.second.deadline_us);
@@ -4414,7 +4430,7 @@ int main(int argc, char** argv) {
     for (const auto& [id, iso] : w.isolates) {
       if (iso->dead) continue;
       if (iso->hibernating || !iso->timers.empty() || !iso->chan_waiters.empty() ||
-          !iso->ready.empty() || !iso->conn_advance.empty() || !iso->io_ready.empty() ||
+          !iso->ready.empty() || iso->conn_ready() || !iso->io_ready.empty() ||
           iso->l2call_ready() || iso->gossip_ready() ||
           !iso->think_q.empty() || (iso->recv_waiter && !iso->inbox.empty())) {
         dueIds.push_back(id);

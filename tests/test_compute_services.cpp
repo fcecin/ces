@@ -41,6 +41,7 @@
 #include <future>
 #include <random>
 #include <string>
+#include <atomic>
 #include <thread>
 #include <vector>
 
@@ -2709,6 +2710,82 @@ ces.run()
         return said == "1:1";
       }, std::chrono::seconds(20), std::chrono::milliseconds(100)));
       BOOST_CHECK_EQUAL(said, "1:1");
+      cc.disconnect();
+    }
+  }
+}
+
+// A micro program whose top loops on ces.sleep, with no ces.run, gets its calls
+// and its dials.
+BOOST_AUTO_TEST_CASE(AProgramThatLoopsAtItsTopGetsItsEvents) {
+  uploadFile(alice, "/p/loop.lua", R"lua(
+ces.conn.set_listener({ on_data = function(conn, data) conn:write("got " .. data) end })
+function on_l2call() return "called" end
+while true do ces.sleep(20) end
+)lua");
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", rpcPort, alice));
+  CesComputeClient::ServiceCreateParams p;
+  p.path = "loop@alice";
+  p.codePath = "/p/loop.lua";
+  p.initialDeposit = 20'000'000;
+  p.autoStart = true;
+  CesComputeClient::ServiceCreateResult cr;
+  CES_REQUIRE_OK(cc.serviceCreate(p, cr));
+  std::string greeting, recv;
+  CES_CHECK_OK(attachByNameExchange(visitor, "loop@alice", "hi", greeting, recv));
+  BOOST_CHECK_EQUAL(recv, "got hi");
+  ces::Bytes rep;
+  CES_CHECK_OK(cc.callByName("loop@alice", 0, {}, rep));
+  BOOST_CHECK_EQUAL(std::string(rep.begin(), rep.end()), "called");
+  cc.disconnect();
+}
+
+// A program gets no connection and no tick of ces.every while it still loads its data
+// at the top. They come after ces.run.
+BOOST_AUTO_TEST_CASE(AProgramThatLoadsGetsItsEventsAfterTheLoad) {
+  uploadFile(alice, "/p/notes.lua", R"lua(
+local note = "not loaded"
+ces.conn.set_listener({ on_data = function(conn) conn:write(note) end })
+ces.every(50, function() ces.kv:put("note", note, 1000) end)
+local t0 = ces.now()
+while ces.now() - t0 < 1500000 do ces.kv:get("other") end
+note = ces.kv:get("note") or "first"
+ces.run()
+)lua");
+  for (const ServiceTier tier : {ServiceTier::Micro, ServiceTier::Dedicated}) {
+    BOOST_TEST_CONTEXT("tier " << int(tier)) {
+      const std::string name = "notes" + std::to_string(int(tier)) + "@alice";
+      CesComputeClient cc;
+      CES_REQUIRE_OK(cc.connect("127.0.0.1", rpcPort, alice));
+      CesComputeClient::ServiceCreateParams p;
+      p.path = name;
+      p.codePath = "/p/notes.lua";
+      p.initialDeposit = 20'000'000;
+      p.tier = static_cast<uint8_t>(tier);
+      CesComputeClient::ServiceCreateResult cr;
+      CES_REQUIRE_OK(cc.serviceCreate(p, cr));
+
+      std::atomic<uint8_t> startRc{CES_ERROR_INTERNAL};
+      std::thread starter([&] {          // on micro it returns when the program is ready
+        CesComputeClient c;
+        if (c.connect("127.0.0.1", rpcPort, alice) != CES_OK) return;
+        uint64_t pid = 0, at = 0;
+        startRc = c.serviceStart(name, pid, at);
+        c.disconnect();
+      });
+      CesComputeClient::ServiceResolveInfo ri;
+      const bool listens = waitUntil([&] {
+        return cc.resolve(name, ri) == CES_OK && ri.acceptsConn;
+      });
+      std::string greeting, recv;
+      const uint8_t rc = attachByNameExchange(visitor, name, "?", greeting, recv);
+      starter.join();
+      BOOST_REQUIRE(listens);
+      CES_CHECK_OK(startRc.load());
+      CES_CHECK_OK(rc);
+      BOOST_CHECK_EQUAL(recv, "first");
+      stopService(cc, name);
       cc.disconnect();
     }
   }

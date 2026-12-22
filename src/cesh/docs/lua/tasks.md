@@ -49,6 +49,8 @@ ces.run()
   with no visitor, and at its next start each timer begins again. For work that
   must be done once a day, do it at the start too.
 - Work that must not hold up the reply goes in `ces.spawn`.
+- Write what a task uses above its `ces.spawn`. In a service the task can start
+  before `ces.run()`, while the top of the program waits for the server.
 - To pass values between tasks, use a [channel](channels.md).
 - A call that asks the server (a file, a store, a bucket, a transfer) waits, and
   other tasks run before its answer comes. So what a task read before the call
