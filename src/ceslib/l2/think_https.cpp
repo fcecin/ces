@@ -122,13 +122,14 @@ asio::awaitable<void> exchange(Stream& s, const ThinkHttpsBackend::Impl& im,
     auto [ec, n] = co_await http::async_read_some(
         s, buf, p, asio::as_tuple(asio::use_awaitable));
     if (ec == http::error::need_buffer) ec = {};
-    if (ec) throw boost::system::system_error(ec);
+    // A failed read can have bytes too.
     size_t got = sizeof(tmp) - p.get().body().size;
     if (!c.parser.feed(std::string_view(tmp, got), *c.onText)) {
       bad = true;
       break;
     }
     if (c.parser.done() || c.stop->load()) break;
+    if (ec) throw boost::system::system_error(ec);
   }
   c.out.outBytes = c.parser.textBytes() + c.parser.reasoningBytes() +
                    c.parser.toolBytes();
@@ -317,6 +318,9 @@ ThinkOutcome ThinkHttpsBackend::run(
           c.out.status = CES_ERROR_INTERNAL;
           c.out.detail = ex.what();
         }
+        // For the estimate, when the stream broke before its usage report.
+        c.out.outBytes = c.parser.textBytes() + c.parser.reasoningBytes() +
+                         c.parser.toolBytes();
         if (c.parser.hasUsage()) {
           c.out.usage = c.parser.usage();
           c.out.billing = ThinkOutcome::kUsage;

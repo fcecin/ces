@@ -1148,6 +1148,7 @@ struct FakeChatServer {
   std::vector<std::string> parts;
   int gapMs = 0;
   std::function<void(size_t)> beforePart;   // runs before part i goes out
+  bool cutEnd = false;   // close with no last chunk, as a broken connection
   std::atomic<int> requests{0};
   std::atomic<bool> stopping{false};
   std::mutex mu;
@@ -1203,7 +1204,7 @@ struct FakeChatServer {
         asio::write(s, asio::buffer(chunk), ec);
         if (ec) break;
       }
-      asio::write(s, asio::buffer(std::string("0\r\n\r\n")), ec);
+      if (!cutEnd) asio::write(s, asio::buffer(std::string("0\r\n\r\n")), ec);
       s.shutdown(asio::ip::tcp::socket::shutdown_both, ec);
     }
   }
@@ -1369,6 +1370,27 @@ BOOST_AUTO_TEST_CASE(Https_APieceDoesNotWaitForTheNextOnes) {
   });
   CES_CHECK_OK(o.status);
   BOOST_CHECK(early.load());
+}
+
+// A stream that breaks before its usage report is billed by the bytes that
+// came, the reasoning too.
+BOOST_AUTO_TEST_CASE(Https_ABrokenStreamCountsItsReasoning) {
+  FakeChatServer srv;
+  srv.parts = sseEvents(kSse);
+  srv.parts.resize(4);   // the role, a keep-alive, "We need" (reasoning), "Hi"
+  srv.cutEnd = true;
+  srv.start();
+  auto b = makeBackend(srv);
+  std::atomic<bool> stop{false};
+  std::string text;
+  ThinkOutcome o = b.run({"hi"}, 10, stop, [&](std::string_view t) {
+    text.append(t);
+    return true;
+  });
+  BOOST_CHECK_NE(o.status, CES_OK);
+  BOOST_CHECK_EQUAL(o.billing, ThinkOutcome::kEstimate);
+  BOOST_CHECK_EQUAL(text, "Hi");
+  BOOST_CHECK_EQUAL(o.outBytes, 9u);   // 7 bytes of reasoning and 2 of text
 }
 
 BOOST_AUTO_TEST_SUITE_END()
