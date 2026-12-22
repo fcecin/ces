@@ -468,6 +468,35 @@ PreparedImage prepareImageWithFfmpeg(const ToolCapabilities& tools,
   return res;
 }
 
+int gifPictures(const ces::Bytes& gif) {
+  const size_t n = gif.size();
+  if (n < 13) return 0;
+  size_t p = 13;                                    // header, screen
+  if (gif[10] & 0x80) p += size_t{3} << ((gif[10] & 7) + 1);   // colours
+  auto skipData = [&] {                             // blocks up to the empty one
+    while (p < n && gif[p] != 0) p += size_t{1} + gif[p];
+    ++p;
+  };
+  int pictures = 0;
+  while (p < n && pictures < 2) {
+    if (gif[p] == 0x21) {                           // extension
+      p += 2;
+      skipData();
+    } else if (gif[p] == 0x2C) {                    // picture
+      ++pictures;
+      if (p + 10 > n) break;
+      const uint8_t flags = gif[p + 9];
+      p += 10;
+      if (flags & 0x80) p += size_t{3} << ((flags & 7) + 1);   // own colours
+      ++p;                                          // code size
+      skipData();
+    } else {
+      break;                                        // end, or not a GIF
+    }
+  }
+  return pictures;
+}
+
 VideoExtractResult extractVideoContactSheet(const ToolCapabilities& tools,
                                             const ces::Bytes& videoBytes,
                                             const std::string& fileKind) {

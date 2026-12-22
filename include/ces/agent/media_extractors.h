@@ -67,6 +67,9 @@ PreparedImage prepareImageWithFfmpeg(const ToolCapabilities& tools,
                                      const std::string& fileKind,
                                      bool needResize, uint32_t maxDim = 1280);
 
+// The number of pictures in a GIF, counted up to 2. Two mean an animation.
+int gifPictures(const ces::Bytes& gif);
+
 // Economic video keyframe contact-sheet extractor (via ffmpeg/ffprobe):
 // Extracts up to 6 evenly spaced keyframes across the video and stitches them
 // into ONE 3x2 JPEG contact sheet so an entire video takes ONE vision call.

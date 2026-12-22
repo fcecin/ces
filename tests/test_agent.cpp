@@ -1464,6 +1464,26 @@ BOOST_AUTO_TEST_CASE(AScanUnderTheOldPolicyIsNotCached) {
   BOOST_CHECK_EQUAL(bk.calls, 2);
 }
 
+// An animated GIF is found by its pictures, also without delay blocks.
+BOOST_AUTO_TEST_CASE(AnAnimatedGifIsCounted) {
+  using namespace ces::agent;
+  const std::string head(
+      "GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff", 19);
+  const std::string delay("!\xf9\x04\x01\x00\x00\x00\x00", 8);
+  const std::string picture(
+      ",\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02" "D\x01\x00", 15);
+  auto count = [&](const std::string& s) {
+    return gifPictures(ces::Bytes(s.begin(), s.end()));
+  };
+  BOOST_CHECK_EQUAL(count(head + delay + picture + ";"), 1);
+  BOOST_CHECK_EQUAL(count(head + delay + picture + delay + picture + ";"), 2);
+  BOOST_CHECK_EQUAL(count(head + picture + picture + ";"), 2);
+  // A cut file and a text are no animation, and stay inside their bytes.
+  BOOST_CHECK_EQUAL(count(head + delay + picture.substr(0, 5)), 1);
+  BOOST_CHECK_EQUAL(count("GIF8 is only a text here"), 0);
+  BOOST_CHECK_EQUAL(count("GIF"), 0);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 #ifdef CES_AGENT

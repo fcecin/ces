@@ -1126,6 +1126,12 @@ bool ContentMonitor::scanImage(const ScanCtx& ctx, const Stage0Result& s0,
     logActivity("skip image " + ctx.path + ": " + rec.reason);
     return true;
   }
+  // The first picture of an animation says nothing about the others, so check
+  // it as a video. When that fails, go on with the first picture.
+  if (s0.fileKind == "gif" && tools_.hasFfmpeg() && gifPictures(data) > 1 &&
+      scanVideo(ctx, s0, data, rec) && rec.stage != "error") {
+    return true;
+  }
   uint32_t score = 0;
   std::string category, reason, err;
   bool phashHit = false;
