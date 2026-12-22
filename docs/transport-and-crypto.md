@@ -86,6 +86,8 @@ So no signature in CES covers the RUDP token.
 
 **The accepting side.** An `HS_OPEN` makes no channel. RUDP keeps a small record of it, for 5 to 10 s, in a table of at most 2,048 records, and answers with `HS_ACCEPT`. The first `CHANNEL` packet with the token proves the address of the opener. RUDP makes the channel then, and CesPlex makes its session. So the accepting side sends no data to an address that is not proven. New records push out old ones when the table is full.
 
+Nobody pays for a channel before its bind. So a channel that does not bind in 30 s ends, and at most 256 channels of one address block (a /24 for IPv4, a /56 for IPv6) wait for a bind at one time.
+
 **Integrity.** Each RUDP packet has a CRC32C trailer. It catches corruption, not tampering.
 
 **Metering.** The channel metrics count each packet before the CRC check and the token check, so a party that can send packets to a channel adds to its bytes.

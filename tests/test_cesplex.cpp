@@ -2768,4 +2768,59 @@ BOOST_AUTO_TEST_CASE(AVerbIsNotSentOnAChannelThatItsEnvelopeDoesNotSign) {
   CES_CHECK_RC_EQ(statMissing(ch), CES_ERROR_FILE_NOT_FOUND);
 }
 
+// A channel that does not bind has no payer, so it does not wait for ever.
+BOOST_AUTO_TEST_CASE(AChannelThatDoesNotBindEnds) {
+  boost::asio::io_context io;
+  ces::CesPlex plex(io, /*host=*/nullptr, /*meter=*/nullptr);
+  plex._testSetBindDeadline(std::chrono::milliseconds(50));
+
+  minx::SockAddr peer(boost::asio::ip::make_address_v6("::1"), 40000);
+  BOOST_REQUIRE(plex.acceptInbound(peer, 7) != nullptr);
+  BOOST_CHECK_EQUAL(plex._pendingSessionCount(), 1u);
+  io.run_for(std::chrono::milliseconds(300));
+  BOOST_CHECK_EQUAL(plex._pendingSessionCount(), 0u);
+
+  // The same coordinates are free again.
+  BOOST_CHECK(plex.acceptInbound(peer, 7) != nullptr);
+  io.stop();
+}
+
+// The deadline of a bind and a read that succeeded can wait in the queue together.
+// The session goes with the first one, and the second one does nothing.
+BOOST_AUTO_TEST_CASE(ABindDeadlineThatMeetsAReadEndsTheChannel) {
+  boost::asio::io_context io;
+  ces::CesPlex plex(io, /*host=*/nullptr, /*meter=*/nullptr);
+  plex._testSetBindDeadline(std::chrono::milliseconds(20));
+
+  minx::SockAddr peer(boost::asio::ip::make_address_v6("::1"), 40000);
+  auto stream = plex.acceptInbound(peer, 7);
+  BOOST_REQUIRE(stream != nullptr);
+  io.poll();
+  std::this_thread::sleep_for(std::chrono::milliseconds(40));
+  boost::asio::post(io, [] {});
+  io.poll_one();                      // runs the task, and queues the timer
+  BOOST_REQUIRE_EQUAL(plex._pendingSessionCount(), 1u);
+  minx::Bytes name;                   // the length of a name, then its bytes
+  for (char c : std::string("\x00\x01x", 3)) name.push_back(c);
+  stream->onReliableMessage(name);    // queues the read behind the timer
+  io.poll();
+  BOOST_CHECK_EQUAL(plex._pendingSessionCount(), 0u);
+}
+
+// Few channels of one address block wait for their bind at one time, because
+// nobody pays for them. Another block is not touched.
+BOOST_AUTO_TEST_CASE(OneBlockHoldsFewChannelsWithNoBind) {
+  boost::asio::io_context io;
+  ces::CesPlex plex(io, /*host=*/nullptr, /*meter=*/nullptr);
+  auto at = [](const char* ip, int port) {
+    return minx::SockAddr(boost::asio::ip::make_address(ip),
+                          static_cast<uint16_t>(port));
+  };
+  for (int i = 0; i < 256; ++i)
+    BOOST_REQUIRE(plex.acceptInbound(at("::ffff:203.0.113.5", 2000 + i), 1));
+  BOOST_CHECK(!plex.acceptInbound(at("::ffff:203.0.113.77", 2000), 1));
+  BOOST_CHECK(plex.acceptInbound(at("::ffff:198.51.100.5", 2000), 1));
+  io.stop();
+}
+
 BOOST_AUTO_TEST_SUITE_END()

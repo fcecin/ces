@@ -306,6 +306,9 @@ public:
   // Introspection — test-only. Number of live sessions awaiting bind.
   size_t _pendingSessionCount() const { return sessions_.size(); }
 
+  // Test hook: the time that a new channel has to finish its bind.
+  void _testSetBindDeadline(std::chrono::milliseconds t) { bindDeadline_ = t; }
+
 private:
   // Per-channel session state: reads the name, writes the hello, reads the
   // rest of the bind, either
@@ -321,6 +324,9 @@ private:
   // or a handler.
   std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
   ChannelMeter* channelMeter_;  // optional, may be null
+  // A channel that did not bind in this time ends: nobody pays for its wait.
+  // A client gives up its bind after 10 to 30 s.
+  std::chrono::milliseconds bindDeadline_ = std::chrono::seconds(30);
 
   // Protocol-name → mounted handler object (host-owned). Filled by mount().
   std::map<std::string, CesPlexHandler*> bindings_;
@@ -329,6 +335,11 @@ private:
   // Entries are removed once a handler takes over or the channel
   // closes.
   std::map<SessionKey, std::shared_ptr<Session>> sessions_;
+  // How many of sessions_ each address block has (minx::getAddressPrefix).
+  std::map<boost::asio::ip::address, size_t> sessionsPerBlock_;
+
+  // Take a session out of both maps.
+  void endSession(const SessionKey& key);
 };
 
 } // namespace ces

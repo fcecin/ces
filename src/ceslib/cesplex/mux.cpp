@@ -10,9 +10,11 @@
 
 #include <ces/cesplex/meter.h>
 #include <minx/blog.h>
+#include <minx/filter.h>   // getAddressPrefix
 
 #include <boost/asio/buffer.hpp>
 #include <boost/asio/read.hpp>
+#include <boost/asio/steady_timer.hpp>
 #include <boost/asio/write.hpp>
 
 #include <array>
@@ -24,6 +26,14 @@
 LOG_MODULE("plex");
 
 namespace ces {
+
+namespace {
+
+// The most channels of one address block that wait for their bind at one time.
+// They have no payer. A client is in this state for two round trips.
+constexpr size_t kMaxUnboundPerBlock = 256;
+
+} // namespace
 
 // ---------------------------------------------------------------------------
 // Session — per-channel state for the bind handshake
@@ -75,18 +85,31 @@ struct CesPlex::Session : std::enable_shared_from_this<CesPlex::Session> {
   // stable buffer address.
   minx::Bytes replyBuf;
 
-  // The parent's alive_ flag. Each completion returns if it is false: the
-  // parent, its map and its handlers are gone then.
+  // The parent's alive_ flag. If it is false, the parent, its map and its
+  // handlers are gone.
   std::shared_ptr<const bool> alive;
+
+  boost::asio::steady_timer deadline;   // of the bind, see bindDeadline_
 
   Session(CesPlex& p, const minx::SockAddr& pr, uint32_t ch,
           std::shared_ptr<minx::RudpStream> s)
     : parent(p), peer(pr), channelId(ch), stream(std::move(s)),
-      alive(p.alive_) {}
+      alive(p.alive_), deadline(p.io_) {}
 
   void start() {
+    deadline.expires_after(parent.bindDeadline_);
+    deadline.async_wait(
+      [weak = weak_from_this()](const boost::system::error_code& ec) {
+        auto self = weak.lock();
+        if (ec || !self || self->gone()) return;
+        self->drop("no bind in time");
+      });
     readNameLen();
   }
+
+  // Each completion returns if this is true. The deadline can drop the session
+  // while the completion of an operation that succeeded waits in io_.
+  bool gone() const { return !*alive || !stream; }
 
   // After the name: the hello, then the rest of the request.
   void writeHello() {
@@ -102,7 +125,7 @@ struct CesPlex::Session : std::enable_shared_from_this<CesPlex::Session> {
     boost::asio::async_write(
       *stream, boost::asio::buffer(helloBuf),
       [self](const boost::system::error_code& ec, std::size_t) {
-        if (!*self->alive) return;
+        if (self->gone()) return;
         if (ec) { self->drop("write hello"); return; }
         self->readTail();
       });
@@ -113,7 +136,7 @@ struct CesPlex::Session : std::enable_shared_from_this<CesPlex::Session> {
     boost::asio::async_read(
       *stream, boost::asio::buffer(lenBuf),
       [self](const boost::system::error_code& ec, std::size_t) {
-        if (!*self->alive) return;
+        if (self->gone()) return;
         if (ec) { self->drop("read name length"); return; }
         const uint16_t len = ces::Buffer::peek<uint16_t>(self->lenBuf.data());
         if (len == 0 || len > CES_PLEX_MAX_NAME_LEN) {
@@ -135,7 +158,7 @@ struct CesPlex::Session : std::enable_shared_from_this<CesPlex::Session> {
     boost::asio::async_read(
       *stream, boost::asio::buffer(nameBuf),
       [self](const boost::system::error_code& ec, std::size_t) {
-        if (!*self->alive) return;
+        if (self->gone()) return;
         if (ec) { self->drop("read name"); return; }
         self->writeHello();
       });
@@ -146,7 +169,7 @@ struct CesPlex::Session : std::enable_shared_from_this<CesPlex::Session> {
     boost::asio::async_read(
       *stream, boost::asio::buffer(tailBuf),
       [self](const boost::system::error_code& ec, std::size_t) {
-        if (!*self->alive) return;
+        if (self->gone()) return;
         if (ec) { self->drop("read bind tail"); return; }
         self->verifyAndDispatch();
       });
@@ -257,14 +280,13 @@ struct CesPlex::Session : std::enable_shared_from_this<CesPlex::Session> {
       *stream, boost::asio::buffer(replyBuf),
       [self, handler, bound = std::move(bound)]
       (const boost::system::error_code& ec, std::size_t) mutable {
-        if (!*self->alive) return;
+        if (self->gone()) return;
         if (ec) { self->drop("write bind reply"); return; }
         // Move the stream to the handler. RUDP keeps its own
         // shared_ptr (the stream is the channel handler), so per-
         // channel bytes keep flowing.
         auto streamToPass = std::move(self->stream);
-        self->parent.sessions_.erase(
-          std::make_pair(self->peer, self->channelId));
+        self->parent.endSession({self->peer, self->channelId});
         handler->serve(std::move(streamToPass), std::move(bound));
       });
   }
@@ -303,7 +325,7 @@ struct CesPlex::Session : std::enable_shared_from_this<CesPlex::Session> {
     boost::asio::async_write(
       *stream, boost::asio::buffer(replyBuf),
       [self, why](const boost::system::error_code&, std::size_t) {
-        if (!*self->alive) return;
+        if (self->gone()) return;
         self->drop(why);
       });
   }
@@ -320,7 +342,7 @@ struct CesPlex::Session : std::enable_shared_from_this<CesPlex::Session> {
       stream->shutdown(kRudpStreamCloseTimeout);
       stream.reset();
     }
-    parent.sessions_.erase(std::make_pair(peer, channelId));
+    parent.endSession({peer, channelId});
   }
 
   static uint64_t nowMicrosForCesplex() {
@@ -365,6 +387,14 @@ void CesPlex::mount(const std::string& proto, CesPlexHandler* handler) {
   }
 }
 
+void CesPlex::endSession(const SessionKey& key) {
+  if (sessions_.erase(key) == 0) return;
+  auto it = sessionsPerBlock_.find(
+    minx::getAddressPrefix(key.first.address()));
+  if (it != sessionsPerBlock_.end() && --it->second == 0)
+    sessionsPerBlock_.erase(it);
+}
+
 std::shared_ptr<minx::Rudp::ChannelHandler> CesPlex::acceptInbound(
     const minx::SockAddr& peer, uint32_t channelId) {
   // Build the per-channel stream first — RUDP wires it as the
@@ -380,6 +410,13 @@ std::shared_ptr<minx::Rudp::ChannelHandler> CesPlex::acceptInbound(
              << SVAR(peer) << VAR(channelId);
     return nullptr;
   }
+  size_t& waiting = sessionsPerBlock_[minx::getAddressPrefix(peer.address())];
+  if (waiting >= kMaxUnboundPerBlock && !minx::isLoopback(peer.address())) {
+    LOGDEBUG << "CesPlex: too many channels with no bind from one block"
+             << SVAR(peer);
+    return nullptr;
+  }
+  ++waiting;
   auto stream = std::make_shared<minx::RudpStream>(io_.get_executor());
   auto session =
     std::make_shared<Session>(*this, peer, channelId, stream);
