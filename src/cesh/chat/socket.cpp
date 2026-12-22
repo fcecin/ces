@@ -420,13 +420,20 @@ void limitSocketsTo(const std::string& dir) {
 }
 
 int chatClient(const std::string& path, const std::string& message) {
+  // One call sends one message, and a line break ends a message. A break in the
+  // text goes as "\n": else the rest is another message, and "yes" an answer.
+  std::string wire;
+  for (char c : message) {
+    if (c == '\n') wire += "\\n";
+    else if (c != '\r') wire += c;
+  }
   std::intptr_t fd = connectTo(path);
   if (fd == kInvalidSock) {
     std::cerr << "Error: no chat listens on " << path << " (start one with cesh chat --listen "
               << path << ")\n";
     return 1;
   }
-  if (!writeAll(fd, message + "\n")) {
+  if (!writeAll(fd, wire + "\n")) {
     closeSock(fd);
     std::cerr << "Error: cannot send to " << path << "\n";
     return 1;

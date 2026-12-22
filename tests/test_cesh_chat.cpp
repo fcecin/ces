@@ -1422,6 +1422,30 @@ BOOST_AUTO_TEST_CASE(Keys_HelpAsksNothing) {
   }
 }
 
+// A text with a line break is one message: its second line is not an answer.
+BOOST_AUTO_TEST_CASE(Socket_ATextWithTwoLinesIsOneMessage) {
+  ces::test_util::TempDirGuard dir("cs");
+  const std::string path = (dir.path / "c.sock").string();
+  std::atomic<bool> ready{false};
+  std::string first, second, err;
+  std::thread server([&] {
+    ChatSocket sock;
+    const bool ok = sock.listen(path, err);
+    ready = true;
+    if (!ok) return;
+    sock.next(first);
+    sock.send("done");
+    sock.next(second);
+    sock.send("bye");
+  });
+  while (!ready.load()) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  BOOST_CHECK_EQUAL(chatClient(path, "say send 50 to bob\nyes"), 0);
+  BOOST_CHECK_EQUAL(chatClient(path, "quit"), 0);
+  server.join();
+  BOOST_CHECK_EQUAL(unescapeEvent(first), "say send 50 to bob\nyes");
+  BOOST_CHECK_EQUAL(second, "quit");
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 #ifndef CES_CLIENT_ONLY
