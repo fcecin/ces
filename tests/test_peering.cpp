@@ -2043,6 +2043,59 @@ BOOST_AUTO_TEST_CASE(AReachablePeerKeepsItsEndpointInTheFile) {
   bfs::remove_all(dir, ec);
 }
 
+// The address of a peer changes while the miner probes the old one. The result of
+// that probe says nothing about the new address.
+BOOST_AUTO_TEST_CASE(AProbeSaysNothingAboutANewAddress) {
+  struct Moving : TicketCheckingPeer {
+    std::function<void()> onProbe;
+    void incomingGetInfo(const minx::SockAddr& addr,
+                         const minx::MinxGetInfo& msg) override {
+      if (onProbe) onProbe();
+      minx::Bytes data(8);   // no PoW engine
+      minx->sendInfo(addr, minx::MinxInfo{msg.version, minx->generatePassword(),
+                                          msg.gpassword, 1,
+                                          kp.getPublicKeyAsHash(), std::move(data)});
+    }
+    void incomingMessage(const minx::SockAddr& addr,
+                         const minx::MinxMessage& msg) override {
+      CesUnsignedQueryAccount req;
+      try { req.fromBytes(msg.data); } catch (...) { return; }
+      CesUnsignedQueryAccountResult res{};
+      res.queryId = req.accountMapKey;
+      minx->sendMessage(addr, minx::MinxMessage{msg.version, minx->generatePassword(),
+                                                msg.gpassword, res.toBytes()});
+    }
+  } peer;
+  bfs::path dir = makeUniqueTempDir("ces_moving");
+  minx::Hash priv; priv.fill(0xA7);
+  CesConfig cfg = makePeeringConfig(dir, priv);
+  cfg.peerTarget = 0;
+  cfg.peerMinerIntervalSecs = 3600;   // one cycle
+  auto srv = std::make_unique<CesServer>(cfg);
+  const minx::Hash key = peer.kp.getPublicKeyAsHash();
+  srv->_upsertPeerForTest(key, "127.0.0.1:" + std::to_string(peer.port), 100);
+  // An inbound proof of work names the same key and another address.
+  peer.onProbe = [&]() { srv->_upsertPeerForTest(key, "10.0.0.66:5000", 100); };
+  BOOST_REQUIRE(srv->start(0) > 0);
+  srv->startPeerMiner();
+  for (int i = 0; i < 300 && srv->_peerMinerCycles() == 0; ++i)
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  BOOST_REQUIRE_EQUAL(srv->_peerMinerCycles(), 1u);
+  bool seen = false;
+  for (const auto& p : srv->_peerSnapshot()) {
+    if (p.ckey != key) continue;
+    seen = true;
+    BOOST_CHECK_EQUAL(p.declaredAddress, "10.0.0.66:5000");
+    BOOST_CHECK(!p.reachable);
+    BOOST_CHECK(!p.verified);
+  }
+  BOOST_CHECK(seen);
+  srv->stop();
+  srv.reset();
+  boost::system::error_code ec;
+  bfs::remove_all(dir, ec);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 // Resolver::fillHost — give an advertised peer address a routable host from the

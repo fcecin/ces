@@ -8458,8 +8458,11 @@ void CesServer::peerMinerLoop() {
         if (c.lastCheckTime == 0) continue;
         for (auto& p : peerTable_) {
           if (p.ckey == c.ckey) {
-            if (readings) p.ourBalanceThere = c.ourBalanceThere;
             p.totalOutboundPoW = c.totalOutboundPoW;
+            // The address changed since this round began. What the probe found is
+            // about the old one.
+            if (p.declaredAddress != c.declaredAddress) break;
+            if (readings) p.ourBalanceThere = c.ourBalanceThere;
             p.reachable = c.reachable;
             p.verified = c.verified;
             p.pingFailures = c.pingFailures;
