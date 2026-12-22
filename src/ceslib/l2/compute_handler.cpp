@@ -6773,6 +6773,9 @@ void ComputeHandler::routePeerMsg(const std::string& service, const minx::Hash& 
   if (sit == serviceTags_.end()) return;
   auto it = instances_.find(sit->second);
   if (it == instances_.end()) return;
+  // A peer pays nothing for its link, so an extension that is this far behind loses
+  // the message.
+  if (it->second->outboxBytes > kMaxOutboxBytes) return;
   // Body to child: [32 from][u16 service_len][service][u32 BE len][payload].
   ces::Bytes body;
   body.reserve(sizeof(minx::Hash) + sizeof(uint16_t) + service.size()

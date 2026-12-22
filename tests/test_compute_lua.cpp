@@ -1321,4 +1321,27 @@ BOOST_AUTO_TEST_CASE(UnreadGossipDoesNotGrowTheProgram) {
   BOOST_CHECK_LT(after, before + 8u * 1024 * 1024);
 }
 
+// A server that is a peer sends mesh messages for free. An extension that is far
+// behind loses them, so a peer cannot fill the memory of the server.
+BOOST_AUTO_TEST_CASE(PeerMessageFloodIsBounded) {
+  const std::string path =
+    "/h/" + ownerKey.getPublicKeyHexStr() + "/deafpeer.lua";
+  uploadScript(path, "while true do end\n");   // never reads its socket
+  const uint64_t instId = launchScript(path);
+  BOOST_REQUIRE(instId > 0);
+  BOOST_REQUIRE(waitInstanceConnected(*server, instId));
+
+  ComputeHandler* h = server->computeHandler();
+  const minx::Hash from{};
+  const ces::Bytes msg(200'000, 'x');
+  runSync(server->_rpcTaskIOExecutor(), [&] {
+    h->serviceTags_["flood"] = instId;   // what ces.peer.listen does for a /s/ program
+    for (int i = 0; i < 600; ++i)        // 120 MB
+      h->routePeerMsg("flood", from, msg.data(), msg.size());
+  });
+  const size_t depth = h->testFloodDeliver(instId, 0);
+  BOOST_CHECK_MESSAGE(depth > 300 && depth < 400,
+    "a flood of peer messages must stop at 64 MB; depth=" << depth);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
