@@ -3894,4 +3894,26 @@ BOOST_AUTO_TEST_CASE(RefusedCreateAndFundPayNoRent) {
   BOOST_CHECK_EQUAL(used(SYS_FUND_ASSET, 16, 10, 0), gas + 2000u);
 }
 
+// The price of a place in the schedule grows with the delay. A delay for which
+// 100 * delay wraps 64 bits must not cost the base price only.
+BOOST_AUTO_TEST_CASE(ScheduleFeeDoesNotWrap) {
+  struct H : NullVmHost {
+    uint8_t scheduleAlias(uint32_t, uint64_t, uint64_t, const uint8_t*, size_t,
+                          uint64_t) override { return CES_OK; }
+  } host;
+  const uint64_t delay = (uint64_t{1} << 62) + 1'000'000;
+  for (uint64_t sys : {static_cast<uint64_t>(SYS_SCHEDULE),
+                       static_cast<uint64_t>(SYS_SCHEDULE_ALIAS)}) {
+    VmProgram p;
+    p.time();
+    p.add(Ref(CESVM_CELL_R), Imm(delay));
+    p.set(Imm(40), Ref(CESVM_CELL_R));
+    p.hostxv(sys, {Imm(16), Imm(0), Imm(0), Imm(0), Imm(0), Ref(40)});
+    p.term();
+    CesVM vm;
+    auto r = vm.execute(p.buildBytes(), host, /*budget=*/1'000'000'000);
+    BOOST_CHECK_EQUAL(r.error, static_cast<uint64_t>(CESVM_BUDGET));
+  }
+}
+
 BOOST_AUTO_TEST_SUITE_END()

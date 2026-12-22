@@ -33,6 +33,14 @@ static constexpr uint8_t MAX_SHORT_VAL = CESVM_MAX_SHORT_VAL;
 // Plain unit conversion for the SYS_SCHEDULE gas formula.
 static constexpr uint64_t US_PER_SEC = 1'000'000;
 
+// Gas for a place in the schedule: a base, and a price for each second of the
+// delay. The seconds and the rest are priced apart, so that no product wraps.
+static constexpr uint64_t scheduleHostingCost(uint64_t delayUs) {
+  return CESVM_SCHEDULE_BASE_COST +
+         CESVM_SCHEDULE_PER_SEC * (delayUs / US_PER_SEC) +
+         CESVM_SCHEDULE_PER_SEC * (delayUs % US_PER_SEC) / US_PER_SEC;
+}
+
 CesVM::CesVM() : rng_(std::random_device{}()) {
   std::memset(io_, 0, sizeof(io_));
 }
@@ -1460,9 +1468,7 @@ void CesVM::hostCall(CesVMHost& host) {
       std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::system_clock::now().time_since_epoch()).count());
     uint64_t duration = (time_us > now) ? (time_us - now) : 0;
-    uint64_t hostingCost = CESVM_SCHEDULE_BASE_COST +
-                           CESVM_SCHEDULE_PER_SEC * duration / US_PER_SEC;
-    if (!bill(hostingCost)) return;
+    if (!bill(scheduleHostingCost(duration))) return;
     if (host.allowance != std::numeric_limits<uint64_t>::max()) {
       if (childAllowance > host.allowance) {
         S() = CES_ERROR_ALLOWANCE_EXCEEDED;
@@ -1685,9 +1691,7 @@ void CesVM::hostCall(CesVMHost& host) {
       std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::system_clock::now().time_since_epoch()).count());
     uint64_t duration = (time_us > now) ? (time_us - now) : 0;
-    uint64_t hostingCost = CESVM_SCHEDULE_BASE_COST +
-                           CESVM_SCHEDULE_PER_SEC * duration / US_PER_SEC;
-    if (!bill(hostingCost)) return;
+    if (!bill(scheduleHostingCost(duration))) return;
     // Decrement parent's allowance by the child's allotment. UINT64_MAX
     // sentinel means "no enforcement"; we treat any childAllowance as
     // ≤ UINT64_MAX and pass it through unchanged in that case (the child
