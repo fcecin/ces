@@ -319,6 +319,7 @@ int main(int argc, char** argv) {
   }
   g_pool_main.shutdown();
   g_pool_client.shutdown();
+  luarpc_end_conns();
   // Tear down the lazily-opened /ces/luarpc/1 endpoint and its host HERE, while the
   // asio runtime and Boost.Log are still alive. As file-scope globals they would
   // otherwise be destroyed at static-destruction time, where ~CesPlexEndpoint ->

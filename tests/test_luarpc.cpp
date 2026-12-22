@@ -898,6 +898,51 @@ BOOST_FIXTURE_TEST_CASE(AGossipToAProgramOnTheSameServerPaysIt, LuaRpcFixture) {
   BOOST_CHECK_EQUAL(server->gossipSinkCount(), 1u);
 }
 
+// A program that answers on a direct conn and ends at once: the dialer gets the
+// full answer and then the end, as after a conn:close() of a program that lives.
+BOOST_FIXTURE_TEST_CASE(AProgramThatEndsDeliversItsLastDirectWrite, LuaRpcFixture) {
+  KeyPair beacon;
+  const auto beaconPk = beacon.getPublicKeyAsHash();
+  server->_brr(beaconPk, 1);
+  const std::string ownerHex = ownerKey.getPublicKeyHexStr();
+
+  const std::string serverPath = "/h/" + ownerHex + "/onejob.bin";
+  const std::string serverSrc =
+    "ces.conn.set_listener({ on_data = function(c, b)\n"
+    "  c:write(string.rep('a', 200000) .. 'END')\n"
+    "  ces.exit()\n"
+    "end })\n"
+    "ces.conn.run()\n";
+  const auto serverPk = deploy(serverPath, serverSrc);
+  const uint64_t serverId = launch(serverPath);
+  uint16_t serverRpc = 0;
+  waitUntil([&] { serverRpc = server->computeHandler()->testInstanceRpcPort(serverId); return serverRpc != 0; });
+  BOOST_REQUIRE_MESSAGE(serverRpc != 0, "the program got no rpc port");
+  std::this_thread::sleep_for(std::chrono::seconds(2));   // endpoint bind
+
+  const std::string beaconLua = luaBytes(beaconPk.data(), 32);
+  const std::string clientSrc =
+    "local n, last = 0, ''\n"
+    "ces.conn.set_listener({\n"
+    "  on_data = function(c, b) n = n + #b; last = (last .. b):sub(-3) end,\n"
+    "  on_close = function(c)\n"
+    "    if n == 200003 and last == 'END' then ces.transfer('" + beaconLua + "', 7)\n"
+    "    else ces.transfer('" + beaconLua + "', 3) end\n"
+    "  end })\n"
+    "local conn = ces.conn.connect('127.0.0.1:" + std::to_string(serverRpc)
+      + "', '" + luaBytes(serverPk.data(), 32) + "')\n"
+    "if conn then conn:write('go') end\n"
+    "ces.conn.run()\n";
+  const std::string clientPath = "/h/" + ownerHex + "/onejobclient.bin";
+  const auto clientPk = deploy(clientPath, clientSrc);
+  server->_brr(clientPk, 1'000'000'000);
+  launch(clientPath);
+
+  int64_t bal = 0;
+  waitUntil([&] { bal = balanceOf(beaconPk); return bal >= 4; }, std::chrono::seconds(20));
+  BOOST_CHECK_EQUAL(bal, 8);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 // ===========================================================================

@@ -632,6 +632,7 @@ static void give_back_unstarted_calls() {
 // start. Then the process reads until the server closes the socket, so the server
 // reads all of it.
 [[noreturn]] static void end_process(int code) {
+  luarpc_end_conns();
   flush_net_usage();
   give_back_unstarted_calls();
   ::shutdown(g_sock_fd, SHUT_WR);
@@ -641,11 +642,11 @@ static void give_back_unstarted_calls() {
 }
 
 // ces.exit() — does not return. Ends this instance from any context: the
-// process sends the channel usage that it has, then exits with status 0. The
-// server sees the IPC socket close and removes the instance at once. Files
-// and balances do not change. Each host call is complete when it returns, so
-// the work of the program is not lost. A pcall cannot catch the exit, and no
-// code runs after it.
+// process ends its direct conns (at most 3 s), sends the channel usage that it
+// has, then exits with status 0. The server sees the IPC socket close and
+// removes the instance at once. Files and balances do not change. Each host
+// call is complete when it returns, so the work of the program is not lost. A
+// pcall cannot catch the exit, and no code runs after it.
 int lua_ces_exit(lua_State* /*L*/) {
   end_process(0);
 }

@@ -535,6 +535,33 @@ void luarpc_ensure_endpoint() {
     failed(std::string("rpc endpoint setup failed: ") + e.what());
   }
 }
+
+// The end of the program: end each direct conn as conn:close() does, so the other
+// side gets what the program wrote and then the end. It waits at most
+// kRudpStreamCloseTimeout, so a peer that reads nothing cannot hold the end.
+void luarpc_end_conns() {
+  if (!g_luarpc_io) return;
+  const auto until = std::chrono::steady_clock::now() + ces::kRudpStreamCloseTimeout;
+  for (;;) {
+    auto left = std::make_shared<std::promise<size_t>>();
+    auto fut = left->get_future();
+    // Behind each write that the program posted before.
+    boost::asio::post(*g_luarpc_io, [left]() {
+      for (auto& [id, c] : g_luarpc_conns) {
+        if (c->closing) continue;
+        c->closing = true;
+        c->closeAfterWrites = true;
+        luarpc_drain_writes(id, c);
+      }
+      left->set_value(g_luarpc_conns.size());
+    });
+    if (fut.wait_until(until) != std::future_status::ready) return;
+    const size_t open = fut.get();
+    // The net thread sends the last packet of a conn, so leave it a moment.
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    if (open == 0 || std::chrono::steady_clock::now() >= until) return;
+  }
+}
 }  // namespace
 uint16_t g_next_corr_id = 1;
 
