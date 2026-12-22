@@ -273,8 +273,20 @@ int runBootstrap(const BootstrapArgs& args, BootstrapEnv env) {
           std::cout << "  " << s.y("↑") << " " << clock(std::chrono::steady_clock::now() - startAll)
                     << "  solution " << (found + 1) << " found; the server checks it …" << std::flush;
         };
-        ces::MineResult m = ces::mineOnce(client, 0, {}, static_cast<int>(threads), submitted,
-                                          progress, 256ULL * threads);
+        ces::MineResult m;
+        try {
+          m = ces::mineOnce(client, 0, {}, static_cast<int>(threads), submitted,
+                            progress, 256ULL * threads);
+        } catch (const std::exception& e) {   // no memory for the engine
+          engineReady = true;
+          std::lock_guard<std::mutex> lk(outMu);
+          s.clearLine();
+          std::cout << "  " << s.r("✗") << " mining cannot start: " << e.what() << "\n";
+          if (!env.cacheOnly)
+            std::cout << "  cesh -c bootstrap mines with about 256 MB of memory. It is slower.\n";
+          std::cout << std::flush;
+          break;
+        }
         engineReady = true;
         {
           std::lock_guard<std::mutex> lk(outMu);

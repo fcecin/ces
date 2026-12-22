@@ -124,6 +124,20 @@ BOOST_AUTO_TEST_CASE(ServerInItsPowDelay_IsNotMined) {
   BOOST_CHECK_MESSAGE(has(boot.out, "export CESH_SERVER="), boot.out);
 }
 
+// A machine with no room for the RandomX dataset: bootstrap says what helps, and
+// goes on to its last step.
+BOOST_AUTO_TEST_CASE(NoMemoryForTheEngine_SaysSo) {
+  ensurePoWEngine();
+  auto r = runShell(inTempDir("ulimit -v 2000000; env -u CESH_SERVER CESH_WALLET=" + fundedWalletHex +
+                              " timeout -k 3 120 " + ceshBin + " -l fatal --server localhost:" +
+                              std::to_string(serverPort) + " bootstrap --solutions 1 -t 1 < /dev/null"));
+  BOOST_CHECK_EQUAL(r.exitCode, 0);
+  BOOST_CHECK_MESSAGE(has(r.out, "mining cannot start"), r.out);
+  BOOST_CHECK_MESSAGE(has(r.out, "cesh -c bootstrap"), r.out);
+  BOOST_CHECK_MESSAGE(has(r.out, "export CESH_SERVER="), r.out);
+  BOOST_CHECK(!has(r.out, "SIGABRT"));
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 // ---------------------------------------------------------------------------
