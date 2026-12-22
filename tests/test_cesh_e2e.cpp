@@ -1296,6 +1296,23 @@ BOOST_AUTO_TEST_CASE(FileAppendAfterAFailedAppendHasNoHole) {
   BOOST_CHECK(got.out == a + b);
 }
 
+// "note/x" and "note_x" have the same scan file. The list of one is not used for
+// the other.
+BOOST_AUTO_TEST_CASE(ScanFileOfAnotherNameIsRefused) {
+  BOOST_REQUIRE_EQUAL(run(cmd("ramfile put note_x --in one --days 2")).exitCode, 0);
+  BOOST_REQUIRE_EQUAL(run(cmd("ramfile put note/x --in two --days 2")).exitCode, 0);
+  BOOST_REQUIRE_EQUAL(run(cmd("ramfile scan note_x")).exitCode, 0);
+
+  auto wrong = run(cmd("ramfile append note/x --in MORE --days 2"));
+  BOOST_CHECK_NE(wrong.exitCode, 0);
+  assertContains(wrong.out, "is the scan of another file");
+  BOOST_CHECK_EQUAL(run(cmd("ramfile read note_x")).out, "one");
+
+  BOOST_REQUIRE_EQUAL(run(cmd("ramfile scan note/x")).exitCode, 0);
+  BOOST_CHECK_EQUAL(run(cmd("ramfile append note/x --in MORE --days 2")).exitCode, 0);
+  BOOST_CHECK_EQUAL(run(cmd("ramfile read note/x")).out, "twoMORE");
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 // ============================================================================

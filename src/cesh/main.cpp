@@ -2120,6 +2120,20 @@ int ceshRun(int argc, char* argv[]) {
 
     // ---- handleFile handler ----
     auto handleFile = [&]() -> int {
+    // The keys of the file `fkey` from its scan file, or none after an error
+    // message. Two names can have one scan file ("a/b" and "a_b"), so the first
+    // key must be the one of this file.
+    auto loadScan = [&](const minx::Hash& fkey, const std::string& scanPath) {
+      auto keys = readRamfileScan(scanPath);
+      if (!keys.empty() && keys[0] == fkey) return keys;
+      if (keys.empty())
+        std::cerr << "Error: scan file not found: " << scanPath << "\n";
+      else
+        std::cerr << "Error: " << scanPath << " is the scan of another file.\n";
+      std::cerr << "Run 'cesh ramfile scan " << file_key_arg << "' first.\n";
+      keys.clear();
+      return keys;
+    };
     if (cmd_fp->parsed()) {
       auto fkey = parseAssetKey(file_key_arg);
       // file_composed_data was built by the --in callback (inAppender).
@@ -2233,11 +2247,8 @@ int ceshRun(int argc, char* argv[]) {
     } else if (cmd_fr->parsed()) {
       auto fkey = parseAssetKey(file_key_arg);
       auto scanPath = buildRamfileScanFilename(fkey, server_arg);
-      auto keys = readRamfileScan(scanPath);
-      if (keys.empty()) {
-        std::cerr << "Error: scan file not found: " << scanPath << "\n";
-        return 1;
-      }
+      auto keys = loadScan(fkey, scanPath);
+      if (keys.empty()) return 1;
       uint64_t len = file_length_arg;
       if (len == 0) len = UINT64_MAX; // read all from offset
       ces::Bytes got;
@@ -2262,11 +2273,8 @@ int ceshRun(int argc, char* argv[]) {
     } else if (cmd_fw->parsed()) {
       auto fkey = parseAssetKey(file_key_arg);
       auto scanPath = buildRamfileScanFilename(fkey, server_arg);
-      auto keys = readRamfileScan(scanPath);
-      if (keys.empty()) {
-        std::cerr << "Error: scan file not found: " << scanPath << "\n";
-        return 1;
-      }
+      auto keys = loadScan(fkey, scanPath);
+      if (keys.empty()) return 1;
       auto& wdata = file_composed_data;
       if (wdata.empty()) {
         std::cerr << "Error: specify --in <text|text:T|hex:XX|file:path>\n"; return 1;
@@ -2285,11 +2293,8 @@ int ceshRun(int argc, char* argv[]) {
     } else if (cmd_fa->parsed()) {
       auto fkey = parseAssetKey(file_key_arg);
       auto scanPath = buildRamfileScanFilename(fkey, server_arg);
-      auto keys = readRamfileScan(scanPath);
-      if (keys.empty()) {
-        std::cerr << "Error: scan file not found: " << scanPath << "\n";
-        return 1;
-      }
+      auto keys = loadScan(fkey, scanPath);
+      if (keys.empty()) return 1;
       auto& adata = file_composed_data;
       if (adata.empty()) {
         std::cerr << "Error: specify --in <text|text:T|hex:XX|file:path>\n"; return 1;
@@ -2351,11 +2356,8 @@ int ceshRun(int argc, char* argv[]) {
     } else if (cmd_fz->parsed()) {
       auto fkey = parseAssetKey(file_key_arg);
       auto scanPath = buildRamfileScanFilename(fkey, server_arg);
-      auto keys = readRamfileScan(scanPath);
-      if (keys.empty()) {
-        std::cerr << "Error: scan file not found: " << scanPath << "\n";
-        return 1;
-      }
+      auto keys = loadScan(fkey, scanPath);
+      if (keys.empty()) return 1;
       uint8_t rc = ramfileResize(cc, keys, file_newsize_arg, file_days_arg);
       if (rc == CES_OK) {
         writeRamfileScan(scanPath, keys);
@@ -2400,12 +2402,8 @@ int ceshRun(int argc, char* argv[]) {
     } else if (cmd_ff->parsed()) {
       auto fkey = parseAssetKey(file_key_arg);
       auto scanPath = buildRamfileScanFilename(fkey, server_arg);
-      auto keys = readRamfileScan(scanPath);
-      if (keys.empty()) {
-        std::cerr << "Error: scan file not found: " << scanPath << "\n";
-        std::cerr << "Run 'cesh ramfile scan " << file_key_arg << "' first.\n";
-        return 1;
-      }
+      auto keys = loadScan(fkey, scanPath);
+      if (keys.empty()) return 1;
       uint8_t rc = ramfileFundFromScan(cc, keys, file_days_arg);
       if (rc == CES_OK) {
         writeRamfileScan(scanPath, keys);
