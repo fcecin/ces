@@ -74,6 +74,10 @@ constexpr uint32_t kMaxPeerFrame = 256 * 1024;
 // pieces leave the control lane; a consensus proposal, even a large one, stays on it.
 // Only a QoS choice: both lanes feed one handler and pieces reassemble by offset.
 constexpr uint32_t kBulkThreshold = 60 * 1024;
+// The bytes that wait for one peer before a message to it is dropped. An extension gives its data
+// faster than a link carries it, and a peer can ask for data and never take it. A hyle node gives
+// a whole chain state at once, so this is well over one.
+constexpr std::size_t kMaxLinkQueueBytes = 128 * 1024 * 1024;
 
 }  // namespace
 
@@ -91,6 +95,7 @@ struct PeerChannel {
   std::array<uint8_t, 8 * 1024> readBuf{};
   ces::Bytes rxBuf;                        // inbound framing accumulator
   std::deque<OutFrame> writeQueue;
+  std::size_t queued = 0;                  // the bytes in writeQueue
   bool writing = false;
   bool pingQueued = false;
   bool pongQueued = false;
@@ -166,6 +171,7 @@ void PeerHandler::teardownLink(std::shared_ptr<PeerLink> link) {
     ch->pongQueued = false;
     ch->rxBuf.clear();
     ch->writeQueue.clear();
+    ch->queued = 0;
   }
   {
     std::lock_guard<std::mutex> lk(linkMutex_);
@@ -196,6 +202,7 @@ void PeerHandler::closeChannel(std::shared_ptr<PeerLink> link, bool bulk) {
   ch.pongQueued = false;
   ch.rxBuf.clear();
   ch.writeQueue.clear();
+  ch.queued = 0;
   if (!link->anyUp()) {
     teardownLink(link);
     return;
@@ -297,6 +304,7 @@ void PeerHandler::kickWrite(std::shared_ptr<PeerLink> link, bool bulk) {
       ch.writing = false;
       if (!ch.writeQueue.empty()) {
         uint8_t doneKind = ch.writeQueue.front().ctrlKind;
+        ch.queued -= ch.writeQueue.front().bytes->size();
         ch.writeQueue.pop_front();
         if (doneKind == kKeepalivePing) ch.pingQueued = false;
         if (doneKind == kKeepalivePong) ch.pongQueued = false;
@@ -326,6 +334,7 @@ void PeerHandler::enqueueControlFrame(std::shared_ptr<PeerLink> link,
   // Place ahead of queued app frames while leaving any in-flight front() intact.
   auto pos = ch.writeQueue.begin();
   if (ch.writing && !ch.writeQueue.empty()) ++pos;
+  ch.queued += frame->size();
   ch.writeQueue.insert(pos, OutFrame{std::move(frame), kind});
   kickWrite(link, bulk);
 }
@@ -596,6 +605,17 @@ void PeerHandler::reconcileNow() {
   runSync(exec, [this]() { reconcileOnce(); });
 }
 
+std::size_t PeerHandler::_testQueuedBytes(const minx::Hash& ckey) {
+  return runSync(server_->_rpcTaskIOExecutor(), [&] {
+    std::size_t sum = 0;
+    auto it = links_.find(ckey);
+    if (it == links_.end()) return sum;
+    for (const PeerChannel* ch : {&it->second->ctrl, &it->second->bulk})
+      for (const OutFrame& f : ch->writeQueue) sum += f.bytes->size();
+    return sum;
+  });
+}
+
 void PeerHandler::_testSetTimings(std::chrono::milliseconds keepaliveInterval,
                                   std::chrono::milliseconds keepaliveTimeout,
                                   std::chrono::milliseconds reconcileInterval) {
@@ -623,6 +643,7 @@ void PeerHandler::sendMessage(const minx::Hash& destKey,
   uint32_t total =
     static_cast<uint32_t>(sizeof(uint16_t) + service.size() + len);
   if (total > kMaxPeerFrame) return;
+  if (link->ctrl.queued + link->bulk.queued + total > kMaxLinkQueueBytes) return;
 
   // Prefer the size-appropriate channel; fall back to the survivor when only one
   // is up (degraded latency, still delivered).
@@ -639,6 +660,7 @@ void PeerHandler::sendMessage(const minx::Hash& destKey,
   ces::Buffer::put<uint16_t>(*frame, static_cast<uint16_t>(service.size()));
   frame->insert(frame->end(), service.begin(), service.end());
   if (len > 0) frame->insert(frame->end(), data, data + len);
+  ch.queued += frame->size();
   ch.writeQueue.push_back(OutFrame{std::move(frame), 0});
   kickWrite(link, bulk);
 }

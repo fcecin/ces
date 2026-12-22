@@ -108,6 +108,9 @@ public:
   // on rpcTaskIO_); dials it kicks off finish async, poll isLinked.
   void reconcileNow();
 
+  // Test hook: the bytes of the messages that wait for this peer.
+  std::size_t _testQueuedBytes(const minx::Hash& ckey);
+
   // Test hook: override keepalive interval, dead-channel timeout, and optional
   // reconcile interval (0 keeps current) and re-arm timers on rpcTaskIO_.
   void _testSetTimings(

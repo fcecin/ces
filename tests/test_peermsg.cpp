@@ -229,4 +229,33 @@ BOOST_AUTO_TEST_CASE(PeerSendListenRoundTrip) {
   BOOST_CHECK_EQUAL(bal, 8);
 }
 
+// A peer that takes nothing cannot fill the memory of this server.
+BOOST_AUTO_TEST_CASE(TheMessagesThatWaitForAPeerHaveALimit) {
+  blog::init();
+  blog::set_level(blog::fatal);
+  const std::string childBin = ces::e2e::findBinary("cesluajitd");
+  Node a, b;
+  a.start(childBin, 0x23);
+  b.start(childBin, 0x24);
+  const auto v6lo =
+    boost::asio::ip::address(boost::asio::ip::address_v6::loopback());
+  a.server->_testAddPeerWithRpc(
+    b.serverPub, "[::1]:" + std::to_string(b.rpcPort), v6lo, b.rpcPort);
+  b.server->_testAddPeerWithRpc(
+    a.serverPub, "[::1]:" + std::to_string(a.rpcPort), v6lo, a.rpcPort);
+  a.server->peerHandler()->reconcileNow();
+  b.server->peerHandler()->reconcileNow();
+  BOOST_REQUIRE(pollLinked(a.server.get(), b.serverPub));
+
+  // One task, so nothing goes out between the messages.
+  const ces::Bytes piece(200'000, 0x5A);
+  ces::runSync(a.server->_rpcTaskIOExecutor(), [&] {
+    for (int i = 0; i < 1000; i++)
+      a.server->peerHandler()->sendMessage(b.serverPub, "mesh", piece.data(), piece.size());
+  });
+  const std::size_t waits = a.server->peerHandler()->_testQueuedBytes(b.serverPub);
+  BOOST_TEST(waits > 100u * 1024 * 1024);
+  BOOST_TEST(waits <= 129u * 1024 * 1024);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
