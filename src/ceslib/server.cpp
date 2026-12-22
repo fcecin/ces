@@ -5036,7 +5036,7 @@ void CesServer::handleRunAsset(const CesRunAsset& req,
     // Reserve the full budget upfront (WAL-logged, nonce incremented).
     // Unused portion is refunded once the VM finishes — see the
     // refund block after vm.execute returns.
-    origin.debit(req.budget);
+    origin.reserve(req.budget);
     accounts_.checkFlush();
   }
 
@@ -5158,7 +5158,7 @@ void CesServer::handleRunAlias(const CesRunAlias& req,
       sendSignedReply(addr, msg, std::move(res));
       return;
     }
-    origin.debit(req.budget);
+    origin.reserve(req.budget);
     accounts_.checkFlush();
   }
 

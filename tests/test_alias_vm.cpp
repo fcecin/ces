@@ -787,4 +787,50 @@ BOOST_FIXTURE_TEST_CASE(ProgramCellNeverFiresAsHook, CesFixture) {
   BOOST_CHECK_EQUAL(window[0], static_cast<uint8_t>('m'));   // never fired
 }
 
+// A budget is reserved, not spent: what a run does not use comes back, also when
+// the budget was all that the caller had.
+BOOST_FIXTURE_TEST_CASE(AWholeBalanceBudgetComesBack, CesFixture) {
+  const int64_t all = 50'000'000;
+  VmProgram p;
+  p.term();
+  minx::Hash prog;
+  prog.fill(0x3F);
+  CES_REQUIRE_OK(client->createAsset(prog, p.buildBootBlock(), 5));
+
+  const auto poorClient = [&](KeyPair& key) {
+    server->_brr(key.getPublicKeyAsHash(), all);
+    server->_drainLogic();
+    auto c = std::make_unique<CesClient>(testServerEp(serverPort), false);
+    c->start(0);
+    c->setKey(key);
+    BOOST_REQUIRE(c->connect());
+    return c;
+  };
+  uint64_t vmError = 0, used = 0;
+  ces::Bytes out;
+
+  // The program runs and uses a part.
+  KeyPair a;
+  auto ca = poorClient(a);
+  CES_REQUIRE_OK(ca->runAsset(prog, all, {}, vmError, used, out));
+  server->_drainLogic();
+  BOOST_CHECK_GT(used, 0u);
+  BOOST_CHECK_EQUAL(server->_balanceOf(a.getPublicKeyAsHash()), all - static_cast<int64_t>(used));
+  BOOST_CHECK_EQUAL(server->_nonceOf(a.getPublicKeyAsHash()), 1u);
+  ca->stop();
+
+  // Nothing runs: no such program, and no such cell.
+  KeyPair b;
+  auto cb = poorClient(b);
+  minx::Hash ghost;
+  ghost.fill(0x40);
+  CES_CHECK_RC_EQ(cb->runAsset(ghost, all, {}, vmError, used, out), CES_ERROR_ASSET_NOT_FOUND);
+  server->_drainLogic();
+  BOOST_CHECK_EQUAL(server->_balanceOf(b.getPublicKeyAsHash()), all);
+  CES_CHECK_RC_EQ(cb->runAlias(999999, all, {}, vmError, used, out), CES_ERROR_ALIAS_NOT_FOUND);
+  server->_drainLogic();
+  BOOST_CHECK_EQUAL(server->_balanceOf(b.getPublicKeyAsHash()), all);
+  cb->stop();
+}
+
 BOOST_AUTO_TEST_SUITE_END()

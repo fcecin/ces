@@ -29,6 +29,9 @@ public:
     uint8_t validateSpend(uint64_t amount, uint64_t fee, uint32_t reqNonce,
                           int64_t errFee);
     void debit(uint64_t totalAmount);
+    // Take the gas budget of a run, which can come back in part. Like debit, but
+    // the account stays at a balance of 0, so that the refund finds it.
+    void reserve(uint64_t amount);
     // A bill that the server makes on its own (a network bill, a program's
     // compute fees, a burn): like debit, but the nonce stays, because only
     // a signed op moves it. A signed op that runs at the same time keeps its
