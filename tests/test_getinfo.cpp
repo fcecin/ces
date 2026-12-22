@@ -197,6 +197,26 @@ BOOST_AUTO_TEST_CASE(SetRemoteEndpointWrongModeReturnsFalse) {
   BOOST_TEST(!tcpClient.setRemoteEndpoint(testServerEp(9505)));
 }
 
+// The minutes until the server takes proofs of work. A TCP proxy answers with a copy
+// of an old INFO, so its number does not count: a miner would wait for ever.
+BOOST_AUTO_TEST_CASE(TheMinutesOfAProxyDoNotCount) {
+  const auto ep = testServerEp(9506);
+  minx::Bytes data(8);
+  data[0] = 125;
+  data[7] = 1;   // there is a PoW engine
+  const minx::MinxInfo info{0, 0, 0, 1, makeHash("a server"), data};
+
+  CesClient direct(ep, false);
+  direct.incomingInfo(ep, info);
+  BOOST_CHECK_EQUAL(direct.minutesUntilPoW(), 125u);
+
+  CesClient behindProxy(
+    boost::asio::ip::tcp::endpoint(boost::asio::ip::address_v6::loopback(), 9507), false);
+  behindProxy.incomingInfo(ep, info);
+  BOOST_CHECK_EQUAL(static_cast<unsigned>(behindProxy.getMinSecsPoW()), 125u);
+  BOOST_CHECK_EQUAL(behindProxy.minutesUntilPoW(), 0u);
+}
+
 // Re-point a live client between two servers and confirm the second handshake
 // reaches the second server (distinct keys), exercising disconnect + reconnect.
 BOOST_AUTO_TEST_CASE(SetRemoteEndpointRedirectBetweenLiveServers) {

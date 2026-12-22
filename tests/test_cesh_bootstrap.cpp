@@ -94,6 +94,36 @@ BOOST_AUTO_TEST_CASE(DeadServer_Says_So) {
   BOOST_CHECK_MESSAGE(has(r.out, "localhost:1 does not answer"), r.out);
 }
 
+// A server that started a short time ago takes no proof of work yet, and its
+// handshake says for how long. cesh says it too, and does not search for nothing.
+BOOST_AUTO_TEST_CASE(ServerInItsPowDelay_IsNotMined) {
+  server->stop();
+  server.reset();
+  fs::create_directories(tempDir / "delayed");
+  minx::Hash priv;
+  priv.fill(0xEE);
+  CesConfig cfg = makeTestConfig(tempDir / "delayed", priv, std::numeric_limits<uint64_t>::max());
+  cfg.powDelaySecs = 7500;
+  server = std::make_unique<CesServer>(cfg);
+  serverPort = server->start(0);
+  BOOST_REQUIRE_GT(serverPort, 0);
+  ensurePoWEngine();
+
+  const std::string wallet = "CESH_WALLET=" + fundedWalletHex;
+  const std::string text = "takes no proof of work for about 12";   // 124 or 125 minutes
+  const auto mine = runShell(cesh(wallet, "mine"));
+  BOOST_CHECK_EQUAL(mine.exitCode, 1);
+  BOOST_CHECK_MESSAGE(has(mine.out, text), mine.out);
+
+  // bootstrap mines until a signal, so it waits. The signal ends the wait.
+  const auto boot = runShell(inTempDir("env -u CESH_SERVER " + wallet + " timeout 4 " + ceshBin +
+                                       " -l fatal -c --server localhost:" + std::to_string(serverPort) +
+                                       " bootstrap -t 1 < /dev/null"));
+  BOOST_CHECK_MESSAGE(has(boot.out, text), boot.out);
+  BOOST_CHECK_MESSAGE(has(boot.out, "0 solutions"), boot.out);
+  BOOST_CHECK_MESSAGE(has(boot.out, "export CESH_SERVER="), boot.out);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 // ---------------------------------------------------------------------------

@@ -124,6 +124,6 @@ the next request connects again.
 | `NO_WALLET`, `BAD_WALLET` | A method that signs has no `wallet`, or the file or the `account` is wrong |
 | `SERVER_KEY_MISMATCH` | The server has another key than `server_key` |
 | `LOCAL_FILE`, `TOO_BIG` | A local file failed, or the file/response is larger than `max_bytes` / `max_response_bytes` |
-| `NOT_VERIFIED`, `UNTIMELY` | The server did not take a mined share |
+| `NOT_VERIFIED`, `UNTIMELY` | The server did not take a mined share. `UNTIMELY` with `pre_exec` true: the server started a short time ago and takes no share yet, so nothing was mined. The `message` says for how many minutes |
 
 Interactive or long-lived streams to a program use `cesh dial`.

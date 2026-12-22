@@ -3806,6 +3806,11 @@ int ceshRun(int argc, char* argv[]) {
                      " (submissions would be dropped)\n";
         return 1;
       }
+      if (const unsigned wait = cc.minutesUntilPoW(); wait > 0) {
+        std::cerr << "Mining unavailable: " << powDelayText(wait)
+                  << " (submissions would be dropped)\n";
+        return 1;
+      }
       std::cout << "Mining... (threads=" << n << ")\n";
       auto solStatus = [](int r) -> const char* {
         switch (r) {

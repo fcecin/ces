@@ -192,6 +192,8 @@ json::object mine(Session& s, Params& p) {
   CesClient& cc = s.miner(cacheOnly);
   if (cc.getServerPowEngine() == 0)
     throw RpcError("DISABLED", true, "the server has no PoW engine, so it takes no solutions");
+  if (const unsigned wait = cc.minutesUntilPoW(); wait > 0)
+    throw RpcError("UNTIMELY", true, powDelayText(wait));
 
   // The search looks at the time between windows of nonces. Without the dataset a
   // hash takes much longer, so its window is smaller.

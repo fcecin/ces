@@ -7872,6 +7872,13 @@ CesServer::RemoteMineResult CesServer::_mineRemoteServer(
       client.stop();
       return r;
     }
+    if (const unsigned wait = client.minutesUntilPoW(); wait > 0) {
+      r.error = "the server started a short time ago, and takes no proof of work "
+                "for about " + std::to_string(wait) + " more minutes";
+      client.disconnect();
+      client.stop();
+      return r;
+    }
     std::map<std::string, std::string> appData;
     appData["server"] = cfg_.serverName.empty()
       ? (":" + std::to_string(boundPort_)) : cfg_.serverName;

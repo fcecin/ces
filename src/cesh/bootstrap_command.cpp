@@ -1,4 +1,5 @@
 #include "bootstrap_command.h"
+#include "common.h"
 #include "platform.h"
 
 #include <ces/account.h>
@@ -225,7 +226,28 @@ int runBootstrap(const BootstrapArgs& args, BootstrapEnv env) {
       std::signal(SIGTERM, onInterrupt);
       static const char* kSpin[] = {"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"};
       int spin = 0, failures = 0;
+      bool told = false;   // with no terminal, one line for each wait is enough
       while (ces::notInterrupted() && (args.solutions < 0 || found < args.solutions)) {
+        // After its start a server can take no proof of work for some time. It drops
+        // each one with no answer, and its INFO says for how long. Do not search for
+        // nothing.
+        const unsigned wait = client.ensureServerTicket() ? client.minutesUntilPoW() : 0;
+        if (wait > 0) {
+          engineReady = true;   // the spinner would write over this line
+          failures = 0;         // the server answers
+          if (s.tty || !told) {
+            std::lock_guard<std::mutex> lk(outMu);
+            s.clearLine();
+            std::cout << "  " << s.y("…") << " "
+                      << clock(std::chrono::steady_clock::now() - startAll) << "  "
+                      << powDelayText(wait) << "; waiting" << (s.tty ? "" : "\n")
+                      << std::flush;
+          }
+          told = true;
+          ces::sleep(20'000);   // longer than a ticket is used, so the next look asks again
+          continue;
+        }
+        told = false;
         // The rate counts from the first hashes of this solution, not from the
         // start of the call (which can include the engine's preparation).
         bool first = true;

@@ -183,6 +183,13 @@ std::string pingJson(const CesClient& cc) {
   return o;
 }
 
+std::string powDelayText(unsigned minutes) {
+  const std::string time = minutes >= 255 ? "255 minutes or more"
+                           : minutes == 1 ? "about 1 more minute"
+                                          : "about " + std::to_string(minutes) + " more minutes";
+  return "the server started a short time ago, and takes no proof of work for " + time;
+}
+
 std::string accountJson(const std::string& keyHex, int64_t balance, uint32_t nonce,
                         const HashPrefix& lastXferDest, uint64_t lastXferAmount,
                         uint32_t lastXferTime) {

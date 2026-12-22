@@ -1804,4 +1804,15 @@ BOOST_AUTO_TEST_CASE(APutOnTheFileOfAnotherKeyPaysNothing) {
                          {"deposit", 5'000'000}}));
 }
 
+// A server that started a short time ago takes no solutions yet. `mine` says so at
+// once. Nothing was sent, so the request can come again.
+BOOST_AUTO_TEST_CASE(MineSaysThatTheServerTakesNothingYet) {
+  server->stop();
+  server.reset();
+  cfg.powDelaySecs = 7500;
+  start(port);
+  server->createPoWEngine(false);
+  rpc->err("mine", p({{"cache_only", true}}), "UNTIMELY", true);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

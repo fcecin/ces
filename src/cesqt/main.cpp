@@ -1155,6 +1155,15 @@ protected:
 
       int round = 0;
       while (!stop_.load()) {
+        // After its start a server can take no proof of work for some time. It drops
+        // each one with no answer, and its INFO says for how long.
+        if (client.ensureServerTicket() && client.minutesUntilPoW() > 0) {
+          emit mineStatus(QString("The server started a short time ago, and takes no proof of "
+                                  "work for about %1 more minutes. Waiting...")
+            .arg(client.minutesUntilPoW()));
+          sleepMs(20 * 1000);   // longer than a ticket is used, so the next look asks again
+          continue;
+        }
         round++;
         emit mineStatus(QString("Round %1: computing proof of work...").arg(round));
 

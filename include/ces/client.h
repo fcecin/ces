@@ -275,6 +275,12 @@ public:
   // Info obtained from the MINX handshake (available after connect)
   uint8_t getMinDifficulty() const { return serverMinDiff_; }
   uint8_t getMinSecsPoW() const { return serverMinSecsPoW_; }
+  // For how many more minutes the server drops each proof of work (its pow_delay,
+  // after a start). 0 = it takes them, 255 = 255 or more. Through a TCP proxy it is
+  // always 0, because the proxy answers with a copy of an old INFO.
+  unsigned minutesUntilPoW() const {
+    return transport_->isTcp() ? 0u : serverMinSecsPoW_;
+  }
   uint16_t getPendingPoWs() const { return serverPendingPoWs_; }
   uint16_t getTps() const { return serverTps_; }
   uint16_t getServerRpcPort() const { return serverRpcPort_; }

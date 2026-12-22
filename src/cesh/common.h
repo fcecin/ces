@@ -18,6 +18,9 @@
 std::string jesc(const std::string& s);
 
 std::string pingJson(const ces::CesClient& cc);
+// Why a search for a solution has no use now. `minutes` is what
+// CesClient::minutesUntilPoW gives, and not 0.
+std::string powDelayText(unsigned minutes);
 std::string accountJson(const std::string& keyHex, int64_t balance, uint32_t nonce,
                         const ces::HashPrefix& lastXferDest, uint64_t lastXferAmount,
                         uint32_t lastXferTime);
