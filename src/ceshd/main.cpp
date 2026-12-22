@@ -30,6 +30,7 @@
 #include <signal.h>
 #include <sys/ioctl.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -91,11 +92,14 @@ uint64_t homeBytes(const fs::path& home, uint64_t cap) {
   for (fs::recursive_directory_iterator it(home, ec), end; !ec && it != end && used < cap;
        it.increment(ec)) {
     struct stat st{};
-    if (::lstat(it->path().c_str(), &st) != 0)
-      continue;
+    if (::lstat(it->path().c_str(), &st) != 0) {
+      if (errno == ENOENT) continue;   // another command replaced it
+      return cap;                      // a path of more than 4095 bytes
+    }
     used += std::max<uint64_t>(static_cast<uint64_t>(st.st_blocks) * 512, kEntryBytes);
   }
-  return used;
+  // A walk that stops did not see each file, so the home counts as full.
+  return ec ? cap : used;
 }
 
 int pidfdOpen(pid_t pid) {
@@ -303,6 +307,13 @@ int main(int argc, char* argv[]) {
               << ceshd::kMinLandlockAbi << " (Linux 6.7) to confine commands\n";
     return 1;
   }
+  // fs::remove_all and the walk over a home keep one descriptor for each level,
+  // and a path can have 2000 levels. The children inherit the new limit.
+  rlimit files{};
+  if (::getrlimit(RLIMIT_NOFILE, &files) == 0 && files.rlim_cur < 8192) {
+    files.rlim_cur = std::min<rlim_t>(files.rlim_max, 8192);
+    ::setrlimit(RLIMIT_NOFILE, &files);
+  }
   std::error_code ec;
   for (const std::string& d : {scratchRoot, homesRoot}) {
     if (!d.empty() && !fs::is_directory(d, ec)) {
@@ -375,8 +386,10 @@ int main(int argc, char* argv[]) {
         std::string out = outcome(c, status);
         // The scratch directory goes before the reply, so a client never
         // sees it after the reply.
-        if (!c.scratch.empty())
+        if (!c.scratch.empty()) {
           fs::remove_all(c.scratch, ec);
+          if (ec) std::cerr << "ceshd: cannot remove " << c.scratch << ": " << ec.message() << "\n";
+        }
         reply(c.conn, out);
         auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - c.start);
         std::cerr << "ceshd: pid " << c.pid << " " << out << " (" << ms.count() << " ms)\n";

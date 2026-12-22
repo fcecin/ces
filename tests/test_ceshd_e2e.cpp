@@ -24,6 +24,7 @@
 #include <signal.h>
 #include <spawn.h>
 #include <sys/ioctl.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/wait.h>
@@ -634,6 +635,25 @@ BOOST_AUTO_TEST_CASE(JailBlocksUnixSockets) {
   const fs::path host = tempDir / "host.sock";
   BOOST_CHECK(!reaches(host, host.string()));
   BOOST_CHECK(reaches(homes / k.getPublicKeyHexStr() / "in.sock", "in.sock"));
+  stop(t);
+}
+
+// A scratch directory with 900 levels goes too, also when the shell of the
+// operator has a low limit for open files. One command makes 1000 at most.
+BOOST_AUTO_TEST_CASE(ADeepScratchGoesToo) {
+  rlimit old{};
+  BOOST_REQUIRE(::getrlimit(RLIMIT_NOFILE, &old) == 0);
+  const rlimit low{std::min<rlim_t>(256, old.rlim_max), old.rlim_max};
+  ::setrlimit(RLIMIT_NOFILE, &low);
+  Daemon t = start({}, "deep");
+  ::setrlimit(RLIMIT_NOFILE, &old);
+
+  std::string path;
+  for (int i = 0; i < 900; ++i)
+    path += "a/";
+  auto r = request(t.sock, {{}, {"keys", "gen", "1", "-w", path + "k"}});
+  BOOST_CHECK_MESSAGE(r.reply == "exit 0", r.reply + r.err);
+  BOOST_CHECK(fs::is_empty(t.scratch));
   stop(t);
 }
 
