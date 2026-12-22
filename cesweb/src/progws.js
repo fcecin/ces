@@ -54,6 +54,8 @@ export class ProgWsManager {
     this.maxPendingFrames = opts.maxPendingFrames ?? 16;
     this.maxPendingBytes = opts.maxPendingBytes ?? 256 * 1024;
     this.killGraceMs = opts.killGraceMs ?? 2000;
+    // The time for the last messages of a visitor who closed.
+    this.drainMs = opts.drainMs ?? 250;
 
     this.sessions = new Set();
     this.reservedTotal = 0;
@@ -221,6 +223,7 @@ export class ProgWsManager {
       finishWake: target?.finishWake || null,
       attached: false,
       child: null,
+      ending: null,
       down: false,
       rxBuf: Buffer.alloc(0),
       pending: [],
@@ -239,7 +242,7 @@ export class ProgWsManager {
     this.log(`ws open (${this.sessions.size}/${this.maxTotal}) ${target.dialTarget || target.target || target.app || '?'}`);
 
     ws.on('message', (data, isBinary) => this._onWsMessage(s, data, isBinary));
-    ws.on('close', () => this._teardown(s, 'client closed', false));
+    ws.on('close', () => this._teardown(s, 'client closed', false, s.totalIn > 0));
     ws.on('error', () => this._teardown(s, 'client error', true));
     s.timer = setInterval(() => {
       const now = Date.now();
@@ -403,23 +406,35 @@ export class ProgWsManager {
     s.rxBuf = offset < buf.length ? Buffer.from(buf.subarray(offset)) : Buffer.alloc(0);
   }
 
-  _killChild(child) {
+  // `cesh dial` sends what it read at its next tick, 10 ms at most. SIGTERM makes it
+  // drop what it did not send. `drainMs` is the time for the last messages.
+  _killChild(child, drainMs = 0) {
     if (!child) return;
-    try { child.kill('SIGTERM'); } catch {}
+    const term = () => { try { child.kill('SIGTERM'); } catch {} };
+    let drain = null;
+    if (drainMs > 0) drain = setTimeout(term, drainMs);
+    else term();
     const timer = setTimeout(() => {
       if (child.exitCode === null && child.signalCode === null) {
         try { child.kill('SIGKILL'); } catch {}
       }
-    }, this.killGraceMs);
+    }, drainMs + this.killGraceMs);
     if (timer.unref) timer.unref();
-    child.once('exit', () => clearTimeout(timer));
+    child.once('exit', () => { clearTimeout(timer); clearTimeout(drain); });
   }
 
   _reject(ws, text) {
     try { ws.close(1013, String(text || 'rejected').slice(0, 120)); } catch {}
   }
 
-  _teardown(s, reason, abrupt = false) {
+  _freePlace(s) {
+    if (!this.sessions.delete(s)) return;
+    const n = (this.perIp.get(s.meta.ip) || 1) - 1;
+    if (n <= 0) this.perIp.delete(s.meta.ip);
+    else this.perIp.set(s.meta.ip, n);
+  }
+
+  _teardown(s, reason, abrupt = false, drain = false) {
     if (s.down) return;
     s.down = true;
     if (s.finishWake) {
@@ -428,25 +443,27 @@ export class ProgWsManager {
       fn(false, reason, { left: true });
     }
     if (s.timer) clearInterval(s.timer);
-    if (s.child) {
-      const child = s.child;
-      s.child = null;
-      this._killChild(child);
+    const child = s.child;
+    s.child = null;
+    if (child && child.pid !== undefined && child.exitCode === null && child.signalCode === null) {
+      // A place is a process. It is free when the process is gone.
+      s.ending = child;
+      child.once('exit', () => this._freePlace(s));
+      this._killChild(child, !drain ? 0 : (s.attached ? this.drainMs : this.killGraceMs));
+    } else {
+      this._freePlace(s);
     }
     try {
       if (abrupt && typeof s.ws.terminate === 'function') s.ws.terminate();
       else s.ws.close();
     } catch {}
-    this.sessions.delete(s);
-    const n = (this.perIp.get(s.meta.ip) || 1) - 1;
-    if (n <= 0) this.perIp.delete(s.meta.ip);
-    else this.perIp.set(s.meta.ip, n);
     this.log(`ws closed (${s.target.dialTarget || '?'}): ${reason}`);
   }
 
   stop() {
     for (const s of [...this.sessions]) {
-      this._teardown(s, 'gateway shutting down', false);
+      if (s.down) this._killChild(s.ending);
+      else this._teardown(s, 'gateway shutting down', false);
     }
   }
 }

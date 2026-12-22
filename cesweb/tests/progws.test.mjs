@@ -563,3 +563,50 @@ test('a WebSocket to /i/<pid>/ works for a program of another owner and does not
     cleanup();
   }
 });
+
+test('a message right before the close reaches the program, and the place is free after it', async () => {
+  const { cfg, dir, cleanup } = makeTemp();
+  const sent = path.join(dir, 'sent.txt');
+  const dial = path.join(dir, 'fake-dial-tick.mjs');
+  // As `cesh dial`: what it read goes out at the next tick, and SIGTERM drops the rest.
+  fs.writeFileSync(dial, `#!/usr/bin/env node
+import fs from 'node:fs';
+let queue = [];
+process.stderr.write('ATTACH ok\\n');
+process.stdin.on('data', (d) => queue.push(d));
+setInterval(() => {
+  if (queue.length) fs.appendFileSync(${JSON.stringify(sent)}, Buffer.concat(queue));
+  queue = [];
+}, 100);
+`, { mode: 0o755 });
+  const fakeRpc = {
+    async ping() { return { status: 'ok', rpcPort: 53831, serverPublicKey: 'bb'.repeat(32) }; },
+    async serviceResolve() {
+      return { exists: true, isService: true, state: 'online', acceptsConn: true, canWake: true, path: '/p/notes' };
+    },
+    async close() {},
+  };
+  const resolver = new NodeResolver({ node: cfg.node, rpc: fakeRpc });
+  const serviceProxy = new ServiceProxy({ config: cfg, resolver, rpc: fakeRpc });
+  const progWs = new ProgWsManager({ cesh: dial, resolver, serviceProxy, log: () => {} });
+  const gw = createGateway(cfg, { rpc: fakeRpc, resolver, serviceProxy, progWs, log: () => {} });
+  const { port } = await gw.listen();
+  const until = async (cond) => {
+    for (let i = 0; i < 150 && !cond(); i++) await new Promise((r) => setTimeout(r, 20));
+    return cond();
+  };
+  const arrived = (text) => fs.existsSync(sent) && fs.readFileSync(sent, 'latin1').includes(text);
+  try {
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/service/notes/ws`);
+    await new Promise((resolve, reject) => { ws.on('open', resolve); ws.on('error', reject); });
+    assert.ok(await until(() => arrived('GET /ws')), 'the dial runs and sent the handshake');
+    ws.send('the last words');
+    ws.close();
+    assert.ok(await until(() => arrived('the last words')), 'the last message must reach the program');
+    assert.ok(await until(() => progWs.count() === 0), 'the place is free when the dial is gone');
+    assert.equal(progWs.perIp.size, 0);
+  } finally {
+    await gw.close();
+    cleanup();
+  }
+});
