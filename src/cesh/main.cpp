@@ -1369,7 +1369,8 @@ int ceshRun(int argc, char* argv[]) {
           // zeros. A real account cannot stay at zero (the daily fee deletes it).
           if (b == 0 && n == 0 && xa == 0 && xt == 0)
             print_field("Account", "none (this key has no account on this server)");
-          print_field("Balance", b);
+          // Signed: an unpaid payment account has minus the amount to pay.
+          print_field("Balance", std::to_string(b));
           print_field("Nonce", n);
           print_field("LastXferDest", hashPrefixToString(xd));
           print_field("LastXferAmount", xa);
@@ -3518,7 +3519,7 @@ int ceshRun(int argc, char* argv[]) {
       if (rc == CES_OK && !vec.empty()) {
         print_header("Account (Signed)");
         print_field("Key", minx::hashToString(vec[0].key));
-        print_field("Balance", vec[0].balance);
+        print_field("Balance", std::to_string(vec[0].balance));
         print_field("Nonce", vec[0].nonce);
         print_field("LastXferDest", hashPrefixToString(vec[0].lastXferDest));
         print_field("LastXferAmount", vec[0].lastXferAmount);

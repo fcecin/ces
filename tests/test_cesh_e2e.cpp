@@ -1313,6 +1313,20 @@ BOOST_AUTO_TEST_CASE(ScanFileOfAnotherNameIsRefused) {
   BOOST_CHECK_EQUAL(run(cmd("ramfile read note/x")).out, "twoMORE");
 }
 
+// An unpaid bill shows its negative balance, which is minus the amount to pay.
+BOOST_AUTO_TEST_CASE(QueryShowsTheDebtOfAPaymentAccount) {
+  auto dest = makeUnfunded();
+  BOOST_REQUIRE_EQUAL(run(cmd("payment " + dest.pubHex + " 50000 --days 5")).exitCode, 0);
+  server->_drainLogic();
+
+  for (const std::string q : {"query ", "squery "}) {
+    auto r = run(cmd(q + dest.pubHex));
+    BOOST_CHECK_EQUAL(r.exitCode, 0);
+    assertContains(r.out, "-50000", q);
+    assertNotContains(r.out, "18446744073709501616", q);
+  }
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 // ============================================================================
