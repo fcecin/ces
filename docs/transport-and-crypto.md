@@ -12,7 +12,7 @@ The parts:
 | `cesh`, `ceshd` | `fcecin/ces` | The command line client, and a daemon that runs it for other services |
 | `cesluajitd` | `fcecin/ces` | The process of one Lua program |
 | `cesproxy` | `fcecin/ces` | A TCP front for the main port |
-| cesweb | `fcecin/ces` (`cesweb/`) | A web gateway. It reads files and dials programs with its own key. Its web terminal relays the signatures of a key that the browser holds. |
+| cesweb | `fcecin/ces` (`cesweb/`) | A web gateway for one server. It reads files and dials programs with its own key. |
 | fc bridge | `fcecin/fc` (`bridge/`) | The CES client of a web site. It holds the keys of the site's users, and the key of its ledger server. |
 
 ## 1. The rules
@@ -22,7 +22,7 @@ The parts:
 3. **Each signed request names its receiver and is fresh.** A request on the main port and a CesPlex bind name the server that they are for. They also carry an account nonce, a time that the server deduplicates, or a challenge that the server picked for one channel. So a copy of them fails at each other server and on each other channel. A per-op verb on a bound channel signs the digest of its bind, so it names its server and its channel too (section 6). Section 13 lists the exceptions.
 4. **No encryption on the CES wire.** A party on the path can read each channel. A party that can read a channel and send packets with the address of one end can also change what the channel carries. That damage has two limits: what the program at the other end lets the bound key do while the channel is open, and the credit of that key at that server. Section 11 lists the effects that reach past one channel. The design treats an attack on a channel as a sign that the channel has value: an attacker spends effort only on traffic that is worth it.
 5. **No key means trust in the key of the connection.** A client that gives no expected server key signs for the key that the server announces. That is the choice of the caller, and the risk falls on the caller's own key. It is trust on first use (TOFU) only where the client keeps the key, as `CesPlexChannel` does for the life of the object.
-6. **You trust the gateway that you use.** A gateway sees and can change all the traffic that it relays. cesweb also serves the page into which a person puts a private key. With an empty allowlist, cesweb dials each server that has a public address.
+6. **You trust the gateway that you use.** A gateway sees and can change all the traffic that it relays. cesweb dials only the server in its configuration file.
 7. **A server is its own accounting universe.** Each server keeps its own ledger, its own prices and its own payout factor. A server with a wrong setting is the same as a server with a wrong ledger. The server bills the resources that a channel uses, from its own measurements. On a direct channel to a program, the measurement comes from the process of that program, which rule 8 counts as part of the server. Clients choose the servers that they trust.
 8. **A program process is part of its server.** A program that controls its process can bill each account of that server, because the server bills the payer that a usage report names. Each process holds the private key of its program. A `/s/` process on an ed25519 server also holds the private key of the server. So the server adds no defense against the reports of its program processes. The asset VM (`CES_RUN_ASSET`, `CES_RUN_ALIAS`) runs inside the server process itself.
 9. **No ban for an unproven source.** CES does not ban an address for a bad signature or a malformed request, because the source address can be forged. MINX bans for a bad proof of work and for strong RUDP abuse signals, and section 11 shows what that allows.
@@ -193,7 +193,7 @@ On `/ces/lua/1`, the server meters the channel itself. On a direct `/ces/luarpc/
 
 **Algorithms.** A key is ed25519 (Crypto++) or secp256k1 (libsecp256k1). A public key is 32 bytes. For secp256k1 it is the X coordinate, and the parity of Y goes in the signature tag. So the tag selects the algorithm, and one 32-byte public key can stand for an ed25519 key and for two secp256k1 keys.
 
-**Signatures.** A signature is 65 bytes: a tag byte and 64 bytes. The tag is `0x00` for ed25519, and `0x01` (even Y) or `0x02` (odd Y) for secp256k1. ed25519 signs the bytes that it gets. secp256k1 signs a 32-byte input as it is, and the SHA-256 of a longer input. It uses RFC 6979 nonces and a low S, so its signatures are deterministic. So a request on the main port is signed as its raw bytes with ed25519, and as their SHA-256 with secp256k1. The bind and per-op signatures are over SHA-256 digests. Integers in a digest are big-endian. No digest has a type tag, except the attestation of `ces.serverSign`. cesweb's `cessign.js` produces the same bytes as the C++ code (`SignaturesMatchCessign` in `tests/test_cesplex.cpp`, and its twin in `cesweb/tests/cessign.test.mjs`).
+**Signatures.** A signature is 65 bytes: a tag byte and 64 bytes. The tag is `0x00` for ed25519, and `0x01` (even Y) or `0x02` (odd Y) for secp256k1. ed25519 signs the bytes that it gets. secp256k1 signs a 32-byte input as it is, and the SHA-256 of a longer input. It uses RFC 6979 nonces and a low S, so its signatures are deterministic. So a request on the main port is signed as its raw bytes with ed25519, and as their SHA-256 with secp256k1. The bind and per-op signatures are over SHA-256 digests. Integers in a digest are big-endian. No digest has a type tag, except the attestation of `ces.serverSign`.
 
 **The server key.** It is also the key of the server's own account, which the server refills. So a party that has the private key of a server can mint on that server.
 
@@ -215,9 +215,9 @@ The CES wire has no encryption: MINX, RUDP, the requests on the main port and Ce
 
 | Link | Encryption | Check of the other side |
 | --- | --- | --- |
-| Browser to cesweb | TLS 1.2 or 1.3 (nginx, Let's Encrypt) | the browser checks the certificate |
+| Browser to cesweb | HTTPS (Caddy) | the browser checks the certificate |
 | Browser to fc | HTTPS (Caddy) | the browser checks the certificate |
-| nginx to cesweb; Caddy to the fc application | none (HTTP on loopback) | loopback |
+| Caddy to cesweb and to the fc application | none (HTTP on loopback) | loopback |
 | CES server to a model API (`builtin:think`) | HTTPS (OpenSSL) | certificate and host name. Plain `http://` is accepted for a local model server. |
 | CES server to a mail relay (`builtin:mail`) | STARTTLS when the relay offers it | none: the certificate is not checked. With no STARTTLS, `AUTH LOGIN` goes in clear. |
 | CES server to a program process | none (a Unix socket) | the file permissions of the socket |
@@ -229,17 +229,13 @@ The CES wire has no encryption: MINX, RUDP, the requests on the main port and Ce
 
 ## 10. Gateways and custodians
 
-**cesweb.** It reads files and dials programs with its own wallet, and pays for them. Its allowlist, `CESWEB_ALLOW_HOSTS`, lists the servers that it dials. An empty list lets it dial each server that has a public address, and `CESWEB_ALLOW_PRIVATE_HOSTS=1` adds private addresses.
+**cesweb.** It reads files and dials programs with its own wallet, and pays for them. It talks to one server, `node` in its configuration file, so a visitor cannot make it dial another one.
 
-Its web terminal (`/dev/dial`, a dev tool) is different. The person gives a private key to the page, and the page puts it in WebCrypto as an ed25519 key that cannot be exported. The page signs the bind and the `ATTACH` itself, and cesweb relays the signatures to `cesh dial --extsign`. cesweb serves that page, so the key stays away from cesweb only while cesweb serves an honest page. The order of the control messages:
+**`cesh dial --extsign`.** A program that holds no key can relay the signatures of a key that another party holds. The order of the control messages:
 
-1. The browser sends its `hello` message (its key and the target).
-2. `cesh` sends the protocol name, reads the server hello, and prints `HELLO <server key> <challenge>`.
-3. cesweb sends `serverHello` to the browser. The challenge stays a decimal string end to end, because it can be above 2^53.
-4. The browser sends `sigs`: the bind signature and the `ATTACH` signature.
-5. `cesh` binds, attaches and prints `READY`. Then the channel is a raw pipe.
-
-The page signs for the server key that cesweb reports, and it has no field for an expected key. So the browser trusts cesweb for the identity of the server (rule 6).
+1. `cesh` sends the protocol name, reads the server hello, and prints `HELLO <server key> <challenge>`.
+2. The program gives the bind signature and the `ATTACH` signature of the key.
+3. `cesh` binds, attaches and prints `READY`. Then the channel is a raw pipe.
 
 **`cesproxy` and MinxProxy.** MinxProxy carries MINX over TCP to one UDP server. It forwards `MESSAGE` and `PROVE_WORK` only, so no RUDP or CesPlex goes through it. It rewrites the tickets and answers `GET_INFO` from its cache, so a client behind it takes the server key from the proxy (rule 6). `cesproxy` is the CES form of it: it checks the signatures and the proofs of work before it forwards. The `APPLICATION` lane does not go through it.
 
@@ -257,7 +253,7 @@ The page signs for the server key that cesweb reports, and it has no field for a
 | On the path, reading and sending | Change the bytes of a raw pipe that it sees, which the program takes as commands of the bound key. End that channel. Change an unsigned reply. For each client, answer in place of the server with the challenge of a channel that it opened at that same server. The server then binds that channel to the client's key (section 6). For a client with no expected key, do the same with the hello of another server, and relay the bind and the per-op verbs there (rule 5) | Use a signature at another server, or open a channel as another key at another server, if the client expects a key |
 | On the path, reading and sending | Move the presence of a key, with a copy of its old signed request | Spend for that key |
 | A server that a client dials | Read and answer the channel. If the client expects no key: relay the bind and the per-op verbs to another server (rule 5) | Use the client's bind or per-op verbs elsewhere, if the client expects a key |
-| A gateway (cesweb, MinxProxy) | All that it relays: read, change, choose the server key. cesweb: get the private key of a person, if it serves a changed page. | — |
+| A gateway (cesweb, MinxProxy) | All that it relays: read, change, choose the server key | — |
 | A custodian (fc) | Sign for its users; mint on its ledger server | — |
 | A program on a server | Speak as its server through `SYS_RPC`; bill each account of its server, if it controls its process; on a server that runs it as the server's own user, own the server, if it escapes the sandbox | Get a bind of a visitor for another program or server |
 | A server | Bill and pay as it likes, in its own ledger | Change another server's ledger |

@@ -100,8 +100,8 @@ tests/              Boost.Test suites compiled into one cestests binary
 tools/cesnet.mjs    network orchestrator (init/up/down/destroy)
 tools/cesnetbot.mjs parallel traffic simulator + conservation check
 tools/cesnet_proc.mjs process helpers that both tools share
-cesweb/             L3 HTTP gateway (Node) serving CES files plus a /dev
-                    terminal via the cesh CLI; self-contained, own CLAUDE.md
+cesweb/             L3 HTTP/WebSocket gateway (Node) serving the files and
+                    services of one CES server; self-contained, own CLAUDE.md
 ```
 
 ## Data model: the ledger tables
@@ -488,7 +488,7 @@ cesbench: in-process benchmark. Server and client in one binary. Tunes `threads`
 
 cesvmbench: CesVM interpreter benchmark (sections: prog/ops/sys/crypto; compares fast vs reference core). Run on release builds; numbers in docs/cesvm-perf.md.
 
-cesweb: HTTP gateway (Node) serving a server's L2 files to browsers, plus a `/dev` terminal into L2 programs; shells out to `cesh`. Lives in `cesweb/` with its own CLAUDE.md. Distinct from the in-server `webadmin` dashboard: cesweb is an external Node proxy to the L2 file store; webadmin is the embedded loopback operator UI.
+cesweb: HTTP and WebSocket gateway (Node) serving the L2 files and Compute Services of one server to browsers, through `cesh rpc` and `cesh dial`. Lives in `cesweb/` with its own CLAUDE.md. Distinct from the in-server `webadmin` dashboard: cesweb is an external Node proxy; webadmin is the embedded loopback operator UI.
 
 cesluajitd / cescompmockd: compute children spawned by the supervisor. Default `cesluajitd` (LuaJIT); `cescompmockd` is a no-Lua plumbing-test stub.
 
