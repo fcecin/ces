@@ -990,17 +990,20 @@ bool writeSidecar(const std::filesystem::path& path, const Sidecar& s) {
   static std::atomic<uint64_t> tmpSeq{1};
   std::filesystem::path tmp = path;
   tmp += ".tmp." + std::to_string(tmpSeq.fetch_add(1, std::memory_order_relaxed));
+  bool written = false;
   {
     std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
     if (!f) return false;
     f << tbl << '\n';
-    if (!f.good()) return false;
-    f.flush();
+    f.flush();   // a full disk shows only here
+    written = f.good();
   }
   std::error_code ec;
-  std::filesystem::rename(tmp, path, ec);
-  if (ec) std::filesystem::remove(tmp, ec);
-  return !ec;
+  if (written) std::filesystem::rename(tmp, path, ec);
+  if (written && !ec) return true;
+  // The old sidecar stays. It has the only copy of the program key.
+  std::filesystem::remove(tmp, ec);
+  return false;
 }
 
 bool readSidecar(const std::filesystem::path& path, Sidecar& s) {
@@ -1192,8 +1195,8 @@ bool writeStoreMeta(FileHandler* fh, const std::filesystem::path& path,
     if (!f) return false;
     const std::string body = oss.str();
     f.write(body.data(), body.size());
-    if (!f.good()) return false;
     f.flush();
+    if (!f.good()) return false;
   }
   std::error_code ec;
   std::filesystem::rename(tmp, path, ec);
@@ -1279,17 +1282,13 @@ uint64_t heldFor(CesServer* server, const Sidecar& sc) {
 // Roll rent forward on a file up to now. Mutates `sc` in place.
 //
 // - If the file can cover the owed rent: deducts it, advances
-//   `last_rent_us`, returns true. Caller is responsible for writing
-//   the updated sidecar to disk (bundles nicely with the op's own
-//   sidecar update, if any).
+//   `last_rent_us` in the sidecar on disk, returns true.
 // - If the owed rent exceeds balance: deletes content + sidecar on
 //   disk, bumps store meta (-1 file, -size bytes), returns false.
 //   Caller should treat this as CES_ERROR_FILE_NOT_FOUND for the
 //   in-flight op.
 // - If owed is zero (same microsecond, free-tier, etc.): no-op,
-//   returns true. Caller may skip writing the sidecar.
-// `*charged` is true when rent was debited. The caller then writes the
-// sidecar, or the next charge takes the same rent again.
+//   returns true.
 // True iff sc.program_pubkey is non-zero (the file has a program account).
 bool sidecarHasProgramAccount(const Sidecar& sc) {
   for (auto b : sc.program_pubkey)
@@ -1511,12 +1510,9 @@ bool chargeRentOrDelete(CesServer* server,
                         const std::filesystem::path& sPath,
                         Sidecar& sc,
                         int64_t feeRent,
-                        const std::string& dir,
-                        bool* charged = nullptr) {
-  if (charged) *charged = false;
+                        const std::string& dir) {
   // /s/ files are unmetered. Never accrue rent, never die of
-  // exhaustion. Caller may skip writing the sidecar (last_rent_us
-  // is never advanced).
+  // exhaustion.
   if (isServerZone(sc.name)) return true;
   // A kv file pays rent per cell only (sweepKvRent).
   if (sc.type == kFileTypeKv) return true;
@@ -1543,8 +1539,14 @@ bool chargeRentOrDelete(CesServer* server,
     removeMeteredFile(server, dir, cPath, sPath, sc);
     return false;
   }
+  // Rent whose mark is not saved goes back and stays owed. Else each touch
+  // takes it again.
+  const Sidecar before = sc;
   markRentCharged(sc, now, indexNow);
-  if (charged) *charged = true;
+  if (!writeSidecar(sPath, sc)) {
+    sc = before;
+    creditProgramAccount(server, sc, owed);
+  }
   return true;
 }
 
@@ -1811,6 +1813,7 @@ void regenerateServerIndex(CesServer* server, const std::string& dir) {
     std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
     if (!f) { LOGWARNING << "/s/ index: open failed"; return; }
     f.write(html.data(), static_cast<std::streamsize>(html.size()));
+    f.flush();
     if (!f.good()) { LOGWARNING << "/s/ index: write failed"; return; }
   }
   fs::rename(tmp, cPath, ec);
@@ -2097,7 +2100,6 @@ WriteOutcome writeCore(CesServer* server, const std::string& name,
   if (isKvBacked(sc.type)) return { CES_ERROR_BAD_INPUT, 0 };
   if (!chargeRentOrDelete(server, cPath, sPath, sc, cfg.feeFileRent, cfg.cesFileStoreDir))
     return { CES_ERROR_FILE_NOT_FOUND, 0 };
-  writeSidecar(sPath, sc);     // persist rent advance immediately on all exit paths
   if (!isOwnerMatch(sc.owner_pubkey, caller))
     return { CES_ERROR_NOT_OWNER, 0 };
   if (offset > sc.size || offset + uint64_t(length) > sc.size)
@@ -2130,9 +2132,9 @@ WriteOutcome writeCore(CesServer* server, const std::string& name,
     if (std::fseek(fp, static_cast<long>(offset), SEEK_SET) != 0) {
       std::fclose(fp); return { CES_ERROR_INTERNAL, 0 };
     }
-    size_t wrote = std::fwrite(body.data(), 1, body.size(), fp);
-    std::fflush(fp); std::fclose(fp);
-    if (wrote != body.size()) return { CES_ERROR_INTERNAL, 0 };
+    const size_t wrote = std::fwrite(body.data(), 1, body.size(), fp);
+    if (std::fclose(fp) != 0 || wrote != body.size())
+      return { CES_ERROR_INTERNAL, 0 };
     Sidecar sc2{};
     if (!readSidecar(sPath, sc2)) return { CES_ERROR_INTERNAL, 0 };
     sc2.modified_us = std::max(sc2.modified_us + 1, getMicrosSinceEpoch());
@@ -2230,7 +2232,6 @@ ReadOutcome readCore(CesServer* server, const std::string& name,
   if (isKvBacked(sc.type)) return { CES_ERROR_BAD_INPUT, {} };
   if (!chargeRentOrDelete(server, cPath, sPath, sc, cfg.feeFileRent, cfg.cesFileStoreDir))
     return { CES_ERROR_FILE_NOT_FOUND, {} };
-  writeSidecar(sPath, sc);
   if (offset > sc.size || offset + uint64_t(length) > sc.size)
     return { CES_ERROR_BAD_INPUT, {} };
   if (maxPricePerKb && sc.price_per_kb > *maxPricePerKb)
@@ -2387,7 +2388,11 @@ DepositOutcome depositCore(CesServer* server, const std::string& name,
   if (status == CES_OK && (mutated || rentSettled)) {
     if (rentSettled) markRentCharged(sc, now, indexNow);
     if (mutated) sc.modified_us = std::max(sc.modified_us, now);
-    writeSidecar(sPath, sc);
+    // As in chargeRentOrDelete.
+    if (!writeSidecar(sPath, sc) && rentSettled) {
+      creditProgramAccount(server, sc, owed);
+      bal = addAmounts(bal, owed);
+    }
   }
   return { status, bal };
 }
@@ -2457,7 +2462,6 @@ WithdrawOutcome withdrawCore(CesServer* server, const std::string& name,
   if (sc.quarantined) return { CES_ERROR_FILE_NOT_FOUND, 0 };
   if (!chargeRentOrDelete(server, cPath, sPath, sc, cfg.feeFileRent, cfg.cesFileStoreDir))
     return { CES_ERROR_FILE_NOT_FOUND, 0 };
-  writeSidecar(sPath, sc);
   if (!isOwnerMatch(sc.owner_pubkey, caller))
     return { CES_ERROR_NOT_OWNER, 0 };
   minx::Hash prog{};
@@ -2539,7 +2543,6 @@ SetPriceOutcome setPriceCore(CesServer* server, const std::string& name,
   if (sc.quarantined) return { CES_ERROR_FILE_NOT_FOUND, 0 };
   if (!chargeRentOrDelete(server, cPath, sPath, sc, cfg.feeFileRent, cfg.cesFileStoreDir))
     return { CES_ERROR_FILE_NOT_FOUND, 0 };
-  writeSidecar(sPath, sc);
   if (!isOwnerMatch(sc.owner_pubkey, caller))
     return { CES_ERROR_NOT_OWNER, 0 };
 
@@ -2623,8 +2626,6 @@ StatOutcome statCore(CesServer* server, const std::string& name,
     return { reservedPath ? CES_ERROR_QUARANTINED : CES_ERROR_FILE_NOT_FOUND, {}, 0, 0, 0, 0, 0 };
   if (!chargeRentOrDelete(server, cPath, sPath, sc, cfg.feeFileRent, cfg.cesFileStoreDir))
     return { CES_ERROR_FILE_NOT_FOUND, {}, 0, 0, 0, 0, 0 };
-  // Persist the rent advance. A kv file has none.
-  if (sc.type != kFileTypeKv) writeSidecar(sPath, sc);
   // For a kv-backed file the reported size is its live data (the counter), not
   // the sidecar's disk-use estimate.
   uint64_t reportSize = sc.size;
@@ -2710,7 +2711,6 @@ DeleteOutcome deleteCore(CesServer* server, const std::string& name,
   if (sc.quarantined) return { CES_ERROR_FILE_NOT_FOUND, 0 };
   if (!chargeRentOrDelete(server, cPath, sPath, sc, cfg.feeFileRent, cfg.cesFileStoreDir))
     return { CES_ERROR_FILE_NOT_FOUND, 0 };
-  writeSidecar(sPath, sc);
   if (!isOwnerMatch(sc.owner_pubkey, caller))
     return { CES_ERROR_NOT_OWNER, 0 };
 
@@ -2825,7 +2825,6 @@ AppendOutcome appendCore(CesServer* server, const std::string& name,
   if (isKvBacked(sc.type)) return { CES_ERROR_BAD_INPUT, 0, 0 };
   if (!chargeRentOrDelete(server, cPath, sPath, sc, cfg.feeFileRent, cfg.cesFileStoreDir))
     return { CES_ERROR_FILE_NOT_FOUND, 0, 0 };
-  writeSidecar(sPath, sc);
   if (!isOwnerMatch(sc.owner_pubkey, caller))
     return { CES_ERROR_NOT_OWNER, 0, 0 };
   if (length > kMaxFileSize - sc.size) return { CES_ERROR_BAD_INPUT, 0, 0 };
@@ -2872,9 +2871,9 @@ AppendOutcome appendCore(CesServer* server, const std::string& name,
   if (std::fseek(fp, static_cast<long>(oldSize), SEEK_SET) != 0) {
     std::fclose(fp); return { CES_ERROR_INTERNAL, 0, 0 };
   }
-  size_t wrote = std::fwrite(body.data(), 1, body.size(), fp);
-  std::fflush(fp); std::fclose(fp);
-  if (wrote != body.size()) return { CES_ERROR_INTERNAL, 0, 0 };
+  const size_t wrote = std::fwrite(body.data(), 1, body.size(), fp);
+  if (std::fclose(fp) != 0 || wrote != body.size())
+    return { CES_ERROR_INTERNAL, 0, 0 };
   Sidecar sc2{};
   if (!readSidecar(sPath, sc2)) return { CES_ERROR_INTERNAL, 0, 0 };
   sc2.size = oldSize + length;
@@ -2966,7 +2965,6 @@ ResizeOutcome resizeCore(CesServer* server, const std::string& name,
   if (isKvBacked(sc.type)) return { CES_ERROR_BAD_INPUT, 0, 0 };
   if (!chargeRentOrDelete(server, cPath, sPath, sc, cfg.feeFileRent, cfg.cesFileStoreDir))
     return { CES_ERROR_FILE_NOT_FOUND, 0, 0 };
-  writeSidecar(sPath, sc);
   if (!isOwnerMatch(sc.owner_pubkey, caller))
     return { CES_ERROR_NOT_OWNER, 0, 0 };
 
@@ -3660,7 +3658,6 @@ uint8_t resolveSourceForBilling(CesServer* server, const std::string& sourceName
   if (sc.quarantined) return CES_ERROR_FILE_NOT_FOUND;
   if (!chargeRentOrDelete(server, cPath, sPath, sc, cfg.feeFileRent, cfg.cesFileStoreDir))
     return CES_ERROR_FILE_NOT_FOUND;
-  writeSidecar(sPath, sc);
   std::memcpy(outProg.data(), sc.program_pubkey.data(), 32);
   outMetered = true;
   return CES_OK;
@@ -4125,7 +4122,6 @@ SealOutcome sealCasCore(CesServer* server, const std::string& sourceName,
     return { CES_ERROR_BAD_INPUT, false, {}, 0 };
   if (!chargeRentOrDelete(server, srcCPath, srcSPath, sc, cfg.feeFileRent, cfg.cesFileStoreDir))
     return { CES_ERROR_FILE_NOT_FOUND, false, {}, 0 };
-  writeSidecar(srcSPath, sc);
 
   // Charge feeQuery + read-proportional hashing cost BEFORE touching disk bytes
   // so unpaid accounts cannot trigger free hashing I/O.
@@ -5056,7 +5052,6 @@ bool FileHandler::readOwnerAndBalance(
     // chargeRentOrDelete already fired notifyDeletion + removed disk.
     return false;
   }
-  if (!writeSidecar(sPath, sc)) return false;
   outOwnerPubkey = sc.owner_pubkey;
   outFileBalance = readProgramAccountBalance(server, sc);
   return true;
@@ -5082,7 +5077,7 @@ bool FileHandler::creditBalance(const std::string& name, uint64_t amount) {
   }
   creditProgramAccount(server, sc, amount);
   sc.modified_us = std::max(sc.modified_us, getMicrosSinceEpoch());
-  if (!writeSidecar(sPath, sc)) return false;
+  writeSidecar(sPath, sc);
   return true;
 }
 
@@ -5097,16 +5092,14 @@ bool FileHandler::getProgramHash(
   Sidecar sc{};
   if (!readSidecar(sPath, sc)) return false;
   if (sc.quarantined) return false;
-  bool rentCharged = false;
   if (!chargeRentOrDelete(server, cPath, sPath, sc, cfg.feeFileRent,
-                          cfg.cesFileStoreDir, &rentCharged)) {
+                          cfg.cesFileStoreDir)) {
     return false;
   }
 
   // Permanent Compute Service: content path is a logkv directory, not Lua code.
   // Hash sha256(code_bytes || service_path) directly from service_code_path.
   if (sc.type == kFileTypeService) {
-    if (rentCharged && !writeSidecar(sPath, sc)) return false;
     std::string code;
     std::array<uint8_t, 32> codeSha{};
     if (readCodeBytesAndSha256(sc.service_code_path, sc.owner_pubkey, code, codeSha) != CES_OK)
@@ -5129,7 +5122,6 @@ bool FileHandler::getProgramHash(
   bool cached = false;
   for (auto b : sc.program_hash) if (b != 0) { cached = true; break; }
   if (cached) {
-    if (!writeSidecar(sPath, sc)) return false; // persist rent advance
     outHash = sc.program_hash;
     return true;
   }
@@ -5189,9 +5181,8 @@ bool FileHandler::debitBalance(const std::string& name, uint64_t amount,
   Sidecar sc{};
   if (!readSidecar(sPath, sc)) return false;
   if (sc.quarantined) return false;
-  bool rentCharged = false;
   if (!chargeRentOrDelete(server, cPath, sPath, sc, cfg.feeFileRent,
-                          cfg.cesFileStoreDir, &rentCharged)) {
+                          cfg.cesFileStoreDir)) {
     return false; // chargeRentOrDelete already notified
   }
 
@@ -5202,9 +5193,9 @@ bool FileHandler::debitBalance(const std::string& name, uint64_t amount,
         server, sc, amount, serviceComputeReserve(), collectPartial);
     if (d == ServiceDebit::Paid) {
       sc.modified_us = std::max(sc.modified_us, getMicrosSinceEpoch());
-      return writeSidecar(sPath, sc);
+      writeSidecar(sPath, sc);
+      return true;
     }
-    if (rentCharged) writeSidecar(sPath, sc);
     if (d == ServiceDebit::Deferred && deferred) *deferred = true;
     return false;
   }
@@ -5216,7 +5207,6 @@ bool FileHandler::debitBalance(const std::string& name, uint64_t amount,
   // ends. When they cover the shortfall the file stays: the debit fails and
   // the caller can try again later.
   if (insufficient && debit.newBalance + heldFor(server, sc) >= amount) {
-    if (rentCharged) writeSidecar(sPath, sc);
     if (deferred) *deferred = true;
     return false;
   }
@@ -5244,8 +5234,8 @@ bool FileHandler::debitBalance(const std::string& name, uint64_t amount,
     return false;
   }
   sc.modified_us = std::max(sc.modified_us, getMicrosSinceEpoch());
-  if (!writeSidecar(sPath, sc)) return false;
-  return true;
+  writeSidecar(sPath, sc);
+  return true;   // the credits moved, also when only the time stamp is not saved
 }
 
 void FileHandler::registerDeletionCallback(
@@ -6343,6 +6333,7 @@ void seedBuiltinSite(CesServer* server, const std::string& dir) {
       std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
       if (!out) { LOGWARNING << "/s/ site open failed" << SVAR(name); continue; }
       out.write(f.content.data(), static_cast<std::streamsize>(f.content.size()));
+      out.flush();
       if (!out.good()) { LOGWARNING << "/s/ site write failed" << SVAR(name); continue; }
     }
     fs::rename(tmp, cPath, ec);
@@ -6641,6 +6632,7 @@ bool FileHandler::writeServerFile(const std::string& name, const std::string& co
     std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
     if (!f) return false;
     f.write(content.data(), static_cast<std::streamsize>(content.size()));
+    f.flush();
     if (!f.good()) return false;
   }
   std::filesystem::rename(tmp, cPath, ec);
@@ -6699,7 +6691,6 @@ uint8_t FileHandler::readCodeBytesAndSha256(
   if (sc.type != kFileTypeFlat) return CES_ERROR_BAD_INPUT;
   if (!chargeRentOrDelete(server_, cPath, sPath, sc, cfg.feeFileRent, dir))
     return CES_ERROR_FILE_NOT_FOUND;
-  if (!isServerZone(codePath)) writeSidecar(sPath, sc);
 
   const bool isOwner = (sc.owner_pubkey == callerPubkey);
   if (sc.price_per_kb > 0 && !isOwner) return CES_ERROR_NOT_OWNER;
@@ -6738,12 +6729,9 @@ bool FileHandler::readServiceMeta(const std::string& path, ServiceMeta& out,
   if (!requireService && !hasProgramAccount(sc.type)) return false;
   if (sc.type == kFileTypeService) {
     // Roll the shell rent: a service that cannot pay does not resolve.
-    bool rentCharged = false;
     if (!chargeRentOrDelete(server_, resolveContentPath(dir, path),
                             resolveSidecarPath(dir, path), sc, cfg.feeFileRent,
-                            dir, &rentCharged))
-      return false;
-    if (rentCharged && !writeSidecar(resolveSidecarPath(dir, path), sc))
+                            dir))
       return false;
   }
   out = sidecarToServiceMeta(sc);

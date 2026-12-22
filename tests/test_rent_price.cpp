@@ -324,4 +324,31 @@ BOOST_AUTO_TEST_CASE(RentIndex_SurvivesRestart) {
   BOOST_CHECK_EQUAL(fh()->rentBp(), 625);
 }
 
+// A touch on a full disk cannot save the sidecar. The old one stays, with the
+// owner and the key of the balance, and the rent is taken one time only.
+BOOST_AUTO_TEST_CASE(AFullDiskKeepsTheSidecar) {
+  fh()->_testPinRentBp(10000);
+  const std::string a = "/h/" + ownerKey.getPublicKeyHexStr() + "/a";
+  const uint64_t hour = rentFor(kMiB, 10000, kHourUs);   // 43690
+  CES_REQUIRE_OK(create(a, kMiB, upfrontAt(kMiB, 10000) + 10 * hour));
+  ageFile(a, kHourUs, 10000);
+
+  CesFileClient::StatInfo info;
+  uint8_t rc[3] = {};
+  {
+    FullDisk full;
+    for (uint8_t& r : rc) r = stat(a, info);
+  }
+  for (uint8_t r : rc) CES_CHECK_OK(r);
+
+  CES_REQUIRE_OK(stat(a, info));
+  BOOST_CHECK(std::memcmp(info.ownerPubkey.data(),
+                          ownerKey.getPublicKeyAsHash().data(), 32) == 0);
+  BOOST_CHECK_LE(info.fileBalance, 9 * hour);
+  BOOST_CHECK_GE(info.fileBalance + 50, 9 * hour);
+  uint64_t files = 0, bytes = 0;
+  BOOST_REQUIRE(fh()->storeStats(files, bytes));
+  BOOST_CHECK_EQUAL(bytes, kMiB);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

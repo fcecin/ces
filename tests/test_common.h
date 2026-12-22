@@ -12,10 +12,12 @@
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
 #include <chrono>
+#include <csignal>
 #include <cstring>
 #include <iostream>
 #include <memory>
@@ -92,6 +94,23 @@ inline fs::path makeUniqueTempDir(const std::string& prefix) {
   fs::create_directories(dir);
   return dir;
 }
+
+/// A full disk for this process: a write to a file fails, and an open does not.
+/// Print nothing while it lives.
+struct FullDisk {
+  rlimit old{};
+  FullDisk() {
+    std::signal(SIGXFSZ, SIG_IGN);
+    ::getrlimit(RLIMIT_FSIZE, &old);
+    rlimit none = old;
+    none.rlim_cur = 0;
+    ::setrlimit(RLIMIT_FSIZE, &none);
+  }
+  ~FullDisk() {
+    ::setrlimit(RLIMIT_FSIZE, &old);
+    std::signal(SIGXFSZ, SIG_DFL);
+  }
+};
 
 inline minx::Hash makeHash(const std::string& s) {
   minx::Hash h;
