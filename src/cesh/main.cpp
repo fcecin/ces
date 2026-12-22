@@ -3862,7 +3862,8 @@ int ceshRun(int argc, char* argv[]) {
       if (result.success) {
         std::cout << "\nSuccess! Credit: " << result.credit << "\n";
       } else if (result.status == minx::MINX_SOLUTION_UNTIMELY) {
-        std::cout << "\nRejected (Untimely)\n";
+        std::cerr << "\nRejected (Untimely)\n";
+        return 1;
       } else if (result.status < 0) {
         std::cerr << "Mining failed to init\n";
         return 1;
