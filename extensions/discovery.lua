@@ -265,7 +265,8 @@ end
 local function blank(addr, source)
   return { addr = addr, pubkey = "", state = M.HEARD, rpc_port = 0,
            last_seen = 0, last_try = 0, recip = false, source = source or "?",
-           verified = false, fails = 0 }
+           verified = false, fails = 0,
+           promoted = false }   -- this agent made it a peer of the host
 end
 
 -- self_pubkey: our own server's 32-byte pubkey, so an address that turns out to
@@ -305,7 +306,10 @@ function Registry:seen(addr, pubkey, rpc_port, verified)
     self.byaddr[addr] = r
     self.order[#self.order + 1] = addr
   end
-  if pubkey and #pubkey == 32 then r.pubkey = pubkey end
+  if pubkey and #pubkey == 32 then
+    if r.pubkey ~= pubkey then r.promoted = false end   -- another server now
+    r.pubkey = pubkey
+  end
   if rpc_port and rpc_port > 0 then r.rpc_port = rpc_port end
   if verified ~= nil then r.verified = verified and true or false end
   r.fails = 0   -- a LIVE sighting is the only thing that clears the failure count
@@ -421,6 +425,16 @@ function Registry:promotable()
   return out
 end
 
+-- The servers that this agent made peers of the host. Only these are its to shed.
+function Registry:promoted()
+  local out = {}
+  for _, addr in ipairs(self.order) do
+    local r = self.byaddr[addr]
+    if r.promoted then out[#out + 1] = r end
+  end
+  return out
+end
+
 -- All known addresses, in insertion order. Read-only; for observability.
 function Registry:addrs() return self.order end
 
@@ -454,7 +468,8 @@ function Registry:serialize()
     lines[#lines + 1] = table.concat({
       addr, hex(r.pubkey), r.state, tostring(r.last_seen),
       tostring(r.last_try), r.recip and "1" or "0", r.source,
-      tostring(r.rpc_port or 0), r.verified and "1" or "0" }, "\t")
+      tostring(r.rpc_port or 0), r.verified and "1" or "0",
+      r.promoted and "1" or "0" }, "\t")
   end
   return table.concat(lines, "\n")
 end
@@ -502,7 +517,8 @@ function Registry:_load_unsafe()
           addr = addr, pubkey = unhex(f[2]), state = f[3] or M.HEARD,
           last_seen = tonumber(f[4]) or 0, last_try = tonumber(f[5]) or 0,
           recip = f[6] == "1", source = f[7] or "?",
-          rpc_port = tonumber(f[8]) or 0, verified = f[9] == "1", fails = 0 }
+          rpc_port = tonumber(f[8]) or 0, verified = f[9] == "1", fails = 0,
+          promoted = f[10] == "1" }
         self.order[#self.order + 1] = addr
         if #self.order >= MAX_RECORDS then break end         -- bounded on load too
       end
@@ -844,7 +860,8 @@ function Agent:backoff(novel)
 end
 
 -- Promote validated servers into the active peer set up to the target; shed the
--- least valuable (non-reciprocating) when over.
+-- least valuable (non-reciprocating) when over. Shed only what this agent
+-- promoted: the other peers are the operator's, or another extension's.
 function Agent:project()
   if not ces.peers then return end
   local me = ces.owner_pubkey and ces.owner_pubkey() or nil
@@ -864,6 +881,7 @@ function Agent:project()
       if count >= self.active_target then break end
       if not outbound[r.pubkey] and r.pubkey ~= me then
         if ces.add_peer(r.pubkey, r.addr) then
+          r.promoted = true
           outbound[r.pubkey] = { address = r.addr, pubkey = r.pubkey, inbound = false }
           count = count + 1
         end
@@ -873,10 +891,13 @@ function Agent:project()
 
   if count > self.active_target and ces.remove_peer then
     local over = count - self.active_target
-    for _, p in pairs(outbound) do
+    for _, r in ipairs(self.reg:promoted()) do
       if over <= 0 then break end
-      if p.pubkey and not p.inbound then
-        if ces.remove_peer(p.pubkey) then over = over - 1 end
+      local p = outbound[r.pubkey]
+      if p and not p.inbound and ces.remove_peer(p.pubkey) then
+        r.promoted = false
+        outbound[r.pubkey] = nil
+        over = over - 1
       end
     end
   end

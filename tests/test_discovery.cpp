@@ -7,6 +7,9 @@
 // extension launching, pinging, and promoting).
 
 #include "test_ext_common.h"
+#include "test_compute_wait.h"
+
+#include <ces/l2/compute_handler.h>
 
 using namespace ces;
 using namespace ces::exttest;
@@ -100,6 +103,33 @@ BOOST_AUTO_TEST_CASE(AnnounceReachesPeerOverGossipHub) {
 
   stopExt(c);
   stopExt(hub);
+  stopExt(a);
+}
+
+// discovery sheds only the peers that it added. The peers of the operator stay, also
+// when there are more of them than active_target.
+BOOST_AUTO_TEST_CASE(KeepsThePeersOfTheOperator) {
+  blog::init();
+  blog::set_level(blog::fatal);
+  const std::string conf =
+    "seeds =\nactive_target = 1\nmaint_ms = 200\ncrawl_ms = 60000"
+    "\nmin_peer_target = 0\npeer_min_credit = 0\nsave_ms = 600000\n";
+  ExtNode a;
+  startExtNode(a, 0, ces::e2e::findBinary("cesluajitd"), "discovery", conf);
+  for (int i = 1; i <= 3; ++i) {
+    minx::Hash key;
+    key.fill(static_cast<uint8_t>(i));
+    a.server->_testAddPeerWithRpc(key, "127.0.0.1:" + std::to_string(i),
+                                  boost::asio::ip::make_address("127.0.0.1"), 1);
+  }
+  uint64_t pid = 0;
+  BOOST_REQUIRE(waitUntil([&] {
+    for (const auto& s : a.server->computeHandler()->snapshot()) pid = s.pid;
+    return pid != 0;
+  }));
+  BOOST_REQUIRE(waitInstanceListening(*a.server, pid));
+  std::this_thread::sleep_for(std::chrono::seconds(2));   // ten rounds of maint
+  BOOST_CHECK_EQUAL(peerSet(a.server.get()).size(), 3u);
   stopExt(a);
 }
 
