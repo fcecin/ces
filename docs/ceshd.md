@@ -72,6 +72,7 @@ A home can hold `--home-mb` at most. Each file and each directory counts at leas
 - Files. The child can read `/usr`, `/lib`, `/lib64`, the files of the name resolver (`/etc/hosts`, `/etc/resolv.conf`, `/etc/nsswitch.conf`, `/etc/host.conf`, `/etc/gai.conf`), `/etc/localtime`, `/dev/null`, `/dev/urandom` and `/dev/random`. It can read and write its directory (its home or its scratch directory). It cannot see the other files of the host.
 - Programs. The child cannot start a program, not from the system directories and not from its directory. It does not need to, because it runs cesh in its own process. A command that starts a program fails: at its end, `cesh bootstrap` cannot start a shell.
 - Network. The child cannot open or accept a TCP connection, so `--proxy` cannot get to a local service. UDP stays open, because CES uses UDP.
+- Unix sockets. `cesh chat --connect` can connect only to a socket in the directory of the child. Landlock does not cover this, so cesh checks it.
 - Limits. The CPU time, the address space and the file size have limits (`--cpu`, `--mem-mb`, `--file-mb`). The child makes no core file.
 - Other processes. The child is not dumpable, so other processes of the same user cannot read its memory or its environment (the wallet). If ceshd ends, the child ends.
 

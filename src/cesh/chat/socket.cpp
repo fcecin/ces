@@ -166,10 +166,22 @@ bool socketAddress(const std::string& path, sockaddr_un& a, std::string& err) {
   return true;
 }
 
+// The directory of the sockets that connectTo takes; empty: any.
+std::string g_socketDir;
+
+bool underSocketDir(const std::string& path) {
+  if (g_socketDir.empty()) return true;
+  std::error_code ec;
+  const std::filesystem::path p = std::filesystem::weakly_canonical(path, ec);
+  if (ec) return false;
+  const std::filesystem::path d(g_socketDir);
+  return std::mismatch(d.begin(), d.end(), p.begin(), p.end()).first == d.end();
+}
+
 std::intptr_t connectTo(const std::string& path) {
   sockaddr_un a;
   std::string err;
-  if (!socketAddress(path, a, err)) return kInvalidSock;
+  if (!underSocketDir(path) || !socketAddress(path, a, err)) return kInvalidSock;
   std::intptr_t fd = createUnixSocket();
   if (fd == kInvalidSock) return kInvalidSock;
 #ifdef _WIN32
@@ -399,6 +411,12 @@ void ChatSocket::send(const std::string& type, const std::string& payload) {
     closeSock(conn_);
     conn_ = kInvalidSock;
   }
+}
+
+void limitSocketsTo(const std::string& dir) {
+  std::error_code ec;
+  g_socketDir = std::filesystem::weakly_canonical(dir, ec).string();
+  if (ec) g_socketDir = dir;
 }
 
 int chatClient(const std::string& path, const std::string& message) {

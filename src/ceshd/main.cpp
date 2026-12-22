@@ -18,6 +18,7 @@
 #include "ceshd.h"
 #include "jail.h"
 #include "cesh_run.h"
+#include "chat/socket.h"
 
 #include <ces/util/ctrlc.h>
 #include <ces/util/wallet.h>
@@ -170,6 +171,7 @@ void writeErr(const std::string& text) {
     writeErr("ceshd: " + e + "\n");
     ::_exit(126);
   }
+  ces::chat::limitSocketsTo(dir.string());   // Landlock does not cover a Unix socket
 
   std::vector<std::string> args{"cesh"};
   args.insert(args.end(), req.args.begin(), req.args.end());

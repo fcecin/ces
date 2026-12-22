@@ -71,4 +71,8 @@ private:
 // chat is not there).
 int chatClient(const std::string& path, const std::string& message);
 
+// From now on, connect only to sockets under `dir`. ceshd calls this in its
+// children: its Landlock rules do not cover a connect to a Unix socket.
+void limitSocketsTo(const std::string& dir);
+
 }  // namespace ces::chat

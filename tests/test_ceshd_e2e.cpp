@@ -607,6 +607,36 @@ BOOST_AUTO_TEST_CASE(RelativeHomes) {
   stop(h);
 }
 
+// `cesh chat --connect` reaches a socket in the home of the command, and no
+// other Unix socket of the host. Nobody answers it, so --timeout ends it.
+BOOST_AUTO_TEST_CASE(JailBlocksUnixSockets) {
+  const fs::path homes = tempDir / "sh";
+  fs::create_directories(homes);
+  Daemon t = start({"--timeout", "2", "--homes", homes.string()}, "u");
+  KeyPair k;
+  request(t.sock, {wallet(k), {"keys", "list"}});   // makes the home
+  auto reaches = [&](const fs::path& at, const std::string& name) {
+    int l = ::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    sockaddr_un a{};
+    a.sun_family = AF_UNIX;
+    const std::string path = at.string();
+    BOOST_REQUIRE_LT(path.size(), sizeof(a.sun_path));
+    std::memcpy(a.sun_path, path.c_str(), path.size() + 1);
+    BOOST_REQUIRE(::bind(l, reinterpret_cast<sockaddr*>(&a), sizeof(a)) == 0);
+    BOOST_REQUIRE(::listen(l, 4) == 0);
+    request(t.sock, {wallet(k), {"chat", "--connect", name, "credit", "5", "key"}});
+    int c = ::accept4(l, nullptr, nullptr, SOCK_NONBLOCK);
+    if (c >= 0)
+      ::close(c);
+    ::close(l);
+    return c >= 0;
+  };
+  const fs::path host = tempDir / "host.sock";
+  BOOST_CHECK(!reaches(host, host.string()));
+  BOOST_CHECK(reaches(homes / k.getPublicKeyHexStr() / "in.sock", "in.sock"));
+  stop(t);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 #endif  // CES_CESHD
