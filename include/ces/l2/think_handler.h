@@ -162,6 +162,9 @@ struct ThinkPayer {
   // `owner`, as the file's balance does at DELETE. "" = a plain account.
   std::string source;
   minx::Hash owner{};
+  // Credits that the hold must leave in the account: the reserve of a service
+  // for its shell rent (FileHandler::serviceComputeReserve). 0 = none.
+  uint64_t keep = 0;
 };
 
 class ThinkHandler : public CesPlexHandler {

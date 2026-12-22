@@ -594,6 +594,10 @@ ThinkOutcome ThinkHandler::callAndSettle(Job& job, ThinkBackend& backend,
   // one without the other.
   bool held = false;
   server->_l2Transact([&](LedgerTxn& tx) {
+    const int64_t bal = tx.balance(payer.account);
+    if (payer.keep > 0 &&
+        static_cast<U128>(bal > 0 ? bal : 0) < static_cast<U128>(hold) + payer.keep)
+      return;
     held = tx.debitAccount(payer.account, hold);   // burned; the unused part returns
     if (held) server->accountHolds().add(payer.account, hold);
   });

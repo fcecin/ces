@@ -475,6 +475,52 @@ BOOST_FIXTURE_TEST_CASE(HostThink_PromptOverFrameCapRefused,
   BOOST_CHECK_EQUAL(backend->calls.load(), 0);
 }
 
+// A service buys a think call only from the credits above the reserve for its
+// shell rent, as it buys each other thing.
+BOOST_FIXTURE_TEST_CASE(HostThink_AServiceKeepsItsReserve, ThinkLuaFixture) {
+  deploy(path("svc.lua"),
+         "function on_l2call()\n"
+         "  local r, rc = ces.think('hi')\n"
+         "  return r or ('error ' .. rc)\n"
+         "end\n"
+         "ces.run()\n");
+  CesComputeClient cc;
+  cc.setServerPubkey(server->_serverKeyPair().getPublicKeyAsHash());
+  CES_REQUIRE_OK(cc.connect("localhost", rpcPort, ownerKey));
+  CesComputeClient::ServiceCreateParams p;
+  p.path = path("svc");
+  p.codePath = path("svc.lua");
+  p.initialDeposit = 10'000'000;
+  p.tier = static_cast<uint8_t>(ServiceTier::Dedicated);
+  p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::Manual);
+  p.autoStart = true;
+  CesComputeClient::ServiceCreateResult cr;
+  CES_REQUIRE_OK(cc.serviceCreate(p, cr));
+
+  minx::Hash prog;
+  std::memcpy(prog.data(), cr.programPubkey.data(), 32);
+  auto wallet = [&] { return server->_l2ProgramAccountBalanceSync(prog); };
+  auto setWallet = [&](int64_t want) {
+    const int64_t have = wallet();
+    if (have > want)
+      BOOST_REQUIRE(server->_l2DebitProgramAccountSync(prog, have - want).ok);
+    if (have < want) server->_l2CreditProgramAccountSync(prog, want - have);
+  };
+  auto ask = [&] {
+    ces::Bytes rep;
+    CES_REQUIRE_OK(cc.callByName(p.path, 0, {}, rep));
+    return std::string(rep.begin(), rep.end());
+  };
+  const int64_t need = static_cast<int64_t>(server->fileHandler()->serviceComputeReserve() +
+                                            thinkHold(kFees, 2, kMaxOut));
+  setWallet(need - 1);
+  BOOST_CHECK_EQUAL(ask(), "error " + std::to_string(int(CES_ERROR_INSUFFICIENT_BALANCE)));
+  BOOST_CHECK_EQUAL(wallet(), need - 1);
+  setWallet(need);
+  BOOST_CHECK_EQUAL(ask(), "Hello, world.");
+  cc.disconnect();
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 BOOST_AUTO_TEST_SUITE(ThinkLuaNoMountTests)

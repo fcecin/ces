@@ -622,6 +622,15 @@ struct LaunchSlot {
 
 namespace {
 
+// The credits that a purchase of this program leaves in its wallet. Only a
+// service outside /s/ has such a reserve.
+uint64_t purchaseReserve(const Instance& inst) {
+  CesServer* sv = inst.owner ? inst.owner->server_ : nullptr;
+  FileHandler* fh = sv ? sv->fileHandler() : nullptr;
+  if (!fh || !inst.isService || isServerZone(inst.sourceName)) return 0;
+  return fh->serviceComputeReserve();
+}
+
 inline bool instConnected(const Instance& inst) {
   return inst.peer != nullptr || (inst.worker != nullptr && !inst.worker->dead);
 }
@@ -1626,7 +1635,7 @@ void handleChildFrame(std::shared_ptr<Instance> inst) {
     if (sv && sv->mailHandler()) {
       minx::Hash payer;
       std::memcpy(payer.data(), inst->programPubkey.data(), 32);
-      sv->mailHandler()->mailSubmit(payer, to, subj, bdy, path);
+      sv->mailHandler()->mailSubmit(payer, to, subj, bdy, path, purchaseReserve(*inst));
     }
     return;
   }
@@ -2019,6 +2028,7 @@ void handleChildApiCall(std::shared_ptr<Instance> inst,
     std::memcpy(payer.account.data(), inst->programPubkey.data(), 32);
     payer.source = inst->sourceName;
     std::memcpy(payer.owner.data(), inst->ownerPk.data(), 32);
+    payer.keep = purchaseReserve(*inst);
     th->submit(payer,
                ThinkInput{std::string(reinterpret_cast<const char*>(mbody + 4), plen)},
                std::make_shared<InstanceThinkSink>(

@@ -128,7 +128,8 @@ void MailHandler::serve(std::shared_ptr<minx::RudpStream> stream,
 uint8_t MailHandler::mailSubmit(const minx::Hash& payer, const std::string& to,
                                 const std::string& subject,
                                 const std::string& text,
-                                const std::string& attachmentPath) {
+                                const std::string& attachmentPath,
+                                uint64_t keep) {
   const auto& cfg = server_->_config();
   // smtpSend refuses a line break in a header field, so say it here, before
   // the fee.
@@ -151,7 +152,7 @@ uint8_t MailHandler::mailSubmit(const minx::Hash& payer, const std::string& to,
   const uint64_t price = ceilMB(encoded) * cfg.mailFeePerMB;
   // A mail that waits for the relay is in memory.
   if (!server_->mailHasRoom(text.size() + attSize)) return CES_ERROR_QUEUE_FULL;
-  if (!server_->mailChargeSync(payer, price))
+  if (!server_->mailChargeSync(payer, price, keep))
     return CES_ERROR_INSUFFICIENT_BALANCE;
 
   // Charged (fee burned). Now do the encode/send work.

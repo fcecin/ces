@@ -36,10 +36,11 @@ class MailHandler : public CesPlexHandler {
   void stop() { stopped_ = true; }
 
   // estimate -> max-size gate -> burn `payer` -> read attachment -> send.
-  // `payer` is the account charged (burned). Returns a CES status.
+  // `payer` is the account charged (burned), and the fee leaves `keep` in it
+  // (the reserve of a service). Returns a CES status.
   uint8_t mailSubmit(const minx::Hash& payer, const std::string& to,
                      const std::string& subject, const std::string& text,
-                     const std::string& attachmentPath);
+                     const std::string& attachmentPath, uint64_t keep = 0);
 
  private:
   CesServer* server_ = nullptr;

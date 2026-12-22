@@ -198,6 +198,15 @@ BOOST_AUTO_TEST_CASE(Submit_LineBreakInAHeader_RefusedBeforeCharge) {
   BOOST_CHECK(!rec.got);
 }
 
+// The fee leaves the credits that the payer must keep.
+BOOST_AUTO_TEST_CASE(Submit_LeavesWhatThePayerMustKeep) {
+  const int64_t have = balance();   // a mail costs 1'000'000
+  BOOST_CHECK_EQUAL(mail()->mailSubmit(me(), "u@example.com", "Hi", "B", "", have - 999'999),
+                    CES_ERROR_INSUFFICIENT_BALANCE);
+  BOOST_CHECK_EQUAL(balance(), have);
+  CES_CHECK_OK(mail()->mailSubmit(me(), "u@example.com", "Hi", "B", "", have - 1'000'000));
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 BOOST_FIXTURE_TEST_SUITE(MailTooBigTests, MailTinyMaxFixture)

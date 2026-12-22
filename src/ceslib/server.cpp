@@ -6500,12 +6500,13 @@ void CesServer::_testSetMailSink(std::function<void(const MailMessage&)> sink) {
   mailSink_ = std::move(sink);
 }
 
-bool CesServer::mailChargeSync(const minx::Hash& payer, uint64_t price) {
+bool CesServer::mailChargeSync(const minx::Hash& payer, uint64_t price,
+                               uint64_t keep) {
   if (price == 0) return true;
-  return logicSync([this, payer, price]() {
+  return logicSync([this, payer, price, keep]() {
     HashPrefix id = Account::getMapKey(payer);
     ActiveAccount acc = accounts_.get(id);
-    if (!acc.exists() || acc.balance() < static_cast<int64_t>(price))
+    if (!acc.exists() || acc.balance() < static_cast<int64_t>(price + keep))
       return false;
     _burnInner(payer, static_cast<int64_t>(price));   // debit + destroy (burn)
     return true;

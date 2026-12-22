@@ -1624,10 +1624,10 @@ public:
   void _testSetMailSink(std::function<void(const MailMessage&)> sink);
 
   // Charge (burn) `price` from `payer` for one outbound mail. Returns false if
-  // the account can't cover it (the send is denied, nothing burned). Blocking;
+  // the account can't cover it and leave `keep` (nothing is burned then). Blocking;
   // runs the check-and-burn atomically on the logic strand. No payee -- the fee
   // is destroyed (anti-spam), never credited.
-  bool mailChargeSync(const minx::Hash& payer, uint64_t price);
+  bool mailChargeSync(const minx::Hash& payer, uint64_t price, uint64_t keep = 0);
 #endif  // CES_MAIL
 
   // Charge (burn) `price` from `payer` for builtin:audit. Returns false if the
