@@ -65,6 +65,16 @@ std::string buildTextScanBuffer(const ces::Bytes& bytes) {
   return out;
 }
 
+// A plain picture (one colour, or a line of text on white) has few set bits in
+// its hash, so all plain pictures are near each other. Such a hash does not name
+// one picture. 40 is more than two times the match distance of 18.
+constexpr int kMinPHashSetBits = 40;
+
+bool phashNamesOnePicture(const std::string& phashHex) {
+  static const std::string kZero(64, '0');
+  return hammingDistanceHex256(phashHex, kZero) >= kMinPHashSetBits;
+}
+
 }  // namespace
 
 bool isLikelyText(const ces::Bytes& bytes) {
@@ -573,6 +583,8 @@ bool Stage0Filter::lookupFlaggedPHash(const std::string& phashHex,
   if (phashHex.size() != 64) return false;
   std::lock_guard<std::mutex> lk(mu_);
   for (const auto& fp : flaggedPHashes_) {
+    // An older rules.json can hold such a hash.
+    if (!phashNamesOnePicture(fp.phashHex)) continue;
     if (hammingDistanceHex256(phashHex, fp.phashHex) <= maxHammingDist) {
       out.score = fp.score;
       out.category = fp.category;
@@ -588,6 +600,7 @@ void Stage0Filter::storeFlaggedPHash(const std::string& phashHex,
                                      uint32_t score,
                                      const std::string& category) {
   if (phashHex.size() != 64) return;
+  if (!phashNamesOnePicture(phashHex)) return;
   std::lock_guard<std::mutex> lk(mu_);
   for (const auto& fp : flaggedPHashes_) {
     if (fp.phashHex == phashHex) return;

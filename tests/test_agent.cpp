@@ -1251,6 +1251,35 @@ BOOST_AUTO_TEST_CASE(ContentMonitorDataAndControlPlaneSeparation) {
 
 #endif  // CES_AGENT
 
+// A flagged picture with a plain background must not match other plain pictures.
+BOOST_AUTO_TEST_CASE(APlainPictureIsNoPerceptualMatch) {
+  using namespace ces::agent;
+  uint8_t lineOnWhite[17 * 16];
+  uint8_t plain[17 * 16];
+  uint8_t detail[17 * 16];
+  std::memset(lineOnWhite, 255, sizeof(lineOnWhite));
+  std::memset(plain, 128, sizeof(plain));
+  for (int x = 0; x < 17; ++x) {
+    if (x % 2 == 0) lineOnWhite[x] = 200;   // one line of text, in the first row
+    for (int y = 0; y < 16; ++y)
+      detail[y * 17 + x] = ((x + y) % 2) ? 200 : 40;
+  }
+  const std::string hLine = computeDHash256FromGray17x16(lineOnWhite);
+  const std::string hPlain = computeDHash256FromGray17x16(plain);
+  const std::string hDetail = computeDHash256FromGray17x16(detail);
+  BOOST_REQUIRE_LE(hammingDistanceHex256(hLine, hPlain), 18);
+
+  Stage0Filter f;
+  CachedVerdict out;
+  f.storeFlaggedPHash(hLine, 950, "policy");
+  BOOST_CHECK(!f.lookupFlaggedPHash(hPlain, out));
+
+  // A picture with detail still matches.
+  f.storeFlaggedPHash(hDetail, 950, "policy");
+  BOOST_CHECK(f.lookupFlaggedPHash(hDetail, out));
+  BOOST_CHECK(!f.lookupFlaggedPHash(hPlain, out));
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 #ifdef CES_AGENT
