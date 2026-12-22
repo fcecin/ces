@@ -316,6 +316,20 @@ void CesClientAsync::sweep() {
   auto now = std::chrono::steady_clock::now();
   bool anyActive = false;
 
+  // An op that still waits for a channel ends at its deadline too. A peer that
+  // never answers the handshake would keep it, and this timer, for ever.
+  for (auto it = queue_.begin(); it != queue_.end();) {
+    if (it->deadline == std::chrono::steady_clock::time_point{} ||
+        now < it->deadline) {
+      ++it;
+      continue;
+    }
+    --pendingCount_;
+    QueuedOp done = std::move(*it);
+    it = queue_.erase(it);
+    fireOpCallback(done, CES_ERROR_TIMEOUT, 0);
+  }
+
   for (auto& ch : channels_) {
     if (ch.state == ChState::Handshaking) {
       anyActive = true;

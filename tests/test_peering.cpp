@@ -2096,6 +2096,31 @@ BOOST_AUTO_TEST_CASE(AProbeSaysNothingAboutANewAddress) {
   bfs::remove_all(dir, ec);
 }
 
+// An operation ends at its limit also when the peer never answers the handshake.
+BOOST_AUTO_TEST_CASE(AnOperationToASilentPeerEnds) {
+  boost::asio::io_context io;
+  boost::asio::ip::udp::socket silent(
+    io, boost::asio::ip::udp::endpoint(
+          boost::asio::ip::make_address("127.0.0.1"), 0));   // never answers
+  ces::KeyPair kpA, peer;
+  SettlementSender a(silent.local_endpoint().port(), kpA,
+                     peer.getPublicKeyAsHash());
+  minx::Hash msgId;
+  msgId.fill(0x61);
+  auto p = std::make_shared<std::promise<std::pair<uint8_t, uint64_t>>>();
+  auto f = p->get_future();
+  a.client->gossip(kpA.getPublicKeyAsHash(), msgId, minx::Hash{}, 1000,
+                   ces::Bytes{'x'}, [p](uint8_t rc, uint64_t paid) {
+                     p->set_value({rc, paid});
+                   });
+  BOOST_REQUIRE_MESSAGE(
+    f.wait_for(std::chrono::seconds(12)) == std::future_status::ready,
+    "the gossip never ended");
+  const auto [rc, paid] = f.get();
+  BOOST_CHECK_EQUAL(int(rc), int(CES_ERROR_TIMEOUT));
+  BOOST_CHECK_EQUAL(paid, 0u);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 // Resolver::fillHost — give an advertised peer address a routable host from the
