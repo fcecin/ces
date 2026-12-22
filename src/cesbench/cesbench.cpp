@@ -27,7 +27,7 @@
 using namespace ces;
 namespace fs = boost::filesystem;
 
-constexpr size_t HUGE_BUFFER_SIZE = 4ULL * 1024 * 1024 * 1024;
+constexpr size_t HUGE_BUFFER_SIZE = (1 << 29) - 1;   // the largest that logkv takes
 constexpr uint64_t MAX_FLUSH = std::numeric_limits<uint64_t>::max();
 
 // Wait this many seconds for server replies before giving up on a bench run.
