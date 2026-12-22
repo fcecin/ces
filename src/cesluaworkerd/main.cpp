@@ -28,6 +28,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
@@ -38,6 +39,7 @@
 #include <deque>
 #include <fstream>
 #include <functional>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <memory>
@@ -730,23 +732,248 @@ int lua_check_fatal(lua_State* L) {
   return 0;
 }
 
-// Bound Lua pattern matching and string.rep so C-side pattern backtracking
-// (ReDoS) or huge rep allocations cannot stall the shared worker shard.
-// Properly parses Lua pattern syntax ([...], % escapes, captures) and enforces
-// the combinatorial upper bound C(N+q, q) <= 2e6 on backtracking quantifiers.
-int lua_check_pattern_args(lua_State* L) {
-  size_t slen = 0, plen = 0;
-  luaL_checklstring(L, 1, &slen);
-  const char* pat = luaL_checklstring(L, 2, &plen);
-  bool plain = lua_toboolean(L, 3) != 0;
-  bool forceUnanchored = lua_toboolean(L, 4) != 0;  // true for gmatch/gsub
-  if (plain) return 0;  // plain substring search is O(N), no backtracking
-  if (slen > kMaxPatternSubject) {
-    return luaL_error(L, "string pattern subject exceeds 256 KiB limit");
+// A dry run of a pattern over its subject, with a look at the clock. It takes
+// the steps of the matcher of LuaJIT (lib_string.c), which has no hook. A
+// malformed pattern stops the run, and the library then gives its error.
+class PatternRun {
+public:
+  PatternRun(const char* s, size_t n, uint64_t until_ns)
+      : begin_(s), end_(s + n), until_ns_(until_ns) {}
+
+  // string.find and string.match: up to the first match at `s` or after it.
+  void first(const char* s, const char* p) {
+    const bool anchor = *p == '^';
+    if (anchor) ++p;
+    do {
+      if (match_at(s, p) || stop_) return;
+    } while (s++ < end_ && !anchor);
   }
-  if (plen > kMaxPatternLen) {
-    return luaL_error(L, "string pattern exceeds 256 byte limit");
+
+  // string.gmatch and string.gsub: all matches.
+  void all(const char* p, bool anchor) {
+    const char* s = begin_;
+    for (;;) {
+      const char* e = match_at(s, p);
+      if (stop_ || anchor) return;
+      if (e && e > s) s = e;
+      else if (s < end_) ++s;
+      else return;
+    }
   }
+
+  bool late() const { return late_; }
+
+private:
+  static constexpr ptrdiff_t kOpen = -1;
+  static constexpr ptrdiff_t kPosition = -2;
+  static constexpr int kMaxDepth = 200;   // LJ_MAX_XLEVEL
+  struct Capture { const char* at; ptrdiff_t len; };
+
+  static int uc(char c) { return static_cast<unsigned char>(c); }
+  const char* fail() { stop_ = true; return nullptr; }
+
+  bool tick(uint64_t n = 1) {
+    steps_ += n;
+    if (steps_ >= look_) {
+      look_ = steps_ + 1024;
+      if (thread_cpu_ns() >= until_ns_) stop_ = late_ = true;
+    }
+    return !stop_;
+  }
+
+  const char* match_at(const char* s, const char* p) {
+    level_ = depth_ = 0;
+    return match(s, p);
+  }
+
+  // The end of the class at `p` (one character, %x or [set]).
+  const char* class_end(const char* p) {
+    const char c = *p++;
+    if (c == '%') return *p == '\0' ? fail() : p + 1;
+    if (c != '[') return p;
+    if (*p == '^') ++p;
+    do {
+      if (*p == '\0') return fail();
+      if (*p++ == '%' && *p != '\0') ++p;
+    } while (*p != ']');
+    return p + 1;
+  }
+
+  static bool in_class(int c, int cl) {
+    bool r = false;
+    switch (std::tolower(cl)) {
+      case 'a': r = std::isalpha(c) != 0; break;
+      case 'c': r = std::iscntrl(c) != 0; break;
+      case 'd': r = std::isdigit(c) != 0; break;
+      case 'g': r = std::isgraph(c) != 0; break;
+      case 'l': r = std::islower(c) != 0; break;
+      case 'p': r = std::ispunct(c) != 0; break;
+      case 's': r = std::isspace(c) != 0; break;
+      case 'u': r = std::isupper(c) != 0; break;
+      case 'w': r = std::isalnum(c) != 0; break;
+      case 'x': r = std::isxdigit(c) != 0; break;
+      case 'z': r = c == 0; break;
+      default: return cl == c;
+    }
+    return std::isupper(cl) ? !r : r;
+  }
+
+  // `p` is at the '[' and `ec` at the ']'.
+  static bool in_set(int c, const char* p, const char* ec) {
+    bool in = true;
+    if (p[1] == '^') { in = false; ++p; }
+    while (++p < ec) {
+      if (*p == '%') {
+        ++p;
+        if (in_class(c, uc(*p))) return in;
+      } else if (p[1] == '-' && p + 2 < ec) {
+        p += 2;
+        if (uc(p[-2]) <= c && c <= uc(*p)) return in;
+      } else if (uc(*p) == c) {
+        return in;
+      }
+    }
+    return !in;
+  }
+
+  bool single(int c, const char* p, const char* ep) {
+    if (*p == '.') return true;
+    if (*p == '%') return in_class(c, uc(p[1]));
+    if (*p != '[') return uc(*p) == c;
+    tick(static_cast<uint64_t>(ep - p) / 16);
+    return in_set(c, p, ep - 1);
+  }
+
+  const char* balance(const char* s, const char* p) {
+    if (p[0] == '\0' || p[1] == '\0') return fail();
+    if (*s != p[0]) return nullptr;
+    int open = 1;
+    while (++s < end_) {
+      if (!tick()) return nullptr;
+      if (*s == p[1]) {
+        if (--open == 0) return s + 1;
+      } else if (*s == p[0]) {
+        ++open;
+      }
+    }
+    return nullptr;
+  }
+
+  const char* expand_max(const char* s, const char* p, const char* ep) {
+    ptrdiff_t i = 0;
+    while (s + i < end_ && single(uc(s[i]), p, ep)) {
+      if (!tick()) return nullptr;
+      ++i;
+    }
+    for (; i >= 0 && !stop_; --i)
+      if (const char* r = match(s + i, ep + 1)) return r;
+    return nullptr;
+  }
+
+  const char* expand_min(const char* s, const char* p, const char* ep) {
+    while (!stop_) {
+      if (const char* r = match(s, ep + 1)) return r;
+      if (s >= end_ || !single(uc(*s), p, ep)) return nullptr;
+      ++s;
+    }
+    return nullptr;
+  }
+
+  const char* open_capture(const char* s, const char* p, ptrdiff_t what) {
+    if (level_ >= LUA_MAXCAPTURES) return fail();
+    cap_[level_++] = Capture{s, what};
+    const char* r = match(s, p);
+    if (!r) --level_;
+    return r;
+  }
+
+  const char* close_capture(const char* s, const char* p) {
+    int i = level_ - 1;
+    while (i >= 0 && cap_[i].len != kOpen) --i;
+    if (i < 0) return fail();
+    cap_[i].len = s - cap_[i].at;
+    const char* r = match(s, p);
+    if (!r) cap_[i].len = kOpen;
+    return r;
+  }
+
+  const char* back_ref(const char* s, char digit) {
+    const int i = digit - '1';
+    if (i < 0 || i >= level_ || cap_[i].len == kOpen) return fail();
+    const size_t n = static_cast<size_t>(cap_[i].len);   // a position never fits
+    if (static_cast<size_t>(end_ - s) < n || !tick(n / 64)) return nullptr;
+    return std::memcmp(cap_[i].at, s, n) == 0 ? s + n : nullptr;
+  }
+
+  const char* match(const char* s, const char* p) {
+    if (++depth_ > kMaxDepth) return fail();
+    for (;;) {
+      if (!tick()) { s = nullptr; break; }
+      if (*p == '\0') break;                              // all of it matched
+      if (*p == '(') {
+        s = p[1] == ')' ? open_capture(s, p + 2, kPosition)
+                        : open_capture(s, p + 1, kOpen);
+        break;
+      }
+      if (*p == ')') { s = close_capture(s, p + 1); break; }
+      if (*p == '$' && p[1] == '\0') { if (s != end_) s = nullptr; break; }
+      if (*p == '%' && p[1] == 'b') {
+        s = balance(s, p + 2);
+        if (!s) break;
+        p += 4;
+        continue;
+      }
+      if (*p == '%' && p[1] == 'f') {
+        p += 2;
+        const char* ep = *p == '[' ? class_end(p) : fail();
+        if (!ep) { s = nullptr; break; }
+        const int prev = s == begin_ ? 0 : uc(s[-1]);
+        if (in_set(prev, p, ep - 1) || !in_set(uc(*s), p, ep - 1)) { s = nullptr; break; }
+        p = ep;
+        continue;
+      }
+      if (*p == '%' && std::isdigit(uc(p[1]))) {
+        s = back_ref(s, p[1]);
+        if (!s) break;
+        p += 2;
+        continue;
+      }
+      const char* ep = class_end(p);
+      if (!ep || !tick(static_cast<uint64_t>(ep - p) / 16)) { s = nullptr; break; }
+      const bool m = s < end_ && single(uc(*s), p, ep);
+      if (*ep == '?') {
+        const char* r = m ? match(s + 1, ep + 1) : nullptr;
+        if (r || stop_) { s = r; break; }
+        p = ep + 1;
+        continue;
+      }
+      if (*ep == '*') { s = expand_max(s, p, ep); break; }
+      if (*ep == '+') { s = m ? expand_max(s + 1, p, ep) : nullptr; break; }
+      if (*ep == '-') { s = expand_min(s, p, ep); break; }
+      if (!m) { s = nullptr; break; }
+      ++s;
+      p = ep;
+    }
+    --depth_;
+    return s;
+  }
+
+  const char* const begin_;
+  const char* const end_;
+  const uint64_t until_ns_;
+  uint64_t steps_ = 0;
+  uint64_t look_ = 1024;    // the step of the next look at the clock
+  int level_ = 0;           // captures, open and closed
+  int depth_ = 0;
+  bool stop_ = false;
+  bool late_ = false;       // stop_ because of the clock
+  std::array<Capture, LUA_MAXCAPTURES> cap_{};
+};
+
+// True when the form of the pattern alone says that it is cheap on a subject of
+// this length: C(N+q, q) <= 2e6 for q backtracking quantifiers.
+bool pattern_is_cheap(const char* pat, size_t plen, size_t slen, bool forceUnanchored) {
+  if (slen > kMaxPatternSubject || plen > kMaxPatternLen) return false;
   size_t quantifiers = 0;
   size_t optionals = 0;
   bool itemQuantifiable = false;
@@ -817,7 +1044,7 @@ int lua_check_pattern_args(lua_State* L) {
     ++i;
   }
   if (quantifiers > kMaxPatternQuantifiers || optionals > kMaxPatternOptionals) {
-    return luaL_error(L, "string pattern has too many repetition quantifiers");
+    return false;
   }
   // Account for unanchored start-position restart (+1 polynomial degree):
   // total steps <= C(slen + effQ, effQ) <= ~2e6 (< 5 ms in C).
@@ -833,10 +1060,38 @@ int lua_check_pattern_args(lua_State* L) {
           24u,  // effQ == 6: ~590K steps
           20u,  // effQ == 7 (unanchored 6-q, fits 19B ISO timestamps): < 5 ms
   };
-  if (effQ >= (sizeof(kMaxSubjectByEffQ) / sizeof(kMaxSubjectByEffQ[0])) ||
-      slen > kMaxSubjectByEffQ[effQ]) {
-    return luaL_error(L, "string pattern subject too large for quantifier count");
+  return effQ < std::size(kMaxSubjectByEffQ) && slen <= kMaxSubjectByEffQ[effQ];
+}
+
+// The place in a text of `slen` bytes where `init` of a string function starts.
+size_t start_of(lua_Integer init, size_t slen) {
+  if (init > 0)
+    return static_cast<size_t>(
+        std::min<uint64_t>(static_cast<uint64_t>(init) - 1, slen));
+  const uint64_t back = 0 - static_cast<uint64_t>(init);
+  return init < 0 && back < slen ? slen - static_cast<size_t>(back) : 0;
+}
+
+// Let a pattern reach the library only when it ends soon. Arguments: the
+// subject, the pattern, init (find and match), and the kind: 0 for find and
+// match, 1 for gmatch, 2 for gsub.
+int lua_check_pattern_args(lua_State* L) {
+  size_t slen = 0, plen = 0;
+  const char* s = luaL_checklstring(L, 1, &slen);
+  const char* pat = luaL_checklstring(L, 2, &plen);
+  const lua_Integer kind = lua_tointeger(L, 4);
+  if (pattern_is_cheap(pat, plen, slen, kind != 0)) return 0;
+  Isolate* iso = cur_iso();
+  if (!iso) return 0;
+  PatternRun run(s, slen, std::min(iso->slice_deadline_ns,
+      thread_cpu_ns() + iso->quantum_ns / 10 + 16 * static_cast<uint64_t>(slen)));
+  if (kind == 0) {
+    run.first(s + start_of(luaL_optinteger(L, 3, 1), slen), pat);
+  } else {
+    const bool anchor = kind == 2 && pat[0] == '^';
+    run.all(anchor ? pat + 1 : pat, anchor);
   }
+  if (run.late()) return luaL_error(L, "string pattern takes too long");
   return 0;
 }
 
@@ -875,19 +1130,19 @@ static const char kWrapSandboxLua[] =
     "local s = string\n"
     "local o_find, o_match, o_gmatch, o_gsub, o_rep = s.find, s.match, s.gmatch, s.gsub, s.rep\n"
     "s.find = function(str, pat, init, plain)\n"
-    "  check_pat(str, pat, plain, false)\n"
+    "  if not plain then check_pat(str, pat, init, 0) end\n"
     "  return o_find(str, pat, init, plain)\n"
     "end\n"
     "s.match = function(str, pat, init)\n"
-    "  check_pat(str, pat, false, false)\n"
+    "  check_pat(str, pat, init, 0)\n"
     "  return o_match(str, pat, init)\n"
     "end\n"
     "s.gmatch = function(str, pat)\n"
-    "  check_pat(str, pat, false, true)\n"
+    "  check_pat(str, pat, nil, 1)\n"
     "  return o_gmatch(str, pat)\n"
     "end\n"
     "s.gsub = function(str, pat, repl, n)\n"
-    "  check_pat(str, pat, false, true)\n"
+    "  check_pat(str, pat, nil, 2)\n"
     "  return o_gsub(str, pat, repl, n)\n"
     "end\n"
     "s.rep = function(str, n, sep)\n"

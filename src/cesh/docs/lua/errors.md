@@ -61,6 +61,9 @@ An error in Lua (`error(...)`, or a bad index) ends the task that has it.
 - In `on_l2call`, the caller pays in every case, and gets an empty reply.
 - An error in the handler, a compile error, and a program that uses all its
   memory end the program.
+- In a micro service, a Lua pattern with many `*` or `-` on a long text can
+  need too much time. The call then gives the error
+  `string pattern takes too long`, and the service goes on.
 
 ```lua
 local last = "none"

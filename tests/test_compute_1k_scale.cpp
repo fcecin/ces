@@ -1248,4 +1248,56 @@ ces.run()
   cc.disconnect();
 }
 
+// A pattern is refused for the time that it takes on this text, not for its
+// form. So a normal pattern reads a long memo and the head of a web request.
+BOOST_AUTO_TEST_CASE(NormalPatternsReadLongTexts) {
+  ScaleServer env([](CesConfig& cfg) { cfg.computeWorkerCount = 1; });
+  env.uploadFile(env.alice, "/p/patterns.lua", R"lua(
+function on_l2call(memo)
+  local board, name, text = memo:match("^post (%S+) (%S+) (.+)$")
+  if board then return board .. ":" .. name .. ":" .. #text end
+  if memo:sub(1, 4) == "GET " then
+    local method, path = memo:match("^(%S+)%s+(%S+)")
+    local len = memo:match("[Cc]ontent%-[Ll]ength:%s*(%d+)")
+    return method .. ":" .. path .. ":" .. tostring(len)
+  end
+  if memo == "log" then
+    local line = '10.0.0.1 - ana [22/Dec/2026] "GET / HTTP/1.1" 200 512'
+    return table.concat({line:match('^(%S+) (%S+) (%S+) %[(.-)%] "(.-)" (%d+) (%d+)$')}, "|")
+  end
+  -- A pattern that is slow on its text is still refused, and soon.
+  local ok, err = pcall(string.find, string.rep("a", 300), "a*a*a*a*a*a*b")
+  return tostring(ok) .. ":" .. tostring(err):match("takes too long")
+end
+ces.run()
+)lua");
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", env.rpcPort, env.alice));
+  CesComputeClient::ServiceCreateParams p;
+  p.path = "patterns@alice";
+  p.codePath = "/p/patterns.lua";
+  p.initialDeposit = 20'000'000;
+  p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::Manual);
+  p.autoStart = true;
+  CesComputeClient::ServiceCreateResult r;
+  CES_REQUIRE_OK(cc.serviceCreate(p, r));
+  auto ask = [&](const std::string& memo) {
+    ces::Bytes rep;
+    CES_REQUIRE_OK(cc.callByName("patterns@alice", 0,
+                                 ces::Bytes(memo.begin(), memo.end()), rep));
+    return std::string(rep.begin(), rep.end());
+  };
+  BOOST_CHECK_EQUAL(ask("post news ana " + std::string(60000, 'x')), "news:ana:60000");
+  BOOST_CHECK_EQUAL(
+      ask("GET /blog HTTP/1.1\r\nHost: ces.example.org\r\nAccept: " + std::string(300, 'a') +
+          "\r\nConnection: close"),
+      "GET:/blog:nil");
+  BOOST_CHECK_EQUAL(ask("log"), "10.0.0.1|-|ana|22/Dec/2026|GET / HTTP/1.1|200|512");
+  BOOST_CHECK_EQUAL(ask("slow"), "false:takes too long");
+  CesComputeClient::ServiceResolveInfo ri;
+  CES_REQUIRE_OK(cc.resolve("patterns@alice", ri));
+  BOOST_CHECK_EQUAL(ri.pid, r.pid);
+  cc.disconnect();
+}
+
 BOOST_AUTO_TEST_SUITE_END()
