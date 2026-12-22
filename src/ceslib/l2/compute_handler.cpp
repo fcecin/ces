@@ -205,6 +205,7 @@ constexpr uint8_t kIpcTagL2CallResult   = 0x1d;  // child → server (asks to st
 constexpr uint8_t kL2CallAccepted       = 0;
 constexpr uint8_t kL2CallBusy           = 2;
 constexpr uint8_t kIpcTagL2CallGo       = 0x21;  // server -> child ([u64 callId][u8 start?])
+constexpr uint8_t kIpcTagConnTaken      = 0x22;  // child → server ([u64 connId][u32 len]: takes a CONN_DATA_IN)
 constexpr uint8_t kIpcTagL2CallReply    = 0x1f;  // child → server (on_l2call return bytes)
 // ces.think reply text, one frame per piece, under the API call's corr_id.
 constexpr uint8_t kIpcTagThinkPiece     = 0x20;  // server → child
@@ -1553,6 +1554,16 @@ void handleChildFrame(std::shared_ptr<Instance> inst) {
     inst->lastActiveUs = getMicrosSinceEpoch();
     if (CesServer* sv = inst->owner->server_; sv && sv->luaHandler())
       sv->luaHandler()->handleConnClose(inst->pid, connId);
+    return;
+  }
+  if (tag == kIpcTagConnTaken) {
+    // Payload: [u64 conn_id][u32 len], the head of the CONN_DATA_IN that the
+    // program takes now.
+    if (body.size() < kIpcHdr + sizeof(uint64_t) + sizeof(uint32_t)) return;
+    if (CesServer* sv = inst->owner->server_; sv && sv->luaHandler())
+      sv->luaHandler()->handleConnTaken(
+          inst->pid, ces::Buffer::peek<uint64_t>(body.data() + kIpcHdr),
+          ces::Buffer::peek<uint32_t>(body.data() + kIpcHdr + sizeof(uint64_t)));
     return;
   }
   if (tag == kIpcTagL2CallResult) {

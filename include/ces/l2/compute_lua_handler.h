@@ -47,6 +47,8 @@ public:
   void handleConnDataOut(uint64_t pid, uint64_t connId,
                          const uint8_t* data, std::size_t len);
   void handleConnClose(uint64_t pid, uint64_t connId);
+  // The program takes `len` bytes that waited for it.
+  void handleConnTaken(uint64_t pid, uint64_t connId, std::size_t len);
   void onInstanceDying(uint64_t pid);
 
 private:

@@ -36,6 +36,7 @@ constexpr uint8_t  TAG_L2_CALL_RESULT   = 0x1d;  // child → server (asks to st
 constexpr uint8_t  TAG_L2_CALL_GO       = 0x21;  // server -> child ([u64 callId][u8 start?])
 constexpr uint8_t  TAG_L2_CALL_REPLY    = 0x1f;  // child → server (on_l2call return bytes)
 constexpr uint8_t  TAG_THINK_PIECE      = 0x20;  // server → child (ces.think reply text)
+constexpr uint8_t  TAG_CONN_TAKEN       = 0x22;  // child → server (takes a CONN_DATA_IN)
 #ifdef CES_MAIL
 constexpr uint8_t  TAG_MAIL_OUT         = 0x1e;  // child → server (ces.mail.send)
 #endif

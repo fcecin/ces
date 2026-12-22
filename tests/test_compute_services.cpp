@@ -2526,4 +2526,40 @@ ces.run()
   cc.disconnect();
 }
 
+// A program that reads slowly makes the sender wait. No byte is lost, on
+// both tiers.
+BOOST_AUTO_TEST_CASE(ASlowProgramGetsAllOfAnUpload) {
+  const std::string code = R"lua(
+local got = 0
+ces.conn.set_listener({
+  on_data = function(conn, data)
+    if got == 0 then ces.sleep(1500) end
+    got = got + #data
+    if data:sub(-1) == "!" then conn:write("got " .. got) end
+  end
+})
+ces.run()
+)lua";
+  uploadFile(alice, "/p/slow.lua", code);
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", rpcPort, alice));
+  for (const ServiceTier tier : {ServiceTier::Micro, ServiceTier::Dedicated}) {
+    const std::string name = tier == ServiceTier::Micro ? "slowm" : "slowd";
+    CesComputeClient::ServiceCreateParams p;
+    p.path = name + "@alice";
+    p.codePath = "/p/slow.lua";
+    p.initialDeposit = 20'000'000;
+    p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::Manual);
+    p.tier = static_cast<uint8_t>(tier);
+    p.autoStart = true;
+    CesComputeClient::ServiceCreateResult cr;
+    CES_REQUIRE_OK(cc.serviceCreate(p, cr));
+    const std::string upload = std::string(800'000, 'x') + "!";
+    std::string greeting, recv;
+    CES_REQUIRE_OK(attachByNameExchange(visitor, name + "@alice", upload, greeting, recv));
+    BOOST_CHECK_EQUAL(recv, "got 800001");
+  }
+  cc.disconnect();
+}
+
 BOOST_AUTO_TEST_SUITE_END()

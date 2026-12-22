@@ -336,6 +336,9 @@ static void conn_advance(lua_State* mainL, uint64_t id) {
   Frame f = std::move(ce.pending.front());
   ce.pending.pop_front();
   bool isClose = (f.tag == TAG_CONN_CLOSED);
+  // The head of the frame, [u64 conn_id][u32 len], says what is taken.
+  if (f.tag == TAG_CONN_DATA_IN && f.body.size() >= 12)
+    write_frame(TAG_CONN_TAKEN, 0, f.body.data(), 12);
 
   lua_State* co = lua_newthread(mainL);
   int ref = luaL_ref(mainL, LUA_REGISTRYINDEX);

@@ -48,6 +48,12 @@ constexpr uint8_t kVerbAttachByName = 0x02;
 constexpr uint32_t kMaxTargetLen    = 512;
 constexpr int kWakeListenTimeoutMs  = 2000;
 
+// While more than this of one connection waits for the program, the server does
+// not read it, and RUDP makes the sender wait. Each piece counts some more than
+// its bytes, so that many small ones count too.
+constexpr std::size_t kMaxWaitingBytes = 64 * 1024;
+constexpr std::size_t kPieceOverhead   = 256;
+
 // CONN_CLOSED reason codes pushed to the child. Best-effort; the
 // program treats any nonzero value as "unexpected end."
 constexpr uint8_t kCloseReasonNormal     = 0x00;  // peer-closed cleanly
@@ -72,6 +78,8 @@ struct LuaConnCtx : std::enable_shared_from_this<LuaConnCtx> {
   std::deque<std::shared_ptr<ces::Bytes>> writeQueue;
   bool writing = false;
   bool closeAfterWrites = false;
+  std::size_t waiting = 0;   // sent to the program and not taken yet
+  bool readPaused = false;   // no read is armed (see kMaxWaitingBytes)
 };
 
 // ---------------------------------------------------------------------------
@@ -432,11 +440,23 @@ void LuaHandler::dataReadLoop(std::shared_ptr<LuaConnCtx> ctx) {
         return;
       }
       if (n > 0) {
+        ctx->waiting += n + kPieceOverhead;
         if (ComputeHandler* h = server_->computeHandler())
           h->sendConnDataIn(ctx->pid, ctx->connId, ctx->readBuf.data(), n);
       }
+      if (ctx->waiting > kMaxWaitingBytes) { ctx->readPaused = true; return; }
       dataReadLoop(ctx);
     });
+}
+
+void LuaHandler::handleConnTaken(uint64_t pid, uint64_t connId, std::size_t len) {
+  auto it = conns_.find({pid, connId});
+  if (it == conns_.end()) return;
+  auto ctx = it->second;
+  ctx->waiting -= std::min(ctx->waiting, len + kPieceOverhead);
+  if (!ctx->readPaused || ctx->waiting > kMaxWaitingBytes / 2) return;
+  ctx->readPaused = false;
+  dataReadLoop(ctx);
 }
 
 void LuaHandler::serve(std::shared_ptr<minx::RudpStream> stream,

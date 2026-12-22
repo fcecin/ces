@@ -111,6 +111,7 @@ constexpr uint8_t TAG_MAIL_OUT         = 0x1e;
 constexpr uint8_t TAG_L2_CALL_REPLY    = 0x1f;
 constexpr uint8_t TAG_THINK_PIECE      = 0x20;
 constexpr uint8_t TAG_L2_CALL_GO       = 0x21;
+constexpr uint8_t TAG_CONN_TAKEN       = 0x22;
 
 // Worker control tags (inst_id == 0).
 constexpr uint8_t TAG_WORKER_HELLO     = 0xF0;  // W->H: [u32 ver][u32 pid]
@@ -199,8 +200,10 @@ constexpr size_t   kMaxChannelsPerIsolate = 64;
 constexpr size_t   kMaxCorosPerIsolate    = 512;
 constexpr size_t   kMaxConnsPerIsolate    = 256;
 constexpr size_t   kMaxInboxFrames        = 128;
+// The server holds back a connection at 64 KB, so these are for a server that
+// does not.
 constexpr size_t   kMaxConnPendingFrames  = 256;
-constexpr size_t   kMaxConnPendingBytes   = 512u * 1024u;
+constexpr size_t   kMaxConnPendingBytes   = 2u * 1024u * 1024u;
 constexpr size_t   kMaxGossipQFrames      = 128;
 constexpr size_t   kMaxL2CallQFrames      = 256;
 // Ceiling of the bytes of the calls that an isolate holds, from the arrival of
@@ -539,7 +542,7 @@ struct Worker {
     // outside its AllocBudget.
     const bool isMandatoryReply =
         (tag == TAG_L2_CALL_REPLY || tag == TAG_L2_CALL_RESULT ||
-         tag == TAG_CONN_CLOSE);
+         tag == TAG_CONN_CLOSE || tag == TAG_CONN_TAKEN);
     if (inst_id > 0) {
       auto it = isolates.find(inst_id);
       if (it != isolates.end()) {
@@ -3502,6 +3505,9 @@ void conn_advance(Isolate* iso, uint64_t id, StepBudget& step) {
   iso->conn_pending_bytes = (iso->conn_pending_bytes >= f.body.size())
       ? (iso->conn_pending_bytes - f.body.size()) : 0;
   bool isClose = (f.tag == TAG_CONN_CLOSED);
+  // The head of the frame, [u64 conn_id][u32 len], says what is taken.
+  if (f.tag == TAG_CONN_DATA_IN && f.body.size() >= 12)
+    iso->worker->enqueue_frame(iso->inst_id, TAG_CONN_TAKEN, 0, f.body.data(), 12);
 
   lua_State* co = nullptr;
   int nargs = -1;
