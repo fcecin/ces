@@ -26,7 +26,7 @@
 //   N          node count (default 20)
 //   TOPO       "7,7,6" disjoint cliques | "mesh" full mesh (default 7,7,6)
 //   EXTS       comma list of extensions to deploy (default: coalition)
-//   GROUP_MAX / GROUP_MIN  coalition max/min group size (default 7 / 4)
+//   GROUP_MAX  coalition size; a clique with fewer nodes never forms (default 7)
 //   MAL        node index to run a divergent-params malicious (default none)
 //   TICK_MS    coalition tick (default 2000)
 
@@ -49,7 +49,6 @@ const N = parseInt(process.env.N || '20', 10);
 const TOPO = process.env.TOPO || '7,7,6';
 const EXTS = (process.env.EXTS || 'coalition').split(',').map(s => s.trim()).filter(Boolean);
 const GROUP_MAX = parseInt(process.env.GROUP_MAX || '7', 10);
-const GROUP_MIN = parseInt(process.env.GROUP_MIN || '4', 10);
 const TICK_MS = parseInt(process.env.TICK_MS || '2000', 10);
 const MAL = process.env.MAL !== undefined && process.env.MAL !== '' ? parseInt(process.env.MAL, 10) : -1;
 
@@ -93,11 +92,12 @@ function peersOf(i, cl) {
 
 function confFor(name, i, mal) {
   if (name === 'coalition') {
-    const max = mal ? GROUP_MAX + 2 : GROUP_MAX; // malicious: divergent params
+    // Malicious: other params, with which it still finds its clique and votes. The others ban a
+    // node for a vote with other params.
+    const target = mal ? POW_TARGET - 1 : POW_TARGET;
     return [
-      `max_group_size = ${max}`,
-      `min_group_size = ${GROUP_MIN}`,
-      `group_pow_target = ${POW_TARGET}`,
+      `group_size = ${GROUP_MAX}`,
+      `group_pow_target = ${target}`,
       `tick_ms = ${TICK_MS}`,
       `stable_ticks = 3`,
       `attempt_timeout_ms = 10000`,
@@ -215,7 +215,7 @@ function init() {
     execFileSync(BIN, ['--config', path.join(node.dir, 'config.toml'),
       'credit', String(USER_CREDIT), user.pub], { stdio: 'ignore' });
   }
-  fs.writeFileSync(manifestPath, JSON.stringify({ user, nodes, cl, EXTS, MAL, TOPO, GROUP_MAX, GROUP_MIN, TICK_MS }, null, 2));
+  fs.writeFileSync(manifestPath, JSON.stringify({ user, nodes, cl, EXTS, MAL, TOPO, GROUP_MAX, TICK_MS }, null, 2));
   console.log(`workspace ready at ${HOME}`);
 }
 
