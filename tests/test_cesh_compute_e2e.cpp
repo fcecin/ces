@@ -279,4 +279,17 @@ BOOST_AUTO_TEST_CASE(AFailedStartTellsHowTheServiceIs) {
   assertContains(up.out, "does not run");
 }
 
+// The path of a program comes from its owner. Its control codes do not reach the
+// terminal of the person who asks.
+BOOST_AUTO_TEST_CASE(StatPrintsNoControlCodes) {
+  const std::string path = "/p/\x1b[31mred\x07.lua";
+  uploadScript(path, "ces.run()\n");
+  const uint64_t pid = launchScript(path);
+  RunResult r = ceshCompute("stat " + std::to_string(pid));
+  BOOST_CHECK_EQUAL(r.exitCode, 0);
+  assertContains(r.out, "?[31mred?.lua", "the codes are replaced");
+  BOOST_CHECK(r.out.find('\x1b') == std::string::npos);
+  BOOST_CHECK(r.out.find('\x07') == std::string::npos);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

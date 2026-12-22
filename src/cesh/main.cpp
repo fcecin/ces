@@ -181,7 +181,7 @@ void print_kv_info(const std::string& title,
   } else {
     print_header(title);
     for (const auto& e : entries)
-      print_field(e.key, e.value);
+      print_field(termSafe(e.key), termSafe(e.value));
     std::cout << std::endl;
   }
 }
@@ -1626,7 +1626,7 @@ int ceshRun(int argc, char* argv[]) {
         } else if (found) {
           print_header("Keyname");
           print_field("Key", minx::hashToString(key));
-          print_field("Name", nameStr);
+          print_field("Name", termSafe(nameStr));
         } else {
           std::cout << "No name registered for this key.\n";
         }
@@ -2971,7 +2971,7 @@ int ceshRun(int argc, char* argv[]) {
         } else {
           for (auto& e : list) {
             print_field("Instance",    e.pid);
-            print_field("Remote",      e.sourceName);
+            print_field("Remote",      termSafe(e.sourceName));
             print_field("StartedAt",   e.startedAtUs);
             print_field("FileBalance", e.fileBalance);
             print_field("CpuBp",       e.cpuBasisPoints);
@@ -2999,7 +2999,7 @@ int ceshRun(int argc, char* argv[]) {
         }
         print_header("Compute Status");
         print_field("Instance",    info.pid);
-        print_field("Remote",      info.sourceName);
+        print_field("Remote",      termSafe(info.sourceName));
         print_field("StartedAt",   info.startedAtUs);
         print_field("FileBalance", info.fileBalance);
         print_field("CpuBp",       info.cpuBasisPoints);
@@ -3459,7 +3459,7 @@ int ceshRun(int argc, char* argv[]) {
         }
         print_header("Audit Run");
         print_field("Ok",          reply.ok ? "true" : "false");
-        if (!reply.error.empty()) print_field("Error", reply.error);
+        if (!reply.error.empty()) print_field("Error", termSafe(reply.error));
         print_field("Submitted",   reply.submitted ? "true" : "false");
         if (reply.submitted) {
           print_field("Verdict",     reply.verdict);
@@ -3468,7 +3468,7 @@ int ceshRun(int argc, char* argv[]) {
           print_field("Cached",      reply.cached ? "true" : "false");
           print_field("Charged",     reply.charged);
           print_field("Files Acted", reply.filesActed);
-          if (!reply.detail.empty()) print_field("Detail", reply.detail);
+          if (!reply.detail.empty()) print_field("Detail", termSafe(reply.detail));
         }
         std::cout << std::endl;
         return reply.ok ? 0 : 1;
