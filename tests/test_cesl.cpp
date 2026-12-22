@@ -405,4 +405,16 @@ BOOST_AUTO_TEST_CASE(ShippedExamplesCompile) {
   }
 }
 
+// A plain syscall with no result yields 0, whatever r held before it.
+BOOST_AUTO_TEST_CASE(PlainSyscallWithNoResultYieldsZero) {
+  struct H : CesVMHost {
+    uint8_t deposit(uint64_t) override { return CES_OK; }
+  } host;
+  auto r = runSrc("fn fee() { return 5; }\n"
+                  "require(deposit(fee()) == 0);\n"
+                  "return 1;\n", host);
+  BOOST_CHECK_EQUAL(r.error, static_cast<uint64_t>(CESVM_OK));
+  BOOST_CHECK_EQUAL(r.outU64(), 1u);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

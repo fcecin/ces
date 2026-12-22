@@ -268,7 +268,8 @@ syscall halts the run (`CESVM_ABORT`) and rolls back. Each also has a
 `try_` variant (`try_transfer(...)`) that never aborts and yields the
 CES error code instead (0 = success), for programs that want to branch
 on failure. The plain variant's value is the syscall's R result
-(balance for `read_account`, 1/0 for `verify_sig`, and so on).
+(balance for `read_account`, 1/0 for `verify_sig`, and so on), or 0 for
+a syscall with no result.
 
 A `transfer` or an `owner_transfer` to a key with no account makes the
 account. The budget then also pays three days of account rent, as a

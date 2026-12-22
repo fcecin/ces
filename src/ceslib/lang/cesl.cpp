@@ -32,11 +32,12 @@ struct NotConst {};
 struct SysCall {
   uint64_t num;
   size_t nargs;
+  bool yieldsR = false;  // the syscall writes a result into R
 };
 
 const std::unordered_map<std::string, SysCall>& sysTable() {
   static const std::unordered_map<std::string, SysCall> t = {
-    {"read_account",         {SYS_READ_ACCOUNT, 1}},
+    {"read_account",         {SYS_READ_ACCOUNT, 1, true}},
     {"transfer",             {SYS_TRANSFER, 2}},
     {"read_asset",           {SYS_READ_ASSET, 3}},
     {"create_asset_random",  {SYS_CREATE_ASSET_RANDOM, 3}},
@@ -46,11 +47,11 @@ const std::unordered_map<std::string, SysCall>& sysTable() {
     {"buy_asset",            {SYS_BUY_ASSET, 2}},
     {"give_asset",           {SYS_GIVE_ASSET, 2}},
     {"hash",                 {SYS_HASH, 3}},
-    {"verify_sig",           {SYS_VERIFY_SIG, 4}},
+    {"verify_sig",           {SYS_VERIFY_SIG, 4, true}},
     {"cross_transfer",       {SYS_CROSS_TRANSFER, 3}},
-    {"load_code",            {SYS_LOAD_CODE, 1}},
+    {"load_code",            {SYS_LOAD_CODE, 1, true}},
     {"create_asset",         {SYS_CREATE_ASSET, 3}},
-    {"send_client",          {SYS_SEND_CLIENT, 3}},
+    {"send_client",          {SYS_SEND_CLIENT, 3, true}},
     {"schedule",             {SYS_SCHEDULE, 6}},
     {"create_asset_managed", {SYS_CREATE_ASSET_MANAGED, 3}},
     {"rpc",                  {SYS_RPC, 7}},
@@ -58,10 +59,10 @@ const std::unordered_map<std::string, SysCall>& sysTable() {
     {"deposit",              {SYS_DEPOSIT, 1}},
     {"withdraw",             {SYS_WITHDRAW, 1}},
     {"update_asset_meta",    {SYS_UPDATE_ASSET_META, 3}},
-    {"refill",               {SYS_REFILL, 1}},
-    {"read_alias",           {SYS_READ_ALIAS, 4}},
+    {"refill",               {SYS_REFILL, 1, true}},
+    {"read_alias",           {SYS_READ_ALIAS, 4, true}},
     {"write_alias",          {SYS_WRITE_ALIAS, 4}},
-    {"load_code_alias",      {SYS_LOAD_CODE_ALIAS, 1}},
+    {"load_code_alias",      {SYS_LOAD_CODE_ALIAS, 1, true}},
     {"schedule_alias",       {SYS_SCHEDULE_ALIAS, 6}},
   };
   return t;
@@ -900,7 +901,10 @@ private:
       expectP(")");
       emitHostV(!tryVariant, sc->second.num, args);
       releaseTmp(reserved);
-      pgm_.push(Ref(tryVariant ? CESVM_CELL_S : CESVM_CELL_R));
+      // A plain syscall that returns has S = 0. That is the value of a syscall
+      // with no result: R would still hold a number from an earlier line.
+      pgm_.push(Ref(!tryVariant && sc->second.yieldsR ? CESVM_CELL_R
+                                                      : CESVM_CELL_S));
       return;
     }
 

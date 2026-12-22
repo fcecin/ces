@@ -54,7 +54,7 @@
  * Syscall builtins mirror the CesVM syscall ABI (cesvm.h) one to one;
  * pointer-typed parameters take a region (or any expression yielding a
  * cell index). Each dispatches via hostxv (failure aborts the program)
- * and yields the syscall's R value:
+ * and yields the syscall's R value, or 0 when the syscall has no result:
  *   read_account(pfx) transfer(dest, amt) deposit(amt) withdraw(amt)
  *   owner_transfer(dest, amt) read_asset(key, owner_out, content_out)
  *   create_asset(key, content, days) create_asset_random(content, days,
