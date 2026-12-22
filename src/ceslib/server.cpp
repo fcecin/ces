@@ -3242,11 +3242,10 @@ uint8_t CesServer::buyAsset(const minx::Hash& originKey,
 
   uint64_t totalCost = price + buyFee;
   buyer.debit(totalCost);
-  accounts_.checkFlush();
-
   if (seller.exists()) {
     seller.credit(price);
   }
+  accounts_.checkFlush();
 
   asset.transferOwnership(Account::getMapKey(originKey));
 

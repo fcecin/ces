@@ -2025,4 +2025,45 @@ BOOST_AUTO_TEST_CASE(FileVerbs_SurviveWALReplay) {
   fs::remove_all(pDir, ec);
 }
 
+// A purchase on the wire moves the price from the buyer to the seller. A crash
+// right after it keeps both halves, as for a purchase by a program
+// (VmBuyAsset_SurvivesWALReplay).
+BOOST_AUTO_TEST_CASE(Asset_Buy_SurvivesCrash) {
+  fs::path pDir = makeUniqueTempDir("ces_ast_buy");
+  minx::Hash sPriv;
+  sPriv.fill(0xEE);
+  KeyPair seller, buyer;
+  const minx::Hash sk = seller.getPublicKeyAsHash(), bk = buyer.getPublicKeyAsHash();
+  const HashPrefix sellerId = Account::getMapKey(sk);
+  const minx::Hash aid = makeHash("BUY_ASSET");
+  int64_t sellerBal = 0, buyerBal = 0, total = 0;
+  {
+    CesServer srv(makeTestConfig(pDir, sPriv, 0));
+    BOOST_REQUIRE(srv.start(0) > 0);
+    srv._brr(sk, 1'000'000'000);
+    srv._brr(bk, 1'000'000'000);
+    srv._drainLogic();
+    CES_REQUIRE_OK(srv.createAsset(sk, sellerId, aid, AssetData{}, /*days=*/10, 0));
+    CES_REQUIRE_OK(srv.updateAssetMeta(sk, aid, sellerId, /*price=*/3, 0));
+    const int64_t before = srv._balanceOf(sk);
+    CES_REQUIRE_OK(srv.buyAsset(bk, aid, 3 * PRICE_UNIT, 0));
+    sellerBal = srv._balanceOf(sk);
+    buyerBal = srv._balanceOf(bk);
+    total = srv._getTotalCredits();
+    BOOST_REQUIRE_EQUAL(sellerBal, before + 3 * static_cast<int64_t>(PRICE_UNIT));
+  }   // crash
+  {
+    CesServer srv(makeTestConfig(pDir, sPriv, 0));
+    BOOST_REQUIRE(srv.start(0) > 0);
+    srv._drainLogic();
+    BOOST_CHECK(srv._adminQueryAsset(aid).owner == Account::getMapKey(bk));
+    BOOST_CHECK_EQUAL(srv._balanceOf(bk), buyerBal);
+    BOOST_CHECK_EQUAL(srv._balanceOf(sk), sellerBal);
+    BOOST_CHECK_EQUAL(srv._getTotalCredits(), total);
+    srv.stop();
+  }
+  boost::system::error_code ec;
+  fs::remove_all(pDir, ec);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
