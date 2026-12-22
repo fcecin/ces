@@ -72,6 +72,16 @@ std::string hyField(const std::string& line, const std::string& key) {
   return line.substr(start, end == std::string::npos ? std::string::npos : end - start);
 }
 
+// The chain id out of an "ok chain=<id> height=..." reply. It can hold spaces, and the height
+// follows it.
+std::string hyChainId(const std::string& info) {
+  const std::string head = "ok chain=";
+  if (info.rfind(head, 0) != 0) return "";
+  const auto end = info.find(" height=", head.size());
+  if (end == std::string::npos) return "";
+  return info.substr(head.size(), end - head.size());
+}
+
 bool hyHexTo32(const std::string& hex, uint8_t* out) {
   if (hex.size() != 64) return false;
   auto nyb = [](char c) -> int {
@@ -341,7 +351,7 @@ int runHyle(const HyleCli& c) {
   std::string info;
   if (std::string e = ask("info", info); !e.empty()) return hyErr(e);
   if (info.rfind("ok ", 0) != 0) return hyErr("info: " + info);
-  const std::string chain = hyField(info, "chain");
+  const std::string chain = hyChainId(info);
   if (chain.empty()) return hyErr("could not read chain id from info");
 
   std::string acct;

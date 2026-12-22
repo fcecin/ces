@@ -1132,6 +1132,44 @@ BOOST_AUTO_TEST_CASE(ALargeEntryReadsBack) {
   BOOST_TEST((HyleFixture::field(e, "payload") == hexOf(blob)));
 }
 
+// A chain id can have a space, and cesh signs for the full name.
+BOOST_AUTO_TEST_CASE(CeshWritesToAChainWithASpaceInItsName) {
+  namespace e2e = ces::e2e;
+  ExtNode n;
+  std::string conf = confFor(0, 40);
+  const std::string line = std::string("chain_id = ") + kChain;
+  conf.replace(conf.find(line), line.size(), "chain_id = my chain");
+  startExtNode(n, 2, e2e::findBinary("cesluajitd"), "hylesolo", conf);
+  const ces::KeyPair& srv = n.server->_serverKeyPair();
+  uint64_t pid = 0;
+  BOOST_REQUIRE(waitUntil([&] {
+    CesComputeClient cc;
+    cc.setServerPubkey(srv.getPublicKeyAsHash());
+    std::vector<CesComputeClient::InstanceInfo> insts;
+    if (cc.connect("localhost", n.rpcPort, srv) == CES_OK &&
+        cc.instances("/s/hylesolo.lua", insts) == CES_OK && !insts.empty())
+      pid = insts[0].pid;
+    cc.disconnect();
+    return pid != 0;
+  }, kTestWaitLimit, std::chrono::milliseconds(100)));
+
+  auto cesh = [&](const std::string& priv, const std::string& args) {
+    return e2e::runShell("CESH_WALLET=\"00" + priv + "\" " + e2e::findCeshBinary() +
+                         " -l fatal --server localhost:" + std::to_string(n.mainPort) + " --rpc-port " +
+                         std::to_string(n.rpcPort) + " hyle " + std::to_string(pid) + " " + args).out;
+  };
+  // The owner reads the validator key, and the validator publishes.
+  const std::string owner = hexOf(srv.getPrivateKey().data(), 32);
+  std::string nk;
+  BOOST_REQUIRE(waitUntil([&] { nk = cesh(owner, "nodekey"); return nk.rfind("ok ", 0) == 0; },
+                          kTestWaitLimit, std::chrono::milliseconds(250)));
+  const std::string vpriv = nk.substr(3, 64);
+  n.server->_brr(ces::KeyPair(vpriv, ces::KeyAlgo::ED25519).getPublicKeyAsHash(), 10'000'000'000);
+  n.server->_drainLogic();
+  e2e::assertContains(cesh(vpriv, "put site hello --wait"), "applied", "put on 'my chain'");
+  stopExt(n);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 #endif  // CES_HYLE
