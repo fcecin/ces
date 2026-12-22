@@ -245,6 +245,26 @@ BOOST_AUTO_TEST_CASE(Submit_Utf8TextAndSubjectAreDeclared) {
   BOOST_CHECK(mock.data.find("At\xc3\xa9 logo") != std::string::npos);
 }
 
+// The name of the attached file comes from a user. A quote is escaped, and a
+// line break cannot start a new header or a new part.
+BOOST_AUTO_TEST_CASE(Submit_AttachmentNameIsSafeInTheHeader) {
+  MockSmtp mock;
+  SmtpConfig cfg;
+  cfg.host = "127.0.0.1";
+  cfg.port = mock.port;
+  cfg.from = "relay@ces";
+  MailAttachment att;
+  att.filename = "a \"b\".txt\r\n\r\n--ces_mime_boundary_a1b2c3d4\r\n\r\nforged";
+  att.data = "hi";
+  std::string err;
+  const bool ok = smtpSend(cfg, "u@example.com", "S", "text", &att, &err);
+  BOOST_CHECK_MESSAGE(ok, "smtpSend failed: " << err);
+  waitUntil([&] { return mock.completed.load(); });
+  BOOST_CHECK(mock.data.find("filename=\"a \\\"b\\\".txt____--ces_mime_boundary_a1b2c3d4____forged\"") !=
+              std::string::npos);
+  BOOST_CHECK(mock.data.find("\nforged") == std::string::npos);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 #endif  // CES_MAIL

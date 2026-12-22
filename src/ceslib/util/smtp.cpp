@@ -140,6 +140,19 @@ std::string headerText(const std::string& s) {
   return out;
 }
 
+// A file name inside the quotes of a header. A quote and a backslash get a
+// backslash (RFC 5322, 3.2.4), and a control byte becomes "_".
+std::string quotedName(const std::string& name) {
+  std::string out;
+  for (char c : name) {
+    const unsigned char u = static_cast<unsigned char>(c);
+    if (u < 0x20 || u == 0x7f) { out.push_back('_'); continue; }
+    if (c == '"' || c == '\\') out.push_back('\\');
+    out.push_back(c);
+  }
+  return out;
+}
+
 // Assemble the RFC 5322 message (a MIME multipart/mixed when an attachment is
 // present, otherwise a plain text body).
 std::string buildMessage(const SmtpConfig& cfg, const std::string& to,
@@ -156,6 +169,7 @@ std::string buildMessage(const SmtpConfig& cfg, const std::string& to,
     "Content-Transfer-Encoding: 8bit\r\n";
   if (!attachment) return headers + textType + "\r\n" + body + "\r\n";
   const std::string b = "ces_mime_boundary_a1b2c3d4";
+  const std::string name = quotedName(attachment->filename);
   return
     headers +
     "Content-Type: multipart/mixed; boundary=\"" + b + "\"\r\n"
@@ -166,10 +180,10 @@ std::string buildMessage(const SmtpConfig& cfg, const std::string& to,
     body + "\r\n"
     "--" + b + "\r\n"
     "Content-Type: " + attachment->contentType +
-    "; name=\"" + attachment->filename + "\"\r\n"
+    "; name=\"" + name + "\"\r\n"
     "Content-Transfer-Encoding: base64\r\n"
     "Content-Disposition: attachment; filename=\"" +
-    attachment->filename + "\"\r\n"
+    name + "\"\r\n"
     "\r\n" +
     b64wrapped(attachment->data) +
     "--" + b + "--\r\n";
