@@ -1013,6 +1013,13 @@ BOOST_FIXTURE_TEST_CASE(CeshClientDrivesTheChain, HyleFixture) {
   e2e::assertContains(e2e::runShell(base + "info").out, "instance pid", "a verb without a pid");
   e2e::assertContains(e2e::runShell(ph + "put novalue").out, "needs a value", "put without a value");
   e2e::assertContains(e2e::runShell(ph + "entry nonesuch").out, "not_found", "read a missing key");
+  // An amount is digits only. Text after the first digits does not make a smaller amount.
+  const std::string balanceBefore = e2e::runExpect(phq + "account " + dstHex).out;
+  for (const std::string amount : {"1e3", "1_000", "1,000"}) {
+    e2e::assertContains(e2e::runShell(ph + "transfer " + dstHex + " " + amount + " --wait").out,
+                        "decimal digits", amount);
+  }
+  BOOST_TEST(e2e::runExpect(phq + "account " + dstHex).out == balanceBefore);
   const std::string secpWallet =
       "01" + hexOf(ces::KeyPair::generate(ces::KeyAlgo::SECP256K1).getPrivateKey().data(), 32);
   e2e::assertContains(e2e::runShell(conn(secpWallet) + std::to_string(pid) + " put k v").out,

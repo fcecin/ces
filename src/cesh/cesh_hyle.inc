@@ -217,8 +217,8 @@ int runHyle(const HyleCli& c) {
   if (c.args[0] == "list") return hyleList(c);
 
   uint64_t pid = 0;
-  try { pid = std::stoull(c.args[0]); }
-  catch (...) { return hyErr("first argument must be an instance pid, or 'list' (see: cesh hyle list)"); }
+  if (!parseNumericPid(c.args[0], pid))
+    return hyErr("first argument must be an instance pid, or 'list' (see: cesh hyle list)");
   if (pid == 0) return hyErr("instance pid required (see: cesh hyle list)");
   if (c.args.size() < 2)
     return hyErr("usage: cesh hyle <pid> <verb> [args] -- verb is one of info|config|self|height|"
@@ -379,6 +379,8 @@ int runHyle(const HyleCli& c) {
       d.entries.push_back(hyle::services::make_entry_give(hk, hySv(name), seq, no, hySv(chain)));
     } else if (verb == "transfer") {
       if (op.size() < 2) return hyErr("transfer <hex32|e:name> <amount>");
+      uint64_t amount = 0;
+      if (!parseNumericPid(op[1], amount)) return hyErr("the amount must be decimal digits: " + op[1]);
       hyle::wire::Bytes to;
       const std::string& dest = op[0];
       if (dest.rfind("e:", 0) == 0) {
@@ -392,7 +394,7 @@ int runHyle(const HyleCli& c) {
         to.insert(to.end(), pk, pk + 32);
       }
       d.transfers.push_back(hyle::services::make_transfer(
-          hk, hyle::wire::View(to.data(), to.size()), std::stoull(op[1]), seq, hySv(chain)));
+          hk, hyle::wire::View(to.data(), to.size()), amount, seq, hySv(chain)));
     } else if (verb == "rip") {
       // The permissionless cull: unsigned, chain-independent. The culler (this key) takes the
       // bounty; anyone may reap a rent-starved entry.
@@ -416,7 +418,8 @@ int runHyle(const HyleCli& c) {
       }
       t.to.push_back(hyle::services::ACCOUNT_PREFIX);
       t.to.insert(t.to.end(), to, to + 32);
-      t.amount = std::stoull(op[isMint ? 1 : 2]);
+      const std::string& amount = op[isMint ? 1 : 2];
+      if (!parseNumericPid(amount, t.amount)) return hyErr("the amount must be decimal digits: " + amount);
       hyle::services::Decoded inner;
       inner.transfers.push_back(t);
       const hyle::wire::Bytes ib = hyle::services::encode_ops(inner);
