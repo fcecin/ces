@@ -128,7 +128,9 @@ public:
 
   void setStatus(const Status& s);
   // A spinner and a clock in the status bar while something runs; "" ends it.
-  void busy(const std::string& label);
+  // The keys of that time are dropped, so that they answer no question. With
+  // `keepKeys` they go to the next prompt.
+  void busy(const std::string& label, bool keepKeys = false);
 
   // Wait for a line; false when the user quits (Ctrl+C, or Ctrl+D on an empty line).
   bool readLine(std::string& line);
@@ -156,6 +158,8 @@ private:
   std::vector<size_t> drawnWidths_;   // the width of each footer line as drawn
   LineEditor editor_;
   std::string pushback_;   // bytes read ahead by readKey, read first next time
+  bool keepKeys_ = false;  // of the busy time that runs now
+  std::string typed_;      // its keys; only the spinner writes it, until it ends
 #ifdef _WIN32
   std::uint16_t highSurrogate_ = 0;   // split UTF-16 surrogate pair across console reads
 #endif

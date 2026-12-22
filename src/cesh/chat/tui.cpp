@@ -579,6 +579,7 @@ void Tui::spin() {
       bool resized = false;
       while (ces::platform::readConsoleUtf8(g_hIn, pending, surr, 0, &resized) == 1) {
         if (pending.find('\x03') != std::string::npos) quitNow();
+        if (keepKeys_) typed_ += pending;
         pending.clear();
       }
       if (resized) g_resized = 1;
@@ -589,6 +590,7 @@ void Tui::spin() {
       unsigned char c = 0;
       if (::read(STDIN_FILENO, &c, 1) != 1) break;
       if (c == 3) quitNow();
+      if (keepKeys_) typed_ += static_cast<char>(c);
     }
 #endif
     {
@@ -603,10 +605,12 @@ void Tui::spin() {
   }
 }
 
-void Tui::busy(const std::string& label) {
+void Tui::busy(const std::string& label, bool keepKeys) {
   if (spinner_.joinable()) {
     spinning_ = false;
     spinner_.join();
+    pushback_ += typed_;
+    typed_.clear();
   }
   std::lock_guard<std::mutex> lk(mu_);
   if (label.empty()) {
@@ -616,6 +620,7 @@ void Tui::busy(const std::string& label) {
     return;
   }
   busyLabel_ = label;
+  keepKeys_ = keepKeys;
   busySince_ = std::chrono::steady_clock::now();
   st_.mode = FooterState::Mode::Busy;
   spinning_ = true;

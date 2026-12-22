@@ -354,7 +354,7 @@ int runChat(const ChatArgs& args, ChatGlobals g) {
         return r;
       };
       hooks.readLine = [&](std::string& line) {
-        tui.busy("checking the balance");   // a network read: never a silent wait
+        tui.busy("checking the balance", true);   // a network read: never a silent wait
         std::string b = readBalance();
         tui.busy("");
         if (!b.empty()) status.balance = b;
