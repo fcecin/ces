@@ -8443,38 +8443,30 @@ void CesServer::peerMinerLoop() {
           : static_cast<int64_t>(p.totalOutboundPoW);
     };
 
-    // Merge probe + mining results for every candidate we touched this round
-    // back into peerTable_. `lastCheckTime != 0` means the probe loop actually
-    // ran on this candidate (either success or failure path updates it).
-    // Called twice per cycle: once right after probing so reachability is
-    // visible to cross-transfers immediately, and once after mining to persist
-    // the updated reserve/PoW totals. The post-probe call matters because
-    // mining a single peer can run RandomX for a long time; without it a peer
-    // that needs mining holds its fresh reachability hostage to that mining,
-    // and cross-transfers fail CES_ERROR_UNKNOWN_PEER for the whole duration.
-    // Only the first call writes the readings of the reserve: settlements move
-    // the values while the miner works.
-    auto mergeCandidates = [&](bool readings) {
+    // Merge the probe or mining result of one candidate back into peerTable_.
+    // `lastCheckTime != 0` means that a probe ran on it. Called after each probe,
+    // so cross-transfers see its reachability at once, and after mining for the new
+    // PoW total. Only a probe writes the reading of the reserve: settlements move
+    // the value while the miner works.
+    auto mergeCandidate = [&](const PeerEntry& c, bool reading) {
+      if (c.lastCheckTime == 0) return;
       std::lock_guard lock(peerTableMutex_);
-      for (const auto& c : candidates) {
-        if (c.lastCheckTime == 0) continue;
-        for (auto& p : peerTable_) {
-          if (p.ckey == c.ckey) {
-            p.totalOutboundPoW = c.totalOutboundPoW;
-            // The address changed since this round began. What the probe found is
-            // about the old one.
-            if (p.declaredAddress != c.declaredAddress) break;
-            if (readings) p.ourBalanceThere = c.ourBalanceThere;
-            p.reachable = c.reachable;
-            p.verified = c.verified;
-            p.pingFailures = c.pingFailures;
-            p.rpcPort = c.rpcPort;
-            p.lastCheckTime = c.lastCheckTime;
-            p.resolvedIP = c.resolvedIP;
-            p.resolvedEndpoint = c.resolvedEndpoint;
-            p.resolvedEndpointValid = c.resolvedEndpointValid;
-            break;
-          }
+      for (auto& p : peerTable_) {
+        if (p.ckey == c.ckey) {
+          p.totalOutboundPoW = c.totalOutboundPoW;
+          // The address changed since this round began. What the probe found is
+          // about the old one.
+          if (p.declaredAddress != c.declaredAddress) break;
+          if (reading) p.ourBalanceThere = c.ourBalanceThere;
+          p.reachable = c.reachable;
+          p.verified = c.verified;
+          p.pingFailures = c.pingFailures;
+          p.rpcPort = c.rpcPort;
+          p.lastCheckTime = c.lastCheckTime;
+          p.resolvedIP = c.resolvedIP;
+          p.resolvedEndpoint = c.resolvedEndpoint;
+          p.resolvedEndpointValid = c.resolvedEndpointValid;
+          break;
         }
       }
     };
@@ -8486,7 +8478,11 @@ void CesServer::peerMinerLoop() {
     const uint8_t maxDiff = std::max<uint8_t>(
       cfg_.minDiff + PEER_MINER_DIFF_MARGIN, PEER_MINER_DIFF_MAX);
 
-    for (int i = 0; i < static_cast<int>(candidates.size()); ++i) {
+    const int candidateCount = static_cast<int>(candidates.size());
+    int i = 0;
+    for (; i < candidateCount; ++i) {
+      // The peer before this one is checked. Its result does not wait for the rest.
+      if (i > 0) mergeCandidate(candidates[i - 1], true);
       // A stop ends the round. No signal ends a DNS lookup, so each peer that is
       // left could hold the stop for some seconds more.
       if (!peerMinerRunning_ || ces::interrupted()) break;
@@ -8615,8 +8611,7 @@ void CesServer::peerMinerLoop() {
       }
     }
 
-    // Make reachability visible before the (possibly long) mining step below.
-    mergeCandidates(true);
+    if (i > 0 && i == candidateCount) mergeCandidate(candidates[i - 1], true);
 
     if (bestIdx >= 0 && peerMinerRunning_ && ces::notInterrupted()) {
       auto& peer = candidates[bestIdx];
@@ -8755,9 +8750,7 @@ void CesServer::peerMinerLoop() {
       LOGTRACE << "peer miner: all peers at target or unreachable";
     }
 
-    // Persist the post-mining reserve/PoW totals (reachability was already
-    // merged right after the probe loop above).
-    mergeCandidates(false);
+    if (bestIdx >= 0) mergeCandidate(candidates[bestIdx], false);
     savePeerData();
 
     // Heartbeat — a visible "the thread is alive and just cycled" signal for

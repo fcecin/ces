@@ -2280,6 +2280,41 @@ BOOST_AUTO_TEST_CASE(AnImpostorIsNotVerified) {
   bfs::remove_all(dir, ec);
 }
 
+// What the miner found at one peer does not wait for a peer that does not answer.
+BOOST_AUTO_TEST_CASE(AGoodPeerDoesNotWaitForASilentOne) {
+  struct SlowPeer : MinedPeer {
+    std::atomic<int> asked{0};
+    SlowPeer() : MinedPeer(1, 0) {}
+    void incomingGetInfo(const minx::SockAddr& addr,
+                         const minx::MinxGetInfo& msg) override {
+      if (asked.fetch_add(1) > 0) MinedPeer::incomingGetInfo(addr, msg);
+    }
+  } slow;
+  MinedPeer good(1, 0);
+  bfs::path dir = makeUniqueTempDir("ces_slowpeer");
+  minx::Hash priv; priv.fill(0xDF);
+  CesConfig cfg = makePeeringConfig(dir, priv);
+  cfg.peerTarget = 0;
+  cfg.peerMinerIntervalSecs = 3600;   // one cycle
+  auto srv = std::make_unique<CesServer>(cfg);
+  const minx::Hash goodKey = good.kp.getPublicKeyAsHash();
+  srv->_upsertPeerForTest(goodKey, "127.0.0.1:" + std::to_string(good.port),
+                          2000);   // more work: first in the round
+  srv->_upsertPeerForTest(slow.kp.getPublicKeyAsHash(),
+                          "127.0.0.1:" + std::to_string(slow.port), 1000);
+  BOOST_REQUIRE(srv->start(0) > 0);
+  srv->startPeerMiner();
+  for (int i = 0; i < 1000 && slow.asked.load() == 0; ++i)
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  BOOST_REQUIRE_GT(slow.asked.load(), 0);
+  BOOST_CHECK(srv->_isPeerReachable(goodKey));
+  BOOST_CHECK_EQUAL(srv->_peerMinerCycles(), 0u);   // the round still runs
+  srv->stop();
+  srv.reset();
+  boost::system::error_code ec;
+  bfs::remove_all(dir, ec);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 // Resolver::fillHost — give an advertised peer address a routable host from the
