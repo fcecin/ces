@@ -3770,6 +3770,10 @@ void process_rx_frames(Worker& w) {
       dispatch_isolate_frame(w, inst_id, std::move(f));
     }
     reap_dead_isolates(w);
+    // A start runs the top of its program here, for up to 4 slices. A row of
+    // starts must not stop the heartbeat, or the host kills this worker.
+    maybe_send_stats(w);
+    if (!w.tx_q.empty()) w.flush_tx();
   }
   // Compact consumed prefix.
   if (w.rx_off > 0) {

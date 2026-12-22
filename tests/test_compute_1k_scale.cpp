@@ -1135,4 +1135,58 @@ BOOST_AUTO_TEST_CASE(ABusyServerThreadDoesNotEndTheWorkers) {
   cc.disconnect();
 }
 
+// Programs that use all their CPU at the top start in a row. The worker still
+// sends its reports, so the watchdog keeps it, and the other service stays.
+BOOST_AUTO_TEST_CASE(ARowOfSlowStartsDoesNotEndTheWorker) {
+  constexpr int kSpins = 4;
+  ScaleServer env([](CesConfig& cfg) {
+    cfg.computeMaxInstances = 32;
+    cfg.computeWorkerCount = 1;
+    cfg.computeMicroQuantumMs = 250;   // the top of a program can take 1 s
+  });
+  env.uploadFile(env.alice, "/p/calm.lua",
+                 "function on_l2call() return 'ok' end\nces.run()\n");
+  env.uploadFile(env.alice, "/p/spin.lua", "while true do end\n");
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", env.rpcPort, env.alice));
+  auto make = [&](const std::string& name, const std::string& code, bool start) {
+    CesComputeClient::ServiceCreateParams p;
+    p.path = name;
+    p.codePath = code;
+    p.initialDeposit = 20'000'000;
+    p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::Manual);
+    p.autoStart = start;
+    CesComputeClient::ServiceCreateResult r;
+    CES_REQUIRE_OK(cc.serviceCreate(p, r));
+    return r.pid;
+  };
+  const uint64_t calm = make("calm@alice", "/p/calm.lua", true);
+  std::vector<std::string> spins;
+  for (int i = 0; i < kSpins; ++i) {
+    make("spin" + std::to_string(i) + "@alice", "/p/spin.lua", false);
+    spins.push_back("/h/" + env.alice.getPublicKeyHexStr() + "/spin" + std::to_string(i));
+  }
+
+  ComputeHandler* h = env.server->computeHandler();
+  auto ex = env.server->_rpcTaskIOExecutor();
+  BOOST_REQUIRE(h->testInstanceOnWorker(calm));
+  auto ended = std::make_shared<std::atomic<int>>(0);
+  // One task, so all the starts are in the socket before the worker is done with
+  // the first one.
+  runSync(ex, [&] {
+    h->testSetWorkerStatsTimeout(std::chrono::seconds(2));
+    for (const auto& path : spins)
+      h->ensureServiceRunning(path, /*autoWake=*/false,
+                              [ended](uint8_t, uint64_t) { ++*ended; });
+  });
+  BOOST_REQUIRE(waitUntil([&] { return *ended == kSpins; }, std::chrono::seconds(30)));
+  std::this_thread::sleep_for(std::chrono::milliseconds(1500));   // the check runs each second
+
+  BOOST_CHECK(runSync(ex, [&] { return h->instanceExists(calm); }));
+  BOOST_CHECK_EQUAL(h->workerProcessCount(), 1u);
+  ces::Bytes rep;
+  CES_CHECK_OK(cc.callByName("calm@alice", 0, {}, rep));
+  cc.disconnect();
+}
+
 BOOST_AUTO_TEST_SUITE_END()
