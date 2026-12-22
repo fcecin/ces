@@ -560,18 +560,15 @@ void LuaHandler::handleConnClose(uint64_t pid, uint64_t connId) {
 }
 
 void LuaHandler::onInstanceDying(uint64_t pid) {
-  // Tear down every connection routed to this instance. Don't notify the
-  // child (it's about to die anyway).
-  for (auto it = conns_.begin(); it != conns_.end(); ) {
-    if (it->first.first != pid) { ++it; continue; }
-    auto ctx = it->second;
-    ctx->closed = true;
-    dropQueue(*ctx);
-    if (ctx->stream) {
-      ctx->stream->shutdown(kRudpStreamCloseTimeout);
-      ctx->stream.reset();
-    }
-    it = conns_.erase(it);
+  // The program is gone, so each connection routed to it ends, after the bytes
+  // that the program wrote before. closeAfterWrites keeps the end from the child.
+  // kickConnWrite can take a connection out of conns_, so collect them first.
+  std::vector<std::shared_ptr<LuaConnCtx>> ending;
+  for (const auto& [key, ctx] : conns_)
+    if (key.first == pid) ending.push_back(ctx);
+  for (const auto& ctx : ending) {
+    ctx->closeAfterWrites = true;
+    kickConnWrite(ctx);
   }
 }
 

@@ -928,4 +928,43 @@ BOOST_FIXTURE_TEST_CASE(ADirectCallerWhoTakesNothingIsDropped, PayoutLuaConnFixt
   BOOST_CHECK_EQUAL(std::string(got.begin(), got.end()), "ping");
 }
 
+// A program that writes its reply, closes the connection and ends: the user
+// gets the full reply, and then the end.
+BOOST_FIXTURE_TEST_CASE(AProgramThatEndsDeliversEveryQueuedWrite, SmallWindowLuaConnFixture) {
+  const std::string ownerHex = ownerKey.getPublicKeyHexStr();
+  const std::string scriptPath = "/h/" + ownerHex + "/prog_exit_many.lua";
+  const std::string src =
+    "ces.conn.set_listener({\n"
+    "  on_data = function(conn, _)\n"
+    "    for i = 1, 4 do conn:write(string.rep('a', 1000000)) end\n"
+    "    conn:write('END')\n"
+    "    conn:close()\n"
+    "    ces.exit()\n"
+    "  end,\n"
+    "})\n"
+    "ces.conn.run()\n";
+  uploadScript(scriptPath, src);
+  uint64_t instId = launchScript(scriptPath);
+  BOOST_REQUIRE(instId > 0);
+  BOOST_REQUIRE(waitInstanceListening(*server, instId));
+
+  PlexLuaPeer peer;
+  BOOST_REQUIRE(peer.start() != 0);
+  ces::BindDigest bindDigest{};
+  BOOST_REQUIRE(peer.bind(rpcPort, userKey, bindDigest));
+  auto r = peer.attach(userKey, bindDigest, instId);
+  CES_REQUIRE_RC_EQ(r.status, CES_OK);
+
+  BOOST_REQUIRE(peerWrite(peer, ces::Bytes{'x'}));
+  const std::size_t total = 4 * 1000000 + 3;
+  ces::Bytes got;
+  BOOST_REQUIRE(peerReadExact(peer, got, total, kTestWaitLimit));
+  BOOST_CHECK_EQUAL(std::string(got.end() - 3, got.end()), "END");
+  BOOST_CHECK(waitInstanceGone(*server, instId));
+
+  // The connection ends after the reply.
+  ces::Bytes after;
+  BOOST_CHECK(!peerReadExact(peer, after, 1, std::chrono::seconds(5)));
+}
+
 BOOST_AUTO_TEST_SUITE_END()
