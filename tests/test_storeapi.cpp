@@ -30,12 +30,15 @@
 #include <ces/server.h>
 #include <ces/types.h>
 
+#include <logkv/bytes.h>
+#include <logkv/store.h>
 #include <minx/minx.h>
 
 #include <array>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
+#include <map>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -43,6 +46,8 @@
 using namespace ces;
 
 namespace {
+
+template <class K, class V> using DiskMap = std::map<K, V>;
 
 // Captures the program's ces.client_send replies addressed to our Minx.
 struct StoreCapture : public minx::MinxListener {
@@ -120,12 +125,7 @@ struct StoreFixture {
     cfg.cesComputeUser = "";
     cfg.cesComputeWorkDir = (tempDir / "cescompute").string();
 
-    server = std::make_unique<CesServer>(cfg);
-    serverPort = server->start(0);
-    BOOST_REQUIRE_MESSAGE(serverPort > 0, "server port bind failed");
-    rpcPort = server->_rpcBoundPort();
-    BOOST_REQUIRE_MESSAGE(rpcPort > 0, "rpc port bind failed");
-
+    startServer(cfg);
     server->_brr(ownerKey.getPublicKeyAsHash(),  100'000'000'000ULL);
     server->_brr(clientKey.getPublicKeyAsHash(),  10'000'000'000ULL);
 
@@ -144,11 +144,36 @@ struct StoreFixture {
       boost::asio::ip::address_v6::any(), 0, clientNetIO, clientTaskIO);
     BOOST_REQUIRE_MESSAGE(clientPort > 0, "test client minx socket failed");
 
-    minx::SockAddr clientLoop(boost::asio::ip::make_address("::1"), clientPort);
-    HashPrefix clientPfx = Account::getMapKey(clientKey.getPublicKeyAsHash());
-    server->_primePresence(clientPfx, clientLoop);
-
+    primeClient();
     wait_net();
+  }
+
+  void startServer(const CesConfig& cfg) {
+    server = std::make_unique<CesServer>(cfg);
+    serverPort = server->start(0);
+    BOOST_REQUIRE_MESSAGE(serverPort > 0, "server port bind failed");
+    rpcPort = server->_rpcBoundPort();
+    BOOST_REQUIRE_MESSAGE(rpcPort > 0, "rpc port bind failed");
+  }
+
+  void primeClient() {
+    minx::SockAddr clientLoop(boost::asio::ip::make_address("::1"), clientPort);
+    server->_primePresence(Account::getMapKey(clientKey.getPublicKeyAsHash()), clientLoop);
+  }
+
+  // Launch the program at `path`, send it a message, and give its reply.
+  std::string ask(const std::string& path) {
+    const size_t before = replies();
+    const uint64_t launched = launchScript(path);
+    BOOST_REQUIRE(waitInstanceConnected(*server, launched));
+    sendAppToProgram(progPrefixOf(path), "go");
+    BOOST_REQUIRE_MESSAGE(listener->wait_for(before + 1, kTestWaitLimit), "no reply");
+    return listener->at(before);
+  }
+
+  size_t replies() {
+    std::lock_guard lk(listener->m);
+    return listener->payloads.size();
   }
 
   ~StoreFixture() {
@@ -422,6 +447,54 @@ BOOST_AUTO_TEST_CASE(RangeFromLua) {
   BOOST_REQUIRE_MESSAGE(listener->wait_for(1, kTestWaitLimit),
                         "no reply from range program");
   BOOST_CHECK_EQUAL(listener->at(0), "range_ok");
+}
+
+// The names of a large store do not fit in one reply. keys() says so, and range
+// lists the store in parts.
+BOOST_AUTO_TEST_CASE(KeysOfALargeStoreSaysToUseRange) {
+  const std::string home = "/h/" + ownerHex();
+  uploadScript(home + "/make.lua", withOwner(R"LUA(
+    local pfx = ces.client_recv()
+    ces.client_send(pfx, tostring(ces.store("/h/OWNER/large.kv"):create()))
+    ces.run()
+  )LUA"));
+  uploadScript(home + "/list.lua", withOwner(R"LUA(
+    local pfx = ces.client_recv()
+    local db = ces.store("/h/OWNER/large.kv")
+    local keys, err = db:keys()
+    local n, lo = 0, ""
+    repeat
+      local part, hi = db:range(lo, "", 200000)
+      if not part then n = -1 break end
+      n = n + #part
+      lo = hi
+    until hi == ""
+    ces.client_send(pfx, tostring(keys) .. "|" .. type(err) .. "|" .. n)
+    ces.run()
+  )LUA"));
+  BOOST_REQUIRE_EQUAL(ask(home + "/make.lua"), "true");
+
+  // The server is down while the test writes the keys: a put of a program waits for the disk.
+  const CesConfig cfg = server->_config();
+  server->stop();
+  server.reset();
+  {
+    logkv::Store<DiskMap, logkv::Bytes, logkv::Bytes> st(
+      (fs::path(cfg.cesFileStoreDir) / "h" / ownerHex() / "large.kv").string());
+    ces::Bytes cell;
+    ces::Buffer::put<uint64_t>(cell, 1000);                     // prepaid rent
+    ces::Buffer::put<uint64_t>(cell, getMicrosSinceEpoch());
+    ces::Buffer::put<uint8_t>(cell, 'v');
+    for (int i = 0; i < 8200; ++i) {
+      std::string key = std::to_string(i);
+      key.insert(0, 256 - key.size(), 'k');
+      st.update(logkv::Bytes(key.begin(), key.end()), logkv::Bytes(cell.begin(), cell.end()));
+    }
+    st.flush(true);
+  }
+  startServer(cfg);
+  primeClient();
+  BOOST_CHECK_EQUAL(ask(home + "/list.lua"), "nil|string|8200");
 }
 
 BOOST_AUTO_TEST_SUITE_END()

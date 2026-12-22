@@ -2376,6 +2376,12 @@ int lua_ces_store_erase(lua_State* L) {
   });
 }
 
+// STATUS_TOO_BIG is a status of the pipe to the host, and not a CES code.
+int push_reply_too_big(lua_State* L) {
+  lua_pushnil(L);
+  lua_pushstring(L, "the reply is over 2 MB: use range with a smaller max_bytes");
+  return 2;
+}
 int lua_ces_store_keys(lua_State* L) {
   std::string path;
   if (!store_path_arg(L, path)) {
@@ -2385,6 +2391,7 @@ int lua_ces_store_keys(lua_State* L) {
   put_name(args, path.data(), path.size());
   return io_call(L, METHOD_KV_ITER, args, [](lua_State* L, const Frame& reply) -> int {
     uint8_t st = reply.body[0];
+    if (st == STATUS_TOO_BIG) return push_reply_too_big(L);
     if (st != STATUS_OK) return push_file_err(L, st);
     if (reply.body.size() < 5) return push_file_err(L, STATUS_INTERNAL);
     uint32_t cnt = get_u32(reply.body.data() + 1);
@@ -2421,6 +2428,7 @@ int lua_ces_store_range(lua_State* L) {
   put_name(args, path.data(), path.size());
   return io_call(L, METHOD_KV_RANGE, args, [](lua_State* L, const Frame& reply) -> int {
     uint8_t st = reply.body[0];
+    if (st == STATUS_TOO_BIG) return push_reply_too_big(L);
     if (st != STATUS_OK) return push_file_err(L, st);
     const uint8_t* p = reply.body.data() + 1;
     const uint8_t* end = reply.body.data() + reply.body.size();
