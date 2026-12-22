@@ -343,6 +343,19 @@ std::string connectFailed(const Endpoint& ep, const char* how, int tries) {
          std::to_string(tries) + (tries == 1 ? " try)" : " tries)");
 }
 
+// Open the client's own socket. A failure here is not a silent server.
+void startOrThrow(CesClient& client, uint16_t port) {
+  if (!client.start(port))
+    throw std::runtime_error(
+      port ? "Cannot open the local UDP port " + std::to_string(port) + ": is it in use?"
+           : std::string("Cannot open a local UDP socket"));
+}
+void startProxyOrThrow(CesClient& client, const boost::asio::ip::tcp::endpoint& ep) {
+  if (!client.start(0))
+    throw std::runtime_error("Connect failed: no TCP proxy at " + ep.address().to_string() +
+                             ":" + std::to_string(ep.port()));
+}
+
 }  // namespace
 
 ClientSession::ClientSession(bool cacheOnly, uint16_t port,
@@ -350,7 +363,7 @@ ClientSession::ClientSession(bool cacheOnly, uint16_t port,
                              const KeyPair* kp, int tries)
     : isTcp(false) {
   client_.emplace(ep, !cacheOnly);
-  client_->start(port);
+  startOrThrow(*client_, port);
   client_->setTries(tries);
   if (kp)
     client_->setKey(*kp);
@@ -363,7 +376,7 @@ ClientSession::ClientSession(bool cacheOnly,
                              const KeyPair* kp, int tries)
     : isTcp(true) {
   client_.emplace(proxyEp, !cacheOnly);
-  client_->start(0);
+  startProxyOrThrow(*client_, proxyEp);
   client_->setTries(tries);
   if (kp)
     client_->setKey(*kp);
@@ -382,7 +395,8 @@ ClientSession::ClientSession(bool cacheOnly, const std::string& serverStr,
   else
     client_.emplace(probe.udpEp, !cacheOnly);
 
-  client_->start(0);
+  if (probe.isTcp) startProxyOrThrow(*client_, probe.tcpEp);
+  else startOrThrow(*client_, 0);
   client_->setTries(tries);
   if (kp)
     client_->setKey(*kp);

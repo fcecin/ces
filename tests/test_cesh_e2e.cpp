@@ -1524,6 +1524,19 @@ BOOST_AUTO_TEST_CASE(TheHelpDoesNotAskForTheRpcPort) {
   assertContains(r.out, "announces");
 }
 
+// A local port that is in use is not a server that does not answer.
+BOOST_AUTO_TEST_CASE(ALocalPortInUseIsNamed) {
+  boost::asio::io_context io;
+  boost::asio::ip::udp::socket held(io, boost::asio::ip::udp::v6());
+  held.set_option(boost::asio::ip::v6_only(false));
+  held.bind({boost::asio::ip::address_v6::any(), 0});
+  const std::string port = std::to_string(held.local_endpoint().port());
+  auto r = run(cmd("--port " + port + " query " + fundedPubHex()));
+  BOOST_CHECK_EQUAL(r.exitCode, 1);
+  assertContains(r.out, "local UDP port " + port);
+  assertNotContains(r.out, "no reply from");
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 // ============================================================================
