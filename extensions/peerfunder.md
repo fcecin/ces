@@ -37,6 +37,6 @@ registered for API consumers.
 
 - `status` - budget, candidate count, totals, program pubkey
 - `peers` - candidates and their balance with us
-- `emit` - run one tick now
-- `blacklist <64-hex>` / `unblacklist <64-hex>`
+- `emit` - run one tick now (the server's key only)
+- `blacklist <64-hex>` / `unblacklist <64-hex>` (the server's key only)
 - `selftest`

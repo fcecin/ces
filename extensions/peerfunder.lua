@@ -353,9 +353,17 @@ function Peerfunder:panel_app(apply_cfg)
   }
 end
 
+-- The commands that pay, or that change who gets paid. Anyone with a credit can
+-- dial the program, so these need the key of the owner (the server's key).
+local OWNER_ONLY = { emit = true, blacklist = true, unblacklist = true }
+
 -- Relay command channel (cesh dial): one-line text commands for ops and tests.
 function Peerfunder:admin(conn, line)
   local cmd, rest = line:match("^(%S+)%s*(.*)$")
+  if OWNER_ONLY[cmd] and conn.pubkey ~= ces.owner_pubkey() then
+    conn:write("err not_owner\n")
+    return
+  end
   if cmd == "status" then
     conn:write(string.format(
       "budget=%d peers=%d granted_total=%d ticks=%d last_emitted=%d program=%s\n",
