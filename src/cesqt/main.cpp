@@ -301,12 +301,7 @@ private slots:
       QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
     if (reply != QMessageBox::Yes) return;
 
-    ces::Wallet newWallet;
-    for (int i = 0; i < wallet_.size(); ++i) {
-      if (i != row)
-        newWallet.addKey(wallet_.keyHex(i));
-    }
-    wallet_ = std::move(newWallet);
+    wallet_.removeKey(row);
     log(QString("Deleted key @%1.").arg(row));
     saveAndRefresh();
   }

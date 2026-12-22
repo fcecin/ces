@@ -150,6 +150,12 @@ bool Wallet::addKey(const std::string& hex, KeyAlgo defaultAlgo,
   return size() > before;
 }
 
+void Wallet::removeKey(int index) {
+  (void)keys_.at(index);  // a bad index throws, as in keyHex
+  keys_.erase(keys_.begin() + index);
+  labels_.erase(labels_.begin() + index);
+}
+
 // =============================================================================
 // Wallet — key resolution
 // =============================================================================

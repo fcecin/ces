@@ -71,6 +71,9 @@ public:
   bool addKey(const std::string& hex, KeyAlgo defaultAlgo = KeyAlgo::ED25519,
               const std::string& label = "");
 
+  // Remove the key at index and its label. The other keys keep theirs.
+  void removeKey(int index);
+
   // Number of keys in the wallet.
   int size() const { return static_cast<int>(keys_.size()); }
 

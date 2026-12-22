@@ -259,4 +259,33 @@ BOOST_AUTO_TEST_CASE(Wallet_ErrorDoesNotShowTheKey) {
   }
 }
 
+// The label is the only link between a web site and its key in cesqt. A key that
+// goes takes its own label with it, and no other one.
+BOOST_AUTO_TEST_CASE(Wallet_RemoveKeyKeepsTheOtherLabels) {
+  TempDirGuard tmp("cesh_port_remove");
+  const sfs::path wp = tmp.path / "wallet.txt";
+
+  ces::Wallet w;
+  w.generate(1, ces::KeyAlgo::ED25519);
+  w.generate(1, ces::KeyAlgo::ED25519, "https://game.example");
+  w.generate(1, ces::KeyAlgo::ED25519, "old");
+  w.generate(1, ces::KeyAlgo::SECP256K1, "https://notes.example");
+  const std::string game = w.resolveKey("@1");
+  const std::string notes = w.resolveKey("@3");
+
+  w.removeKey(2);
+  w.saveToFile(wp);
+
+  ces::Wallet back;
+  back.loadFromFile(wp);
+  BOOST_REQUIRE_EQUAL(back.size(), 3);
+  BOOST_CHECK_EQUAL(back.findByLabel("old"), -1);
+  BOOST_REQUIRE_EQUAL(back.findByLabel("https://game.example"), 1);
+  BOOST_REQUIRE_EQUAL(back.findByLabel("https://notes.example"), 2);
+  BOOST_CHECK_EQUAL(back.resolveKey("@1"), game);
+  BOOST_CHECK_EQUAL(back.resolveKey("@2"), notes);
+  BOOST_CHECK_THROW(w.removeKey(3), std::out_of_range);
+  BOOST_CHECK_THROW(w.removeKey(-1), std::out_of_range);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
