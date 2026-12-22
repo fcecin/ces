@@ -444,8 +444,9 @@ uint8_t CesClient::transfer(const ces::Hash& dest, uint64_t amount,
   req.destKey = dest;
   req.amount = amount;
 
+  const HashPrefix myId = Account::getMapKey(req.originId);
   uint8_t rc = sendSigned(req, transferGen_, transferResultCode_, [&] {
-    return transferResultNonce_ == reqNonce;
+    return transferResultNonce_ == reqNonce && transferResultOriginId_ == myId;
   });
   if (rc != CES_ERROR_INTERNAL && rc != CES_ERROR_TIMEOUT)
     newOriginBal = transferNewOriginBal_;
@@ -467,8 +468,10 @@ uint8_t CesClient::openTransfer(const ces::Hash& dest, uint64_t amount,
   req.destKey = dest;
   req.amount = amount;
 
+  const HashPrefix myId = Account::getMapKey(req.originId);
   uint8_t rc = sendSigned(req, openTransferGen_, openTransferResultCode_, [&] {
-    return openTransferResultNonce_ == reqNonce;
+    return openTransferResultNonce_ == reqNonce &&
+           openTransferResultOriginId_ == myId;
   });
   if (rc != CES_ERROR_INTERNAL && rc != CES_ERROR_TIMEOUT)
     newOriginBal = openTransferNewOriginBal_;
@@ -491,8 +494,10 @@ uint8_t CesClient::createPayment(const ces::Hash& dest, uint64_t amount,
   req.amount = amount;
   req.days = days;
 
+  const HashPrefix myId = Account::getMapKey(req.originId);
   uint8_t rc = sendSigned(req, createPaymentGen_, createPaymentResultCode_, [&] {
-    return createPaymentResultNonce_ == reqNonce;
+    return createPaymentResultNonce_ == reqNonce &&
+           createPaymentResultOriginId_ == myId;
   });
   if (rc != CES_ERROR_INTERNAL && rc != CES_ERROR_TIMEOUT)
     newOriginBal = createPaymentNewOriginBal_;
@@ -516,8 +521,10 @@ uint8_t CesClient::crossTransfer(const ces::Hash& dest, uint64_t amount,
   req.amount = amount;
   req.destServer = destServer;
 
+  const HashPrefix myId = Account::getMapKey(req.originId);
   uint8_t rc = sendSigned(req, crossTransferGen_, crossTransferResultCode_, [&] {
-    return crossTransferResultNonce_ == reqNonce;
+    return crossTransferResultNonce_ == reqNonce &&
+           crossTransferResultOriginId_ == myId;
   });
   if (rc != CES_ERROR_INTERNAL && rc != CES_ERROR_TIMEOUT)
     newOriginBal = crossTransferNewOriginBal_;
@@ -541,8 +548,10 @@ uint8_t CesClient::bulkTransfer(const std::vector<BulkTransferItem>& transfers,
   req.reqNonce = reqNonce;
   req.transfers = transfers;
 
+  const HashPrefix myId = Account::getMapKey(myFullKey);
   uint8_t rc = sendSigned(req, bulkTransferGen_, bulkTransferResultCode_, [&] {
-    return bulkTransferResultNonce_ == reqNonce;
+    return bulkTransferResultNonce_ == reqNonce &&
+           bulkTransferResultOriginId_ == myId;
   });
 
   if (rc != CES_ERROR_INTERNAL && rc != CES_ERROR_TIMEOUT) {
@@ -1139,10 +1148,12 @@ uint8_t CesClient::queryAssetSigned(const Hash& assetId, uint8_t items,
   req.assetId = assetId;
   req.items = items;
 
-  // Loose match (gen only, no reqNonce/originId): the asset-query response
-  // pipeline doesn't track which request is which.
-  uint8_t rc = sendSigned(req, assetQueryGen_, assetQueryResultCode_,
-                          [] { return true; });
+  // The answer does not name the asset. Only the nonce and the origin tie it to
+  // this request.
+  const HashPrefix myId = Account::getMapKey(req.originId);
+  uint8_t rc = sendSigned(req, assetQueryGen_, assetQueryResultCode_, [&] {
+    return assetQueryReqNonce_ == reqNonce && assetQueryOriginId_ == myId;
+  });
 
   if (rc != CES_ERROR_INTERNAL && rc != CES_ERROR_TIMEOUT) {
     if (assetQueryResultCode_ == CES_OK)
@@ -1383,6 +1394,7 @@ void CesClient::incomingMessage(const minx::SockAddr& addr,
     switch (code) {
     case CES_TRANSFER_RESULT:
       handleSigned(CesTransferResult{}, "transfer", transferGen_, [&](auto& r) {
+        transferResultOriginId_ = r.originId;
         transferResultCode_ = r.rcode;
         transferResultNonce_ = r.reqNonce;
         transferNewOriginBal_ = r.originNewBalance;
@@ -1392,6 +1404,7 @@ void CesClient::incomingMessage(const minx::SockAddr& addr,
     case CES_OPEN_TRANSFER_RESULT:
       handleSigned(CesOpenTransferResult{}, "open transfer", openTransferGen_,
                    [&](auto& r) {
+        openTransferResultOriginId_ = r.originId;
         openTransferResultCode_ = r.rcode;
         openTransferResultNonce_ = r.reqNonce;
         openTransferNewOriginBal_ = r.originNewBalance;
@@ -1401,6 +1414,7 @@ void CesClient::incomingMessage(const minx::SockAddr& addr,
     case CES_CREATE_PAYMENT_RESULT:
       handleSigned(CesCreatePaymentResult{}, "create payment",
                    createPaymentGen_, [&](auto& r) {
+        createPaymentResultOriginId_ = r.originId;
         createPaymentResultCode_ = r.rcode;
         createPaymentResultNonce_ = r.reqNonce;
         createPaymentNewOriginBal_ = r.originNewBalance;
@@ -1410,6 +1424,7 @@ void CesClient::incomingMessage(const minx::SockAddr& addr,
     case CES_CROSS_TRANSFER_RESULT:
       handleSigned(CesCrossTransferResult{}, "cross transfer",
                    crossTransferGen_, [&](auto& r) {
+        crossTransferResultOriginId_ = r.originId;
         crossTransferResultCode_ = r.rcode;
         crossTransferResultNonce_ = r.reqNonce;
         crossTransferNewOriginBal_ = r.originNewBalance;
@@ -1419,6 +1434,7 @@ void CesClient::incomingMessage(const minx::SockAddr& addr,
     case CES_BULK_TRANSFER_RESULT:
       handleSigned(CesBulkTransferResult{}, "bulk transfer", bulkTransferGen_,
                    [&](auto& r) {
+        bulkTransferResultOriginId_ = r.originId;
         bulkTransferResultCode_ = r.rcode;
         bulkTransferSuccessfulCount_ = r.successfulCount;
         bulkTransferResultNonce_ = r.reqNonce;
@@ -1647,6 +1663,7 @@ void CesClient::incomingMessage(const minx::SockAddr& addr,
     case CES_QUERY_ASSET_RESULT:
       handleSigned(CesQueryAssetResult{}, "asset query", assetQueryGen_,
                    [&](auto& r) {
+        assetQueryOriginId_ = r.originId;
         assetQueryReqNonce_ = r.reqNonce;
         assetQueryResultCode_ = r.rcode;
         assetQueryAssets_ = r.assets;

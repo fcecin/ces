@@ -402,26 +402,31 @@ private:
   uint64_t proveWorkServerTimeSecsEpoch_ = 0;
   std::atomic<uint64_t> proveWorkGen_ = 0;
 
+  HashPrefix transferResultOriginId_{};
   uint8_t transferResultCode_ = 0;
   uint32_t transferResultNonce_ = 0;
   int64_t transferNewOriginBal_ = 0;
   std::atomic<uint64_t> transferGen_ = 0;
 
+  HashPrefix openTransferResultOriginId_{};
   uint8_t openTransferResultCode_ = 0;
   uint32_t openTransferResultNonce_ = 0;
   int64_t openTransferNewOriginBal_ = 0;
   std::atomic<uint64_t> openTransferGen_ = 0;
 
+  HashPrefix createPaymentResultOriginId_{};
   uint8_t createPaymentResultCode_ = 0;
   uint32_t createPaymentResultNonce_ = 0;
   int64_t createPaymentNewOriginBal_ = 0;
   std::atomic<uint64_t> createPaymentGen_ = 0;
 
+  HashPrefix crossTransferResultOriginId_{};
   uint8_t crossTransferResultCode_ = 0;
   uint32_t crossTransferResultNonce_ = 0;
   int64_t crossTransferNewOriginBal_ = 0;
   std::atomic<uint64_t> crossTransferGen_ = 0;
 
+  HashPrefix bulkTransferResultOriginId_{};
   uint8_t bulkTransferResultCode_ = 0;
   uint8_t bulkTransferSuccessfulCount_ = 0;
   uint32_t bulkTransferResultNonce_ = 0;
@@ -538,6 +543,7 @@ private:
   std::atomic<uint64_t> gossipGen_ = 0;
   std::atomic<uint64_t> runAssetGen_ = 0;
 
+  HashPrefix assetQueryOriginId_{};
   uint32_t assetQueryReqNonce_ = 0;
   uint8_t assetQueryResultCode_ = 0;
   std::vector<AssetEntry> assetQueryAssets_;

@@ -20,8 +20,10 @@
 
 #include <atomic>
 #include <fstream>
+#include <functional>
 #include <memory>
 #include <thread>
+#include <utility>
 #include <vector>
 
 using namespace ces;
@@ -191,6 +193,121 @@ BOOST_AUTO_TEST_CASE(ASolutionWithNoReceiptGetsItsState) {
   BOOST_CHECK_EQUAL(c.proveWork(work, who, credit, at),
                     static_cast<int>(minx::MINX_SOLUTION_UNSPENT));
   BOOST_CHECK_EQUAL(server.works.load(), 1);   // the ticket was good one time
+  c.stop();
+}
+
+// A server that the test controls. With `stranger` on, it answers each signed
+// request as if another key had made it. A party on the path can send such an
+// answer: it is a copy of the answer to a request of its own.
+struct CopiedAnswerServer : minx::MinxListener {
+  ces::KeyPair kp;
+  const Hash another = ces::KeyPair().getPublicKeyAsHash();
+  std::atomic<bool> stranger{false};
+  asio::io_context netIO, taskIO;
+  asio::executor_work_guard<asio::io_context::executor_type>
+    netWork{netIO.get_executor()}, taskWork{taskIO.get_executor()};
+  std::unique_ptr<minx::Minx> minx;
+  std::thread netTh, taskTh;
+  uint16_t port = 0;
+
+  CopiedAnswerServer() {
+    minx = std::make_unique<minx::Minx>(
+      this, minx::MinxConfig{.instanceName = "copied",
+                             .spamThreshold = minx::MinxConfig::MAX_SPAM_THRESHOLD});
+    port = minx->openSocket(minx::SockAddr(asio::ip::address_v6::any(), 0),
+                            netIO, taskIO);
+    netTh = std::thread([this] { netIO.run(); });
+    taskTh = std::thread([this] { taskIO.run(); });
+  }
+  ~CopiedAnswerServer() {
+    minx->closeSocket();
+    netWork.reset();
+    taskWork.reset();
+    netIO.stop();
+    taskIO.stop();
+    netTh.join();
+    taskTh.join();
+  }
+
+  void incomingGetInfo(const minx::SockAddr& addr,
+                       const minx::MinxGetInfo& msg) override {
+    minx->sendInfo(addr, minx::MinxInfo{msg.version, minx->generatePassword(),
+                                        msg.gpassword, 1, kp.getPublicKeyAsHash(),
+                                        minx::Bytes(8)});
+  }
+  void incomingMessage(const minx::SockAddr& addr,
+                       const minx::MinxMessage& msg) override {
+    auto send = [&](const minx::Bytes& data) {
+      minx->sendMessage(addr, minx::MinxMessage{msg.version, minx->generatePassword(),
+                                                msg.gpassword, data});
+    };
+    auto answer = [&](auto req, auto res) {
+      req.fromBytes(msg.data);
+      res.originId = Account::getMapKey(stranger.load() ? another : req.originId);
+      res.reqNonce = req.reqNonce;
+      res.rcode = CES_OK;
+      send(res.toBytes(kp));
+    };
+    minx::ConstBuffer buf(msg.data);
+    switch (buf.get<uint8_t>()) {
+    case CES_UNSIGNED_QUERY_ACCOUNT: {
+      CesUnsignedQueryAccount req{};
+      req.fromBytes(msg.data);
+      CesUnsignedQueryAccountResult res{};
+      res.queryId = req.accountMapKey;
+      res.nonce = 41;
+      send(res.toBytes());
+      break;
+    }
+    case CES_TRANSFER:       answer(CesTransfer{}, CesTransferResult{}); break;
+    case CES_OPEN_TRANSFER:  answer(CesOpenTransfer{}, CesOpenTransferResult{}); break;
+    case CES_CREATE_PAYMENT: answer(CesCreatePayment{}, CesCreatePaymentResult{}); break;
+    case CES_CROSS_TRANSFER: answer(CesCrossTransfer{}, CesCrossTransferResult{}); break;
+    case CES_BULK_TRANSFER:  answer(CesBulkTransfer{}, CesBulkTransferResult{}); break;
+    case CES_QUERY_ASSET: {
+      CesQueryAssetResult res{};
+      res.assets.push_back(AssetEntry{});
+      answer(CesQueryAsset{}, res);
+      break;
+    }
+    default: break;
+    }
+  }
+};
+
+// The signed answer to a request of another key, with the same nonce, is not the
+// answer to this one.
+BOOST_AUTO_TEST_CASE(AnAnswerToAnotherKeyIsNoAnswer) {
+  blog::init();
+  blog::set_level(blog::fatal);
+  CopiedAnswerServer server;
+  CesClient c(testServerEp(server.port), /*useDataset=*/false);
+  BOOST_REQUIRE(c.start(0));
+  c.setKey(KeyPair());
+  c.setTries(1);
+  c.setRetryIntervalMs(300);
+  BOOST_REQUIRE(c.connect());
+
+  const Hash to = KeyPair().getPublicKeyAsHash();
+  const std::vector<BulkTransferItem> one = {BulkTransferItem{to, 5}};
+  int64_t left = 0;
+  uint8_t made = 0;
+  std::vector<AssetEntry> assets;
+  const std::vector<std::pair<std::string, std::function<uint8_t()>>> ops = {
+    {"transfer", [&] { return c.transfer(to, 5, left); }},
+    {"openTransfer", [&] { return c.openTransfer(to, 5, left); }},
+    {"createPayment", [&] { return c.createPayment(to, 5, 1, left); }},
+    {"crossTransfer", [&] { return c.crossTransfer(to, 5, "a:1", left); }},
+    {"bulkTransfer", [&] { return c.bulkTransfer(one, left, made); }},
+    {"queryAssetSigned", [&] { return c.queryAssetSigned(to, 0, assets); }}};
+  for (const auto& [name, op] : ops) {
+    BOOST_TEST_CONTEXT(name) {
+      server.stranger = false;
+      CES_CHECK_OK(op());
+      server.stranger = true;
+      CES_CHECK_RC_EQ(op(), CES_ERROR_TIMEOUT);
+    }
+  }
   c.stop();
 }
 
