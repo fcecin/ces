@@ -2042,4 +2042,54 @@ ces.run()
   cc.disconnect();
 }
 
+// More gossip than the handlers of a service can finish does not fill its memory.
+BOOST_AUTO_TEST_CASE(AFloodOfGossipDoesNotEndAService) {
+  ScaleServer env([](CesConfig& cfg) {
+    cfg.computeMaxInstances = 4;
+    cfg.computeWorkerCount = 1;
+    cfg.computeMicroMemMax = 1024 * 1024;   // room for 64 handlers
+  });
+  env.uploadFile(env.alice, "/p/ears.lua", R"lua(
+local got, never = 0, ces.chan()
+function on_gossip()
+  got = got + 1
+  never:recv(600000)          -- stands for a handler that waits for its calls
+end
+function on_l2call() return tostring(got) end
+ces.run()
+)lua");
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", env.rpcPort, env.alice));
+  CesComputeClient::ServiceCreateParams p;
+  p.path = "ears@alice";
+  p.codePath = "/p/ears.lua";
+  p.initialDeposit = 20'000'000;
+  p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::Manual);
+  p.autoStart = true;
+  CesComputeClient::ServiceCreateResult r;
+  CES_REQUIRE_OK(cc.serviceCreate(p, r));
+
+  ComputeHandler* h = env.server->computeHandler();
+  const minx::Hash key{};
+  ces::Bytes msg(1024, 'x');
+  uint32_t n = 0;
+  for (int batch = 0; batch < 40; ++batch) {
+    runSync(env.server->_rpcTaskIOExecutor(), [&] {
+      for (int i = 0; i < 100; ++i, ++n) {
+        std::memcpy(msg.data(), &n, sizeof n);
+        h->deliverGossip(key, key, key, key, msg.data(), msg.size());
+      }
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));   // the worker takes them
+  }
+  ces::Bytes rep;
+  CES_REQUIRE_OK(cc.callByName("ears@alice", 0, {}, rep));
+  const int got = std::atoi(std::string(rep.begin(), rep.end()).c_str());
+  BOOST_CHECK_GT(got, 0);
+  BOOST_CHECK_LE(got, 64);
+  BOOST_CHECK(runSync(env.server->_rpcTaskIOExecutor(),
+                      [&] { return h->instanceExists(r.pid); }));
+  cc.disconnect();
+}
+
 BOOST_AUTO_TEST_SUITE_END()

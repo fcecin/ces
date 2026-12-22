@@ -128,6 +128,13 @@ std::deque<Frame> g_inbox;       // pending DELIVER frames
 std::deque<Frame> g_reply_q;     // pending API_REPLY frames
 std::deque<Frame> g_conn_q;      // pending CONN_* frames (drained by run())
 std::deque<Frame> g_gossip_q;    // pending GOSSIP_IN frames (drained by run())
+// The on_gossip tasks that did not end. A gossip is free for its sender, so only
+// this many tasks live at one time. The next messages wait in g_gossip_q, and a
+// full queue drops them.
+constexpr size_t kMaxGossipTasks   = 1024;
+constexpr size_t kMaxGossipQFrames = 1024;
+std::set<lua_State*> g_gossip_co;
+bool gossip_ready() { return !g_gossip_q.empty() && g_gossip_co.size() < kMaxGossipTasks; }
 std::deque<Frame> g_peer_q;      // pending PEER_MSG_IN frames (drained by run())
 std::deque<Frame> g_l2call_q;    // pending L2_CALL_IN frames (drained by run())
 std::deque<Frame> g_think_q;     // pending THINK_PIECE frames (drain_think)
@@ -358,7 +365,9 @@ void route_to_queue(Frame f) {
   }
   else if (f.tag == TAG_CONN_OPENED || f.tag == TAG_CONN_DATA_IN ||
            f.tag == TAG_CONN_CLOSED) g_conn_q.push_back(std::move(f));
-  else if (f.tag == TAG_GOSSIP_IN) g_gossip_q.push_back(std::move(f));
+  else if (f.tag == TAG_GOSSIP_IN) {
+    if (g_gossip_q.size() < kMaxGossipQFrames) g_gossip_q.push_back(std::move(f));
+  }
   else if (f.tag == TAG_PEER_MSG_IN) g_peer_q.push_back(std::move(f));
   else if (f.tag == TAG_L2_CALL_IN) g_l2call_q.push_back(std::move(f));
   else if (f.tag == TAG_L2_CALL_GO) g_l2call_go_q.push_back(std::move(f));

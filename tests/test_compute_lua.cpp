@@ -1203,4 +1203,38 @@ BOOST_AUTO_TEST_CASE(UnreadMessagesDoNotGrowTheProgram) {
   BOOST_CHECK_LT(after, before + 8u * 1024 * 1024);
 }
 
+// The same limit in a dedicated program.
+BOOST_AUTO_TEST_CASE(GossipHandlersHaveALimit) {
+  const std::string path = "/h/" + ownerKey.getPublicKeyHexStr() + "/ears.lua";
+  uploadScript(path, R"LUA(
+local got, never = 0, ces.chan()
+function on_gossip() got = got + 1 never:recv(600000) end
+function on_l2call() return tostring(got) end
+ces.run()
+)LUA");
+  const uint64_t pid = launchScript(path);
+  BOOST_REQUIRE(pid > 0);
+  BOOST_REQUIRE(waitInstanceConnected(*server, pid));
+  ComputeHandler* h = server->computeHandler();
+  const minx::Hash key{};
+  const ces::Bytes msg(64, 'x');
+  for (int batch = 0; batch < 10; ++batch) {
+    runSync(server->_rpcTaskIOExecutor(), [&] {
+      for (int i = 0; i < 500; ++i)
+        h->deliverGossip(key, key, key, key, msg.data(), msg.size());
+    });
+    // The program takes each batch before the next one (0 sends nothing).
+    BOOST_REQUIRE(waitUntil([&] { return h->testFloodDeliver(pid, 0) == 0; }));
+  }
+  CesComputeClient cc;
+  cc.setServerPubkey(server->_serverKeyPair().getPublicKeyAsHash());
+  CES_REQUIRE_OK(cc.connect("localhost", rpcPort, ownerKey));
+  ces::Bytes rep;
+  CES_REQUIRE_OK(cc.call(pid, 0, {}, rep));
+  const int got = std::atoi(std::string(rep.begin(), rep.end()).c_str());
+  BOOST_CHECK_GT(got, 0);
+  BOOST_CHECK_LE(got, 1024);
+  cc.disconnect();
+}
+
 BOOST_AUTO_TEST_SUITE_END()

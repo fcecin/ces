@@ -354,6 +354,7 @@ static void resume_coro(lua_State* mainL, lua_State* co, int nargs) {
     g_coro_refs.erase(it);
   }
   g_error_co.erase(co);
+  g_gossip_co.erase(co);
   // If this was a periodic-timer tick, free the timer so its next fire can run
   // (skip-if-busy lifts here). Matched by coroutine pointer, not the registry
   // ref, so a cancelled-and-reused ref can't clear the wrong timer.
@@ -393,7 +394,7 @@ static void resume_coro(lua_State* mainL, lua_State* co, int nargs) {
 // on_gossip => the program just doesn't receive gossip.
 static void drain_gossip(lua_State* mainL) {
   constexpr size_t H = 4 * WIRE_KEY_LEN + sizeof(uint32_t);
-  while (!g_gossip_q.empty()) {
+  while (gossip_ready()) {
     Frame f = std::move(g_gossip_q.front());
     g_gossip_q.pop_front();
     if (f.body.size() < H) continue;
@@ -406,6 +407,7 @@ static void drain_gossip(lua_State* mainL) {
     lua_State* co = lua_newthread(mainL);            // mainL: [handler, co]
     int ref = luaL_ref(mainL, LUA_REGISTRYINDEX);    // pop co, ref it; mainL: [handler]
     g_coro_refs[co] = ref;
+    g_gossip_co.insert(co);
     lua_xmove(mainL, co, 1);                          // handler -> co; co: [handler]
 
     const uint8_t* b = f.body.data();
@@ -687,7 +689,7 @@ int lua_ces_run(lua_State* L) {
     bool workPending = !g_ready.empty() || !g_conn_advance.empty() ||
                        !g_luarpc_advance.empty() || !g_io_ready.empty() ||
                        !g_conn_q.empty() || !g_think_q.empty() ||
-                       !g_gossip_q.empty() || !g_peer_q.empty() ||
+                       gossip_ready() || !g_peer_q.empty() ||
                        !g_l2call_q.empty() || !g_l2call_go_q.empty();
     int pollMs = workPending ? 0 : next_timer_timeout_ms();
     if (!workPending && g_ext_ui_watch && g_ext_panel_ref != LUA_NOREF) {

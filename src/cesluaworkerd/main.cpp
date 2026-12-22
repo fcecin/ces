@@ -205,6 +205,9 @@ constexpr size_t   kMaxInboxFrames        = 128;
 constexpr size_t   kMaxConnPendingFrames  = 256;
 constexpr size_t   kMaxConnPendingBytes   = 2u * 1024u * 1024u;
 constexpr size_t   kMaxGossipQFrames      = 128;
+// The on_gossip tasks that live at one time (see Isolate::gossip_ready). A gossip
+// is free for its sender, and each task holds its message on the heap.
+constexpr size_t   kMaxGossipTasks        = 256;
 constexpr size_t   kMaxL2CallQFrames      = 256;
 // Ceiling of the bytes of the calls that an isolate holds, from the arrival of
 // a call to its end. The memo of a call that runs is on the Lua heap, so a
@@ -465,6 +468,7 @@ struct Isolate {
   std::set<lua_State*> error_co;
 
   std::deque<Frame> gossip_q;
+  std::set<lua_State*> gossip_co;  // the on_gossip tasks that did not end
   std::deque<Frame> l2call_q;
   std::deque<Frame> l2call_go_q;
   std::map<uint64_t, Frame> l2call_wait;
@@ -475,6 +479,13 @@ struct Isolate {
   std::deque<ReadyCoro> ready;
   std::map<lua_State*, ChanWaiter> chan_waiters;
 
+  // Another on_gossip can start. A small isolate gets a quarter of its heap for
+  // these tasks, at 4 KiB for each one.
+  bool gossip_ready() const {
+    return !gossip_q.empty() &&
+           gossip_co.size() < std::clamp<size_t>(budget.max_bytes / 16384, 8,
+                                                 kMaxGossipTasks);
+  }
   static size_t l2call_charge(size_t body_bytes) {
     return body_bytes + kL2CallOverheadBytes;
   }
@@ -3364,6 +3375,7 @@ void resume_coro(Isolate* iso, lua_State* co, int nargs, uint64_t budget_ns) {
     protected_run(iso, [&](lua_State* L) { luaL_unref(L, LUA_REGISTRYINDEX, ref); });
   }
   iso->error_co.erase(co);
+  iso->gossip_co.erase(co);
 
   auto h = iso->handler_co.find(co);
   if (h != iso->handler_co.end()) {
@@ -3550,7 +3562,8 @@ void drain_conn_advance(Isolate* iso, StepBudget& step) {
 
 void drain_gossip(Isolate* iso) {
   constexpr size_t H = 4 * WIRE_KEY_LEN + 4;
-  while (!iso->gossip_q.empty() && !iso->dead) {
+  // The messages above the limit of tasks wait in the queue, which drops when full.
+  while (iso->gossip_ready() && !iso->dead) {
     Frame f = std::move(iso->gossip_q.front());
     iso->gossip_q.pop_front();
     if (f.body.size() < H) continue;
@@ -3561,6 +3574,7 @@ void drain_gossip(Isolate* iso) {
       if (!lua_isfunction(mainL, -1)) { lua_pop(mainL, 1); return; }
       lua_State* co = lua_newthread(mainL);
       iso->coro_refs[co] = luaL_ref(mainL, LUA_REGISTRYINDEX);
+      iso->gossip_co.insert(co);
       lua_xmove(mainL, co, 1);
       const uint8_t* b = f.body.data();
       lua_pushlstring(co, reinterpret_cast<const char*>(b + H), mlen);
@@ -4103,7 +4117,7 @@ int compute_poll_timeout_ms(const Worker& w) {
   for (const auto& [id, iso] : w.isolates) {
     if (iso->dead) return 0;
     if (!iso->ready.empty() || !iso->conn_advance.empty() || !iso->io_ready.empty() ||
-        iso->l2call_ready() || !iso->gossip_q.empty() ||
+        iso->l2call_ready() || iso->gossip_ready() ||
         !iso->think_q.empty() || (iso->recv_waiter && !iso->inbox.empty())) {
       return 0;
     }
@@ -4356,7 +4370,7 @@ int main(int argc, char** argv) {
       if (iso->dead) continue;
       if (iso->hibernating || !iso->timers.empty() || !iso->chan_waiters.empty() ||
           !iso->ready.empty() || !iso->conn_advance.empty() || !iso->io_ready.empty() ||
-          iso->l2call_ready() || !iso->gossip_q.empty() ||
+          iso->l2call_ready() || iso->gossip_ready() ||
           !iso->think_q.empty() || (iso->recv_waiter && !iso->inbox.empty())) {
         dueIds.push_back(id);
       }
