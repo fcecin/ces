@@ -1297,25 +1297,41 @@ int ceshRun(int argc, char* argv[]) {
         samePath = std::filesystem::weakly_canonical(savePath, ec) ==
                    std::filesystem::weakly_canonical(walletLoadedPath, ec);
       }
-      if (walletExplicit || samePath || walletPreloaded == 0) {
-        wallet.saveToFile(savePath);
-        std::cout << "Saved wallet to " << savePath.string() << "\n";
-        if (walletPreloaded > 0 && !samePath)
-          std::cout << "Note: " << walletPreloaded
-                    << " pre-existing key(s) from the -r wallet were saved"
-                       " too.\n";
-      } else if (wallet.size() > walletPreloaded) {
-        Wallet fresh;
-        for (int i = walletPreloaded; i < wallet.size(); ++i)
-          fresh.addKey(wallet.keyHex(i));
-        fresh.saveToFile(savePath);
-        std::cout << "Saved " << fresh.size() << " new key(s) to "
-                  << savePath.string() << " (" << walletPreloaded
-                  << " resident wallet key(s) NOT copied; use -r to"
-                     " merge them explicitly)\n";
-      } else {
-        std::cout << "No new keys; nothing saved to " << savePath.string()
-                  << "\n";
+      // Adds the keys from `from` on to the file. Its own keys stay.
+      auto addToFile = [&](int from) {
+        Wallet out;
+        if (std::filesystem::exists(savePath)) out.loadFromFile(savePath);
+        const int kept = out.size();
+        for (int i = from; i < wallet.size(); ++i)
+          out.addKey(wallet.keyHex(i), KeyAlgo::ED25519, wallet.label(i));
+        out.saveToFile(savePath);
+        if (kept > 0)
+          std::cout << "The " << kept << " key(s) already in "
+                    << savePath.string() << " stay in it.\n";
+      };
+      try {
+        if (walletExplicit || samePath || walletPreloaded == 0) {
+          if (samePath) wallet.saveToFile(savePath);
+          else          addToFile(0);
+          std::cout << "Saved wallet to " << savePath.string() << "\n";
+          if (walletPreloaded > 0 && !samePath)
+            std::cout << "Note: " << walletPreloaded
+                      << " pre-existing key(s) from the -r wallet were saved"
+                         " too.\n";
+        } else if (wallet.size() > walletPreloaded) {
+          addToFile(walletPreloaded);
+          std::cout << "Saved " << wallet.size() - walletPreloaded
+                    << " new key(s) to " << savePath.string() << " ("
+                    << walletPreloaded
+                    << " resident wallet key(s) NOT copied; use -r to"
+                       " merge them explicitly)\n";
+        } else {
+          std::cout << "No new keys; nothing saved to " << savePath.string()
+                    << "\n";
+        }
+      } catch (const std::exception& e) {
+        std::cerr << "Error: " << e.what() << "\n";
+        return 1;
       }
     }
 

@@ -239,6 +239,47 @@ BOOST_AUTO_TEST_CASE(KeysGenSaveAndLoad) {
   assertContains(r2.out, "[@0]");
 }
 
+// -w adds to a wallet file that this run did not load. The keys in the file
+// stay, with no resident wallet, with one from the environment, and with -r.
+BOOST_AUTO_TEST_CASE(KeysSaveKeepsTheKeysOfTheFile) {
+  const std::string file = (tempDir / "kept_wallet.dat").string();
+  const std::string other = (tempDir / "other_wallet.dat").string();
+  auto list = [&] { return run(cmdNoWallet("-r " + file + " keys list -p")).out; };
+  KeyPair a, b, c;
+
+  BOOST_REQUIRE_EQUAL(
+    run(cmdNoWallet("keys add " + a.getPrivateKeyHexStr() + " -w " + file)).exitCode, 0);
+  BOOST_REQUIRE_EQUAL(
+    run(cmdNoWallet("keys add " + b.getPrivateKeyHexStr() + " -w " + file)).exitCode, 0);
+  assertContains(list(), a.getPublicKeyHexStr(), "no resident wallet");
+  assertContains(list(), b.getPublicKeyHexStr());
+
+  BOOST_REQUIRE_EQUAL(
+    run(cmd("keys add " + c.getPrivateKeyHexStr() + " -w " + file)).exitCode, 0);
+  std::string now = list();
+  assertContains(now, a.getPublicKeyHexStr(), "resident wallet from the environment");
+  assertContains(now, b.getPublicKeyHexStr());
+  assertContains(now, c.getPublicKeyHexStr());
+  assertNotContains(now, fundedPubHex(), "resident key must not be copied");
+
+  BOOST_REQUIRE_EQUAL(run(cmdNoWallet("keys gen -w " + other)).exitCode, 0);
+  BOOST_REQUIRE_EQUAL(run(cmdNoWallet("-r " + other + " keys gen -w " + file)).exitCode, 0);
+  now = list();
+  assertContains(now, a.getPublicKeyHexStr(), "-r of another file");
+  assertContains(now, b.getPublicKeyHexStr());
+  assertContains(now, c.getPublicKeyHexStr());
+
+  // A file that is not a wallet gives an error and stays as it is.
+  const fs::path text = tempDir / "not_a_wallet.txt";
+  std::ofstream(text) << "hello\n";
+  auto bad = run(cmdNoWallet("keys gen -w " + text.string()));
+  BOOST_CHECK_EQUAL(bad.exitCode, 1);
+  std::ifstream in(text);
+  std::string line;
+  std::getline(in, line);
+  BOOST_CHECK_EQUAL(line, "hello");
+}
+
 // -w with a bare file name saves in the current directory.
 BOOST_AUTO_TEST_CASE(KeysGenSavesABareFileName) {
   auto r = run(cmdNoWallet("keys gen -w bare_wallet.dat"));
