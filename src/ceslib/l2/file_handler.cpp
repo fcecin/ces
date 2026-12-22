@@ -3121,6 +3121,19 @@ void kvRefreshQuotaLocked(CesServer* server, const std::string& dir,
   cache.reservedBytes[key] = estDisk;
 }
 
+// Fold the events log of a store into a snapshot once it outgrew the `live`
+// bytes. The log has every change already, so a save that fails (a full disk)
+// fails no verb.
+void kvCompact(KvStore* st, uint64_t live) {
+  const uint64_t logSize = st->getEventsFileSize();
+  if (logSize <= kKvCompactFloorBytes || logSize <= live) return;
+  try {
+    st->save(logkv::StoreSaveMode::syncSave);
+  } catch (const std::exception& e) {
+    LOGWARNING << "kv compaction failed, the log stays" << SVAR(e.what());
+  }
+}
+
 // After a kv mutation: update the live byte counter (sizeDelta bytes, 0 for a
 // deposit that only rewrites the fixed header), compact the events log if it has
 // outgrown the live data, then update the sidecar disk-size estimate. Returns
@@ -3137,10 +3150,8 @@ uint64_t kvOnMutationLocked(CesServer* server, const std::string& dir,
   } else {
     lb += static_cast<uint64_t>(sizeDelta);
   }
-  uint64_t logSize = st->getEventsFileSize();
-  if (logSize > kKvCompactFloorBytes && logSize > lb)
-    st->save(logkv::StoreSaveMode::syncSave);
   uint64_t live = lb;
+  kvCompact(st, live);
   kvRefreshQuotaLocked(server, dir, name, st);
   return live;
 }
@@ -4971,9 +4982,7 @@ void FileHandler::sweepKvRent() {
         // fresh snapshot.
         server->fileHandler()->kv_->liveBytes[
             resolveContentPath(cfg.cesFileStoreDir, name).string()] = liveBytes;
-        uint64_t logSize = st->getEventsFileSize();
-        if (logSize > kKvCompactFloorBytes && logSize > liveBytes)
-          st->save(logkv::StoreSaveMode::syncSave);
+        kvCompact(st, liveBytes);
         // Rent was prepaid (burned) at deposit; the sweep only counts it down in
         // each cell header and evicts at 0. No ledger debit. Update the sidecar
         // disk-size estimate against the now-smaller live data.

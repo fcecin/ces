@@ -853,4 +853,34 @@ BOOST_AUTO_TEST_CASE(TheFilesOfAStoreAreNoAttachment) {
   BOOST_CHECK(s_(out).find("SECRET") == std::string::npos);
 }
 
+// A compaction that fails loses nothing. The writes go on, and the server lives.
+// Here a directory has the name of the snapshot. A full disk does the same.
+BOOST_AUTO_TEST_CASE(AFailedCompactionKeepsTheStoreAndTheServer) {
+  const std::string name = home() + "fail.kv";
+  createStore(name);
+  // The first snapshot of a store has the number 1.
+  const fs::path block = contentPath(name) / "00000000000000000001.snapshot";
+  fs::create_directory(block);
+  auto valueIs = [&](const std::string& want) {
+    auto r = req(KV_GET, name); r.key = b_("k");
+    auto rp = exec(r);
+    CES_REQUIRE_OK(rp.status);
+    BOOST_REQUIRE(rp.found);
+    BOOST_CHECK(s_(rp.value) == want);
+  };
+
+  // 64 KiB of log start the compaction, so it fails several times here.
+  const std::string big(1024, 'x');
+  for (int i = 0; i < 200; ++i)
+    CES_REQUIRE_OK(put(name, "k", big + std::to_string(i), 1'000'000'000'000ull));
+  server->fileHandler()->sweepKvRent();
+  valueIs(big + "199");
+
+  // The disk is good again, and a restart loads all of it.
+  fs::remove(block);
+  CES_REQUIRE_OK(put(name, "k", big + "last", 1'000'000'000'000ull));
+  restartServer();
+  valueIs(big + "last");
+}
+
 BOOST_AUTO_TEST_SUITE_END()
