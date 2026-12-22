@@ -284,6 +284,18 @@ BOOST_AUTO_TEST_CASE(Server_AnswersGetAndClosesAnOversizedRequest) {
   t.join();
 }
 
+// The page about amounts names the options that take whole credits.
+BOOST_AUTO_TEST_CASE(TheCreditsPageNamesTheAssetPrices) {
+  bool found = false;
+  for (auto& p : Manual::builtin().pages()) {
+    if (p.path != "basics/credits") continue;
+    found = true;
+    BOOST_CHECK(contains(p.body, "--price"));
+    BOOST_CHECK(contains(p.body, "asset buy"));
+  }
+  BOOST_CHECK(found);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 BOOST_AUTO_TEST_SUITE(ManualBuiltinTests)

@@ -9,7 +9,7 @@ accounts.
 
 ## Raw units
 
-The commands take amounts in raw units, not in credits.
+The commands take amounts in raw units, not in credits. Asset prices are the exception (see below).
 
 | Credits | Raw units |
 | --- | --- |
@@ -23,6 +23,15 @@ To convert credits to raw units, multiply by 100000000 (eight zeros). Thus
 
 The output of the commands also shows raw units, for example
 `Rem. Bal: 60368744132848` is 603687.44 credits.
+
+## Asset prices
+
+The price of an asset is a number of whole credits, in the commands and in their
+output:
+
+- `cesh asset update <id> --price <credits>` and `cesh asset meta <id> --price <credits>`.
+- `cesh asset buy <id> --amount <credits>`: the most that you pay. The server takes the
+  price of the asset, if it is not above this.
 
 ## Where credits come from
 

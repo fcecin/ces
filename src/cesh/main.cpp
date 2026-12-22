@@ -2048,7 +2048,7 @@ int ceshRun(int argc, char* argv[]) {
       if (rc == CES_OK) {
         print_header("Asset Purchased");
         print_field("Asset", asset_id_arg);
-        print_field("Paid (whole credits)", asset_buy_amount_arg);
+        print_field("Limit (whole credits)", asset_buy_amount_arg);
         std::cout << "Success.\n";
       } else {
         std::cerr << "Buy Failed: " << errorString(rc) << "\n";
