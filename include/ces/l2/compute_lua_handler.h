@@ -64,6 +64,8 @@ private:
                            uint64_t pid, uint64_t sigHash);
   void readAttachVerb(std::shared_ptr<LuaConnCtx> ctx);
   void dataReadLoop(std::shared_ptr<LuaConnCtx> ctx);
+  // Read the user again when less waits for the program and for the user.
+  void resumeRead(std::shared_ptr<LuaConnCtx> ctx);
 
   CesServer* server_;
   std::map<ConnKey, std::shared_ptr<LuaConnCtx>> conns_;

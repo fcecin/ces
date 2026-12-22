@@ -53,6 +53,8 @@ constexpr int kWakeListenTimeoutMs  = 2000;
 // its bytes, so that many small ones count too.
 constexpr std::size_t kMaxWaitingBytes = 64 * 1024;
 constexpr std::size_t kPieceOverhead   = 256;
+// The same for the answers that the user does not take.
+constexpr std::size_t kMaxUnreadBytes  = 1024 * 1024;
 
 // CONN_CLOSED reason codes pushed to the child. Best-effort; the
 // program treats any nonzero value as "unexpected end."
@@ -79,6 +81,7 @@ struct LuaConnCtx : std::enable_shared_from_this<LuaConnCtx> {
   bool writing = false;
   bool closeAfterWrites = false;
   std::size_t waiting = 0;   // sent to the program and not taken yet
+  std::size_t unread = 0;    // in writeQueue
   bool readPaused = false;   // no read is armed (see kMaxWaitingBytes)
 };
 
@@ -126,12 +129,16 @@ void LuaHandler::kickConnWrite(std::shared_ptr<LuaConnCtx> ctx) {
     *stream, boost::asio::buffer(*head),
     [this, ctx, head](const boost::system::error_code& ec, std::size_t) {
       ctx->writing = false;
-      if (!ctx->writeQueue.empty()) ctx->writeQueue.pop_front();
+      if (!ctx->writeQueue.empty()) {
+        ctx->writeQueue.pop_front();
+        ctx->unread -= head->size() + kPieceOverhead;
+      }
       if (ec) {
         teardownConn(ctx, kCloseReasonInternal, ctx->attached);
         return;
       }
       kickConnWrite(ctx);
+      resumeRead(ctx);
     });
 }
 
@@ -446,9 +453,20 @@ void LuaHandler::dataReadLoop(std::shared_ptr<LuaConnCtx> ctx) {
         if (ComputeHandler* h = server_->computeHandler())
           h->sendConnDataIn(ctx->pid, ctx->connId, ctx->readBuf.data(), n);
       }
-      if (ctx->waiting > kMaxWaitingBytes) { ctx->readPaused = true; return; }
+      if (ctx->waiting > kMaxWaitingBytes || ctx->unread > kMaxUnreadBytes) {
+        ctx->readPaused = true;
+        return;
+      }
       dataReadLoop(ctx);
     });
+}
+
+void LuaHandler::resumeRead(std::shared_ptr<LuaConnCtx> ctx) {
+  if (!ctx->readPaused || ctx->waiting > kMaxWaitingBytes / 2 ||
+      ctx->unread > kMaxUnreadBytes)
+    return;
+  ctx->readPaused = false;
+  dataReadLoop(ctx);
 }
 
 void LuaHandler::handleConnTaken(uint64_t pid, uint64_t connId, std::size_t len) {
@@ -456,9 +474,7 @@ void LuaHandler::handleConnTaken(uint64_t pid, uint64_t connId, std::size_t len)
   if (it == conns_.end()) return;
   auto ctx = it->second;
   ctx->waiting -= std::min(ctx->waiting, len + kPieceOverhead);
-  if (!ctx->readPaused || ctx->waiting > kMaxWaitingBytes / 2) return;
-  ctx->readPaused = false;
-  dataReadLoop(ctx);
+  resumeRead(ctx);
 }
 
 void LuaHandler::serve(std::shared_ptr<minx::RudpStream> stream,
@@ -489,6 +505,7 @@ void LuaHandler::handleConnDataOut(uint64_t pid, uint64_t connId,
   auto ctx = it->second;
   if (ctx->closed || ctx->closeAfterWrites || !ctx->stream || len == 0) return;
   ctx->writeQueue.push_back(std::make_shared<ces::Bytes>(data, data + len));
+  ctx->unread += len + kPieceOverhead;
   kickConnWrite(ctx);
 }
 

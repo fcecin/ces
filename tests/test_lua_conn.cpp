@@ -798,4 +798,50 @@ BOOST_AUTO_TEST_CASE(ALongHelloRidesAttachReply) {
   BOOST_CHECK_EQUAL(got[0], 'y');
 }
 
+// The server reads no more from a user who does not take the answers of the program.
+BOOST_AUTO_TEST_CASE(AUserWhoTakesNoAnswerHasToWait) {
+  const std::string path = "/h/" + ownerKey.getPublicKeyHexStr() + "/flood.lua";
+  uploadScript(path, R"lua(
+local got = 0
+ces.conn.set_listener({
+  on_data = function(conn, data)
+    if data == "how many" then conn:write(got .. "\n"); return end
+    got = got + #data
+    conn:write(string.rep("x", 10 * #data))
+  end,
+})
+ces.run()
+)lua");
+  const uint64_t pid = launchScript(path);
+  BOOST_REQUIRE(waitInstanceListening(*server, pid));
+  auto dial = [&](PlexLuaPeer& p, const KeyPair& who) {
+    BOOST_REQUIRE(p.start() != 0);
+    ces::BindDigest digest{};
+    BOOST_REQUIRE(p.bind(rpcPort, who, digest));
+    CES_REQUIRE_RC_EQ(p.attach(who, digest, pid).status, CES_OK);
+  };
+  PlexLuaPeer flood, ask;
+  dial(flood, userKey);
+  dial(ask, ownerKey);
+  PlexLineReader rd(ask);
+  auto got = [&]() -> uint64_t {
+    const std::string q = "how many";
+    BOOST_REQUIRE(peerWrite(ask, ces::Bytes(q.begin(), q.end())));
+    const std::string line = rd.nextLine();
+    BOOST_REQUIRE(!line.empty());
+    return std::stoull(line);
+  };
+
+  peerWrite(flood, ces::Bytes(8'000'000, '?'));   // with the fix it does not end
+  uint64_t before = 0, now = got();
+  for (int i = 0; i < 40 && (now == 0 || now != before); ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    before = now;
+    now = got();
+  }
+  BOOST_CHECK_LT(now, 4'000'000u);
+  flood.closeStream();
+  ask.closeStream();
+}
+
 BOOST_AUTO_TEST_SUITE_END()
