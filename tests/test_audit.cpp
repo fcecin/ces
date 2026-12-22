@@ -28,6 +28,7 @@
 #include <ces/util/wallet.h>
 #include "cesh_run.h"
 
+#include <boost/asio/post.hpp>
 #include <boost/json.hpp>
 #include <boost/test/unit_test.hpp>
 
@@ -46,6 +47,7 @@
 
 #include <atomic>
 #include <cstring>
+#include <future>
 #include <limits>
 #include <string>
 #include <thread>
@@ -4757,6 +4759,60 @@ BOOST_AUTO_TEST_CASE(OwnerlessFilesDoNotCountAsOneOwner) {
   BOOST_CHECK_EQUAL(one.verdict, "flagged");
   BOOST_CHECK_EQUAL(one.filesActed, 1u);
   BOOST_CHECK(fx.isQuarantined(bad));
+}
+
+// The KV state of a service is private to its owner. An audit of another
+// signer does not see the store, and an audit of the owner does.
+BOOST_AUTO_TEST_CASE(TheStoreOfAServiceIsPrivateToItsOwner) {
+  AuditFixture fx([](CesConfig& cfg) { cfg.audit.enableLlm = false; });
+  FileHandler* fh = fx.server->fileHandler();
+  const auto ex = fx.server->_rpcTaskIOExecutor();
+  const std::string home = "/h/" + fx.aliceKey.getPublicKeyHexStr() + "/";
+  fx.putFile(fx.aliceKey, home + "code.lua", "ces.run()\n");
+
+  FileHandler::ServiceCreateReq cr;
+  cr.path = home + "vault";
+  cr.codePath = home + "code.lua";
+  cr.initialDeposit = 1'000'000;
+  cr.signer = PublicKey(fx.aliceKey.getPublicKeyAsHash());
+  auto made = std::make_shared<std::promise<uint8_t>>();
+  auto madeFut = made->get_future();
+  boost::asio::post(ex, [&, made] {
+    fh->createService(
+        cr,
+        [made](FileHandler::ServiceCreateResp r) { made->set_value(r.status); },
+        ex);
+  });
+  CES_REQUIRE_OK(madeFut.get());
+
+  FileExecReq put;
+  const minx::Hash alice = fx.aliceKey.getPublicKeyAsHash();
+  std::memcpy(put.ownerPubkey.data(), alice.data(), alice.size());
+  put.payByAccount = true;
+  put.payerAccount = put.ownerPubkey;
+  put.verb = 0x0c;  // KV_PUT
+  put.name = cr.path;
+  put.key = {'p', 'i', 'n'};
+  put.value = {'4', '8', '2', '1'};
+  auto stored = std::make_shared<std::promise<uint8_t>>();
+  auto storedFut = stored->get_future();
+  boost::asio::post(ex, [&, stored] {
+    fh->exec(put, [stored](FileExecResp r) { stored->set_value(r.status); }, ex);
+  });
+  CES_REQUIRE_OK(storedFut.get());
+
+  const std::string store = "'" + cr.path + "'";
+  auto otherStat =
+      fx.runViaWire(fx.bobKey, "assert(audit.stat(" + store + ") == nil)");
+  BOOST_CHECK_MESSAGE(otherStat.ok, otherStat.error);
+  auto otherRead = fx.runViaWire(fx.bobKey, "audit.read(" + store + ")");
+  BOOST_CHECK(!otherRead.ok);
+  BOOST_CHECK(otherRead.error.find("file not found") != std::string::npos);
+
+  // "pin: 4821\n"
+  auto own = fx.runViaWire(
+      fx.aliceKey, "assert(audit.stat(" + store + ").size == 10)");
+  BOOST_CHECK_MESSAGE(own.ok, own.error);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

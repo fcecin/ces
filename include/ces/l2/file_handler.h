@@ -420,8 +420,9 @@ public:
                      ces::Bytes& outData, uint64_t& outTotalSize,
                      std::string& outSha256Hex, uint8_t& outFileType);
   // Public-zone helpers for builtin:audit: refuse /m/, /s/, invalid names, and
-  // paywalled files (price_per_kb > 0) for non-owners. Serialized on rpcTaskIO_
-  // so sidecar metadata and content bytes are read atomically.
+  // for non-owners also paywalled files (price_per_kb > 0) and the stores of
+  // services. Serialized on rpcTaskIO_ so sidecar metadata and content bytes
+  // are read atomically.
   static bool isValidPublicAuditPath(const std::string& name);
   bool auditStatPublicFile(const std::string& name,
                            const std::string& callerHex,
