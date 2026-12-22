@@ -1092,6 +1092,22 @@ BOOST_FIXTURE_TEST_CASE(OperatorFundsManyIdentitiesWhoInteract, HyleFixture) {
   BOOST_TEST(field(cmd("entry k2"), "owner") == hexOf(id[3].pub));
 }
 
+// A line that never ends closes the connection. The chain goes on.
+BOOST_AUTO_TEST_CASE(ALineWithNoEndClosesTheConnection) {
+  HyleFixture f;
+  PlexLuaPeer p;
+  BOOST_REQUIRE(p.start() != 0);
+  ces::BindDigest digest{};
+  BOOST_REQUIRE(p.bind(f.node.rpcPort, f.userKey, digest));
+  CES_REQUIRE_RC_EQ(p.attach(f.userKey, digest, f.pid).status, CES_OK);
+  PlexLineReader rd(p);
+  // The longest honest line has 8392704 bytes.
+  peerWrite(p, ces::Bytes(9'000'000, 'x'));   // fails when the program closes first
+  BOOST_TEST(rd.nextLine(std::chrono::seconds(30)) == "err line too long");
+  p.stop();
+  BOOST_TEST(f.cmd("height").rfind("ok ", 0) == 0u);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 #endif  // CES_HYLE

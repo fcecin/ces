@@ -289,24 +289,42 @@ local function dispatch(conn, line)
   return res
 end
 
+-- The longest honest line is a submit of the largest operation, in hex.
+local function line_max()
+  local c = running and ces.hyle.config()
+  return 4096 + (c and 2 * c.max_value_bytes or 0)
+end
+
 local function serve()
   ces.conn.set_listener{
     on_open = function(conn)
-      bufs[conn.id] = ""
+      bufs[conn.id] = { size = 0 }
     end,
     on_data = function(conn, data)
-      local buf = (bufs[conn.id] or "") .. data
+      -- The pieces of a line that did not end yet, and their bytes together.
+      local b = bufs[conn.id] or { size = 0 }
+      local from = 1
       while true do
-        local i = buf:find("\n", 1, true)
+        local i = data:find("\n", from, true)
         if not i then break end
-        local line = (buf:sub(1, i - 1):gsub("\r$", ""))
-        buf = buf:sub(i + 1)
+        b[#b + 1] = data:sub(from, i - 1)
+        local line = (table.concat(b):gsub("\r$", ""))
+        b = { size = 0 }
+        from = i + 1
         if #line > 0 then
           local reply = dispatch(conn, line)
           if reply then conn:write(reply .. "\n") end
         end
       end
-      bufs[conn.id] = buf
+      b[#b + 1] = data:sub(from)
+      b.size = b.size + #data - from + 1
+      if b.size > 4096 and b.size > line_max() then
+        bufs[conn.id] = nil
+        conn:write("err line too long\n")
+        conn:close()
+        return
+      end
+      bufs[conn.id] = b
     end,
     on_close = function(conn)
       bufs[conn.id] = nil
