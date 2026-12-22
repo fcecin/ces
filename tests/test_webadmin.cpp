@@ -678,4 +678,14 @@ BOOST_AUTO_TEST_CASE(NoFrameForTheDashboard) {
   BOOST_CHECK(has(httpReq(port, "GET", "/").raw, "\r\nX-Frame-Options: DENY\r\n"));
 }
 
+// Send, Mint and Burn are off while their request is open, so a second click
+// does not move the credits again.
+BOOST_AUTO_TEST_CASE(OneClickMovesTheCreditsOneTime) {
+  const std::string page = httpReq(port, "GET", "/").body;
+  BOOST_CHECK(has(page, "await moveCredits('/api/'+kind,"));
+  BOOST_CHECK(has(page, "await moveCredits('/api/transfer',"));
+  BOOST_CHECK(!has(page, "await post('/api/transfer',"));
+  BOOST_CHECK(!has(page, "await post('/api/'+kind,"));
+}
+
 BOOST_AUTO_TEST_SUITE_END()

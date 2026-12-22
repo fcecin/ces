@@ -3130,6 +3130,13 @@ async function mineRemote(addr){const c=$('#mineCount').value||'1';const b=$('#m
 async function addInspected(key,addr){const r=await post('/api/peer_add',{key,address:addr});
   r.ok?toast('added as peer — see Peers tab','ok'):toast(r.error||'failed','err');}
 
+// Move credits with one request for each click: the button is off until the answer
+// is here. Without an answer nobody knows if the credits moved. Returns the answer,
+// or null.
+async function moveCredits(path,args,btn){const b=$(btn),t=b.textContent;b.disabled=true;b.textContent='Working…';
+  try{return await post(path,args);}
+  catch(e){toast('no answer — look at the balance before you try again','err');return null;}
+  finally{b.disabled=false;b.textContent=t;}}
 /* mint */
 function isHash64(s){return /^[0-9a-fA-F]{64}$/.test(s);}
 async function mint(kind){const isBurn=kind==='debit';
@@ -3139,7 +3146,7 @@ async function mint(kind){const isBurn=kind==='debit';
   const cr=parseFloat(amt);
   if(!(cr>0)){toast('amount must be a positive number of credits','err');return;}
   const raw=Math.round(cr*PRICE_UNIT);  // credits (dot notation) → raw ledger units
-  const r=await post('/api/'+kind,{pubkey:key,amount:String(raw)});
+  const r=await moveCredits('/api/'+kind,{pubkey:key,amount:String(raw)},isBurn?'#burnBtn':'#mintBtn');if(!r)return;
   if(r.ok){toast(r.message,'ok');$(aEl).value='';const c=$(aEl).closest('.section'),fc=isBurn?'flash-red':'flash';if(c){c.classList.remove(fc);void c.offsetWidth;c.classList.add(fc);}
     isBurn?checkBurnAcct():checkMintAcct();}  // re-query so the shown balance updates
   else toast(r.error||'failed','err');}
@@ -3197,7 +3204,7 @@ async function doXfer(){
   if(!isHash64(key)||!amt){toast('valid 64-hex destination and amount required','err');return;}
   const cr=parseFloat(amt);if(!(cr>0)){toast('amount must be a positive number of credits','err');return;}
   const raw=Math.round(cr*PRICE_UNIT);
-  const r=await post('/api/transfer',{pubkey:key,amount:String(raw)});
+  const r=await moveCredits('/api/transfer',{pubkey:key,amount:String(raw)},'#xferBtn');if(!r)return;
   if(r.ok){toast(r.message,'ok');$('#xferAmt').value='';const c=$('#xferAmt').closest('.section');if(c){c.classList.remove('flash');void c.offsetWidth;c.classList.add('flash');}
     loadWallet();checkXferAcct();}  // refresh node balance + destination balance
   else toast(r.error||'failed','err');}
