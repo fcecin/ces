@@ -1246,6 +1246,38 @@ BOOST_AUTO_TEST_CASE(ContentMonitorDataAndControlPlaneSeparation) {
     }
   }
 
+  // A page for the browser is read as text, also when its first bytes say that
+  // it is a video or a picture.
+  {
+    ContentMonitorConfig pCfg = cfg;
+    pCfg.workDir = (dir / "polyglots").string();
+    ContentMonitor pMon(pCfg, bk);
+    pMon._testSetTools(ToolCapabilities{});
+
+    bk.files["/p/ftyp.html"] = {"<!--ftyp--><html>PHISHING_BAIT</html>", 0};
+    BOOST_CHECK_EQUAL(pMon.scanFileNow("/p/ftyp.html").actionTaken, "quarantine");
+
+    const std::string gif(
+        "GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff"
+        "!\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00"
+        "\x02\x02" "D\x01\x00;", 43);
+    bk.files["/p/gif.html"] = {gif + "<html>PHISHING_BAIT</html>", 0};
+    BOOST_CHECK_EQUAL(pMon.scanFileNow("/p/gif.html").actionTaken, "quarantine");
+
+    // A picture with its own name is still only a picture.
+    int before = bk.thinkCalls;
+    bk.files["/p/dot.gif"] = {gif, 0};
+    BOOST_CHECK_EQUAL(pMon.scanFileNow("/p/dot.gif").stage, "stage2_vision");
+    BOOST_CHECK_EQUAL(bk.thinkCalls, before + 1);
+
+    pCfg.visionEnabled = false;
+    pCfg.workDir = (dir / "polyglots_novis").string();
+    ContentMonitor nMon(pCfg, bk);
+    nMon._testSetTools(ToolCapabilities{});
+    bk.files["/p/gif8.html"] = {"GIF8 <html>PHISHING_BAIT</html>", 0};
+    BOOST_CHECK_EQUAL(nMon.scanFileNow("/p/gif8.html").actionTaken, "quarantine");
+  }
+
   fs::remove_all(dir);
 }
 

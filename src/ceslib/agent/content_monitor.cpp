@@ -1106,6 +1106,7 @@ ScanRecord ContentMonitor::finishScan(ScanRecord rec) {
 bool ContentMonitor::scanImage(const ScanCtx& ctx, const Stage0Result& s0,
                                const ces::Bytes& data, ScanRecord& rec) {
   if (!ctx.visionEnabled) {
+    if (isLikelyText(data)) return false;   // text that starts with "GIF8"
     rec.stage = "skip_binary";
     rec.category = "binary";
     rec.actionTaken = "skip";
@@ -1165,6 +1166,12 @@ bool ContentMonitor::scanImage(const ScanCtx& ctx, const Stage0Result& s0,
 
 bool ContentMonitor::scanVideo(const ScanCtx& ctx, const Stage0Result& s0,
                                const ces::Bytes& data, ScanRecord& rec) {
+  // Text with "ftyp" at byte 4, for example a page that starts with "<!--ftyp".
+  // A real video has a zero byte near its start.
+  if (isLikelyText(data)) {
+    logActivity("video fallback to text scan on polyglot " + ctx.path);
+    return false;
+  }
   if (!ctx.visionEnabled || !tools_.hasFfmpeg()) {
     rec.stage = "skip_binary";
     rec.category = "binary";
@@ -1783,6 +1790,20 @@ ScanRecord ContentMonitor::scanFileNow(const std::string& path) {
     return finishScan(std::move(rec));
   }
 
+  const size_t textCap = std::min<size_t>(data.size(), ctx.maxScanBytes);
+  const std::string text(reinterpret_cast<const char*>(data.data()), textCap);
+
+  // A browser gets a file with a text name as text, also when it starts with a
+  // small valid picture. So read its text first. A clean text does not end the
+  // scan: the picture can be the bad part.
+  bool textDone = false;
+  if (s0.decision != Stage0Result::kEscalate && hasTextExtension(path)) {
+    scanTextPayload(ctx, s0.fileKind, text, rec);
+    if (rec.score >= ctx.threshold || rec.stage == "error")
+      return finishScan(std::move(rec));
+    textDone = true;
+  }
+
   // Dispatch to specialized extractor/vision handlers; polyglot fallbacks return false.
   if (s0.decision == Stage0Result::kEscalateImage && scanImage(ctx, s0, data, rec))
     return finishScan(std::move(rec));
@@ -1793,9 +1814,7 @@ ScanRecord ContentMonitor::scanFileNow(const std::string& path) {
   if (s0.decision == Stage0Result::kEscalateArchive && scanArchive(ctx, s0, data, rec))
     return finishScan(std::move(rec));
 
-  size_t textCap = std::min<size_t>(data.size(), ctx.maxScanBytes);
-  std::string text(reinterpret_cast<const char*>(data.data()), textCap);
-  scanTextPayload(ctx, s0.fileKind, text, rec);
+  if (!textDone) scanTextPayload(ctx, s0.fileKind, text, rec);
   return finishScan(std::move(rec));
 }
 

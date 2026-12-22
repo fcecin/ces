@@ -252,9 +252,9 @@ Stage0Result Stage0Filter::evaluate(const std::string& name,
   }
 
   const bool text = isLikelyText(sample);
-  const bool scanText =
-      text || forceTextScan ||
-      (res.fileKind == "binary" && hasTextExtensionName(name));
+  // A browser gets a file with a text name as text, whatever its first bytes are.
+  const bool scanText = text || forceTextScan || hasTextExtensionName(name);
+
   std::string scanBuf;
   std::string textLower;
   if (scanText) {
