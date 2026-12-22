@@ -1583,7 +1583,13 @@ void CesVM::hostCall(CesVMHost& host) {
 
   case SYS_VERIFY_SIG: {
     if (!bill(CESVM_COST_PER_SYSCALL)) return;
-    uint64_t dataLen = std::min(io_[5], uint64_t(minx::MAX_DATA_SIZE));
+    // Never cut the length: the answer would then be about a part of the message
+    // that the program named.
+    const uint64_t dataLen = io_[5];
+    if (dataLen > CESVM_IO_SIZE * sizeof(uint64_t)) {
+      term_ = CESVM_SEGFAULT;
+      return;
+    }
     if (!bill(dataLen * CESVM_COST_PER_BYTE + CESVM_COST_VERIFY_EC)) return;
     ces::Bytes data(dataLen);
     readIoBytes(io_[4], data.data(), dataLen);

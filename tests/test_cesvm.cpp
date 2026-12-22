@@ -4112,4 +4112,25 @@ BOOST_FIXTURE_TEST_CASE(ScheduledRunVerifiesSignatures, CesFixture) {
   BOOST_CHECK_EQUAL(bal, 1050);
 }
 
+// The host gets each byte that the program named. A cut length would check a
+// part of the message and answer for all of it.
+BOOST_AUTO_TEST_CASE(SyscallVerifySigTakesTheWholeMessage) {
+  struct H : NullVmHost {
+    size_t seen = 0;
+    bool verifySig(const uint8_t*, size_t len, const uint8_t*,
+                   const uint8_t*) override {
+      seen = len;
+      return true;
+    }
+  } host;
+  VmProgram p;
+  p.sysVerifySig({.dataPtr = Imm(16), .dataLen = Imm(2000),
+                  .sigPtr = Imm(300), .pubkeyPtr = Imm(320)});
+  p.term();
+  CesVM vm;
+  auto r = vm.execute(p.buildBytes(), host, /*budget=*/10'000'000);
+  BOOST_REQUIRE_EQUAL(r.error, static_cast<uint64_t>(CESVM_OK));
+  BOOST_CHECK_EQUAL(host.seen, 2000u);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
