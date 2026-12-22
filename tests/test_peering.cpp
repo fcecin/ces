@@ -11,6 +11,7 @@
 #include "test_compute_wait.h"
 
 #include <ces/buffer.h>
+#include <ces/client.h>
 #include <ces/clientasync.h>
 #include <ces/util/ctrlc.h>
 #include <ces/util/resolver.h>
@@ -2532,6 +2533,31 @@ BOOST_AUTO_TEST_CASE(ResolvesABracketedIpv6Address) {
       ":41001", boost::asio::ip::make_address("::1"))),
     want);
   BOOST_CHECK_EQUAL(ces::Resolver::resolveUdp("::1:41001"), want);   // as before
+}
+
+// A probe that finds no TCP proxy says "UDP", and this is a guess. When nobody
+// answers there, the next probe looks again. The guess was kept for ever.
+BOOST_AUTO_TEST_CASE(AProbeThatDoesNotConnectIsForgotten) {
+  namespace ip = boost::asio::ip;
+  boost::asio::io_context io;
+  // Bound and not listening: a TCP connect is refused, and the port is ours.
+  ip::tcp::acceptor proxy(io);
+  proxy.open(ip::tcp::v4());
+  proxy.bind(ip::tcp::endpoint(ip::address_v4::loopback(), 0));
+  const std::string addr = "127.0.0.1:" + std::to_string(proxy.local_endpoint().port());
+
+  const auto first = ces::Resolver::probe(addr);
+  BOOST_CHECK(!first.isTcp);
+  auto client = first.makeClient(false);
+  client->setTries(1);
+  client->setRetryIntervalMs(20);
+  BOOST_REQUIRE(client->start(0));
+  BOOST_CHECK(!first.connect(*client));
+  client->stop();
+
+  // Now the proxy listens.
+  proxy.listen();
+  BOOST_CHECK(ces::Resolver::probe(addr).isTcp);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

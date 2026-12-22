@@ -308,7 +308,7 @@ QJsonObject RpcServer::dispatch(const QJsonObject& request, int keyIndex) {
       auto clientPtr = probe.makeClient(false);
       auto& client = *clientPtr;
       client.start(0);
-      if (!client.connect()) {
+      if (!probe.connect(client)) {
         client.stop();
         return errorResult(-32000, "Connect failed");
       }
@@ -578,7 +578,7 @@ QJsonObject RpcServer::executeOnServer(
     ces::KeyPair kp = bridge_.keyPair(keyIndex);
     client.setKey(kp);
     client.start(0);
-    if (!client.connect()) {
+    if (!probe.connect(client)) {
       client.stop();
       return errorResult(-32000, "Connect failed");
     }
@@ -620,7 +620,7 @@ void RpcServer::tryAutoFund(int newKeyIndex) {
     ces::KeyPair sourceKp = bridge_.keyPair(sourceIndex);
     client.setKey(sourceKp);
     client.start(0);
-    if (!client.connect()) {
+    if (!probe.connect(client)) {
       log("RPC: auto-fund failed (connect)");
       client.stop();
       return;

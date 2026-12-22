@@ -66,7 +66,7 @@ std::optional<BalanceResult> queryAccountSync(int idx) {
     auto probe = ces::Resolver::probe(config_.currentServer.toStdString());
     auto client = probe.makeClient(false);
     client->start(0);
-    if (!client->connect()) return std::nullopt;
+    if (!probe.connect(*client)) return std::nullopt;
     auto kp = keyManager_->wallet().keyPair(idx);
     auto mapKey = ces::Account::getMapKey(kp.getPublicKeyAsHash());
     int64_t balance = 0;
@@ -140,7 +140,7 @@ std::optional<TransferResult> transferSync(int fromIdx, const QString& destHex,
     auto kp = keyManager_->wallet().keyPair(fromIdx);
     client->setKey(kp);
     client->start(0);
-    if (!client->connect()) return std::nullopt;
+    if (!probe.connect(*client)) return std::nullopt;
 
     minx::Hash dest;
     minx::stringToHash(dest, destHex.toStdString());

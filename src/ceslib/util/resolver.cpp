@@ -37,6 +37,12 @@ auto doResolve(const std::string& host, const std::string& port) {
   return results;
 }
 
+// The results of probe(), by input string. The same string gives the same
+// Probe, so DNS and the TCP connect test run once for all callers.
+// Probe::connect drops an entry when nobody answers there.
+std::mutex cacheMutex;
+std::unordered_map<std::string, Resolver::Probe> cache;
+
 } // namespace
 
 boost::asio::ip::udp::endpoint
@@ -159,13 +165,15 @@ Resolver::Probe::makeClient(bool useDataset) const {
   return std::make_unique<CesClient>(udpEp, useDataset);
 }
 
+bool Resolver::Probe::connect(CesClient& client) const {
+  if (client.connect()) return true;
+  std::lock_guard lock(cacheMutex);
+  cache.erase(hostPort);
+  return false;
+}
+
 Resolver::Probe Resolver::probe(const std::string& hostPort,
                                  std::function<void(const std::string&)> log) {
-  // Cache successful probes for the process lifetime. Same serverStr
-  // resolves to the same Probe every time, amortizing DNS + the TCP
-  // connect test across all callers.
-  static std::mutex cacheMutex;
-  static std::unordered_map<std::string, Probe> cache;
   {
     std::lock_guard lock(cacheMutex);
     auto it = cache.find(hostPort);
@@ -177,6 +185,7 @@ Resolver::Probe Resolver::probe(const std::string& hostPort,
   }
 
   Probe result;
+  result.hostPort = hostPort;
 
   if (log) log("Probing " + hostPort + " (TCP first, 500ms timeout)...");
 

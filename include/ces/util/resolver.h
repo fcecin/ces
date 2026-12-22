@@ -77,6 +77,7 @@ public:
 
   // Result of probe(): auto-detected TCP-vs-UDP with pre-resolved endpoints.
   struct Probe {
+    std::string hostPort;
     bool isTcp = false;
     boost::asio::ip::udp::endpoint udpEp;
     boost::asio::ip::tcp::endpoint tcpEp;
@@ -85,11 +86,15 @@ public:
     // the .cpp (forward declaration of CesClient at the top of this header
     // keeps us from pulling client.h transitively everywhere).
     std::unique_ptr<CesClient> makeClient(bool useDataset = false) const;
+
+    // client.connect(). When nobody answers, the next probe() of this address
+    // looks again, because this result can be old or wrong.
+    bool connect(CesClient& client) const;
   };
 
   // Try TCP connect first with a short timeout; fall back to UDP on
-  // refusal / timeout. Results are cached for the process lifetime per
-  // input string. Optional log callback for diagnostics.
+  // refusal / timeout. Results are cached per input string until
+  // Probe::connect finds nobody there. Optional log callback for diagnostics.
   static Probe probe(const std::string& hostPort,
                      std::function<void(const std::string&)> log = nullptr);
 };

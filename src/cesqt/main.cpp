@@ -466,7 +466,7 @@ protected:
       auto& client = *clientPtr;
       client.start(0);
 
-      if (!client.connect()) {
+      if (!probe.connect(client)) {
         emit queryResult(false, 0, 0, "", 0, 0,
           QString("Connect failed (%1)").arg(probe.isTcp ? "TCP" : "UDP"));
         client.stop();
@@ -740,7 +740,7 @@ protected:
       auto& client = *clientPtr;
       client.start(0);
 
-      if (!client.connect()) {
+      if (!probe.connect(client)) {
         emit allQueried(false, {}, 0,
           QString("Connect failed (%1)").arg(probe.isTcp ? "TCP" : "UDP"));
         client.stop();
@@ -1185,7 +1185,7 @@ protected:
       auto& client = *clientPtr;
       client.start(0);
       client.setKey(keyPair_);
-      if (!client.connect()) {
+      if (!probe.connect(client)) {
         emit mineError(QString("Connect failed (%1)")
           .arg(probe.isTcp ? "TCP" : "UDP"));
         return;
@@ -1638,7 +1638,7 @@ protected:
       auto& client = *clientPtr;
       client.start(0);
 
-      if (!client.connect()) {
+      if (!probe.connect(client)) {
         emit pingResult(index_, generation_,
           QString("Offline (connect failed, %1)")
             .arg(probe.isTcp ? "TCP" : "UDP"));
@@ -1695,7 +1695,7 @@ protected:
       auto& client = *clientPtr;
       client.setKey(keyPair_);
       client.start(0);
-      if (!client.connect()) {
+      if (!probe.connect(client)) {
         emit infoResult(false, {}, QString("Connect failed (%1)")
           .arg(probe.isTcp ? "TCP" : "UDP"));
         client.stop();
@@ -2105,7 +2105,7 @@ protected:
       client.setKey(keyPair_);
       client.start(0);
 
-      if (!client.connect()) {
+      if (!probe.connect(client)) {
         emit transferResult(false, 0, 0,
           QString("Connect failed (%1)").arg(probe.isTcp ? "TCP" : "UDP"));
         client.stop();
@@ -2526,7 +2526,7 @@ protected:
       auto clientPtr = probe.makeClient(false);
       auto& client = *clientPtr;
       client.start(0);
-      if (!client.connect()) {
+      if (!probe.connect(client)) {
         emit queryResult(false, "", "", 0, 0,
           QString("Connect failed (%1)").arg(probe.isTcp ? "TCP" : "UDP"));
         client.stop();
@@ -2615,7 +2615,7 @@ protected:
       auto& client = *clientPtr;
       client.setKey(keyPair_);
       client.start(0);
-      if (!client.connect()) {
+      if (!probe.connect(client)) {
         emit actionResult(false, 0,
           QString("Connect failed (%1)").arg(probe.isTcp ? "TCP" : "UDP"));
         client.stop();
