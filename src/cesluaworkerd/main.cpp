@@ -2560,7 +2560,10 @@ int lua_chan_recv(lua_State* L) {
   ch->recvers.push_back(L);
   iso->chan_waiters[L] = ChanWaiter{
       ch, wall_now_us() + static_cast<uint64_t>(timeoutMs) * 1000ULL};
-  return lua_yield(L, 0);
+  // Yield the channel, so that it stays on the stack of the task, and the
+  // collector does not free it under its waiter.
+  lua_settop(L, 1);
+  return lua_yield(L, 1);
 }
 
 int lua_chan_close(lua_State* L) {

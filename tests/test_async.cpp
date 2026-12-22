@@ -662,4 +662,27 @@ BOOST_AUTO_TEST_CASE(OverRecvTimesOutNotHangs) {
   BOOST_CHECK_EQUAL(runAndCollect("overrecv", src), "ovr:1,nil,timeout");
 }
 
+// A task that waits keeps its channel, also when no variable refers to it.
+BOOST_AUTO_TEST_CASE(AWaitKeepsItsChannel) {
+  const std::string src = R"LUA(
+    local pfx = ces.client_recv()
+    local weak = setmetatable({}, {__mode = "v"})
+    ces.spawn(function()
+      weak[1] = ces.chan()
+      weak[1]:recv(20000)              -- only this wait refers to the channel
+    end)
+    ces.spawn(function()
+      ces.sleep(1)
+      for i = 1, 300 do                -- garbage, so that the collector runs
+        local t = {}
+        for j = 1, 2000 do t[j] = {j} end
+        ces.sleep(0)
+      end
+      ces.client_send(pfx, weak[1] and "kept" or "freed")
+    end)
+    ces.run()
+  )LUA";
+  BOOST_CHECK_EQUAL(runAndCollect("keepchan", src), "kept");
+}
+
 BOOST_AUTO_TEST_SUITE_END()

@@ -1024,4 +1024,54 @@ ces.run()
   cc.disconnect();
 }
 
+// The collector does not free a channel that only its waiting task holds, so
+// the wait ends at its time.
+BOOST_AUTO_TEST_CASE(AWaitOnAChannelThatNobodyElseHoldsEnds) {
+  ScaleServer env([](CesConfig& cfg) { cfg.computeWorkerCount = 1; });
+  env.uploadFile(env.alice, "/p/waiter.lua", R"lua(
+function on_l2call(memo)
+  if memo == "wait" then
+    local v, e = ces.chan():recv(700)
+    return tostring(v) .. ":" .. tostring(e)
+  end
+  local n = 0                               -- some full cycles of the collector
+  for i = 1, 20000 do local t = {i}; n = n + #t end
+  return tostring(n)
+end
+ces.run()
+)lua");
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", env.rpcPort, env.alice));
+  CesComputeClient::ServiceCreateParams p;
+  p.path = "waiter@alice";
+  p.codePath = "/p/waiter.lua";
+  p.initialDeposit = 20'000'000;
+  p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::Manual);
+  p.autoStart = true;
+  CesComputeClient::ServiceCreateResult r;
+  CES_REQUIRE_OK(cc.serviceCreate(p, r));
+
+  std::atomic<bool> ended{false};
+  std::string got;
+  std::thread caller([&] {
+    CesComputeClient c;
+    if (c.connect("127.0.0.1", env.rpcPort, env.visitor) == CES_OK) {
+      ces::Bytes rep;
+      if (c.callByName("waiter@alice", 0, {'w', 'a', 'i', 't'}, rep) == CES_OK)
+        got.assign(rep.begin(), rep.end());
+      c.disconnect();
+    }
+    ended = true;
+  });
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  ces::Bytes rep;
+  for (int i = 0; i < 3; ++i) CES_CHECK_OK(cc.callByName("waiter@alice", 0, {}, rep));
+  BOOST_CHECK(waitUntil([&] { return ended.load(); }, std::chrono::seconds(5)));
+  bool wasRunning = false;
+  CES_CHECK_OK(cc.serviceStop("waiter@alice", wasRunning));   // ends a call that hangs
+  caller.join();
+  BOOST_CHECK_EQUAL(got, "nil:timeout");
+  cc.disconnect();
+}
+
 BOOST_AUTO_TEST_SUITE_END()

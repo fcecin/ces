@@ -72,7 +72,10 @@ int lua_chan_recv(lua_State* L) {
   ch->recvers.push_back(L);
   g_chan_waiters[L] = ChanWaiter{
     ch, timer_now_us() + static_cast<uint64_t>(timeoutMs) * 1000ULL};
-  return lua_yield(L, 0);
+  // Yield the channel, so that it stays on the stack of the task, and the
+  // collector does not free it under its waiter.
+  lua_settop(L, 1);
+  return lua_yield(L, 1);
 }
 
 int lua_chan_close(lua_State* L) {
@@ -93,7 +96,7 @@ int lua_chan_close(lua_State* L) {
 }
 
 // __gc: release the refs of any never-received values, then free the Channel.
-// No recv-er can be parked here -- a parked recv-er holds the userdata alive.
+// No recv-er can be parked here: a task that waits has the channel on its stack.
 int lua_chan_gc(lua_State* L) {
   void* ud = lua_touserdata(L, 1);
   if (!ud) return 0;
