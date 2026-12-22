@@ -139,13 +139,19 @@ int Wallet::generate(int count, KeyAlgo algo, const std::string& label) {
 bool Wallet::addKey(const std::string& hex, KeyAlgo defaultAlgo,
                     const std::string& label) {
   int before = size();
-  if (hex.length() == 66) {
+  // The first two of 66 characters name the algorithm, or they are the "0x" of
+  // another program. Such a key is as raw as one with 64 characters.
+  const std::string front = hex.length() == 66 ? hex.substr(0, 2) : "";
+  if (front == "00" || front == "01") {
     addKeyUnique(hex, label);
+  } else if (front == "0x" || front == "0X") {
+    addKeyUnique(algoPrefix(defaultAlgo) + hex.substr(2), label);
   } else if (hex.length() == 64) {
     addKeyUnique(algoPrefix(defaultAlgo) + hex, label);
   } else {
     throw std::runtime_error(
-      "Key must be 64 hex chars (raw) or 66 hex chars (qualified)");
+      "Key must be 64 hex chars (raw), or 66 hex chars that start with 00 "
+      "(ed25519) or 01 (secp256k1)");
   }
   return size() > before;
 }

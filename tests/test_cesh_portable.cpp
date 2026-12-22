@@ -361,4 +361,24 @@ BOOST_AUTO_TEST_CASE(Wallet_ALabelStaysOnTheLineOfItsKey) {
   BOOST_CHECK_EQUAL(back.label(2), "third");
 }
 
+// Other programs write a private key with 0x in front. It is a raw key: the caller
+// says which algorithm it has. Two other characters in front name no algorithm.
+BOOST_AUTO_TEST_CASE(Wallet_KeyWith0xInFront) {
+  const ces::KeyPair secp(ces::KeyAlgo::SECP256K1);
+  const ces::KeyPair ed;
+  ces::Wallet w;
+  BOOST_CHECK(w.addKey("0x" + secp.getPrivateKeyHexStr(), ces::KeyAlgo::SECP256K1));
+  BOOST_CHECK(w.addKey("0X" + ed.getPrivateKeyHexStr()));
+  BOOST_REQUIRE_EQUAL(w.size(), 2);
+  BOOST_CHECK_EQUAL(w.keyPair(0).getPublicKeyHexStr(), secp.getPublicKeyHexStr());
+  BOOST_CHECK_EQUAL(w.keyPair(1).getPublicKeyHexStr(), ed.getPublicKeyHexStr());
+  // It is the same key as the raw form, and as the form with the algorithm.
+  BOOST_CHECK(!w.addKey(secp.getPrivateKeyHexStr(), ces::KeyAlgo::SECP256K1));
+  BOOST_CHECK(!w.addKey("01" + secp.getPrivateKeyHexStr()));
+
+  // A compressed public key has 66 characters too, and starts with 02 or 03.
+  BOOST_CHECK_THROW(w.addKey("02" + secp.getPublicKeyHexStr()), std::runtime_error);
+  BOOST_CHECK_EQUAL(w.size(), 2);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
