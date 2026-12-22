@@ -13,7 +13,7 @@ These are the common codes.
 | --- | --- | --- |
 | `CES_ERROR_ORIGIN_NOT_FOUND` | The signing key has no account on this server | Get credits sent to that key, with `--open` |
 | `CES_ERROR_INSUFFICIENT_BALANCE` | The payer has too few credits for the amount plus the fee | Send less, or add credits |
-| `CES_ERROR_INSUFFICIENT_BALANCE_WITH_CREATE` | The payer cannot pay the amount plus the cost to open the destination | Send more, or add credits |
+| `CES_ERROR_INSUFFICIENT_BALANCE_WITH_CREATE` | The payer cannot pay the amount plus the cost to open the destination | Send less, or add credits |
 | `CES_ERROR_TARGET_NOT_FOUND` | The destination account does not exist | Add `--open` to the transfer |
 | `CES_ERROR_WRONG_NONCE` | The replay counter did not match | Run the command again |
 | `CES_ERROR_WRONG_PAYMENT_AMOUNT` | A transfer to a payment account must be its exact amount | Send the exact amount |
@@ -47,5 +47,5 @@ These are the common codes.
 | `CES_ERROR_TIMEOUT` | No reply in time. The server can have done the command, because the reply can be lost. A server also gives no reply to most signed commands of a key that has no account there | Look at your balance there with `query`. With no account, get credits sent to your key, with `--open`. After a payment, send it again only if the balance did not change. Else try again |
 | `CES_ERROR_UNKNOWN_PEER` | The destination server is not a peer of this server | Use a server that peers with it |
 | `CES_ERROR_KEYNAME_TAKEN` | Another key has that name | Choose another name |
-| `CES_ERROR_KEYNAME_NOT_FOUND` | No key has that name | Check the name |
+| `CES_ERROR_KEYNAME_NOT_FOUND` | The signing key has no name on this server | Nothing to clear; look with `cesh keyname query <key>` |
 | `CES_ERROR_INTERNAL` | A fault in the server, a reply that cesh cannot read, or Ctrl+C during the wait | After a payment, look at the balance first. Else try again; tell the operator if it stays |

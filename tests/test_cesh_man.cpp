@@ -297,6 +297,13 @@ BOOST_AUTO_TEST_CASE(TheCreditsPageNamesTheAssetPrices) {
   BOOST_CHECK(found);
 }
 
+// A payer with too few credits is not told to send more.
+BOOST_AUTO_TEST_CASE(TheErrorsPageNeverSaysSendMore) {
+  const Page* errors = Manual::builtin().find("basics/errors");
+  BOOST_REQUIRE(errors);
+  BOOST_CHECK(!contains(errors->body, "Send more"));
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 BOOST_AUTO_TEST_SUITE(ManualBuiltinTests)
