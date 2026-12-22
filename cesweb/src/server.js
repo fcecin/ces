@@ -207,6 +207,18 @@ export function createGateway(config, deps = {}) {
   });
 
   const serveStaticPath = async (req, res, method, cesPath, trusted, label, clientIp) => {
+    // A service worker answers for the whole directory of its script, and /p/ belongs to
+    // everybody. Browsers mark this request. Pages of these zones run no scripts, so none
+    // of them needs a worker.
+    if (!trusted && req.headers['service-worker'] !== undefined) {
+      return sendHtml(
+        res,
+        403,
+        renderError(403, 'Forbidden', 'A file of this zone cannot be a service worker.', { target: label }),
+        { 'cache-control': 'no-store' },
+        method,
+      );
+    }
     for (let attempt = 0; attempt < 2; attempt++) {
       if (!fileCache.hasCached(cesPath) && !resolver.hasCachedFileMiss(cesPath) && missLimiter) {
         const rl = missLimiter.take(clientIp);

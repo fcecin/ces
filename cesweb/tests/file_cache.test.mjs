@@ -530,3 +530,27 @@ test('a file in quarantine leaves the cache, also when the server names the quar
     cleanup();
   }
 });
+
+test('a file of an untrusted zone is not served as a service worker', async () => {
+  const { cfg, cleanup } = makeTemp();
+  const body = Buffer.from('self.onfetch = () => {};');
+  const fakeRpc = {
+    async fileStat(_node, p) { return { remote: p, size: body.length, pricePerKb: 0, modifiedUs: 1000000 }; },
+    async fileGet(_node, params) {
+      fs.writeFileSync(params.out_path, body);
+      return { remote: params.path, size: body.length, pricePerKb: 0, modifiedUs: 1000000 };
+    },
+    async close() {},
+  };
+  const gw = createGateway(cfg, { rpc: fakeRpc, log: () => {} });
+  const { port } = await gw.listen();
+  const worker = { 'Service-Worker': 'script' };
+  try {
+    assert.equal((await reqHttp(port, { path: '/p/sw.js' })).status, 200);
+    assert.equal((await reqHttp(port, { path: '/p/sw.js', headers: worker })).status, 403);
+    assert.equal((await reqHttp(port, { path: '/s/sw.js', headers: worker })).status, 200);
+  } finally {
+    await gw.close();
+    cleanup();
+  }
+});
