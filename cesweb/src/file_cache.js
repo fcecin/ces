@@ -358,7 +358,9 @@ export class FileCache {
     this.revalidating.add(cesPath);
 
     const run = async () => {
-      const probe = await this.resolver.resolveFile(cesPath, { bypassNegCache: true });
+      const probe = await withTimeout(
+        this.resolver.resolveFile(cesPath, { bypassNegCache: true }),
+        this.revalidateTimeoutMs, `revalidate ${cesPath}`);
       if (probe.nodeDown || probe.busy) return;
       if (!probe.found) {
         if (probe.code === 'FILE_NOT_FOUND') this._removeEntry(cesPath);
@@ -375,10 +377,16 @@ export class FileCache {
         cur.fetchedMs = this.now();
         return;
       }
-      await this._fetchIntoCache(cesPath, probe.node, stat, this.revalidateTimeoutMs, { trusted });
+      // A changed file needs as long as a new one.
+      const got = await this._fetchIntoCache(cesPath, probe.node, stat, this.fetchTimeoutMs, { trusted });
+      // The old copy stays while the server has a problem, and goes when the file is one
+      // that a new visitor would not get either.
+      if (!got.ok && (got.kind === 'too_large' || got.kind === 'paid_file' || got.kind === 'not_found')) {
+        this._removeEntry(cesPath);
+      }
     };
 
-    withTimeout(run(), this.revalidateTimeoutMs, `revalidate ${cesPath}`)
+    run()
       .catch((err) => {
         this.log(`[cache] revalidate failed for ${cesPath}: ${err.message}`);
       })

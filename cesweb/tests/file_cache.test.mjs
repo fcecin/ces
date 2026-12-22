@@ -554,3 +554,46 @@ test('a file of an untrusted zone is not served as a service worker', async () =
     cleanup();
   }
 });
+
+test('an update gets the time of a first copy, and a file that grew over the limit loses its old copy', async () => {
+  const { cfg, dir, cleanup } = makeTemp();
+  let fakeNow = 1000;
+  let size = 10;
+  let version = 1;
+  const timeouts = [];
+  const fakeRpc = {
+    async fileStat(_node, p) { return { remote: p, size, pricePerKb: 0, modifiedUs: version * 1000000 }; },
+    async fileGet(_node, params, opts) {
+      timeouts.push(opts.timeoutMs);
+      fs.writeFileSync(params.out_path, Buffer.alloc(size, version));
+      return { remote: params.path, size, pricePerKb: 0, modifiedUs: version * 1000000 };
+    },
+    async close() {},
+  };
+  const resolver = new NodeResolver({ node: cfg.node, rpc: fakeRpc, now: () => fakeNow });
+  const cache = new FileCache({
+    cacheDir: dir, cacheMb: 1, untrustedMaxFileBytes: 1000, resolver, rpc: fakeRpc,
+    now: () => fakeNow, revalidateTtlMs: 50, revalidateTimeoutMs: 100, fetchTimeoutMs: 6000, log: () => {},
+  });
+  const update = async () => {
+    fakeNow += 10_000;
+    await cache.get('/p/x.bin');
+    await new Promise((r) => setTimeout(r, 50));
+  };
+  try {
+    assert.equal((await cache.get('/p/x.bin')).ok, true);
+    version = 2;
+    await update();
+    assert.deepEqual(timeouts, [6000, 6000], 'the update needs as long as the first copy');
+    assert.equal(cache.entries.get('/p/x.bin').modifiedUs, 2000000);
+
+    version = 3;
+    size = 5000;
+    await update();
+    assert.equal(cache.entries.has('/p/x.bin'), false, 'the copy of the old version must go');
+    assert.equal((await cache.get('/p/x.bin')).kind, 'too_large');
+  } finally {
+    cache.close();
+    cleanup();
+  }
+});
