@@ -155,6 +155,26 @@ static QString formatKeyLabel(int index, const ces::KeyPair& kp,
   return s;
 }
 
+// The data of an item in a list of accounts: the index (UserRole) and the key.
+static constexpr int kPubKeyRole = Qt::UserRole + 1;
+
+// Fill a list of accounts. The key that was selected stays selected, also when
+// its index or its label changed. A list that was empty starts at `first`.
+static void fillKeyCombo(QComboBox* combo, const ces::Wallet& w, int first) {
+  const QString before = combo->currentData(kPubKeyRole).toString();
+  combo->clear();
+  int sel = first;
+  for (int i = 0; i < w.size(); ++i) {
+    auto kp = w.keyPair(i);
+    const QString pub = QString::fromStdString(kp.getPublicKeyHexStr());
+    combo->addItem(formatKeyLabel(i, kp, w.label(i)), i);
+    combo->setItemData(i, pub, kPubKeyRole);
+    if (pub == before) sel = i;
+  }
+  if (!w.empty())
+    combo->setCurrentIndex(std::clamp(sel, 0, w.size() - 1));
+}
+
 // The owner of an asset that belongs to this key, in the form of TrackedAsset.
 static QString ownerHexOf(const ces::KeyPair& kp) {
   return QString::fromStdString(ces::hashPrefixToString(
@@ -310,6 +330,11 @@ private slots:
     if (reply != QMessageBox::Yes) return;
 
     wallet_.removeKey(row);
+    // The number of the selected account counts the keys before it.
+    if (row < config_.defaultAccount) {
+      --config_.defaultAccount;
+      config_.save();
+    }
     log(QString("Deleted key @%1.").arg(row));
     saveAndRefresh();
   }
@@ -1364,18 +1389,14 @@ public:
 public slots:
   void refreshKeyList() {
     keyCombo_->blockSignals(true);
-    keyCombo_->clear();
-    auto& w = keyManager_.wallet();
-    for (int i = 0; i < w.size(); ++i) {
-      auto kp = w.keyPair(i);
-      keyCombo_->addItem(formatKeyLabel(i, kp, w.label(i)), i);
-    }
-    if (!w.empty()) {
-      int sel = std::clamp(config_.defaultAccount, 0, w.size() - 1);
-      keyCombo_->setCurrentIndex(sel);
-    }
+    fillKeyCombo(keyCombo_, keyManager_.wallet(), config_.defaultAccount);
     keyCombo_->blockSignals(false);
     updateDifficultyLabel();
+    // Nobody can use what is mined for a key that the wallet does not have.
+    if (wantMining_ && keyCombo_->findData(miningKey_, kPubKeyRole) < 0) {
+      log("The mining key is not in the wallet any more.");
+      toggleMining();
+    }
   }
 
   bool isMining() const { return wantMining_; }
@@ -1489,6 +1510,7 @@ private:
 
   bool wantMining_ = false;
   bool autoMineOnce_ = false;
+  QString miningKey_;  // the public key that the worker mines for
   bool failed_ = false;  // the last worker ended with an error
   uint64_t totalSolutions_ = 0;
   uint64_t totalCredits_ = 0;
@@ -1564,6 +1586,7 @@ private:
     if (idx < 0 || idx >= w.size()) return;
 
     ces::KeyPair kp = w.keyPair(idx);
+    miningKey_ = QString::fromStdString(kp.getPublicKeyHexStr());
     int threads = threadSpin_->value();
     int throttle = throttleSpin_->value();
     int extraDiff = computeExtraDifficulty();
@@ -2226,12 +2249,7 @@ public:
 
 public slots:
   void refreshKeyList() {
-    keyCombo_->clear();
-    auto& w = keyManager_.wallet();
-    for (int i = 0; i < w.size(); ++i) {
-      auto kp = w.keyPair(i);
-      keyCombo_->addItem(formatKeyLabel(i, kp, w.label(i)), i);
-    }
+    fillKeyCombo(keyCombo_, keyManager_.wallet(), 0);
     refreshDestCombo();
     refreshServerList();
     updateInfoLabels();
@@ -2260,6 +2278,7 @@ public slots:
   }
 
   void refreshServerList() {
+    const QString before = crossCombo_->currentText();
     crossCombo_->clear();
     if (!config_.currentServer.isEmpty())
       crossCombo_->addItem(config_.currentServer);
@@ -2267,6 +2286,8 @@ public slots:
       if (s != config_.currentServer)
         crossCombo_->addItem(s);
     }
+    const int sel = crossCombo_->findText(before);
+    if (sel >= 0) crossCombo_->setCurrentIndex(sel);
   }
 
 signals:
@@ -2315,10 +2336,14 @@ private slots:
       return;
     }
 
-    // Resolve destination
+    // Resolve destination. A text from the list has the index and the public
+    // key. The index can be of another key by now, so take the key.
+    static const QRegularExpression pubKey("\\b[0-9a-fA-F]{64}\\b");
+    const auto shown = pubKey.match(destInput);
     std::string resolvedDest;
     try {
-      resolvedDest = w.resolveKey(destInput.toStdString());
+      resolvedDest = shown.hasMatch() ? shown.captured(0).toStdString()
+                                      : w.resolveKey(destInput.toStdString());
     } catch (std::exception& e) {
       statusLabel_->setText(QString("Bad destination: %1").arg(e.what()));
       statusLabel_->setStyleSheet("font-style: italic; color: #f44747;");
@@ -3325,16 +3350,7 @@ public:
 public slots:
   void refreshKeyList() {
     keyCombo_->blockSignals(true);
-    keyCombo_->clear();
-    auto& w = keyManager_.wallet();
-    for (int i = 0; i < w.size(); ++i) {
-      auto kp = w.keyPair(i);
-      keyCombo_->addItem(formatKeyLabel(i, kp, w.label(i)), i);
-    }
-    if (!w.empty()) {
-      int sel = std::clamp(config_.defaultAccount, 0, w.size() - 1);
-      keyCombo_->setCurrentIndex(sel);
-    }
+    fillKeyCombo(keyCombo_, keyManager_.wallet(), config_.defaultAccount);
     keyCombo_->blockSignals(false);
   }
 
@@ -3658,12 +3674,7 @@ public:
 
 public slots:
   void refreshKeyList() {
-    keyCombo_->clear();
-    auto& w = keyManager_.wallet();
-    for (int i = 0; i < w.size(); ++i) {
-      auto kp = w.keyPair(i);
-      keyCombo_->addItem(formatKeyLabel(i, kp, w.label(i)), i);
-    }
+    fillKeyCombo(keyCombo_, keyManager_.wallet(), 0);
   }
 
 signals:
