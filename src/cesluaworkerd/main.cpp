@@ -57,6 +57,7 @@
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <sys/un.h>
 #include <time.h>
@@ -189,6 +190,7 @@ constexpr size_t   kThinkPromptMax     = kIpcMaxFrameLen - 3 - 2 - 4 - 2 - 1024;
 constexpr uint64_t kStatsIntervalNs       = 500'000'000ULL;  // 500 ms
 constexpr uint64_t kGracefulSleepUs       = 150'000ULL;      // 150 ms for on_sleep()
 constexpr int      kHookInstructionStep   = 10000;
+constexpr suseconds_t kSliceCheckUs       = 10'000;  // CPU time between two SIGPROF
 constexpr size_t   kMaxEveryTimersPerIsolate = 64;
 constexpr size_t   kMaxSleepTimersPerIsolate = 512;
 constexpr size_t   kMaxChannelsPerIsolate = 64;
@@ -697,10 +699,16 @@ int guarded(lua_State* L) {
 // CPU quota hook + uncatchable fatal rethrow for wrapped pcall/xpcall
 // ---------------------------------------------------------------------------
 
+// The state that runs now and the end of its slice, for on_sigprof. Null while
+// no Lua code runs.
+std::atomic<lua_State*> g_slice_L{nullptr};
+std::atomic<uint64_t>   g_slice_end_ns{0};
+
 void cpu_quota_hook(lua_State* L, lua_Debug*) {
   Isolate* iso = cur_iso();
   if (!iso) return;
   if (iso->is_fatal() || thread_cpu_ns() >= iso->slice_deadline_ns) {
+    g_slice_L = nullptr;
     if (!iso->exiting && !iso->budget.oom && !iso->dead) {
       iso->cpu_exceeded = true;
     }
@@ -709,6 +717,19 @@ void cpu_quota_hook(lua_State* L, lua_Debug*) {
     luaL_error(L, iso->budget.oom ? "not enough memory"
                                   : (iso->exiting ? "exit" : "cpu quantum exceeded"));
   }
+}
+
+// The count hook comes late when one instruction takes milliseconds, such as a
+// library call on a long text. After the end of the slice, this makes it run at
+// the next instruction. A signal handler may call lua_sethook, as luajit.c does.
+void on_sigprof(int) {
+  const int saved = errno;
+  lua_State* L = g_slice_L;
+  if (L && thread_cpu_ns() >= g_slice_end_ns) {
+    g_slice_L = nullptr;
+    lua_sethook(L, cpu_quota_hook, LUA_MASKCOUNT, 1);
+  }
+  errno = saved;
 }
 
 void check_cpu_after_c_call(lua_State* L) {
@@ -1095,6 +1116,42 @@ int lua_check_pattern_args(lua_State* L) {
   return 0;
 }
 
+// string.find(s, p, init, true). LuaJIT compares the whole pattern at each
+// place, so two long strings take minutes in one call. memmem is linear.
+int lua_plain_find(lua_State* L) {
+  size_t slen = 0, plen = 0;
+  const char* s = luaL_checklstring(L, 1, &slen);
+  const char* p = luaL_checklstring(L, 2, &plen);
+  const size_t at = start_of(luaL_optinteger(L, 3, 1), slen);
+  const void* q = ::memmem(s + at, slen - at, p, plen);
+  if (!q) { lua_pushnil(L); return 1; }
+  const size_t first = static_cast<size_t>(static_cast<const char*>(q) - s);
+  lua_pushinteger(L, static_cast<lua_Integer>(first + 1));
+  lua_pushinteger(L, static_cast<lua_Integer>(first + plen));
+  return 2;
+}
+
+// table.insert. The library moves the elements down to the position, also to one
+// below 1, so a position of -2^31 takes many seconds in one call.
+int lua_table_insert(lua_State* L) {
+  luaL_checktype(L, 1, LUA_TTABLE);
+  const int end = static_cast<int>(lua_objlen(L, 1)) + 1;
+  const int nargs = lua_gettop(L);
+  if (nargs == 2) { lua_rawseti(L, 1, end); return 0; }
+  if (nargs != 3) return luaL_error(L, "wrong number of arguments to 'insert'");
+  const lua_Number n = luaL_checknumber(L, 2);
+  if (!(n >= std::numeric_limits<int>::min() && n <= std::numeric_limits<int>::max()))
+    return luaL_argerror(L, 2, "position out of range");
+  const int pos = static_cast<int>(n);
+  for (int i = end; i > pos; --i) {
+    if ((i & 0xFFFF) == 0) check_cpu_after_c_call(L);
+    lua_rawgeti(L, 1, i - 1);
+    lua_rawseti(L, 1, i);
+  }
+  lua_rawseti(L, 1, pos);
+  return 0;
+}
+
 int lua_check_rep_args(lua_State* L) {
   Isolate* iso = cur_iso();
   size_t slen = 0;
@@ -1113,7 +1170,7 @@ int lua_check_rep_args(lua_State* L) {
 // ---------------------------------------------------------------------------
 
 static const char kWrapSandboxLua[] =
-    "local orig_pcall, orig_xpcall, check_fatal, check_pat, check_rep = ...\n"
+    "local orig_pcall, orig_xpcall, check_fatal, check_pat, check_rep, plain_find = ...\n"
     "local function pass(ok, ...)\n"
     "  if not ok then check_fatal() end\n"
     "  return ok, ...\n"
@@ -1130,8 +1187,9 @@ static const char kWrapSandboxLua[] =
     "local s = string\n"
     "local o_find, o_match, o_gmatch, o_gsub, o_rep = s.find, s.match, s.gmatch, s.gsub, s.rep\n"
     "s.find = function(str, pat, init, plain)\n"
-    "  if not plain then check_pat(str, pat, init, 0) end\n"
-    "  return o_find(str, pat, init, plain)\n"
+    "  if plain then return plain_find(str, pat, init) end\n"
+    "  check_pat(str, pat, init, 0)\n"
+    "  return o_find(str, pat, init)\n"
     "end\n"
     "s.match = function(str, pat, init)\n"
     "  check_pat(str, pat, init, 0)\n"
@@ -1149,12 +1207,14 @@ static const char kWrapSandboxLua[] =
     "  check_rep(str, n)\n"
     "  return o_rep(str, n, sep)\n"
     "end\n"
-    "local o_sort = table.sort\n"
+    "local o_sort, type = table.sort, type\n"
+    "local function lt(x, y) return x < y end\n"
     "table.sort = function(t, comp)\n"
     "  if type(t) == 'table' and #t > 4096 then\n"
     "    error('table.sort exceeds 4096 element limit in shared worker')\n"
     "  end\n"
-    "  return o_sort(t, comp)\n"
+    // The hook can end a sort in a comparison of Lua, not in one of C.
+    "  return o_sort(t, comp or lt)\n"
     "end\n";
 
 void load_safe_libs(lua_State* L) {
@@ -1190,6 +1250,10 @@ void load_safe_libs(lua_State* L) {
     lua_setfield(L, -2, "dump");
   }
   lua_pop(L, 1);
+  lua_getglobal(L, "table");
+  lua_pushcfunction(L, lua_table_insert);
+  lua_setfield(L, -2, "insert");
+  lua_pop(L, 1);
 
   // Wrap pcall/xpcall (uncatchable fatal kills) and string pattern/rep ops.
   if (luaL_loadbufferx(L, kWrapSandboxLua, sizeof(kWrapSandboxLua) - 1, "=sandbox_wrap", "t") == 0) {
@@ -1198,7 +1262,8 @@ void load_safe_libs(lua_State* L) {
     lua_pushcfunction(L, lua_check_fatal);
     lua_pushcfunction(L, lua_check_pattern_args);
     lua_pushcfunction(L, lua_check_rep_args);
-    lua_call(L, 5, 0);
+    lua_pushcfunction(L, lua_plain_find);
+    lua_call(L, 6, 0);
   } else {
     lua_pop(L, 1);
   }
@@ -3093,7 +3158,10 @@ bool protected_run(Isolate* iso, Fn&& fn) {
   uint64_t t0 = thread_cpu_ns();
   iso->slice_deadline_ns = t0 + iso->quantum_ns;
   lua_sethook(iso->L, cpu_quota_hook, LUA_MASKCOUNT, kHookInstructionStep);
+  g_slice_end_ns = iso->slice_deadline_ns;
+  g_slice_L = iso->L;
   int rc = lua_cpcall(iso->L, tramp, &ctx);
+  g_slice_L = nullptr;
   uint64_t t1 = thread_cpu_ns();
   lua_sethook(iso->L, nullptr, 0, 0);
   if (t1 > t0) iso->cpu_ns_delta += (t1 - t0);
@@ -3122,7 +3190,10 @@ void resume_coro(Isolate* iso, lua_State* co, int nargs, uint64_t budget_ns) {
   uint64_t t0 = thread_cpu_ns();
   iso->slice_deadline_ns = t0 + slice_ns;
   lua_sethook(co, cpu_quota_hook, LUA_MASKCOUNT, kHookInstructionStep);
+  g_slice_end_ns = iso->slice_deadline_ns;
+  g_slice_L = co;
   int r = lua_resume(co, nargs);
+  g_slice_L = nullptr;
   uint64_t t1 = thread_cpu_ns();
   lua_sethook(co, nullptr, 0, 0);
   if (t1 > t0) iso->cpu_ns_delta += (t1 - t0);
@@ -4179,6 +4250,14 @@ int main(int argc, char** argv) {
   rlimit nofile{};
   nofile.rlim_cur = nofile.rlim_max = 64;
   ::setrlimit(RLIMIT_NOFILE, &nofile);
+
+  struct sigaction prof{};
+  prof.sa_handler = on_sigprof;
+  prof.sa_flags = SA_RESTART;
+  ::sigaction(SIGPROF, &prof, nullptr);
+  itimerval every{};
+  every.it_interval.tv_usec = every.it_value.tv_usec = kSliceCheckUs;
+  ::setitimer(ITIMER_PROF, &every, nullptr);
 
   Worker w;
   w.sock_fd = fd;

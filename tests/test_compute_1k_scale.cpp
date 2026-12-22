@@ -1300,4 +1300,87 @@ ces.run()
   cc.disconnect();
 }
 
+// A library call of one isolate that would run for a long time in C does not
+// stop the other isolates of its worker.
+BOOST_AUTO_TEST_CASE(ALongLibraryCallDoesNotStopTheWorker) {
+  ScaleServer env([](CesConfig& cfg) {
+    cfg.computeMaxInstances = 16;
+    cfg.computeWorkerCount = 1;   // both services share one worker
+  });
+  env.uploadFile(env.alice, "/p/calm.lua",
+                 "function on_l2call() return 'ok' end\nces.run()\n");
+  env.uploadFile(env.alice, "/p/long.lua", R"lua(
+function on_l2call(memo)
+  if memo == "find" then
+    local s = string.rep("a", 2 * 1024 * 1024)
+    local p = string.rep("a", 1024 * 1024) .. "b"
+    return tostring(s:find(p, 1, true))
+  elseif memo == "insert" then
+    for _ = 1, 20 do table.insert({}, -2147483648, 1) end
+  elseif memo == "loop" then
+    local s, p = string.rep("a", 65536), string.rep("a", 254) .. "%d"
+    while true do s:find(p) end
+  elseif memo == "number" then
+    local s = string.rep("0", 2 * 1024 * 1024)
+    for _ = 1, 1e9 do local x = s + 0 end
+  elseif memo == "sort" then
+    local s = string.rep("a", 1024 * 1024)
+    local x, y, t = s .. "x", s .. "y", {}
+    for i = 1, 4096 do t[i] = i % 2 == 0 and x or y end
+    table.sort(t)
+  end
+  local t = {1, 2}
+  table.insert(t, 3)
+  table.insert(t, 1, 0)
+  local a, b = ("abcabc"):find("ca", -5, true)
+  return table.concat(t, ",") .. ":" .. a .. ":" .. b .. ":" ..
+         tostring(("abc"):find("", 10, true))
+end
+ces.run()
+)lua");
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", env.rpcPort, env.alice));
+  auto makeSvc = [&](const std::string& name, const std::string& code,
+                     ServiceWakePolicy wake) {
+    CesComputeClient::ServiceCreateParams p;
+    p.path = name;
+    p.codePath = code;
+    p.initialDeposit = 20'000'000;
+    p.wakePolicy = static_cast<uint8_t>(wake);
+    p.autoStart = true;
+    CesComputeClient::ServiceCreateResult r;
+    CES_REQUIRE_OK(cc.serviceCreate(p, r));
+    BOOST_REQUIRE(env.server->computeHandler()->testInstanceOnWorker(r.pid));
+    return r.pid;
+  };
+  const uint64_t calmPid = makeSvc("calm@alice", "/p/calm.lua", ServiceWakePolicy::Manual);
+  makeSvc("long@alice", "/p/long.lua", ServiceWakePolicy::WakeOnCall);
+
+  ces::Bytes rep;
+  CES_REQUIRE_OK(cc.callByName("long@alice", 0, {}, rep));
+  BOOST_CHECK_EQUAL(std::string(rep.begin(), rep.end()), "0,1,2,3:3:4:4");
+
+  for (const std::string memo : {"find", "insert", "loop", "number", "sort"}) {
+    BOOST_TEST_CONTEXT(memo) {
+      std::thread caller([&] {
+        CesComputeClient c;
+        if (c.connect("127.0.0.1", env.rpcPort, env.visitor) != CES_OK) return;
+        ces::Bytes r;
+        (void)c.callByName("long@alice", 0, ces::Bytes(memo.begin(), memo.end()), r);
+        c.disconnect();
+      });
+      std::this_thread::sleep_for(std::chrono::milliseconds(300));
+      const auto t0 = std::chrono::steady_clock::now();
+      const uint8_t rc = cc.callByName("calm@alice", 0, {}, rep);
+      const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::steady_clock::now() - t0).count();
+      caller.join();
+      CES_REQUIRE_OK(rc);
+      BOOST_CHECK_LT(ms, 2000);
+      BOOST_CHECK(env.server->computeHandler()->instanceExists(calmPid));
+    }
+  }
+  cc.disconnect();
+}
+
 BOOST_AUTO_TEST_SUITE_END()
