@@ -2162,10 +2162,12 @@ int ceshRun(int argc, char* argv[]) {
             std::vector<AssetEntry> found;
             const bool sealed = cc.queryAssetSigned(key, 0, found) == CES_OK &&
                                 !found.empty() && isAssetImmutable(found[0].balance);
-            if (!sealed)
-              std::cerr << "Warning: " << kind << " " << file << " belongs to another account, "
-                           "which can change your code later. Another --salt makes blocks of "
-                           "your own.\n";
+            if (!sealed) {
+              std::cerr << "Deploy Failed: " << kind << " " << file << " (" << keyHex
+                        << ") belongs to another account, which can change your code later. "
+                           "Make the bundle with another --salt.\n";
+              return 1;
+            }
           }
           if (assetDays(balance) < asset_days_arg)
             std::cerr << "Warning: " << kind << " " << file << " has only "

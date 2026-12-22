@@ -192,16 +192,18 @@ BOOST_AUTO_TEST_CASE(AnotherAssetAtABlockKeyStopsTheDeploy) {
   assertContains(runShell(cmd("asset run victim --budget 1000000")).out, "ASSET_NOT_FOUND");
 }
 
-// Blocks of another account with the same code are reused, with a warning. Blocks
-// of the same account are reused with none.
-BOOST_AUTO_TEST_CASE(BlocksOfAnotherAccountGiveAWarning) {
+// The other account can change its blocks later, so they are not reused. Blocks of
+// the same account are.
+BOOST_AUTO_TEST_CASE(BlocksOfAnotherAccountStopTheDeploy) {
   auto dir = makeBundle("big", kBigSource, "s5");
   auto other = makeFunded(5'000'000'000);
   BOOST_REQUIRE_EQUAL(
     runShell(cmdW(other.walletHex, "asset deploy-bundle first " + dir + " --days 2")).exitCode, 0);
   auto dep = runShell(cmd("asset deploy-bundle second " + dir + " --days 2"));
-  BOOST_CHECK_EQUAL(dep.exitCode, 0);
+  BOOST_CHECK_EQUAL(dep.exitCode, 1);
   assertContains(dep.out, "belongs to another account");
+  assertContains(dep.out, "--salt");
+  assertContains(runShell(cmd("asset query second")).out, "Asset not found.");
 
   auto own = runShell(cmdW(other.walletHex, "asset deploy-bundle third " + dir + " --days 2"));
   BOOST_CHECK_EQUAL(own.exitCode, 0);

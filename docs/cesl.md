@@ -373,7 +373,9 @@ cesh asset deploy-bundle NAME out/ --days N
 creates every chunk and table asset at its manifest key and the boot
 loader last, under NAME. Chunk and table keys are content-derived, so
 re-deploying the same bundle reuses the blocks already on the ledger
-(only a fresh boot asset is created). `lang/run.sh` automates compile
+(only a fresh boot asset is created). A block of another account that is
+not immutable stops the deploy, because that account can change it later.
+Another `--salt` gives you blocks of your own. `lang/run.sh` automates compile
 plus deploy. Each run of a bundled program pays a query fee per table
 read and per chunk load on top of gas.
 
