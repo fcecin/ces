@@ -48,6 +48,7 @@
 #include <filesystem>
 #include <iostream>
 #include <map>
+#include <regex>
 #include <string>
 #include <vector>
 
@@ -100,6 +101,25 @@ uint64_t homeBytes(const fs::path& home, uint64_t cap) {
   }
   // A walk that stops did not see each file, so the home counts as full.
   return ec ? cap : used;
+}
+
+// Removes the parts of downloads ("<name>.part.<pid>.<n>", getDiskFileTo) that
+// ceshd stopped with a SIGKILL. No cesh command can remove them.
+void removeDeadParts(const fs::path& home) {
+  static const std::regex partName(R"(\.part\.([0-9]{1,9})\.[0-9]+$)");
+  std::vector<fs::path> dead;
+  std::error_code ec;
+  for (fs::recursive_directory_iterator it(home, ec), end; !ec && it != end; it.increment(ec)) {
+    const std::string name = it->path().filename().string();
+    std::smatch m;
+    if (!std::regex_search(name, m, partName))
+      continue;
+    const auto pid = static_cast<pid_t>(std::strtol(m[1].str().c_str(), nullptr, 10));
+    if (::kill(pid, 0) != 0 && errno == ESRCH)
+      dead.push_back(it->path());
+  }
+  for (const fs::path& p : dead)
+    fs::remove(p, ec);
 }
 
 int pidfdOpen(pid_t pid) {
@@ -157,6 +177,7 @@ void writeErr(const std::string& text) {
       writeErr("ceshd: home: " + std::string(std::strerror(errno)) + "\n");
       ::_exit(126);
     }
+    removeDeadParts(dir);
     uint64_t used = homeBytes(dir, homeMax);
     limits.fileBytes = std::min(limits.fileBytes, used < homeMax ? homeMax - used : 0);
   }

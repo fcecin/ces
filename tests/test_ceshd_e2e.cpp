@@ -657,6 +657,30 @@ BOOST_AUTO_TEST_CASE(ADeepScratchGoesToo) {
   stop(t);
 }
 
+// A download that ceshd stopped leaves its part in the home. The next command
+// removes it, and keeps the part of a process that runs.
+BOOST_AUTO_TEST_CASE(ADeadPartGoes) {
+  fs::path homes = tempDir / "phomes";
+  KeyPair a;
+  const fs::path home = homes / a.getPublicKeyHexStr();
+  fs::create_directories(home);
+  const pid_t gone = ::fork();
+  if (gone == 0)
+    ::_exit(0);
+  BOOST_REQUIRE(::waitpid(gone, nullptr, 0) == gone);
+  const fs::path dead = home / ("film.mp4.part." + std::to_string(gone) + ".0");
+  const fs::path alive = home / ("song.mp3.part." + std::to_string(::getpid()) + ".0");
+  {
+    std::ofstream(dead.string(), std::ios::binary) << std::string(1 << 20, 'x');
+    std::ofstream(alive.string()) << "a part";
+  }
+  Daemon q = start({"--homes", homes.string(), "--home-mb", "1"}, "p");
+  BOOST_CHECK_EQUAL(request(q.sock, {wallet(a), {"keys", "gen", "-w", "two.txt"}}).reply, "exit 0");
+  BOOST_CHECK(!fs::exists(dead));
+  BOOST_CHECK(fs::exists(alive));
+  stop(q);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 #endif  // CES_CESHD
