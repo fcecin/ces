@@ -417,6 +417,12 @@ local function build_panel()
                          label = "rip bounty", value = num("rip_bounty", 10) }),
             mene.field({ name = "sudo_ttl_secs", kind = "number",
                          label = "sudo timeout secs (0=never)", value = num("sudo_ttl_secs", 0) }),
+            mene.field({ name = "member_cap", kind = "number",
+                         label = "max validators (same on all nodes)", value = num("member_cap", 21) }),
+            mene.field({ name = "member_floor", kind = "number",
+                         label = "min validators (same on all nodes)", value = num("member_floor", 1) }),
+            mene.field({ name = "max_state_bytes", kind = "number",
+                         label = "max state bytes (same on all nodes, 0=off)", value = num("max_state_bytes", 0) }),
             mene.field({ name = "snapshot_interval", kind = "number",
                          label = "snapshot every N blocks (0=off: a restarted node cannot come back)",
                          value = num("snapshot_interval", 256) }),
@@ -448,7 +454,9 @@ local function build_panel()
                        "autostart" }
         local c, lines = {}, {}
         for _, k in ipairs(keys) do
-          c[k] = tostring(ev.value[k] or "")
+          -- A setting that the form does not send keeps its value.
+          local v = ev.value[k]
+          c[k] = tostring(v == nil and (cfg[k] or "") or v)
           lines[#lines + 1] = k .. " = " .. c[k]
         end
         cfg = c

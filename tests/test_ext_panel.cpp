@@ -505,4 +505,40 @@ BOOST_AUTO_TEST_CASE(TheDiscoveryFormKeepsTheMiningOff) {
   stopExt(n);
 }
 
+// The panel keeps each setting that a form does not send.
+BOOST_AUTO_TEST_CASE(SavingTheHylenetFormKeepsTheRulesOfTheChain) {
+  ExtNode n;
+  startExtNode(n, 7, ces::e2e::findBinary("cesluajitd"), "hylenet",
+               "chain_id = formtest\nautostart = 0\nmember_cap = 50\nmember_floor = 3\n"
+               "max_state_bytes = 50000000\n");
+  // The program has its settings when its status names the chain.
+  BOOST_REQUIRE(waitUntil([&] {
+    std::vector<std::pair<std::string, std::string>> kv;
+    if (!extensionStatus(n.server.get(), "hylenet", kv)) return false;
+    for (const auto& p : kv)
+      if (p.first == "configured_chain") return p.second == "formtest";
+    return false;
+  }));
+
+  std::string frame;
+  BOOST_REQUIRE(extensionPanelEvent(
+    n.server.get(), "hylenet",
+    R"({"on":"cfg","value":{"chain_id":"formtest","consensus_timeout_ms":"900"}})", frame));
+  BOOST_TEST(frame.find("config saved") != std::string::npos);
+
+  const fs::path conf = n.dir / "cesfilestore" / "s" / "hylenet.conf";
+  std::string text;
+  BOOST_REQUIRE(waitUntil([&] {
+    std::ifstream f(conf);
+    std::ostringstream ss;
+    ss << f.rdbuf();
+    text = ss.str();
+    return text.find("consensus_timeout_ms = 900") != std::string::npos;
+  }));
+  BOOST_TEST(text.find("member_cap = 50") != std::string::npos);
+  BOOST_TEST(text.find("member_floor = 3") != std::string::npos);
+  BOOST_TEST(text.find("max_state_bytes = 50000000") != std::string::npos);
+  stopExt(n);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
