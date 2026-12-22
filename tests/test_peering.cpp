@@ -2315,6 +2315,49 @@ BOOST_AUTO_TEST_CASE(AGoodPeerDoesNotWaitForASilentOne) {
   bfs::remove_all(dir, ec);
 }
 
+// Several gossips in a row all go out, also when the client has no ticket yet. One that
+// waits for the handshake of a free channel is no backlog.
+BOOST_AUTO_TEST_CASE(GossipsInARowAllLeave) {
+  struct GossipPeer : TicketCheckingPeer {
+    void incomingMessage(const minx::SockAddr& addr,
+                         const minx::MinxMessage& msg) override {
+      CesGossip req;
+      try { req.fromBytes(msg.data); } catch (...) { return; }
+      ++ops;
+      CesGossipResult res;
+      res.originId = Account::getMapKey(req.originId);
+      res.rcode = CES_OK;
+      res.paid = req.budget;
+      minx->sendMessage(addr, minx::MinxMessage{msg.version, minx->generatePassword(),
+                                                msg.gpassword, res.toBytes(kp)});
+    }
+  } peer;
+  ces::KeyPair kpA;
+  boost::asio::io_context io;
+  CesClientAsync client(io,
+                        boost::asio::ip::udp::endpoint(
+                          boost::asio::ip::make_address("127.0.0.1"), peer.port),
+                        kpA, peer.kp.getPublicKeyAsHash());
+  std::vector<std::pair<int, uint64_t>> got;
+  for (int i = 0; i < 3; ++i) {
+    minx::Hash msgId;
+    msgId.fill(static_cast<uint8_t>(0x70 + i));
+    client.gossip(kpA.getPublicKeyAsHash(), msgId, minx::Hash{}, 1000, ces::Bytes{'x'},
+                  [&](uint8_t rc, uint64_t paid) {
+                    got.emplace_back(rc, paid);
+                    if (got.size() == 3) io.stop();
+                  });
+  }
+  io.run_for(std::chrono::seconds(10));
+  client.close();
+  BOOST_REQUIRE_EQUAL(got.size(), 3u);
+  for (const auto& [rc, paid] : got) {
+    BOOST_CHECK_EQUAL(rc, int(CES_OK));
+    BOOST_CHECK_EQUAL(paid, 1000u);
+  }
+  BOOST_CHECK_EQUAL(peer.ops.load(), 3);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 // Resolver::fillHost — give an advertised peer address a routable host from the

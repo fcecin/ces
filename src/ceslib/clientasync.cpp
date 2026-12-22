@@ -2,6 +2,8 @@
 #include <minx/blog.h>
 #include <minx/minx.h>
 
+#include <algorithm>
+
 namespace ces {
 
 // MINX envelope preamble on the wire: code + version + gpassword + spassword.
@@ -102,7 +104,12 @@ void CesClientAsync::gossip(const Hash& authorId, const Hash& msgId,
     // (best-effort burn, paid 0) so cross-transfers own the channels. In-flight
     // ops do not count: a saturated but not overflowing client still carries
     // gossip; the first op that cannot get a channel shuts gossip out.
-    if (!queue_.empty()) {
+    // An op that waits only for the handshake of a free channel has a channel.
+    const auto freeChannels = static_cast<size_t>(
+      std::count_if(channels_.begin(), channels_.end(), [](const Channel& ch) {
+        return ch.state != ChState::Busy;
+      }));
+    if (!queue_.empty() && queue_.size() >= freeChannels) {
       cb(CES_ERROR_QUEUE_FULL, 0);
       return;
     }
