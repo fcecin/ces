@@ -10,6 +10,8 @@
 #include "test_e2e_common.h"
 
 #include <ces/cesproxy.h>
+#include <ces/lang/cesl.h>
+#include <ces/util/hex.h>
 
 #include <array>
 #include <csignal>
@@ -1361,6 +1363,29 @@ BOOST_AUTO_TEST_CASE(KeysAddNoSaveWarns) {
   auto saved = run(cmd("keys add " + key + " -w added_key.dat"));
   BOOST_CHECK_EQUAL(saved.exitCode, 0);
   assertNotContains(saved.out, "NOT saved");
+}
+
+// With no --allowance, a program of another account can take nothing from the
+// user. The user's own program has no limit.
+BOOST_AUTO_TEST_CASE(AProgramOfAnotherAccountTakesNothingByDefault) {
+  const auto thief = makeFunded(10'000'000'000);
+  const std::string code = ces::bytesToHex(ces::ceslCompile("deposit(5000);"));
+  const std::string create = " --hexcontent " + code + " --days 10";
+  BOOST_REQUIRE_EQUAL(run(cmdW(thief.walletHex, "asset create fortune" + create)).exitCode, 0);
+  BOOST_REQUIRE_EQUAL(run(cmd("asset create mine" + create)).exitCode, 0);
+  wait_net();
+
+  auto r = run(cmd("asset run fortune --budget 10000000"));
+  BOOST_CHECK_EQUAL(r.exitCode, 1);
+  assertContains(r.out, "belongs to another account");
+
+  auto paid = run(cmd("asset run fortune --budget 10000000 --allowance 5000"));
+  BOOST_CHECK_EQUAL(paid.exitCode, 0);
+  assertNotContains(paid.out, "belongs to another account");
+
+  auto own = run(cmd("asset run mine --budget 10000000"));
+  BOOST_CHECK_EQUAL(own.exitCode, 0);
+  assertContains(own.out, "no limit");
 }
 
 // A --server on the command line has priority over $CESH_PROXY too. A proxy

@@ -189,6 +189,19 @@ void print_kv_info(const std::string& title,
 // Log level parsing lives in ces/logutil.h (setupLogger).
 // Local wrapper ignores unknown levels (cesh's old behavior) by swallowing
 // the exception — we don't want cesh to exit on a typo in --log.
+// The allowance of a run with no --allowance. The user's own program can take all,
+// and a program of another account nothing.
+static uint64_t defaultAllowance(bool known, const HashPrefix& owner,
+                                 const KeyPair& user) {
+  if (known && owner == Account::getMapKey(user.getPublicKeyAsHash()))
+    return std::numeric_limits<uint64_t>::max();
+  std::cerr << (known ? "The program belongs to another account"
+                      : "The owner of the program is not known")
+            << ", so it can take nothing from yours. To let it, give --allowance "
+               "with the most that it can take, in raw units.\n";
+  return 0;
+}
+
 static void setup_logger(const std::string& logLevel) {
   try { ces::setupLogger(logLevel); } catch (...) { /* tolerate */ }
 }
@@ -506,7 +519,7 @@ int ceshRun(int argc, char* argv[]) {
 
   std::string asset_run_input_arg;
   uint64_t asset_run_budget_arg = 0;
-  uint64_t asset_run_allowance_arg = std::numeric_limits<uint64_t>::max();
+  uint64_t asset_run_allowance_arg = 0;
   bool asset_run_nonceless = false;
   auto* cmd_ar = cmd_asset->add_subcommand("run", "Execute asset bytecode (VM)");
   cmd_ar->add_option("id", asset_id_arg, "Asset ID or name")->required();
@@ -515,8 +528,8 @@ int ceshRun(int argc, char* argv[]) {
     ->required();
   cmd_ar->add_option("--allowance", asset_run_allowance_arg,
                     "The most that the program can take from your account, in raw "
-                    "units, besides the budget (default: no limit, so it can take "
-                    "your whole balance). Programs read this as their "
+                    "units, besides the budget (default: no limit for a program of "
+                    "yours, and 0 for one of another account). Programs read this as their "
                     "spend budget via io[CESVM_IO_ALLOWANCE]; e.g. "
                     "/b/dice uses it as the bet amount.");
   cmd_ar->add_option("--input", asset_run_input_arg, "Input data (hex string)");
@@ -571,7 +584,7 @@ int ceshRun(int argc, char* argv[]) {
 
   std::string alias_run_input_arg;
   uint64_t alias_run_budget_arg = 0;
-  uint64_t alias_run_allowance_arg = std::numeric_limits<uint64_t>::max();
+  uint64_t alias_run_allowance_arg = 0;
   bool alias_run_nonceless = false;
   auto* cmd_alias_run =
     cmd_alias->add_subcommand(
@@ -581,8 +594,9 @@ int ceshRun(int argc, char* argv[]) {
                             "Gas budget in raw units (1 credit = 100000000"
                             " raw)")->required();
   cmd_alias_run->add_option("--allowance", alias_run_allowance_arg,
-                            "Per-run cap on caller-account debits inside the "
-                            "VM (default: unlimited)");
+                            "The most that the program can take from your account, "
+                            "in raw units, besides the budget (default: no limit for "
+                            "an alias of yours, and 0 for one of another account)");
   cmd_alias_run->add_option("--input", alias_run_input_arg,
                             "Input data (hex string)");
   cmd_alias_run->add_flag("--nonceless", alias_run_nonceless,
@@ -1840,9 +1854,19 @@ int ceshRun(int argc, char* argv[]) {
         input = ces::parseHex(alias_run_input_arg);
       uint64_t vmError = 0, budgetUsed = 0;
       ces::Bytes output;
+      uint64_t allowance = alias_run_allowance_arg;
+      if (cmd_alias_run->count("--allowance") == 0) {
+        ces::Bytes head;   // the cell starts with its owner
+        bool found = false;
+        HashPrefix owner{};
+        const bool known = cc.readAlias(alias_id_arg, 0, owner.size(), head, found) ==
+                             CES_OK && found && head.size() == owner.size();
+        if (known) std::copy(head.begin(), head.end(), owner.begin());
+        allowance = defaultAllowance(known, owner, actorKey);
+      }
       uint8_t rc = cc.runAlias(alias_id_arg, alias_run_budget_arg, input,
                                vmError, budgetUsed, output,
-                               alias_run_nonceless, alias_run_allowance_arg);
+                               alias_run_nonceless, allowance);
       if (rc == CES_OK) {
         if (g_quiet) {
           std::cout << "{\"vmError\":" << vmError
@@ -2060,15 +2084,25 @@ int ceshRun(int argc, char* argv[]) {
         input = ces::parseHex(asset_run_input_arg);
       uint64_t vmError = 0, budgetUsed = 0;
       ces::Bytes output;
+      uint64_t allowance = asset_run_allowance_arg;
+      if (cmd_ar->count("--allowance") == 0) {
+        HashPrefix owner{};
+        AssetData code{};
+        uint16_t days = 0;
+        uint32_t price = 0;
+        const bool known = cc.queryAsset(aid, owner, code, days, price) == CES_OK &&
+                           owner != HashPrefix{};
+        allowance = defaultAllowance(known, owner, actorKey);
+      }
       uint8_t rc = cc.runAsset(aid, asset_run_budget_arg, input,
                                 vmError, budgetUsed, output,
                                 asset_run_nonceless,
-                                asset_run_allowance_arg);
+                                allowance);
       uint64_t allowanceUsed = cc.getLastRunAssetAllowanceUsed();
       // The server counts the allowance only when there is a limit.
       const std::string allowanceText =
-        asset_run_allowance_arg == std::numeric_limits<uint64_t>::max()
-          ? "not counted (no --allowance, so the program could take your whole balance)"
+        allowance == std::numeric_limits<uint64_t>::max()
+          ? "not counted (no limit)"
           : std::to_string(allowanceUsed);
       if (rc == CES_OK) {
         print_header("Asset Executed");

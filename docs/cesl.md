@@ -358,7 +358,9 @@ cesc prog.casm                  # same CLI assembles casm
 
 A program up to 210 bytes is one asset: create it with the `--boot`
 content and run it (`cesh asset create NAME --hexcontent HEX --days N`,
-`cesh asset run NAME --budget B [--input HEX] [--allowance A]`).
+`cesh asset run NAME --budget B [--input HEX] [--allowance A]`). With no
+`--allowance`, cesh lets a program of your own take any amount, and a program
+of another account nothing.
 
 A larger program (up to 8 KB) deploys as a **bundle**: the body is
 split into 210-byte chunk assets which `SYS_LOAD_CODE` reassembles

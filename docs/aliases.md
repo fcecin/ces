@@ -463,8 +463,9 @@ construction and stays that way.
 - `cesh alias write <offset> [--id N] --content|--hexcontent` raw patch;
   `cesh alias read <id> [offset] [len]` raw window (quiet mode emits raw
   bytes); `cesh alias run <id> --budget N [--allowance N] [--input hex]
-  [--nonceless]`; `cesh alias rm`. cesh is deliberately structure-blind:
-  offsets come from this document, not from CLI sugar.
+  [--nonceless]`; `cesh alias rm`. With no `--allowance`, the alias of
+  another account can take nothing from the caller. cesh is deliberately
+  structure-blind: offsets come from this document, not from CLI sugar.
 
 ## 12. Test map
 
