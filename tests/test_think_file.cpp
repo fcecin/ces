@@ -16,10 +16,13 @@
 #include <ces/l2/think_client.h>
 #include <ces/l2/think_handler.h>
 
+#include <boost/asio/post.hpp>
 #include <boost/test/unit_test.hpp>
 
 #include <atomic>
 #include <chrono>
+#include <cstring>
+#include <future>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -364,6 +367,56 @@ BOOST_AUTO_TEST_CASE(Cesh_ABareNameIsInTheHomeOfTheSigner) {
     " -l fatal think --file chat.txt 'hi!'", 60);
   BOOST_CHECK_EQUAL(r.exitCode, 0);
   BOOST_CHECK_EQUAL(getFile(chat()), "og|hi!Hello there!");
+}
+
+struct TurnSink : ThinkSink {
+  std::promise<uint8_t> done;
+  bool open() override { return true; }
+  void piece(std::string_view) override {}
+  void finish(uint8_t status, uint64_t, const std::string&, uint8_t) override {
+    done.set_value(status);
+  }
+};
+
+// A turn that starts while another one ends has the text of that turn, or it
+// gets QUEUE_FULL. It never answers the older text.
+BOOST_AUTO_TEST_CASE(SameFile_ATurnNeverMissesTheOneBefore) {
+  putFile(chat(), "og|");
+  ThinkFile file;
+  file.path = chat();
+  const minx::Hash me = owner.getPublicKeyAsHash();
+  std::memcpy(file.caller.data(), me.data(), 32);
+  file.payByAccount = true;
+  file.payerAccount = file.caller;
+  auto start = [&](const std::string& text) {
+    auto sink = std::make_shared<TurnSink>();
+    server->thinkHandler()->submit(me, ThinkInput{text}, sink, file);
+    return sink;
+  };
+  backend->block = true;
+  backend->blockIf = "A";
+  std::string talk = "og|";
+  for (int i = 0; i < 200; ++i) {
+    backend->release = false;
+    backend->entered = false;
+    auto a = start("A");
+    BOOST_REQUIRE(waitUntil([&] { return backend->entered.load(); }));
+    std::promise<void> go;
+    boost::asio::post(server->_rpcTaskIOExecutor(),
+                      [f = go.get_future().share()] { f.wait(); });
+    auto b = start("B");                                          // its STAT waits
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    backend->release = true;                                      // the APPEND of A waits
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    go.set_value();
+    CES_REQUIRE_OK(a->done.get_future().get());
+    talk += "AHello there!";
+    const uint8_t rc = b->done.get_future().get();
+    if (rc == CES_ERROR_QUEUE_FULL) continue;
+    CES_REQUIRE_OK(rc);
+    BOOST_REQUIRE_EQUAL(backend->input(), talk + "B");
+    talk += "BHello there!";
+  }
 }
 
 BOOST_AUTO_TEST_SUITE_END()

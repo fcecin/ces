@@ -513,9 +513,17 @@ void ThinkHandler::run(Job& job, ThinkBackend& backend,
     FileExecResp st = fileOp(server, file, kFileVerbStat);
     uint8_t rc = st.status;
     if (rc == CES_OK && st.ownerPubkey == file.caller) {
-      std::lock_guard<std::mutex> g(mu_);
-      if (busyPaths_.count(file.path)) rc = CES_ERROR_QUEUE_FULL;
-      else locked = busyPaths_.insert(file.path).second;
+      {
+        std::lock_guard<std::mutex> g(mu_);
+        if (busyPaths_.count(file.path)) rc = CES_ERROR_QUEUE_FULL;
+        else locked = busyPaths_.insert(file.path).second;
+      }
+      // A turn can have ended between the STAT and the lock. Its text is in the
+      // file now, so take the size again.
+      if (locked) {
+        st = fileOp(server, file, kFileVerbStat);
+        rc = st.status;
+      }
     }
     if (rc == CES_OK)
       rc = readWhole(server, file, st, cfg.thinkMaxInputBytes, past);
