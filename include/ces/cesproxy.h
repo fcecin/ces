@@ -115,6 +115,26 @@ protected:
       ces::CesClearKeyName req;
       return verifySigned(msg.data, req, req.originId);
     }
+    case ces::CES_SET_ALIAS: {
+      ces::CesSetAlias req;
+      return verifySigned(msg.data, req, req.originId);
+    }
+    case ces::CES_DELETE_ALIAS: {
+      ces::CesDeleteAlias req;
+      return verifySigned(msg.data, req, req.originId);
+    }
+    case ces::CES_RUN_ALIAS: {
+      ces::CesRunAlias req;
+      return verifySigned(msg.data, req, req.originId);
+    }
+    case ces::CES_SET_ASSET_OWNER_PAYS: {
+      ces::CesSetAssetOwnerPays req;
+      return verifySigned(msg.data, req, req.ownerId);
+    }
+    case ces::CES_CREATE_ASSET_RANGE: {
+      ces::CesCreateAssetRange req;
+      return verifySigned(msg.data, req, req.ownerId);
+    }
 
       // --- Unsigned messages: validate structure only ---
 
@@ -136,6 +156,14 @@ protected:
     }
     case ces::CES_QUERY_KEYNAME_BY_NAME: {
       ces::CesQueryKeyNameByName req;
+      return verifyUnsigned(msg.data, req);
+    }
+    case ces::CES_QUERY_ALIAS: {
+      ces::CesQueryAlias req;
+      return verifyUnsigned(msg.data, req);
+    }
+    case ces::CES_QUERY_PEER_INFO: {
+      ces::CesUnsignedQueryPeerInfo req;
       return verifyUnsigned(msg.data, req);
     }
 

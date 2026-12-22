@@ -745,4 +745,75 @@ BOOST_AUTO_TEST_CASE(ALaterCopyDoesNotMakeAPaymentLookRefused) {
   client.stop();
 }
 
+// The alias, range, owner-pays and peer operations go through the proxy too. An
+// operation that is missing in the filter ends the connection of the client.
+BOOST_AUTO_TEST_CASE(AliasRangeAndPeerOpsThroughProxy) {
+  // Sends one CES message on its own connection. Gives the opcode of the reply.
+  const auto ask = [&](const minx::Bytes& body) -> int {
+    asio::io_context io;
+    TcpTestClient client(io);
+    client.connect(proxyPort);
+    client.sendGetInfo(0x7001);
+    auto raw = client.recvMsg();
+    if (raw.empty()) return -1;
+    auto info = parseInfo(raw);
+    client.sendMessage(0x7002, info.gpassword, ces::Bytes(body.begin(), body.end()));
+    auto resp = client.recvMsg();
+    client.close();
+    return resp.size() > 18 ? int(resp[18]) : -1;
+  };
+  const minx::Hash me = fundedKey.getPublicKeyAsHash();
+  const HashPrefix srv = Account::getMapKey(server->_serverKeyPair().getPublicKeyAsHash());
+  const auto next = [&] {
+    server->_drainLogic();
+    return server->_nonceOf(me) + 1;
+  };
+
+  ces::CesSetAlias set;
+  set.originId = me;
+  set.serverId = srv;
+  set.reqNonce = next();
+  set.aliasId = 0;
+  set.offset = ces::ALIAS_OFF_CONTENT;
+  set.bytes = ces::Bytes(1, 'x');
+  BOOST_CHECK_EQUAL(ask(set.toBytes(fundedKey)), int(ces::CES_SET_ALIAS_RESULT));
+
+  ces::CesQueryAlias read{1, 0, 4};
+  BOOST_CHECK_EQUAL(ask(read.toBytes()), int(ces::CES_QUERY_ALIAS_RESULT));
+
+  ces::CesRunAlias run;
+  run.originId = me;
+  run.serverId = srv;
+  run.reqNonce = next();
+  run.aliasId = 1;
+  run.budget = 1'000'000;
+  BOOST_CHECK_EQUAL(ask(run.toBytes(fundedKey)), int(ces::CES_RUN_ALIAS_RESULT));
+
+  ces::CesDeleteAlias del;
+  del.originId = me;
+  del.serverId = srv;
+  del.reqNonce = next();
+  BOOST_CHECK_EQUAL(ask(del.toBytes(fundedKey)), int(ces::CES_DELETE_ALIAS_RESULT));
+
+  ces::CesCreateAssetRange range;
+  range.ownerId = me;
+  range.serverId = srv;
+  range.reqNonce = next();
+  range.firstKey = makeHash("PROXY_RANGE");
+  range.count = 2;
+  range.days = 5;
+  BOOST_CHECK_EQUAL(ask(range.toBytes(fundedKey)), int(ces::CES_CREATE_ASSET_RANGE_RESULT));
+
+  ces::CesSetAssetOwnerPays pays;
+  pays.ownerId = me;
+  pays.serverId = srv;
+  pays.reqNonce = next();
+  pays.assetId = makeHash("PROXY_RANGE");
+  pays.ownerPays = 1;
+  BOOST_CHECK_EQUAL(ask(pays.toBytes(fundedKey)), int(ces::CES_SET_ASSET_OWNER_PAYS_RESULT));
+
+  ces::CesUnsignedQueryPeerInfo peer{0};
+  BOOST_CHECK_EQUAL(ask(peer.toBytes()), int(ces::CES_QUERY_PEER_INFO_RESULT));
+}
+
 BOOST_AUTO_TEST_SUITE_END()
