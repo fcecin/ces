@@ -1494,6 +1494,15 @@ BOOST_AUTO_TEST_CASE(TheHelpOfRawAmountsNamesTheUnit) {
   }
 }
 
+BOOST_AUTO_TEST_CASE(BareAliasShowsHelp) {
+  auto r = run(cmd("alias"));
+  BOOST_CHECK_EQUAL(r.exitCode, 0);
+  assertContains(r.out, "write");
+  assertContains(r.out, "read");
+  assertContains(r.out, "rm");
+  assertContains(r.out, "run");
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 // ============================================================================

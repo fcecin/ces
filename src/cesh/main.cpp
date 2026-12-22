@@ -1661,6 +1661,10 @@ int ceshRun(int argc, char* argv[]) {
     std::cout << cmd_asset->help() << "\n";
     return 0;
   }
+  if (cmd_alias->parsed() && cmd_alias->get_subcommands().empty()) {
+    std::cout << cmd_alias->help() << "\n";
+    return 0;
+  }
 
   // ceslib's handler for SIGINT and SIGTERM only sets a flag. Most commands wait
   // where nothing reads it, so a signal must end them. In a capture (cesh chat)
