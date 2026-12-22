@@ -181,7 +181,9 @@ class PlexSink : public ThinkSink {
   ThinkChatEnd end_;
 };
 
-// Read and drop `left` body bytes, then finish the reply with `status`.
+// Read and drop `left` body bytes, then finish the reply with `status`. In small
+// steps: a client can promise a body and not send it, and a bind needs no
+// account.
 void drainThenFinish(std::shared_ptr<CesPlexRequest> req,
                      std::shared_ptr<CesPlexReplyStream> reply, uint64_t left,
                      uint8_t status) {
@@ -190,7 +192,7 @@ void drainThenFinish(std::shared_ptr<CesPlexRequest> req,
     return;
   }
   auto chunk = std::make_shared<ces::Bytes>(
-      static_cast<size_t>(std::min<uint64_t>(left, 64 * 1024)));
+      static_cast<size_t>(std::min<uint64_t>(left, 4096)));
   boost::asio::async_read(
     *req->stream, boost::asio::buffer(*chunk),
     [req, reply, chunk, left, status](const boost::system::error_code& ec,
