@@ -1692,4 +1692,34 @@ ces.run()
   cc.disconnect();
 }
 
+// An error in the main chunk goes to the handler of ces.on_error, and the service
+// answers, as a dedicated program does.
+BOOST_AUTO_TEST_CASE(AHandlerKeepsAMicroServiceWhoseMainChunkFails) {
+  ScaleServer env([](CesConfig& cfg) {
+    cfg.computeMaxInstances = 4;
+    cfg.computeWorkerCount = 1;
+  });
+  env.uploadFile(env.alice, "/p/caught.lua",
+                 "local last = 'none'\n"
+                 "ces.on_error(function(e) last = e end)\n"
+                 "function on_l2call() return last end\n"
+                 "error('boom')\n");
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", env.rpcPort, env.alice));
+  CesComputeClient::ServiceCreateParams p;
+  p.path = "caught@alice";
+  p.codePath = "/p/caught.lua";
+  p.initialDeposit = 20'000'000;
+  p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::Manual);
+  p.autoStart = true;
+  CesComputeClient::ServiceCreateResult r;
+  CES_REQUIRE_OK(cc.serviceCreate(p, r));
+  BOOST_REQUIRE(env.server->computeHandler()->testInstanceOnWorker(r.pid));
+
+  ces::Bytes rep;
+  CES_REQUIRE_OK(cc.callByName("caught@alice", 0, {}, rep));
+  BOOST_CHECK_EQUAL(std::string(rep.begin(), rep.end()), "program:4: boom");
+  cc.disconnect();
+}
+
 BOOST_AUTO_TEST_SUITE_END()

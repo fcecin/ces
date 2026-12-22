@@ -3309,7 +3309,15 @@ void resume_coro(Isolate* iso, lua_State* co, int nargs, uint64_t budget_ns) {
   // Main chunk returned without calling ces.run(): match cesluajitd exit semantics.
   if (co == iso->main_co) {
     iso->main_co = nullptr;
-    if (!iso->in_run_loop && iso->error_co.empty() && iso->ready.empty()) {
+    if (r != 0) {
+      // The handler (ces.on_error) took the error, so the program goes on in the
+      // loop, as in cesluajitd (run_after_error).
+      if (!protected_run(iso, [&](lua_State*) { send_manifest_from_global(iso); }))
+        return;
+      iso->in_run_loop = true;
+      emit_spawn_ack_if_needed(iso, SPAWN_STATUS_OK);
+    } else if (!iso->in_run_loop && iso->error_co.empty() &&
+               iso->ready.empty()) {
       emit_spawn_ack_if_needed(iso, SPAWN_STATUS_OK);
       mark_dead(iso, EXIT_REASON_NORMAL, "main chunk returned");
       return;
