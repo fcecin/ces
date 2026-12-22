@@ -1,5 +1,6 @@
 #include <ces/accounts.h>
 #include <chrono>
+#include <cstdlib>
 #include <limits>
 #include <minx/blog.h>
 
@@ -40,15 +41,13 @@ void Accounts::createAccount(const HashPrefix& id, const Account& acc) {
     Account::SerModeGuard guard(Account::SerMode::Full);
     store_.update(id, acc);
   }
+  log_.changed(static_cast<uint64_t>(std::abs(acc.getBalance())));
   if (acc.getBalance() > 0)
     totalCredits_ += acc.getBalance();
   LOGTRACE << "createAccount" << VAR(id) << VAR(acc.getBalance());
 }
 
-void Accounts::checkFlush(uint64_t amount) {
-  log_.changed(amount);
-  log_.check(store_);
-}
+void Accounts::checkFlush() { log_.check(store_); }
 
 void Accounts::flushLog(bool sync) { log_.write(store_, sync); }
 
@@ -117,6 +116,7 @@ uint8_t Accounts::ActiveAccount::validateSpend(uint64_t amount, uint64_t fee,
 void Accounts::ActiveAccount::debit(uint64_t totalAmount) {
   if (!exists())
     return;
+  parent.log_.changed(totalAmount);
 
   int64_t oldBal = balance();
   int64_t newBal = balanceCovers(oldBal, totalAmount)
@@ -143,6 +143,7 @@ void Accounts::ActiveAccount::debitTransfer(uint64_t totalAmount,
                                               uint64_t xferAmount) {
   if (!exists())
     return;
+  parent.log_.changed(totalAmount);
 
   int64_t oldBal = balance();
   int64_t newBal = balanceCovers(oldBal, totalAmount)
@@ -175,6 +176,7 @@ void Accounts::ActiveAccount::debitTransfer(uint64_t totalAmount,
 void Accounts::ActiveAccount::debitBill(uint64_t amount) {
   if (!exists())
     return;
+  parent.log_.changed(amount);
   int64_t oldBal = balance();
   int64_t newBal = balanceCovers(oldBal, amount)
                      ? oldBal - static_cast<int64_t>(amount)
@@ -196,6 +198,7 @@ void Accounts::ActiveAccount::debitBill(uint64_t amount) {
 void Accounts::ActiveAccount::credit(uint64_t amount) {
   if (!exists())
     return;
+  parent.log_.changed(amount);
 
   int64_t current = balance();
   int64_t newBal;
@@ -215,6 +218,7 @@ void Accounts::ActiveAccount::credit(uint64_t amount) {
 void Accounts::ActiveAccount::settlePayment(uint64_t amount) {
   if (!exists())
     return;
+  parent.log_.changed(amount);
   parent.totalCredits_ += static_cast<int64_t>(amount);
   data().setBalance(amount);
   data().setNonce(0);
@@ -234,6 +238,7 @@ void Accounts::ActiveAccount::chargeError(int64_t errFee) {
   // maintenance. (The negative balance is excluded from totalCredits_.)
   if (oldBal < 0)
     return;
+  parent.log_.changed(static_cast<uint64_t>(errFee));
 
   int64_t b = oldBal - errFee;
   if (b <= 0) {
@@ -248,7 +253,7 @@ void Accounts::ActiveAccount::chargeError(int64_t errFee) {
     parent.store_.persist(it);
     LOGTRACE << "chargeError" << VAR(id) << VAR(errFee) << VAR(b);
   }
-  parent.checkFlush(errFee);
+  parent.checkFlush();
 }
 
 } // namespace ces

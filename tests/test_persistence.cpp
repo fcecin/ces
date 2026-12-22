@@ -2,6 +2,7 @@
 #include "test_compute_wait.h"
 #include <ces/alias.h>
 #include <ces/cesvm.h>
+#include <ces/l2/file_client.h>
 #include <ces/util/vmprogram.h>
 #include <functional>
 
@@ -1832,6 +1833,193 @@ BOOST_AUTO_TEST_CASE(AFullDiskMakesNoCredits) {
     }
     BOOST_CHECK_EQUAL(srv._getTotalCredits(), all);
     BOOST_CHECK_NO_THROW(srv.stop());
+  }
+  boost::system::error_code ec;
+  fs::remove_all(pDir, ec);
+}
+
+// flush_value 0 is "flush every change": also a change whose fee the idle
+// discount brought to 0, and a mint. The first server ends with no stop().
+BOOST_AUTO_TEST_CASE(EachChangeIsFlushedAlsoWithNoFee) {
+  fs::path pDir = makeUniqueTempDir("ces_zero_fee");
+  minx::Hash sPriv;
+  sPriv.fill(0xEE);
+  KeyPair a, b, miner;
+  const minx::Hash ka = a.getPublicKeyAsHash();
+  const HashPrefix pa = Account::getMapKey(ka);
+  const HashPrefix pb = Account::getMapKey(b.getPublicKeyAsHash());
+  const minx::Hash updated = makeHash("ZF_UPDATED");
+  const minx::Hash given = makeHash("ZF_GIVEN");
+  const minx::Hash toggled = makeHash("ZF_TOGGLED");
+  AssetData one, two;
+  one.fill(0x11);
+  two.fill(0x22);
+  uint32_t aliasId = 0;
+  int64_t mined = 0;
+  {
+    CesServer srv(makeTestConfig(pDir, sPriv, 0));
+    srv.start(0);
+    srv._brr(ka, 10'000'000'000);
+    srv._drainLogic();
+    for (const minx::Hash& k : {updated, given, toggled})
+      CES_REQUIRE_OK(srv.createAsset(ka, pa, k, one, 10, 0));
+
+    CES_REQUIRE_OK(srv.updateAsset(ka, updated, pa, two, 0, 0, /*updateFee=*/0));
+    CES_REQUIRE_OK(srv.giveAsset(ka, given, pb, 0, /*giveFee=*/0));
+    CES_REQUIRE_OK(srv.setAssetOwnerPays(ka, toggled, true, 0, /*fee=*/0));
+    ces::Bytes text(1, 'x');
+    CES_REQUIRE_OK(srv.setAlias(ka, 0, ALIAS_OFF_CONTENT, text, 0, aliasId, /*fee=*/0));
+
+    // A solution of difficulty 20, as MINX gives it to the server.
+    minx::MinxProveWork pow{0, 0, 0, miner.getPublicKeyAsHash(), {}, 0, 0, {}, {}};
+    srv.incomingProveWork(
+      minx::SockAddr(boost::asio::ip::address_v6::loopback(), 40000), pow, 20);
+    srv._drainLogic();
+    mined = srv._balanceOf(miner.getPublicKeyAsHash());
+    BOOST_REQUIRE_GT(mined, 0);
+  }
+  {
+    CesServer srv(makeTestConfig(pDir, sPriv, 0));
+    srv.start(0);
+    srv._drainLogic();
+    BOOST_CHECK(srv._adminQueryAsset(updated).content == two);
+    BOOST_CHECK(srv._adminQueryAsset(given).owner == pb);
+    BOOST_CHECK(isAssetOwnerPays(srv._adminQueryAsset(toggled).balance));
+    ces::Alias cell;
+    BOOST_CHECK(srv.queryAlias(aliasId, cell));
+    BOOST_CHECK_EQUAL(srv._balanceOf(miner.getPublicKeyAsHash()), mined);
+    srv.stop();
+  }
+  boost::system::error_code ec;
+  fs::remove_all(pDir, ec);
+}
+
+// A run that finds no program costs nothing, also after a crash.
+BOOST_AUTO_TEST_CASE(TheRefundOfARunWithNoProgramSurvivesACrash) {
+  fs::path pDir = makeUniqueTempDir("ces_run_refund");
+  minx::Hash sPriv;
+  sPriv.fill(0xEE);
+  KeyPair user;
+  const minx::Hash uk = user.getPublicKeyAsHash();
+  constexpr int64_t kFunds = 10'000'000'000;
+  {
+    CesServer srv(makeTestConfig(pDir, sPriv, 0));
+    const uint16_t port = srv.start(0);
+    BOOST_REQUIRE(port > 0);
+    srv._brr(uk, kFunds);
+    srv._drainLogic();
+    CesClient cli(testServerEp(port), false);
+    cli.start(0);
+    cli.setKey(user);
+    BOOST_REQUIRE(cli.connect());
+    uint64_t vmError = 0, used = 0;
+    ces::Bytes output;
+    CES_CHECK_RC_EQ(cli.runAsset(makeHash("NO_SUCH_PROGRAM"), 500'000'000, {},
+                                 vmError, used, output),
+                    CES_ERROR_ASSET_NOT_FOUND);
+    srv._drainLogic();
+    BOOST_REQUIRE_EQUAL(srv._balanceOf(uk), kFunds);
+    cli.stop();
+  }   // crash
+  {
+    CesServer srv(makeTestConfig(pDir, sPriv, 0));
+    BOOST_REQUIRE(srv.start(0) > 0);
+    BOOST_CHECK_EQUAL(srv._balanceOf(uk), kFunds);
+    srv.stop();
+  }
+  boost::system::error_code ec;
+  fs::remove_all(pDir, ec);
+}
+
+// The debit of a gossip survives a crash. The sender credits its own side when it
+// gets the answer, so a debit that comes back makes credits.
+BOOST_AUTO_TEST_CASE(GossipDebit_SurvivesWALReplay) {
+  fs::path pDir = makeUniqueTempDir("ces_gossip_wal");
+  minx::Hash sPriv;
+  sPriv.fill(0xE4);
+  KeyPair peer, dest;
+  int64_t after = 0;
+  {
+    CesServer srv(makeTestConfig(pDir, sPriv, 0));
+    srv.start(0);
+    srv._brr(peer.getPublicKeyAsHash(), 1'000'000);
+    srv._drainLogic();
+    srv.registerSinkTarget(dest.getPublicKeyAsHash());
+    CesGossip g;
+    g.originId = peer.getPublicKeyAsHash();
+    g.serverId = Account::getMapKey(srv._serverKeyPair().getPublicKeyAsHash());
+    g.reqNonce = CES_NONCELESS;
+    g.authorId = g.originId;
+    g.msgId.fill(0x5A);
+    g.dest = dest.getPublicKeyAsHash();
+    g.budget = 400'000;
+    g.time = ces::getMicrosSinceEpoch();
+    g.msg = {'h', 'i'};
+    sendAndSettle(srv, g.toBytes(peer));
+    after = balanceOf(srv, peer);
+    BOOST_REQUIRE_EQUAL(after, 600'000);
+    // No srv.stop(): a crash.
+  }
+  {
+    CesServer srv(makeTestConfig(pDir, sPriv, 0));
+    srv.start(0);
+    BOOST_CHECK_EQUAL(balanceOf(srv, peer), after);
+    BOOST_CHECK_GT(balanceOf(srv, dest), 0);
+    srv.stop();
+  }
+  boost::system::error_code ec;
+  fs::remove_all(pDir, ec);
+}
+
+// The credits that a file verb moves are in the log when the verb answers. Else
+// a crash after a DELETE loses the refund (the file and the key of its account
+// are gone), and a new file has no balance.
+BOOST_AUTO_TEST_CASE(FileVerbs_SurviveWALReplay) {
+  fs::path pDir = makeUniqueTempDir("ces_file_wal");
+  minx::Hash sPriv;
+  sPriv.fill(0xEE);
+  KeyPair user;
+  const minx::Hash userPk = user.getPublicKeyAsHash();
+  const std::string home = "/h/" + user.getPublicKeyHexStr() + "/";
+  auto config = [&] {
+    CesConfig cfg = makeTestConfig(pDir, sPriv, 0);
+    cfg.rpcPort = 0;
+    cfg.rpcAutoPort = true;
+    cfg.cesplexMounts = {{"/ces/file/1", "builtin:file"}};
+    cfg.cesFileStoreDir = (pDir / "cesfilestore").string();
+    cfg.cesFileStoreMaxBytes = 16ull * 1024 * 1024;
+    return cfg;
+  };
+  auto connect = [&](CesServer& srv, CesFileClient& fc) {
+    fc.setServerPubkey(srv._serverKeyPair().getPublicKeyAsHash());
+    CES_REQUIRE_OK(fc.connect("localhost", srv._rpcBoundPort(), user));
+  };
+  {
+    CesServer srv(config());
+    srv.start(0);
+    srv._brr(userPk, 10'000'000'000);
+    srv._drainLogic();
+    CesFileClient fc;
+    connect(srv, fc);
+    uint64_t bal = 0, cost = 0, refund = 0;
+    CES_REQUIRE_OK(fc.create(home + "kept", 1, 0, 1'000'000'000, bal, cost));
+    CES_REQUIRE_OK(fc.create(home + "gone", 1, 0, 5'000'000'000, bal, cost));
+    CES_REQUIRE_OK(fc.deleteFile(home + "gone", refund));
+    BOOST_REQUIRE_GT(refund, 4'900'000'000u);
+    fc.disconnect();
+    // NO srv.stop() - crash
+  }
+  {
+    CesServer srv(config());
+    srv.start(0);
+    BOOST_REQUIRE_GT(srv._l2ProgramAccountBalanceSync(userPk), 8'000'000'000);
+    CesFileClient fc;
+    connect(srv, fc);
+    CesFileClient::StatInfo st{};
+    CES_CHECK_OK(fc.stat(home + "kept", st));
+    BOOST_CHECK_GT(st.fileBalance, 900'000'000u);
+    fc.disconnect();
+    srv.stop();
   }
   boost::system::error_code ec;
   fs::remove_all(pDir, ec);

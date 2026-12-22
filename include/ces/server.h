@@ -2399,6 +2399,18 @@ private:
   // Reports a logicSync on a task thread (definition in server.cpp).
   void logicSyncOnTaskThread() noexcept;
 
+  // Every logicStrand_ task ends with this, so that no path can leave its
+  // changes only in memory.
+  struct FlushAtEnd {
+    CesServer& server;
+    ~FlushAtEnd() {
+      server.accounts_.checkFlush();
+      server.assets_.checkFlush(0);
+      server.aliases_.checkFlush(0);
+      server.keyNames_.checkFlush(0);
+    }
+  };
+
   template <class F>
   void postLogic(F&& f) {
     boost::asio::post(logicStrand_,
@@ -2411,6 +2423,7 @@ private:
         // self-reverts via its undo log, so a caught throw does not leave the
         // committed ledger inconsistent on the paths that mutate after validation.
         try {
+          FlushAtEnd flush{*this};
           fn();
         } catch (const std::exception& e) {
           onLogicHandlerThrew(e.what());
@@ -2435,6 +2448,7 @@ private:
     if (taskIO_.get_executor().running_in_this_thread()) logicSyncOnTaskThread();
     auto logged = [this, &f]() -> decltype(f()) {
       try {
+        FlushAtEnd flush{*this};   // before the caller goes on
         return f();
       } catch (const std::exception& e) {
         onLogicHandlerThrew(e.what());

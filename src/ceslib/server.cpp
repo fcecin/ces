@@ -2386,7 +2386,7 @@ uint8_t CesServer::transfer(const minx::Hash& originKey,
 
   origin.debitTransfer(totalDeduction, destId, amount);
   outOriginBalance = origin.balance();
-  accounts_.checkFlush(totalDeduction);
+  accounts_.checkFlush();
   checkAutoSnapshot();
 
   // WATCH hooks: fire AFTER the transfer commits. Observe-only - the verdict is
@@ -2500,7 +2500,7 @@ uint8_t CesServer::bulkTransfer(const minx::Hash& originKey,
     }
 
     origin.debit(totalDeduction);
-    accounts_.checkFlush(totalDeduction);
+    accounts_.checkFlush();
     outSuccessfulCount++;
   }
 
@@ -2561,7 +2561,7 @@ uint8_t CesServer::queryAccount(const minx::Hash& originKey,
 
   origin.debit(queryFee);
   outOriginBalance = origin.balance();
-  accounts_.checkFlush(queryFee);
+  accounts_.checkFlush();
 
   LOGTRACE << "queryAccount ok" << VAR(outResults.size());
   return CES_OK;
@@ -2610,7 +2610,7 @@ uint8_t CesServer::queryServerInfo(const minx::Hash& originKey,
 
   origin.debit(queryFee);
   outOriginBalance = origin.balance();
-  accounts_.checkFlush(queryFee);
+  accounts_.checkFlush();
 
   auto kv = [&](const char* k, const std::string& v) {
     outEntries.push_back({k, v});
@@ -2722,7 +2722,7 @@ uint8_t CesServer::queryBuiltinInfo(const minx::Hash& originKey,
 
   origin.debit(queryFee);
   outOriginBalance = origin.balance();
-  accounts_.checkFlush(queryFee);
+  accounts_.checkFlush();
   outEntries = std::move(entries);
   return CES_OK;
 }
@@ -2808,7 +2808,7 @@ uint8_t CesServer::crossTransfer(const minx::Hash& originKey,
     accounts_.createAccount(peerMapKey, newAcc);
   }
 
-  accounts_.checkFlush(totalDeduction);
+  accounts_.checkFlush();
 
   // SETTLE_OUT watch: record this cross-send in the sender's history. Watch
   // only (an outbound gate is a porous soft guardrail, not put on the
@@ -2883,7 +2883,7 @@ uint8_t CesServer::createAsset(const minx::Hash& originKey,
   }
 
   origin.debit(totalCost);
-  accounts_.checkFlush(totalCost);
+  accounts_.checkFlush();
 
   bool priv = isAssetPrivate(balance);
   bool immut = isAssetImmutable(balance);
@@ -2945,7 +2945,7 @@ uint8_t CesServer::createAssetRange(const minx::Hash& originKey,
   }
 
   origin.debit(totalCost);
-  accounts_.checkFlush(totalCost);
+  accounts_.checkFlush();
 
   bool priv = isAssetPrivate(days);
   bool immut = isAssetImmutable(days);
@@ -3002,7 +3002,7 @@ uint8_t CesServer::updateAsset(const minx::Hash& originKey,
   }
 
   origin.debit(updateFee);
-  accounts_.checkFlush(updateFee);
+  accounts_.checkFlush();
 
   asset.updateFull(newOwnerId, content, price);
 
@@ -3042,7 +3042,7 @@ uint8_t CesServer::updateAssetMeta(const minx::Hash& originKey,
   }
 
   origin.debit(updateFee);
-  accounts_.checkFlush(updateFee);
+  accounts_.checkFlush();
 
   asset.setPrice(price);
   asset.setOwner(newOwnerId);
@@ -3089,7 +3089,7 @@ uint8_t CesServer::updateAssetFast(const minx::Hash& originKey,
   }
 
   origin.debit(fastUpdateFee);
-  accounts_.checkFlush(fastUpdateFee);
+  accounts_.checkFlush();
 
   asset.setContent(content);
 
@@ -3133,7 +3133,7 @@ uint8_t CesServer::fundAsset(const minx::Hash& originKey,
   }
 
   origin.debit(totalCost);
-  accounts_.checkFlush(totalCost);
+  accounts_.checkFlush();
 
   bool priv = isAssetPrivate(asset.getBalance());
   bool aowned = isAssetOwned(asset.getBalance());
@@ -3182,7 +3182,8 @@ uint8_t CesServer::setAssetOwnerPays(const minx::Hash& originKey,
                                 isAssetOwned(bal), isAssetImmutable(bal),
                                 ownerPays));
   origin.debit(fee);
-  accounts_.checkFlush(fee);
+  accounts_.checkFlush();
+  assets_.checkFlush(fee);
   checkAutoSnapshot();
   LOGTRACE << "setAssetOwnerPays ok" << VAR(assetId) << VAR(ownerPays);
   return CES_OK;
@@ -3241,7 +3242,7 @@ uint8_t CesServer::buyAsset(const minx::Hash& originKey,
 
   uint64_t totalCost = price + buyFee;
   buyer.debit(totalCost);
-  accounts_.checkFlush(totalCost);
+  accounts_.checkFlush();
 
   if (seller.exists()) {
     seller.credit(price);
@@ -3401,7 +3402,7 @@ uint8_t CesServer::setAlias(const minx::Hash& originKey, uint32_t aliasId,
   // Charge the day (debit persists BalanceNonce, advancing the nonce and
   // preserving aliasId).
   origin.debit(static_cast<uint64_t>(fee));
-  accounts_.checkFlush(static_cast<uint64_t>(fee));
+  accounts_.checkFlush();
   aliases_.checkFlush(static_cast<uint64_t>(fee));
   checkAutoSnapshot();
   LOGTRACE << "setAlias ok" << VAR(outAliasId) << VAR(offset)
@@ -3437,7 +3438,8 @@ uint8_t CesServer::deleteAlias(const minx::Hash& originKey,
   }
   origin.debit(static_cast<uint64_t>(fee));
 
-  accounts_.checkFlush(static_cast<uint64_t>(fee));
+  accounts_.checkFlush();
+  aliases_.checkFlush(static_cast<uint64_t>(fee));
   checkAutoSnapshot();
   LOGTRACE << "deleteAlias ok" << VAR(id);
   return CES_OK;
@@ -3492,7 +3494,7 @@ uint8_t CesServer::registerKeyName(const minx::Hash& originKey,
   }
 
   origin.debit(static_cast<uint64_t>(fee));
-  accounts_.checkFlush(static_cast<uint64_t>(fee));
+  accounts_.checkFlush();
   keyNames_.checkFlush(1);
   checkAutoSnapshot();
   LOGTRACE << "registerKeyName ok";
@@ -3518,7 +3520,7 @@ uint8_t CesServer::clearKeyName(const minx::Hash& originKey,
     return CES_ERROR_KEYNAME_NOT_FOUND;
   }
   origin.debit(static_cast<uint64_t>(fee));
-  accounts_.checkFlush(static_cast<uint64_t>(fee));
+  accounts_.checkFlush();
   keyNames_.checkFlush(1);
   checkAutoSnapshot();
   return CES_OK;
@@ -3565,7 +3567,7 @@ uint8_t CesServer::giveAsset(const minx::Hash& originKey,
   }
 
   origin.debit(giveFee);
-  accounts_.checkFlush(giveFee);
+  accounts_.checkFlush();
 
   asset.transferOwnership(newOwnerId);
 
@@ -3636,7 +3638,7 @@ uint8_t CesServer::queryAsset(const minx::Hash& originKey,
   }
 
   origin.debit(queryFee);
-  accounts_.checkFlush(queryFee);
+  accounts_.checkFlush();
 
   LOGTRACE << "queryAsset ok" << VAR(outResults.size());
   return CES_OK;
@@ -4978,7 +4980,7 @@ void CesServer::handleRunAsset(const CesRunAsset& req,
     // Unused portion is refunded once the VM finishes — see the
     // refund block after vm.execute returns.
     origin.debit(req.budget);
-    accounts_.checkFlush(req.budget);
+    accounts_.checkFlush();
   }
 
   // Gas is committed: this is the run's first ledger event, so record the
@@ -5099,7 +5101,7 @@ void CesServer::handleRunAlias(const CesRunAlias& req,
       return;
     }
     origin.debit(req.budget);
-    accounts_.checkFlush(req.budget);
+    accounts_.checkFlush();
   }
 
   if (req.reqNonce == CES_NONCELESS)
@@ -6858,6 +6860,7 @@ void CesServer::handleGossip(const CesGossip& req, const SockAddr& addr,
       res.originId = senderPfx;
       res.rcode = rcode;
       res.paid = paid;
+      accounts_.checkFlush();   // the debit is in the log before the peer counts on it
       sendSignedReply(addr, msg, std::move(res));
     };
 
@@ -8554,6 +8557,7 @@ void CesServer::cronStartTimer() {
 
 void CesServer::cronTick(const boost::system::error_code& ec) {
   if (ec || !running_) return;
+  FlushAtEnd flush{*this};
 
   uint64_t now = getMicrosSinceEpoch();
   uint64_t deadline = now + CesConfig::CRON_TICK_DEADLINE_MS * 1000;
@@ -8616,7 +8620,7 @@ bool CesServer::executeScheduledRun(ScheduledRun& run) {
     if (!balanceCovers(origin.balance(), run.budget))
       return false;
     origin.debit(run.budget);
-    accounts_.checkFlush(run.budget);
+    accounts_.checkFlush();
   }
 
   // Load program: an asset (aliasId == 0) or an alias's inline code area.
@@ -8834,7 +8838,7 @@ void CesServer::executeRpc(std::shared_ptr<PendingRpc> pending) {
       // demux map, then hop to the logic strand to apply the response
       // to the file and schedule the followup.
       self->rpcSessions_.erase(std::make_pair(peer, channelId));
-      boost::asio::post(self->logicStrand_,
+      self->postLogic(
         [self, pending, rc, body = std::move(body)]() mutable {
           self->completeRpc(pending, rc, std::move(body));
         });
@@ -8966,7 +8970,7 @@ void CesServer::drainL2Call(std::shared_ptr<PendingL2Call> pending) {
     [this, self](uint64_t /*callId*/, L2CallOutcome outcome,
                  const minx::Hash& payee, const ces::Bytes& reply) {
       auto rep = std::make_shared<ces::Bytes>(reply);
-      boost::asio::post(logicStrand_,
+      postLogic(
         [this, self, outcome, payee, rep]() {
           completeL2Call(self, outcome, payee, *rep);
         });
@@ -8977,7 +8981,7 @@ void CesServer::drainL2Call(std::shared_ptr<PendingL2Call> pending) {
     // Keep the concrete code so a channel caller sees why, not the generic
     // outcome mapping.
     pending->refuseRc = rc;
-    boost::asio::post(logicStrand_,
+    postLogic(
       [this, pending]() {
         completeL2Call(pending, L2CallOutcome::NoHandler, minx::Hash{},
                        ces::Bytes{});

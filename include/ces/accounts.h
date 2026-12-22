@@ -54,7 +54,8 @@ public:
   ActiveAccount getFirst();
   void createAccount(const HashPrefix& id, const Account& acc);
   static bool checkAddOverflow(uint64_t a, uint64_t b, uint64_t& res);
-  void checkFlush(uint64_t amount);
+  // Each change of a balance counts toward flush_value on its own.
+  void checkFlush();
   void flushLog(bool sync = false);
 
   int64_t getTotalCredits() const { return totalCredits_; }
