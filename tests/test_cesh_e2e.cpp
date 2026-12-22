@@ -1390,6 +1390,22 @@ BOOST_AUTO_TEST_CASE(ARunWithNoLimitDoesNotSayThatItSpentNothing) {
   assertNotContains(capped.out, "not counted");
 }
 
+// --server-key names the server that a command of the main port may use.
+BOOST_AUTO_TEST_CASE(ServerKeyPinsTheMainPort) {
+  auto shop = makeUnfunded();
+  const std::string pay = " transfer --open " + shop.pubHex + " 5000";
+  const std::string right = server->_serverKeyPair().getPublicKeyHexStr();
+
+  auto wrong = run(cmd("--server-key " + secondPubHex() + pay));
+  BOOST_CHECK_EQUAL(wrong.exitCode, 1);
+  assertContains(wrong.out, "--server-key");
+  BOOST_CHECK_EQUAL(run(cmd("--server-key nothex" + pay)).exitCode, 1);
+  auto none = run(cmd("query " + shop.pubHex));
+  assertContains(none.out, "no account on this server");   // nothing was paid
+
+  BOOST_CHECK_EQUAL(run(cmd("--server-key " + right + pay)).exitCode, 0);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 // ============================================================================

@@ -426,7 +426,7 @@ BOOST_AUTO_TEST_CASE(AnotherServerKeyStopsThePut) {
 
   auto wrong = runShell(cmd("--server-key " + secondPubHex() + " " + put));
   BOOST_CHECK_EQUAL(wrong.exitCode, 1);
-  assertContains(wrong.out, "another key");
+  assertContains(wrong.out, "not the one of --server-key");
   auto none = runShell(cmd("file stat /p/pinned.txt"));
   BOOST_CHECK_NE(none.exitCode, 0);
   assertContains(none.out, "CES_ERROR_FILE_NOT_FOUND");

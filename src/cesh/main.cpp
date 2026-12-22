@@ -1136,6 +1136,13 @@ int ceshRun(int argc, char* argv[]) {
 
   // ---- Session factory ----
 
+  // The key that the server must have, on the main port as on the rpc port.
+  minx::Hash expectedKey{};
+  if (!server_key_arg.empty()) {
+    try { minx::stringToHash(expectedKey, server_key_arg); }
+    catch (...) { std::cerr << "Error: bad --server-key.\n"; return 1; }
+  }
+
   auto makeSession = [&](const KeyPair* kp = nullptr)
     -> std::unique_ptr<ClientSession> {
     std::unique_ptr<ClientSession> s;
@@ -1146,6 +1153,10 @@ int ceshRun(int argc, char* argv[]) {
       s = std::make_unique<ClientSession>(cacheOnly, clientPort,
                                            server_endpoint, kp, tries_arg);
     s->client().setTries(tries_arg);
+    if (!server_key_arg.empty() && s->client().getServerKey() != expectedKey)
+      throw std::runtime_error("the server has the key " +
+                               minx::hashToString(s->client().getServerKey()) +
+                               ", not the one of --server-key");
     return s;
   };
 
