@@ -2359,7 +2359,6 @@ private slots:
                         QString error, int accountIndex) {
     sending_ = false;
     sendBtn_->setEnabled(true);
-    (void)rc;
 
     if (ok) {
       statusLabel_->setText(QString("Sent! New balance: %1")
@@ -2372,6 +2371,14 @@ private slots:
       refreshDestCombo();
 
       emit transferCompleted(accountIndex, newBal);
+    } else if (rc == ces::CES_ERROR_TIMEOUT) {
+      // The request went out and no reply came. The reply can be lost, so the
+      // transfer can have taken place.
+      statusLabel_->setText("No reply from the server. The transfer can have "
+                            "taken place. Look at the balance before you send "
+                            "it again.");
+      statusLabel_->setStyleSheet("font-style: italic; color: #dcdcaa;");
+      log("Transfer: no reply, the outcome is not known.");
     } else {
       statusLabel_->setText("Transfer failed: " + error);
       statusLabel_->setStyleSheet("font-style: italic; color: #f44747;");
@@ -4496,6 +4503,9 @@ void ConsoleWidget::execCommand(const QString& cmd) {
       appendCmd(QString("Sent! New balance: %1").arg(formatAmount(r->newBalance)));
       // Update transfer history
       app_->config().pushTransferDest(destHex);
+    } else if (r->rc == ces::CES_ERROR_TIMEOUT) {
+      appendError("No reply from the server. The transfer can have taken place. "
+                  "Look at the balance (bal) before you send it again.");
     } else {
       appendError(QString("Transfer error: %1").arg(
         QString::fromStdString(ces::errorString(r->rc))));
