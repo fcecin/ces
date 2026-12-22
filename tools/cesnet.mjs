@@ -178,7 +178,7 @@ function cmdInit(args) {
     for (const s of servers) {
       const pd = servers
         .filter((p) => p.port !== s.port)
-        .map((p) => `[[peers]]\nkey = "${p.pub}"\naddress = "127.0.0.1:${p.port}"\nreachable = true\nverified = true\noutbound = true\n`)
+        .map((p) => `[[peers]]\nkey = "${p.pub}"\naddress = "127.0.0.1:${p.port}"\nreachable = true\nresolved_ip = "127.0.0.1"\nresolved_port = ${p.port}\nverified = true\noutbound = true\n`)
         .join("\n");
       writeFileSync(join(s.dataDir, "peerdata.toml"), pd);
     }

@@ -172,6 +172,8 @@ function buildPeerData(node, i, cl, nodes) {
     s += `key = "${nodes[j].pub}"\n`;
     s += `address = "127.0.0.1:${nodes[j].main}"\n`;
     s += `reachable = true\n`;
+    s += `resolved_ip = "127.0.0.1"\n`;
+    s += `resolved_port = ${nodes[j].main}\n`;
     s += `verified = true\n`;
     s += `outbound = true\n`;
     s += `total_inbound_pow = ${POW_SEED}\n`;

@@ -2005,6 +2005,44 @@ BOOST_AUTO_TEST_CASE(APeerThatTakesNoWorkDoesNotBlockTheOthers) {
   bfs::remove_all(dir, ec);
 }
 
+// A peer that is reachable after a restart has its endpoint, so the ledger never
+// looks up a host name.
+BOOST_AUTO_TEST_CASE(AReachablePeerKeepsItsEndpointInTheFile) {
+  bfs::path dir = makeUniqueTempDir("ces_peer_ep");
+  minx::Hash priv; priv.fill(0xCE);
+  const CesConfig cfg = makePeeringConfig(dir, priv);
+  minx::Hash probed; probed.fill(0x21);
+  minx::Hash other; other.fill(0x22);
+  {
+    CesServer srv(cfg);
+    srv._testAddPeerWithRpc(probed, "peer.example:7000",
+                            boost::asio::ip::make_address("10.0.0.7"), 0);
+    srv._addOutboundPeer(other, "10.0.0.8:7000");   // it saves the table
+  }
+  auto tbl = toml::parse_file((dir / "peerdata.toml").string());
+  bool checked = false;
+  for (auto& p : *tbl["peers"].as_array()) {
+    auto& t = *p.as_table();
+    if (t["key"].value_or(std::string("")) != minx::hashToString(probed)) continue;
+    checked = true;
+    BOOST_CHECK(t["reachable"].value_or(false));
+    BOOST_CHECK_EQUAL(t["resolved_ip"].value_or(std::string("")), "10.0.0.7");
+    BOOST_CHECK_EQUAL(t["resolved_port"].value_or(int64_t(0)), 7000);
+  }
+  BOOST_CHECK(checked);
+
+  // A file with no endpoint, as an older version wrote it: not reachable yet.
+  {
+    std::ofstream f((dir / "peerdata.toml").string());
+    f << "[[peers]]\nkey = \"" << minx::hashToString(probed)
+      << "\"\naddress = \"peer.example:7000\"\nreachable = true\n";
+  }
+  CesServer again(cfg);
+  BOOST_CHECK(!again._isPeerReachable(probed));
+  boost::system::error_code ec;
+  bfs::remove_all(dir, ec);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 // Resolver::fillHost — give an advertised peer address a routable host from the

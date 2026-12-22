@@ -2606,7 +2606,7 @@ private:
     boost::asio::ip::address resolvedIP;
     // Full endpoint the peer miner resolved off-strand, so
     // getOrCreateSettlementClient never does a blocking getaddrinfo on the logic
-    // strand. Runtime-only; not persisted (re-resolved on the next probe).
+    // strand. The peer file keeps it with `reachable`.
     boost::asio::ip::udp::endpoint resolvedEndpoint;
     bool resolvedEndpointValid = false;
     uint64_t totalInboundPoW = 0;

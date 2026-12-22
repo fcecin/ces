@@ -7179,8 +7179,8 @@ CesClientAsync* CesServer::getOrCreateSettlementClient(
     // Prefer the endpoint the peer miner already resolved off-strand. A
     // cross-transfer only reaches here for a `reachable` peer, and the miner
     // sets reachability and resolvedEndpoint together, so this avoids a blocking
-    // getaddrinfo on the logic strand (the ledger heartbeat). resolveUdp stays
-    // as a fallback for a reachable peer with no cached endpoint.
+    // getaddrinfo on the logic strand (the ledger heartbeat). The peer file keeps
+    // the endpoint with the reachability, so this holds after a restart too.
     boost::asio::ip::udp::endpoint ep;
     bool haveEp = false;
     {
@@ -7200,7 +7200,10 @@ CesClientAsync* CesServer::getOrCreateSettlementClient(
       if (haveEp) it->second->setEndpoint(ep);
       return it->second.get();
     }
-    if (!haveEp) ep = Resolver::resolveUdp(address);
+    if (!haveEp) {
+      LOGDEBUG << "settlement: the peer has no endpoint yet" << SVAR(address);
+      return nullptr;
+    }
     auto client = std::make_unique<CesClientAsync>(
       settlementIO_, ep, serverKeyPair_, peerKey);
     auto* ptr = client.get();
@@ -7324,9 +7327,12 @@ void CesServer::upsertPeer(const minx::Hash& ckey, const std::string& address,
 void CesServer::_markPeerReachable(const minx::Hash& ckey,
                                    const std::string& address) {
   upsertPeer(ckey, address, 0);
+  const auto ep = Resolver::resolveUdp(address);   // on this thread, as a probe does
   std::lock_guard lock(peerTableMutex_);
   for (auto& p : peerTable_) {
     if (p.ckey == ckey) {
+      p.resolvedEndpoint = ep;
+      p.resolvedEndpointValid = true;
       p.reachable = true;
       return;
     }
@@ -8236,7 +8242,18 @@ void CesServer::loadPeerData() {
             (*t)["last_inbound_time"].value_or(int64_t(0)));
           pe.lastCheckTime = static_cast<uint64_t>(
             (*t)["last_check_time"].value_or(int64_t(0)));
-          pe.reachable = (*t)["reachable"].value_or(false);
+          // Reachable needs the endpoint that the last probe used. It is for
+          // settlement only: resolvedIP, which isConnected trusts, stays empty.
+          boost::system::error_code ipEc;
+          const auto ip = Resolver::parseIp(
+            (*t)["resolved_ip"].value_or(std::string("")), ipEc);
+          const int64_t epPort = (*t)["resolved_port"].value_or(int64_t(0));
+          if (!ipEc && epPort > 0 && epPort <= 65535) {
+            pe.resolvedEndpoint = {ip, static_cast<uint16_t>(epPort)};
+            pe.resolvedEndpointValid = true;
+          }
+          pe.reachable = pe.resolvedEndpointValid &&
+                         (*t)["reachable"].value_or(false);
           pe.verified = (*t)["verified"].value_or(false);
           pe.outbound = (*t)["outbound"].value_or(false);
           pe.pinned = (*t)["pinned"].value_or(false);
@@ -8287,6 +8304,10 @@ void CesServer::savePeerData() {
       f << "last_inbound_time = " << pe.lastInboundTime << "\n";
       f << "last_check_time = " << pe.lastCheckTime << "\n";
       f << "reachable = " << (pe.reachable ? "true" : "false") << "\n";
+      if (pe.resolvedEndpointValid) {
+        f << "resolved_ip = \"" << pe.resolvedEndpoint.address().to_string() << "\"\n";
+        f << "resolved_port = " << pe.resolvedEndpoint.port() << "\n";
+      }
       f << "verified = " << (pe.verified ? "true" : "false") << "\n";
       f << "outbound = " << (pe.outbound ? "true" : "false") << "\n";
       f << "pinned = " << (pe.pinned ? "true" : "false") << "\n";
