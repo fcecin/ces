@@ -2177,4 +2177,20 @@ BOOST_AUTO_TEST_CASE(TheDefaultThreadCountStartsAServer) {
   fs::remove_all(dir, ec);
 }
 
+// -1 on an unsigned setting keeps the default, and the loader says so. The
+// signed fees take -1 with no warning.
+BOOST_AUTO_TEST_CASE(ANegativeUnsignedSettingKeepsItsDefault) {
+  const std::string ces = findCesBinary();
+  fs::path dir = makeUniqueTempDir("ces_cfg_negative");
+  { std::ofstream f((dir / "c.toml").string());
+    f << "fee_net_kib_sent = -1\nthink_fee_in = -1\nfee_account = -1\n"; }
+  RunResult r = loadConfigOnly(ces, dir / "c.toml");
+  BOOST_CHECK_EQUAL(r.exitCode, 0);
+  assertContains(r.out, "\"fee_net_kib_sent\" cannot be negative");
+  assertContains(r.out, "\"think_fee_in\" cannot be negative");
+  assertNotContains(r.out, "\"fee_account\"");
+  boost::system::error_code ec;
+  fs::remove_all(dir, ec);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

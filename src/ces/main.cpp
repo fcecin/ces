@@ -1085,6 +1085,14 @@ int main(int argc, char* argv[]) {
         if (!v)
           return;  // not in config file
         using T = std::decay_t<decltype(var)>;
+        if constexpr (std::is_unsigned_v<T> && !std::is_same_v<T, bool>) {
+          // -1 means the default. A cast would make it the largest number.
+          if (auto n = v.template value<int64_t>(); n && *n < 0) {
+            std::cerr << "Warning: the config key \"" << tomlKey
+                      << "\" cannot be negative. ces uses its default.\n";
+            return;
+          }
+        }
         if constexpr (std::is_same_v<T, std::string> ||
                       std::is_same_v<T, bool>)
           var = v.value_or(var);
