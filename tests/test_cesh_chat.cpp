@@ -1305,6 +1305,24 @@ BOOST_AUTO_TEST_CASE(Turn_OwnManAndReadShowTheText) {
   BOOST_CHECK(shows(s, "a file line\n"));
 }
 
+// A private key that the user types on the line of keys add does not go to the
+// model with the conversation.
+BOOST_AUTO_TEST_CASE(Keys_AKeyOnTheUsersLineIsNotKept) {
+  for (const std::string line : {"cesh keys add " + kPriv, "$ keys add -w w.txt '" + kPriv + "'",
+                                 "cesh keys add -w " + kPriv}) {
+    Script s;
+    s.replies = {"Hello."};
+    Chat chat(testOptions(), keyHooks(s), Memory());
+    chat.turn(line);
+    chat.turn("hi");
+    BOOST_CHECK(s.ran.empty());
+    BOOST_CHECK(!transcriptLeaks(chat));
+    BOOST_REQUIRE_EQUAL(s.requests.size(), 1u);
+    BOOST_CHECK(!has(s.requests[0], kPriv));
+    BOOST_CHECK(has(s.requests[0], "typed keys add with a private key"));
+  }
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 #ifndef CES_CLIENT_ONLY

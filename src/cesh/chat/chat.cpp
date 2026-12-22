@@ -146,6 +146,18 @@ bool asksSecrets(const std::vector<std::string>& args) {
   return false;
 }
 
+// `keys add` with more than flags after it, such as the private key. An open
+// quote hides nothing, because only spaces split the words.
+bool keyOnTheLine(const std::string& command) {
+  std::vector<std::string> args;
+  std::istringstream in(command);
+  for (std::string word; in >> word;) args.push_back(word);
+  const auto words = commandWords(args);
+  const auto parts = partsOf(args);
+  return words.size() >= 2 && words[0] == "keys" && words[1] == "add" &&
+         (words.size() > 2 || std::count(parts.begin(), parts.end(), Part::Value) > 0);
+}
+
 std::string publicKeysOf(const std::string& keysListPublicOut) {
   static const std::regex row(R"(^\[(@[0-9]+)\].*\(([0-9a-f]{64})\)\s*$)");
   std::string out;
@@ -1247,19 +1259,25 @@ void Chat::dropFront(size_t n) {
 
 void Chat::turn(const std::string& userLine) {
   turns_.push_back(messages_.size());
+  std::string own;
+  const bool isOwn = userCommand(userLine, own);
+  if (isOwn && keyOnTheLine(own.substr(2))) {
+    // The conversation goes to the model, so the line does not go in.
+    show("(not run: a private key must not be on the line. Type cesh keys add, and the chat asks for the key)");
+    note("the user typed keys add with a private key on the line. It did not run, and the line is "
+         "not in this conversation. keys add with no key asks the user for it.");
+    return;
+  }
   messages_.push_back({"user", userLine, "", "", ""});
   declined_ = false;
-  {
+  if (isOwn) {
     // The user's own command runs as it is, as in a terminal, with no model
     // call. When it does not parse, the model gets the error and goes on.
-    std::string own;
-    if (userCommand(userLine, own)) {
-      const size_t before = seen_;
-      note(trim(runLine(own, "", true)));
-      if (seen_ != before) {
-        note("the user ran that command; the user saw it and its output");
-        return;
-      }
+    const size_t before = seen_;
+    note(trim(runLine(own, "", true)));
+    if (seen_ != before) {
+      note("the user ran that command; the user saw it and its output");
+      return;
     }
   }
   bool task = false;   // a reply of this turn had words: the model works in steps
