@@ -10,6 +10,7 @@
 #include <QJsonDocument>
 #include <QFile>
 #include <QDir>
+#include <QSaveFile>
 #include <QStandardPaths>
 #include <QByteArray>
 
@@ -201,7 +202,9 @@ struct AppConfig {
 
   void save() const {
     QDir().mkpath(configDir());
-    QFile f(configPath());
+    // The old file stays until the new text is on the disk in full. A plain
+    // QFile is empty from open() on, and stays so when the disk is full.
+    QSaveFile f(configPath());
     if (!f.open(QIODevice::WriteOnly)) return;
 
     QJsonObject obj;
@@ -224,6 +227,7 @@ struct AppConfig {
     obj["serverInfo"] = siObj;
 
     f.write(QJsonDocument(obj).toJson(QJsonDocument::Indented));
+    f.commit();
   }
 
   int findTrackedAsset(const QString& assetKey, const QString& server) const {
