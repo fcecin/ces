@@ -1285,6 +1285,26 @@ BOOST_AUTO_TEST_CASE(Request_PassesTheCheckWhateverCameIn) {
   BOOST_CHECK(has(req, "hi ?"));
 }
 
+// The user's own man and read show the text: no model reads it for the user.
+BOOST_AUTO_TEST_CASE(Turn_OwnManAndReadShowTheText) {
+  auto dir = makeUniqueTempDir("chatown");
+  {
+    std::ofstream f((dir / "notes.txt").string());
+    f << "a file line\n";
+  }
+  Script s;
+  s.out = "# Rent\nPAGE-BODY-LINE\n";
+  s.replies = {"no model call is expected"};
+  Options o = testOptions();
+  o.scratchDir = dir.string();
+  Chat chat(o, s.hooks(), Memory());
+  chat.turn("cesh man rent");
+  chat.turn("$ read notes.txt");
+  BOOST_CHECK_EQUAL(s.thinks, 0u);
+  BOOST_CHECK(shows(s, "# Rent\nPAGE-BODY-LINE"));
+  BOOST_CHECK(shows(s, "a file line\n"));
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 #ifndef CES_CLIENT_ONLY

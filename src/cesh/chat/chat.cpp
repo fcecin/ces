@@ -853,7 +853,7 @@ std::string Chat::runKeys(const std::vector<std::string>& args, const std::strin
 }
 
 std::string Chat::runFile(const std::string& verb, const std::string& name, const std::string& line,
-                          const std::string& body) {
+                          const std::string& body, bool own) {
   namespace fs = std::filesystem;
   const std::string head = "RESULT of `" + line + "`: ";
   constexpr size_t kMaxFile = 256 * 1024;
@@ -903,7 +903,12 @@ std::string Chat::runFile(const std::string& verb, const std::string& name, cons
     emit("result", "0");
     // The file goes into the conversation for the model, and stays. The user
     // sees what went in. The model goes on from it.
-    show(readLine(name, t));
+    if (own) {
+      show(echo("read " + name));
+      output(t.empty() ? "(empty)" : t);
+    } else {
+      show(readLine(name, t));
+    }
     return head + std::to_string(count(t)) + " lines\n" + t + (t.empty() || t.back() == '\n' ? "" : "\n") + "\n";
   }
 
@@ -965,7 +970,7 @@ std::string Chat::readLine(const std::string& what, const std::string& text) con
   return "→ Read " + trim(what) + " (" + std::to_string(n) + (n == 1 ? " line)" : " lines)");
 }
 
-std::string Chat::runLine(const std::string& raw, const std::string& body) {
+std::string Chat::runLine(const std::string& raw, const std::string& body, bool own) {
   std::string line = raw;
   shellCommand(line);   // a "$ " in front (the user's own command) goes
   ok_ = false;
@@ -982,7 +987,7 @@ std::string Chat::runLine(const std::string& raw, const std::string& body) {
       if (!trim(rest).empty()) args.push_back(trim(rest));
       return runMemory(args, line);
     }
-    if (first == "ls" || first == "read" || first == "write") return runFile(first, trim(rest), line, body);
+    if (first == "ls" || first == "read" || first == "write") return runFile(first, trim(rest), line, body, own);
   }
   std::vector<std::string> args;
   if (!splitLine(line, args) || args.empty()) return head + "not run; the line does not parse\n\n";
@@ -1055,12 +1060,12 @@ std::string Chat::runLine(const std::string& raw, const std::string& body) {
   CeshResult r = hooks_.run(withGlobals(args));
   emit("result", std::to_string(r.code));
   std::string shown = trim(r.out + r.err);
-  if (manual && r.code == 0) {
+  if (manual && r.code == 0 && !own) {
     // A manual page goes into the conversation for the model, and stays. The
     // user sees what went in. The model goes on from it.
     show(readLine("man " + trim(line.substr(line.find("man") + 3)), shown));
   } else {
-    if (manual) show(echo("cesh " + line));   // a page that failed: show the command
+    if (manual) show(echo("cesh " + line));   // the user's own, or a page that failed: show the command
     // Say so when a command prints nothing. Else the model makes up a reason
     // for the empty result ("the reply went to stdout").
     output(shown.empty() ? "(no output)" : shown);
@@ -1250,7 +1255,7 @@ void Chat::turn(const std::string& userLine) {
     std::string own;
     if (userCommand(userLine, own)) {
       const size_t before = seen_;
-      note(trim(runLine(own)));
+      note(trim(runLine(own, "", true)));
       if (seen_ != before) {
         note("the user ran that command; the user saw it and its output");
         return;

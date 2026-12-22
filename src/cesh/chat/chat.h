@@ -221,7 +221,8 @@ public:
 
 private:
   // `line` is a command of a reply, with "$ " in front for a shell line.
-  std::string runLine(const std::string& line, const std::string& body = "");
+  // `own`: the user typed it, so the user sees a manual page or a file too.
+  std::string runLine(const std::string& line, const std::string& body = "", bool own = false);
   std::string echo(const std::string& command) const;
   // "→ Read man compute (77 lines)": what went into the conversation.
   std::string readLine(const std::string& what, const std::string& text) const;
@@ -230,7 +231,7 @@ private:
   void output(const std::string& text);
   bool confirm(const std::string& question);
   std::string runFile(const std::string& verb, const std::string& name, const std::string& line,
-                      const std::string& body);
+                      const std::string& body, bool own);
   void emit(const std::string& type, const std::string& text);
   std::string declined(const std::string& head, const std::string& what = "not run");
   bool stopped() const;
