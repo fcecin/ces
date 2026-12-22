@@ -1101,4 +1101,38 @@ ces.run()
   cc.disconnect();
 }
 
+// The rpc thread is busy for longer than the limit of the watchdog, as in the
+// daily kv sweep. The reports of the workers wait meanwhile. No worker dies.
+BOOST_AUTO_TEST_CASE(ABusyServerThreadDoesNotEndTheWorkers) {
+  ScaleServer env([](CesConfig& cfg) {
+    cfg.computeMaxInstances = 4;
+    cfg.computeWorkerCount = 1;
+  });
+  env.uploadFile(env.alice, "/p/calm.lua",
+                 "function on_l2call() return 'ok' end\nces.run()\n");
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", env.rpcPort, env.alice));
+  CesComputeClient::ServiceCreateParams p;
+  p.path = "calm@alice";
+  p.codePath = "/p/calm.lua";
+  p.initialDeposit = 20'000'000;
+  p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::Manual);
+  p.autoStart = true;
+  CesComputeClient::ServiceCreateResult cr;
+  CES_REQUIRE_OK(cc.serviceCreate(p, cr));
+
+  ComputeHandler* h = env.server->computeHandler();
+  auto ex = env.server->_rpcTaskIOExecutor();
+  BOOST_REQUIRE(h->testInstanceOnWorker(cr.pid));
+  runSync(ex, [&] { h->testSetWorkerStatsTimeout(std::chrono::seconds(2)); });
+  runSync(ex, [] { std::this_thread::sleep_for(std::chrono::seconds(4)); });
+  std::this_thread::sleep_for(std::chrono::milliseconds(1500));   // the check runs
+
+  BOOST_CHECK(runSync(ex, [&] { return h->instanceExists(cr.pid); }));
+  BOOST_CHECK_EQUAL(h->workerProcessCount(), 1u);
+  ces::Bytes rep;
+  CES_CHECK_OK(cc.callByName("calm@alice", 0, {}, rep));
+  cc.disconnect();
+}
+
 BOOST_AUTO_TEST_SUITE_END()

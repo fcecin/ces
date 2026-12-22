@@ -4522,15 +4522,21 @@ bool flushInstanceDebit(ComputeHandler& H, Instance& inst, uint64_t now,
 }
 
 void checkWorkerWatchdog(ComputeHandler& H) {
-  constexpr uint64_t kWorkerStatsTimeoutUs = 10'000'000ULL;  // 10s monotonic
   uint64_t nowMono = static_cast<uint64_t>(
       std::chrono::duration_cast<std::chrono::microseconds>(
           std::chrono::steady_clock::now().time_since_epoch())
           .count());
+  // idleCheckTick runs this each second. After a longer gap (the daily kv sweep
+  // keeps this strand busy) the reports of the workers can still wait in the
+  // sockets, so count from now. The first run counts from now too.
+  if (nowMono > H.watchdogRunUs_ + 2'000'000ULL)
+    H.watchdogFromUs_ = nowMono;
+  H.watchdogRunUs_ = nowMono;
   std::vector<std::shared_ptr<WorkerProc>> stalled;
   for (const auto& w : H.workers_) {
     if (!w || w->dead || !w->connected) continue;
-    if (w->lastStatsMonoUs > 0 && nowMono > w->lastStatsMonoUs + kWorkerStatsTimeoutUs) {
+    const uint64_t from = std::max(w->lastStatsMonoUs, H.watchdogFromUs_);
+    if (w->lastStatsMonoUs > 0 && nowMono > from + H.workerStatsTimeoutUs_) {
       stalled.push_back(w);
     }
   }

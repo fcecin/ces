@@ -344,6 +344,11 @@ public:
   // The deadline of the calls of VM runs from now on. Set it on the rpc strand
   // while no call is in flight.
   void testSetL2CallTimeout(std::chrono::microseconds t) { l2CallTimeout_ = t; }
+  // The time without a report after which the watchdog kills a worker. Set it on
+  // the rpc strand.
+  void testSetWorkerStatsTimeout(std::chrono::microseconds t) {
+    workerStatsTimeoutUs_ = static_cast<uint64_t>(t.count());
+  }
 
   // Count of child instances that terminated by a signal (a crash, e.g. SIGSEGV
   // on a bad shutdown). Surfaced in the supervisor WARNING; lets a test assert
@@ -397,6 +402,11 @@ public:
   std::set<uint16_t> usedComputePorts_;
   std::vector<std::shared_ptr<WorkerProc>> workers_;
   uint64_t nextWorkerId_ = 1;
+  // The worker watchdog, on the rpc strand only, in monotonic microseconds: its
+  // last run, and the end of the last time that the strand was busy for long.
+  uint64_t watchdogRunUs_ = 0;
+  uint64_t watchdogFromUs_ = 0;
+  uint64_t workerStatsTimeoutUs_ = 10'000'000;
   std::string resolvedWorkerBinary_;
   std::atomic<uint64_t> poolMemUsedBytes_{0};
   std::atomic<uint64_t> effectiveMemBudgetBytes_{0};
