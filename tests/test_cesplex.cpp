@@ -26,6 +26,7 @@
 #include "dial.h"
 
 #include <ces/cesplex/bind_client.h>
+#include <ces/cesplex/meter.h>
 #include <ces/cesplex/mux.h>
 #include <ces/cesplex/session.h>
 #include <ces/l2/file_client.h>
@@ -2971,6 +2972,33 @@ BOOST_AUTO_TEST_CASE(AFileReadWithChangedBytesFails) {
   CES_CHECK_RC_EQ(fc.read("/p/x", 0, 16, got, range), CES_ERROR_INTERNAL);
   BOOST_CHECK(got.empty());
   fc.disconnect();
+}
+
+// A channel that ended while no verb used it carried nothing. The next verb
+// opens a new one, and does not fail.
+BOOST_AUTO_TEST_CASE(AVerbAfterAChannelEndedAtRestOpensANewOne) {
+  CesPlexFixture fx({ {"/ces/file/1", "builtin:file"} });
+  PlexTestPeer peer;
+  BOOST_REQUIRE(peer.start() != 0);
+  ces::KeyPair signer;
+  fx.server->_brr(signer.getPublicKeyAsHash(), 10'000'000'000);
+  fx.server->_drainLogic();
+  const minx::SockAddr to(boost::asio::ip::address_v6::loopback(), fx.rpcPort);
+  ces::CesPlexChannel ch(peer.taskIO(), peer.rudp());
+  CES_REQUIRE_OK(ch.select(to, "/ces/file/1", signer));
+  CES_REQUIRE_RC_EQ(statMissing(ch), CES_ERROR_FILE_NOT_FOUND);
+
+  // End the channel from the server, at rest.
+  const auto rows = fx.server->_channelMeter()->snapshot();
+  BOOST_REQUIRE_EQUAL(rows.size(), 1u);
+  boost::asio::post(fx.server->_rpcTaskIOExecutor(),
+                    [s = fx.server.get(), at = rows[0].peer, id = rows[0].channelId] {
+                      s->_rpcRudp()->closeChannel(at, id);
+                    });
+  BOOST_REQUIRE(serverRudpEmpties(*fx.server));
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));   // the close gets here
+  CES_CHECK_RC_EQ(statMissing(ch), CES_ERROR_FILE_NOT_FOUND);
+  BOOST_CHECK_EQUAL(serverRudpPeers(*fx.server), 1u);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

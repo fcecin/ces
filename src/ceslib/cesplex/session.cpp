@@ -504,6 +504,18 @@ public:
     return rc;
   }
 
+  // Whether the channel ended while no verb used it. Only the thread of taskIO_
+  // may touch the stream.
+  bool endedAtRest() {
+    if (streamDirty_ || !stream_) return false;
+    auto run = std::make_shared<std::promise<bool>>();
+    auto fut = run->get_future();
+    boost::asio::post(taskIO_, [strm = stream_, run] {
+      run->set_value(!strm->is_open());
+    });
+    return fut.wait_for(stepLimit(kVerbTimeout)) == std::future_status::ready && fut.get();
+  }
+
   // The code of a verb whose envelope has no open channel, else CES_OK. An
   // envelope signs the digest of one bind, so only buildEnvelope opens one.
   uint8_t envelopeRc(const minx::Bytes& envelope) const {
@@ -627,6 +639,8 @@ public:
 
   minx::Bytes buildEnvelope(uint8_t verb,
                             std::span<const uint8_t> preamble) {
+    // Nothing went out on a channel that ended at rest, so a new one is safe.
+    if (endedAtRest()) streamDirty_ = true;
     // The signature covers the bind digest of the channel, so open the new one
     // first when the old one failed. If that fails too, envelopeRc gives the
     // code to the verb.
