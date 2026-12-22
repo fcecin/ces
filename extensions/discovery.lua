@@ -620,6 +620,7 @@ function M.new(reg, opts)
   opts = opts or {}
   return setmetatable({
     reg             = reg,
+    seeds           = opts.seeds           or {},         -- heard again in each maint round
     min_peer_target = opts.min_peer_target or 100000000,  -- floor: 1 full credit
     active_target   = opts.active_target   or 100,        -- active-set size goal
     crawl_ms        = opts.crawl_ms        or CRAWL_MS,
@@ -689,7 +690,8 @@ function Agent:reconfigure(opts)
   self.pull_ceil_ms    = opts.pull_ceil_ms
   self.pull_interval   = opts.pull_floor_ms        -- restart pacing from the floor
   self.reg.dead_after  = opts.dead_after
-  for _, addr in ipairs(opts.seeds or {}) do self.reg:hear(addr, "seed") end
+  self.seeds           = opts.seeds or {}
+  self:hear_seeds()
   if ces.peer_target and ces.set_peer_target then
     local cur = ces.peer_target() or 0
     if cur < self.min_peer_target then ces.set_peer_target(self.min_peer_target) end
@@ -780,7 +782,15 @@ function Agent:observe()
   end
 end
 
+-- A seed that does not answer for a while is given up like any host. A node with no
+-- peers hears of nobody else, so it must hear its seeds again. This does nothing for a
+-- seed that the registry has.
+function Agent:hear_seeds()
+  for _, addr in ipairs(self.seeds) do self.reg:hear(addr, "seed") end
+end
+
 function Agent:maintain()
+  self:hear_seeds()
   self:observe()
   self:project()
   self.reg:publish(self.sample_k)

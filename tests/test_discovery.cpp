@@ -10,6 +10,8 @@
 #include "test_compute_wait.h"
 
 #include <ces/l2/compute_handler.h>
+#include <ces/extension_manager.h>
+#include <ces/l2/file_handler.h>
 
 using namespace ces;
 using namespace ces::exttest;
@@ -164,6 +166,45 @@ BOOST_AUTO_TEST_CASE(ALongTableDoesNotHoldTheCrawl) {
   stopExt(a);
   stopExt(b);
   stopExt(c);
+}
+
+// A seed that does not answer for a while is tried again later.
+BOOST_AUTO_TEST_CASE(ASeedThatWasDownIsTriedAgain) {
+  blog::init();
+  blog::set_level(blog::fatal);
+  const std::string childBin = ces::e2e::findBinary("cesluajitd");
+  ExtNode a, b;
+  startExtNode(b, 1, childBin, "", "");
+  startExtNode(a, 0, childBin, "", "", /*computePorts=*/16);
+
+  const std::string conf =
+    "seeds = localhost:" + std::to_string(b.mainPort) +
+    "\ncrawl_ms = 100\nmaint_ms = 300\nsave_ms = 700\nprobe_ms = 1000\ndead_after = 3"
+    "\nactive_target = 20\nmin_peer_target = 0\npeer_min_credit = 0\n";
+  const std::string firstThreeFail = R"lua(
+do
+  local ping, left = ces.ping, 3
+  ces.ping = function(...)
+    if left > 0 then left = left - 1; return nil, "unreachable" end
+    return ping(...)
+  end
+end
+)lua";
+  auto* files = a.server->fileHandler();
+  BOOST_REQUIRE(files->writeServerFile("/s/discovery.conf", conf));
+  BOOST_REQUIRE(files->writeServerFile("/s/discovery.lua",
+                                       firstThreeFail + readExtSource("discovery")));
+  std::string err;
+  BOOST_REQUIRE_MESSAGE(extensionEnable(a.server.get(), "discovery", err), err);
+
+  bool found = false;
+  for (int t = 0; t < 150 && !found; ++t) {   // up to 15 s
+    found = peerSet(a.server.get()).count(b.pub) > 0;
+    if (!found) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
+  BOOST_CHECK_MESSAGE(found, "discovery gave up on its seed for ever");
+  stopExt(a);
+  stopExt(b);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

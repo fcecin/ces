@@ -167,7 +167,8 @@ A live sighting resets its failure count; merely hearing it gossiped
 does not (you cannot un-fail a host by rumor). After `dead_after`
 consecutive failures it is marked DEAD, the crawl stops probing it, and
 the next save drops it from the persisted registry — after which it is
-re-learnable from any fresh sighting. The registry is bounded (10k
+re-learnable from any fresh sighting. A seed is heard again at once, so a
+node whose seed was down finds it later. The registry is bounded (10k
 records); at save time it prunes to the healthiest if over.
 
 ---
