@@ -418,4 +418,14 @@ ces::Bytes buildPerOpResponse(const KeyPair& serverKey,
                               std::span<const uint8_t> preamble,
                               uint64_t reqSigHash);
 
+// The check of that envelope by the client. `trailer` is its last
+// CES_PLEX_RESP_TRAILER_SIZE bytes, and `reqSigHash` is the sigDedupHash of the
+// request. False means that this server did not give this answer to it.
+bool verifyPerOpResponse(const PublicKey& serverKey,
+                         uint8_t verb,
+                         uint8_t status,
+                         std::span<const uint8_t> preamble,
+                         uint64_t reqSigHash,
+                         std::span<const uint8_t> trailer);
+
 } // namespace ces

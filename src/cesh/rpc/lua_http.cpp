@@ -4,7 +4,6 @@
 
 #include <ces/buffer.h>
 #include <ces/cesplex/wire.h>
-#include <ces/ramfilestore.h>
 #include <ces/util/helpers.h>
 #include <ces/util/resolver.h>
 
@@ -66,53 +65,6 @@ public:
 private:
   minx::Minx* minx_ = nullptr;
 };
-
-bool verifyAttachTrailer(uint8_t status, uint8_t verb,
-                         std::span<const uint8_t> preamble,
-                         uint64_t expectedReqSigHash,
-                         const minx::Hash& serverPk,
-                         const uint8_t* tail) {
-  constexpr size_t kReqSigHashOff = ces::CES_PLEX_TIME_US_SIZE;
-  constexpr size_t kDigestOff =
-      kReqSigHashOff + ces::CES_PLEX_REQ_SIG_HASH_SIZE;
-  constexpr size_t kSigOff = kDigestOff + ces::CES_PLEX_SHA256_SIZE;
-
-  const uint64_t timeUs = ces::Buffer::peek<uint64_t>(tail);
-  const uint64_t gotReqSigHash =
-      ces::Buffer::peek<uint64_t>(tail + kReqSigHashOff);
-  if (gotReqSigHash != expectedReqSigHash) {
-    LOGERROR << "lua_http: attach response req_sig_hash mismatch";
-    return false;
-  }
-
-  std::array<uint8_t, ces::CES_PLEX_SHA256_SIZE> claimedHash{};
-  std::memcpy(claimedHash.data(), tail + kDigestOff, claimedHash.size());
-  Signature sig{};
-  std::memcpy(sig.data(), tail + kSigOff, sig.size());
-
-  ces::Buffer hashIn(ces::CES_PLEX_STATUS_SIZE + ces::CES_PLEX_VERB_SIZE +
-                     preamble.size() + ces::CES_PLEX_TIME_US_SIZE +
-                     ces::CES_PLEX_REQ_SIG_HASH_SIZE);
-  hashIn.put<uint8_t>(status)
-        .put<uint8_t>(verb)
-        .putBytes(preamble)
-        .put<uint64_t>(timeUs)
-        .put<uint64_t>(gotReqSigHash);
-  minx::Hash computed = ces::sha256(hashIn.data(), hashIn.size());
-
-  if (std::memcmp(computed.data(), claimedHash.data(),
-                  claimedHash.size()) != 0) {
-    LOGERROR << "lua_http: attach response hash mismatch";
-    return false;
-  }
-  PublicKey pk(serverPk);
-  if (!pk.verifySignature(
-        std::span<const uint8_t>(computed.data(), computed.size()), sig)) {
-    LOGERROR << "lua_http: attach response sig verification FAILED";
-    return false;
-  }
-  return true;
-}
 
 struct ExchangeState : std::enable_shared_from_this<ExchangeState> {
   std::shared_ptr<minx::RudpStream> stream;
@@ -505,10 +457,10 @@ public:
                                             ec3.message());
                                       return;
                                     }
-                                    if (!verifyAttachTrailer(
-                                            status, state->verb, {},
-                                            state->reqSigHash, state->serverPk,
-                                            tr->data())) {
+                                    if (!verifyPerOpResponse(
+                                            PublicKey(state->serverPk),
+                                            state->verb, status, {},
+                                            state->reqSigHash, *tr)) {
                                       state->fail(
                                           CES_ERROR_INTERNAL, false,
                                           "lua_http: bad server signature");
@@ -584,11 +536,12 @@ public:
                                               respPre.end(), rest->begin(),
                                               rest->begin() + greetingLen);
                                         }
-                                        if (!verifyAttachTrailer(
-                                                CES_OK, state->verb, respPre,
+                                        if (!verifyPerOpResponse(
+                                                PublicKey(state->serverPk),
+                                                state->verb, CES_OK, respPre,
                                                 state->reqSigHash,
-                                                state->serverPk,
-                                                rest->data() + greetingLen)) {
+                                                std::span<const uint8_t>(*rest)
+                                                    .subspan(greetingLen))) {
                                           state->fail(
                                               CES_ERROR_INTERNAL, false,
                                               "lua_http: bad server signature");

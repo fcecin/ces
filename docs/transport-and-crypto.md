@@ -171,7 +171,7 @@ A client with no expected key signs for the server key in the hello. A server th
 
 The `ATTACH` verb of `/ces/lua/1` has the same signature. Its preamble is the 8-byte instance id only, with no salt and no nonce.
 
-**Responses.** The server signs each response over the status, the verb, the response preamble, a time and the 8 bytes after the tag byte of the request signature. The C++ client (`CesPlexChannel`) writes a failed check to its log and goes on, and it does not compare those 8 bytes with its request. `cesh dial` and the fc bridge read the `ATTACH` response and do not check its signature.
+**Responses.** The server signs each response over the status, the verb, the response preamble, a time and the 8 bytes after the tag byte of the request signature. The C++ client (`CesPlexChannel`) checks this signature with the server key of the bind, and checks that the 8 bytes are of its own request. A response that fails the check closes the channel, and the call gives `CES_ERROR_INTERNAL`. `cesh dial` does the same with the `ATTACH` response. The preamble of a file `READ` has the hash of the body, and the client compares it. The fc bridge reads the `ATTACH` response and does not check its signature.
 
 ## 7. Above the bind
 
@@ -274,7 +274,7 @@ These effects reach past one channel:
 | Channel binding | An authentication belongs to one channel | The CesPlex challenge: a value that the server makes for one channel, and that the client signs. With no key agreement, a party in the middle can still pass a bind on. It can pass it to the same server for each client, and to another server when the client expects no key. |
 | Intended identity | The signer signs the identity that it meant, from a key that it already holds, not one that the other side announced | Each client with an expected key. A client with no expected key accepts this risk (rule 5). |
 | No signing oracle | An untrusted party cannot make a trusted key sign what it chooses | Each VM program can make its server bind with the server key through `SYS_RPC`, and this is an open design question. `ces.serverSign` puts a domain tag before the data. |
-| Authenticate the whole session | Each message is signed, or the session has a key that only the two ends hold | The per-op verbs. The raw pipes are not, and the design accepts this (rule 4). The C++ client does not enforce the response signatures (section 6). |
+| Authenticate the whole session | Each message is signed, or the session has a key that only the two ends hold | The per-op verbs. The raw pipes are not, and the design accepts this (rule 4). The C++ client refuses a response with a signature that fails (section 6). |
 | Address before answer | Answer an unproven address with small replies only | The RUDP accept and token; the CesPlex protocol name first; the ticket of each unsigned query, which names its address. MINX tickets, without the tie to an address, for the rest. |
 
 ## 13. Open items
@@ -284,7 +284,6 @@ These effects reach past one channel:
 - A ban ends only when later bans rotate the table, so on a quiet port it does not end (section 3).
 - Forged first contacts can fill the spam budget of an address block (section 11).
 - The spent proofs of work are in memory, and the default `pow_delay` is 0, so a spent solution is good again after a restart.
-- `CesPlexChannel` logs a response that fails its signature check, and goes on (section 6).
 - MinxProxy takes an `INFO` from any source as the reply of its server, and caches its key before it checks the ticket.
 - The author field of a gossip has no signature (section 5).
 - After a restart, a copy of a signed hop that is less than one hour old debits its sender one more time (section 5).
@@ -292,7 +291,7 @@ These effects reach past one channel:
 - `HDATA` is not compared with the data of a `PROVE_WORK`, so a party on the path can change a peer advertisement (section 3).
 - A copy of a `CES_NONCELESS` read of `/ces/compute/1` runs again with no fee, for 65 to 130 minutes (section 6).
 - The table from address to key of the presence has no size limit (section 5).
-- `cesh dial` and the fc bridge do not check the signature of the `ATTACH` response (section 6).
+- The fc bridge does not check the signature of the `ATTACH` response (section 6).
 - A direct channel between two instances of one program bills the file balance of the program in place of its account, because the report tells the direction by `payer == self`.
 - The raw pipes after a bind have no authentication, and the design accepts this.
 - A client with no expected key trusts the key in the hello, and the design accepts this.

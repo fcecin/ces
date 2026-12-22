@@ -155,6 +155,9 @@ uint8_t CesFileClient::read(
   if (rc != CES_OK) return rc;
   std::memcpy(outRangeHash.data(), resp.data() + sizeof(uint64_t),
               sizeof(minx::Hash));
+  // The signature of the answer covers this hash and not the bytes.
+  if (ces::sha256(body.data(), body.size()) != outRangeHash)
+    return CES_ERROR_INTERNAL;
   outContent = std::move(body);
   return CES_OK;
 }

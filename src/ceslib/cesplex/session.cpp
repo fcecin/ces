@@ -12,7 +12,6 @@
 #include <ces/cesplex/bind_client.h>
 #include <ces/cesplex/mux.h>   // kRudpStreamCloseTimeout, CesPlexHost
 #include <ces/buffer.h>
-#include <ces/ramfilestore.h>         // ces::sha256
 #include <ces/types.h>
 #include <ces/util/helpers.h>         // runGuardedThread
 #include <ces/util/resolver.h>
@@ -53,6 +52,8 @@ namespace ces {
 
 namespace {
 
+constexpr uint32_t kMaxPreamble = 4096;   // of a request, with its salt
+
 void plexReadVerb(std::shared_ptr<minx::RudpStream> stream,
                   BoundChannelContext bound, CesPlexHost* host,
                   std::shared_ptr<CesPlexProtocol> proto);
@@ -68,7 +69,7 @@ void plexReadEnvelope(std::shared_ptr<CesPlexRequest> req) {
     [self, lenBuf](const boost::system::error_code& ec, std::size_t) {
       if (ec) return;
       uint32_t preLen = ces::Buffer::peek<uint32_t>(lenBuf->data());
-      if (preLen == 0 || preLen > 4096) {
+      if (preLen == 0 || preLen > kMaxPreamble) {
         // Envelope length out of bounds — caller wire bug, BAD_INPUT.
         self->error(CES_ERROR_BAD_INPUT);
         return;
@@ -507,16 +508,22 @@ public:
 
   // The code of a verb whose envelope has no open channel, else CES_OK. An
   // envelope signs the digest of one bind, so only buildEnvelope opens one.
-  uint8_t envelopeRc() const {
+  uint8_t envelopeRc(const minx::Bytes& envelope) const {
+    // The server refuses a longer one before it reads the signature, so its
+    // answer cannot name the request.
+    constexpr size_t kFixed = CES_PLEX_PREAMBLE_LEN_SIZE + CES_PLEX_SIG_SIZE;
+    if (envelope.size() < kFixed || envelope.size() > kFixed + kMaxPreamble)
+      return CES_ERROR_BAD_INPUT;
     if (!streamDirty_) return CES_OK;
     if (openRc_ != CES_OK) return openRc_;
     return CES_ERROR_CONNECTION_LOST;
   }
 
-  // Read + verify the server-signed response trailer. Hash/sig failures
-  // are advisory (logged, returns true); returns false only on read error.
+  // Read the trailer of an answer and check that the server signed this answer
+  // to this request. An answer that fails ends the verb and the channel.
   bool readAndVerifyTail(uint8_t status, uint8_t verb,
-                         const ces::Bytes& preamble) {
+                         const ces::Bytes& preamble,
+                         const minx::Bytes& envelope) {
     if (!stream_) return ioFailed(CES_ERROR_CONNECTION_LOST);
     // Heap-owned so a late read after a wait_for timeout can't write into
     // a freed stack buffer (the async read isn't cancelled on timeout).
@@ -536,49 +543,17 @@ public:
       return ioFailed(CES_ERROR_TIMEOUT);
     if (!fut.get()) return ioFailed(CES_ERROR_CONNECTION_LOST);
 
-    // Trailer: [u64 time_us][u64 req_sig_hash][sha256 digest][sig].
-    constexpr size_t kReqSigHashOff = ces::CES_PLEX_TIME_US_SIZE;
-    constexpr size_t kDigestOff =
-        kReqSigHashOff + ces::CES_PLEX_REQ_SIG_HASH_SIZE;
-    constexpr size_t kSigOff = kDigestOff + ces::CES_PLEX_SHA256_SIZE;
-
-    uint64_t timeUs = ces::Buffer::peek<uint64_t>(tail->data());
-    std::array<uint8_t, ces::CES_PLEX_REQ_SIG_HASH_SIZE> reqSigHash{};
-    std::memcpy(reqSigHash.data(), tail->data() + kReqSigHashOff,
-                reqSigHash.size());
-    std::array<uint8_t, ces::CES_PLEX_SHA256_SIZE> claimedHash{};
-    std::memcpy(claimedHash.data(), tail->data() + kDigestOff,
-                claimedHash.size());
-    Signature sig{};
-    std::memcpy(sig.data(), tail->data() + kSigOff, sig.size());
-
-    ces::Buffer hashIn(ces::CES_PLEX_STATUS_SIZE + ces::CES_PLEX_VERB_SIZE
-                       + preamble.size() + ces::CES_PLEX_TIME_US_SIZE
-                       + ces::CES_PLEX_REQ_SIG_HASH_SIZE);
-    hashIn.put<uint8_t>(status)
-          .put<uint8_t>(verb)
-          .putBytes(std::span<const uint8_t>(preamble))
-          .put<uint64_t>(timeUs)
-          .putBytes(std::span<const uint8_t>(
-            reqSigHash.data(), reqSigHash.size()));
-    minx::Hash computed = ces::sha256(hashIn.data(), hashIn.size());
-
-    if (std::memcmp(computed.data(), claimedHash.data(),
-                    claimedHash.size()) != 0) {
-      LOGERROR << "cesplexclient: response hash mismatch";
+    // The signature of the request is the end of its envelope.
+    Signature reqSig{};
+    std::memcpy(reqSig.data(), envelope.data() + envelope.size() - reqSig.size(),
+                reqSig.size());
+    if (verifyPerOpResponse(PublicKey(serverPk_), verb, status, preamble,
+                            sigDedupHash(reqSig), *tail))
       return true;
-    }
-    if (!hasServerPk_) {
-      LOGERROR
-        << "cesplexclient: server pubkey not set; response sig unverified";
-      return true;
-    }
-    PublicKey pk(serverPk_);
-    if (!pk.verifySignature(
-          std::span<const uint8_t>(computed.data(), computed.size()), sig)) {
-      LOGERROR << "cesplexclient: response sig verification FAILED";
-    }
-    return true;
+    LOGERROR << "cesplexclient: the server did not sign this answer"
+             << SVAR(peer_) << VAR(int(verb)) << VAR(int(status));
+    close();
+    return ioFailed(CES_ERROR_INTERNAL);
   }
 
   // Blocking write posted on taskIO_. Two overloads: minx::Bytes for the
@@ -691,7 +666,7 @@ public:
       ces::Bytes& outBody,
       bool untilClosed) {
     if (untilClosed && cancelled_.exchange(false)) return CES_ERROR_CONNECTION_LOST;
-    const uint8_t open = envelopeRc();
+    const uint8_t open = envelopeRc(envelope);
     if (open != CES_OK) return open;
     ioRc_ = CES_OK;
 
@@ -722,7 +697,7 @@ public:
         return fail(stepRc());
     }
 
-    if (!readAndVerifyTail(status, verb, outPreamble))
+    if (!readAndVerifyTail(status, verb, outPreamble, envelope))
       return fail(stepRc());
 
     if (status != CES_OK) return status;
@@ -745,7 +720,7 @@ public:
       size_t respFixedPreambleLen,
       const std::function<bool(ces::Bytes&)>& readVariablePreamble,
       ces::Bytes& outPreamble) {
-    const uint8_t open = envelopeRc();
+    const uint8_t open = envelopeRc(envelope);
     if (open != CES_OK) return open;
     ioRc_ = CES_OK;
     auto fail = [&](uint8_t rc) -> uint8_t {
@@ -790,7 +765,7 @@ public:
     if (status == CES_OK && readVariablePreamble &&
         !readVariablePreamble(outPreamble))
       return fail(stepRc());
-    if (!readAndVerifyTail(status, verb, outPreamble))
+    if (!readAndVerifyTail(status, verb, outPreamble, envelope))
       return fail(stepRc());
     return status;
   }

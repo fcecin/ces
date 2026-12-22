@@ -373,12 +373,21 @@ public:
     auto statusOut = std::make_shared<uint8_t>(0xFF);
     auto connIdOut = std::make_shared<uint64_t>(0);
     auto greetingOut = std::make_shared<std::string>();
+    // "", or the error when the server did not sign this answer to this ATTACH.
+    auto check = [server = PublicKey(serverPk_), verb,
+                  hash = ces::sigDedupHash(sig)](
+                   uint8_t status, std::span<const uint8_t> pre,
+                   std::span<const uint8_t> trailer) {
+      return ces::verifyPerOpResponse(server, verb, status, pre, hash, trailer)
+               ? std::string()
+               : std::string("the server did not sign this answer");
+    };
 
     boost::asio::post(taskIO_,
-      [strm, wireBuf, statusOut, connIdOut, greetingOut, run]() {
+      [strm, wireBuf, statusOut, connIdOut, greetingOut, run, check]() {
         boost::asio::async_write(
           *strm, boost::asio::buffer(*wireBuf),
-          [strm, wireBuf, statusOut, connIdOut, greetingOut, run]
+          [strm, wireBuf, statusOut, connIdOut, greetingOut, run, check]
           (const boost::system::error_code& ec, std::size_t) {
             if (ec) {
               run->set_value("attach write: " + ec.message()); return;
@@ -386,7 +395,7 @@ public:
             auto stBuf = std::make_shared<std::array<uint8_t, 1>>();
             boost::asio::async_read(
               *strm, boost::asio::buffer(*stBuf),
-              [strm, stBuf, statusOut, connIdOut, greetingOut, run]
+              [strm, stBuf, statusOut, connIdOut, greetingOut, run, check]
               (const boost::system::error_code& ec2, std::size_t) {
                 if (ec2) {
                   run->set_value("attach read status: " + ec2.message());
@@ -399,9 +408,10 @@ public:
                     ces::CES_PLEX_RESP_TRAILER_SIZE);
                   boost::asio::async_read(
                     *strm, boost::asio::buffer(*tr),
-                    [tr, run](const boost::system::error_code& ec3, std::size_t) {
-                      run->set_value(
-                        ec3 ? ("attach read tail: " + ec3.message()) : std::string());
+                    [tr, run, status, check](
+                      const boost::system::error_code& ec3, std::size_t) {
+                      run->set_value(ec3 ? "attach read tail: " + ec3.message()
+                                         : check(status, {}, *tr));
                     });
                   return;
                 }
@@ -410,7 +420,7 @@ public:
                 auto head = std::make_shared<std::array<uint8_t, 12>>();
                 boost::asio::async_read(
                   *strm, boost::asio::buffer(*head),
-                  [strm, head, connIdOut, greetingOut, run]
+                  [strm, head, connIdOut, greetingOut, run, check]
                   (const boost::system::error_code& ec3, std::size_t) {
                     if (ec3) {
                       run->set_value("attach read head: " + ec3.message());
@@ -428,14 +438,18 @@ public:
                       ces::CES_PLEX_RESP_TRAILER_SIZE);
                     boost::asio::async_read(
                       *strm, boost::asio::buffer(*rest),
-                      [rest, greetingLen, greetingOut, run](
+                      [head, rest, greetingLen, greetingOut, run, check](
                         const boost::system::error_code& ec4, std::size_t) {
-                        if (!ec4 && greetingLen > 0)
-                          greetingOut->assign(
-                            reinterpret_cast<const char*>(rest->data()), greetingLen);
-                        run->set_value(
-                          ec4 ? ("attach read rest: " + ec4.message())
-                              : std::string());
+                        if (ec4) {
+                          run->set_value("attach read rest: " + ec4.message());
+                          return;
+                        }
+                        ces::Bytes pre(head->begin(), head->end());
+                        pre.insert(pre.end(), rest->begin(), rest->begin() + greetingLen);
+                        greetingOut->assign(rest->begin(), rest->begin() + greetingLen);
+                        run->set_value(check(
+                          CES_OK, pre,
+                          std::span<const uint8_t>(*rest).subspan(greetingLen)));
                       });
                   });
               });
@@ -845,7 +859,10 @@ private:
     if (fut.wait_for(kBindTimeout) != std::future_status::ready)
       return "bind handshake timeout";
     auto [err, digest] = fut.get();
-    if (err.empty()) bindDigest_ = digest;
+    if (err.empty()) {
+      bindDigest_ = digest;
+      serverPk_ = hello.serverPubkey;
+    }
     return err;
   }
 
@@ -880,6 +897,7 @@ private:
   // The digest of the last bind that succeeded: the per-op sigs of the
   // channel (the ATTACH) sign it.
   BindDigest bindDigest_{};
+  minx::Hash serverPk_{};   // the key of that server
 };
 
 // Map ATTACH status → cesh exit code per spec.

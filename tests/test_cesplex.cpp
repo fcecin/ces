@@ -23,10 +23,12 @@
 #define BOOST_TEST_DYN_LINK
 #include "test_common.h"
 #include "test_echo_handler.h"
+#include "dial.h"
 
 #include <ces/cesplex/bind_client.h>
 #include <ces/cesplex/mux.h>
 #include <ces/cesplex/session.h>
+#include <ces/l2/file_client.h>
 #include <ces/l2/file_handler.h>
 #include <ces/buffer.h>
 #include <ces/ramfilestore.h>
@@ -896,6 +898,9 @@ struct LyingEndpoint {
   // Send this challenge in the hello, in place of a fresh one: the challenge
   // of a channel at another server.
   std::optional<uint64_t> forceChallenge;
+  // Answers a verb on the bound channel, from its byte and the sigDedupHash of
+  // its request. None = the endpoint reads no verb.
+  std::function<ces::Bytes(uint8_t, uint64_t)> onVerb;
   std::atomic<bool> gotBytes{false};    // a byte of a request came
   std::atomic<bool> gotSigned{false};   // the signed part of a request came
   std::atomic<bool> sawEnd{false};      // the client ended the channel
@@ -971,7 +976,32 @@ struct LyingEndpoint {
         f, std::span<const uint8_t>(claimed.data(), claimed.size()), signer);
       auto self = shared_from_this();
       boost::asio::async_write(*stream, boost::asio::buffer(reply),
-        [self](const boost::system::error_code&, std::size_t) {});
+        [self](const boost::system::error_code& ec, std::size_t) {
+          if (!ec && self->ep->onVerb) self->readVerb();
+        });
+    }
+    // [u8 verb][u32 len][len bytes][65 sig]
+    void readVerb() {
+      auto self = shared_from_this();
+      auto head = std::make_shared<std::array<uint8_t, 5>>();
+      boost::asio::async_read(*stream, boost::asio::buffer(*head),
+        [self, head](const boost::system::error_code& ec, std::size_t) {
+          if (ec) { self->ep->sawEnd = true; return; }
+          auto rest = std::make_shared<ces::Bytes>(
+            ces::Buffer::peek<uint32_t>(head->data() + 1) + ces::CES_PLEX_SIG_SIZE);
+          boost::asio::async_read(*self->stream, boost::asio::buffer(*rest),
+            [self, head, rest](const boost::system::error_code& ec2, std::size_t) {
+              if (ec2) { self->ep->sawEnd = true; return; }
+              ces::Signature sig{};
+              std::copy(rest->end() - sig.size(), rest->end(), sig.begin());
+              auto out = std::make_shared<ces::Bytes>(
+                self->ep->onVerb((*head)[0], ces::sigDedupHash(sig)));
+              boost::asio::async_write(*self->stream, boost::asio::buffer(*out),
+                [self, out](const boost::system::error_code& ec3, std::size_t) {
+                  if (!ec3) self->readVerb();
+                });
+            });
+        });
     }
   };
 
@@ -1092,6 +1122,82 @@ BOOST_AUTO_TEST_CASE(AClientRefusesATooLongNameBeforeItWrites) {
   CES_CHECK_RC_EQ(ch.select(to, name, signer), CES_ERROR_PROTO_REJECTED);
   std::this_thread::sleep_for(std::chrono::milliseconds(200));
   BOOST_CHECK(!ep.gotBytes.load());
+}
+
+// A verb takes an answer only when the server signed it for this request. An
+// answer with one changed byte, one for another request and one of another signer
+// end the verb and the channel. The next verb opens a new channel.
+BOOST_AUTO_TEST_CASE(AnAnswerThatTheServerDidNotSignFails) {
+  constexpr uint8_t kVerb = 0x33;
+  constexpr int kHonest = -1, kOtherRequest = -2, kOtherSigner = -3;
+  const ces::Bytes data{1, 2, 3, 4};
+  std::atomic<int> lie{kHonest};   // or the byte of the answer that changes
+  LyingEndpoint ep;
+  ep.onVerb = [&](uint8_t verb, uint64_t reqSigHash) {
+    ces::Bytes a = ces::buildPerOpResponse(
+      lie == kOtherSigner ? ep.otherKey : ep.key, verb, CES_OK, data,
+      reqSigHash + (lie == kOtherRequest ? 1 : 0));
+    if (lie >= 0) a[lie] ^= 1;
+    return a;
+  };
+  PlexTestPeer server;
+  server.setAcceptor([&ep, &server] { return ep.accept(server.taskIO()); });
+  const uint16_t port = server.start();
+  BOOST_REQUIRE(port != 0);
+  PlexTestPeer client;
+  BOOST_REQUIRE(client.start() != 0);
+  ces::KeyPair signer;
+  ces::CesPlexChannel ch(client.taskIO(), client.rudp());
+  CES_REQUIRE_OK(ch.select(
+    minx::SockAddr(boost::asio::ip::address_v6::loopback(), port), kCountProto, signer));
+  auto ask = [&](int how) {
+    lie = how;
+    const minx::Bytes env = ch.buildEnvelope(kVerb, ces::Bytes{9});
+    ces::Bytes resp;
+    return ch.driveVerb(kVerb, env, data.size(), nullptr, resp);
+  };
+
+  CES_CHECK_OK(ask(kHonest));
+  CES_CHECK_RC_EQ(ask(kOtherSigner), CES_ERROR_INTERNAL);
+  for (int i = 0; i < 200 && !ep.sawEnd.load(); ++i)
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  BOOST_CHECK(ep.sawEnd.load());
+  CES_CHECK_RC_EQ(ask(kOtherRequest), CES_ERROR_INTERNAL);
+  const int size = 1 + int(data.size()) + int(ces::CES_PLEX_RESP_TRAILER_SIZE);
+  for (int i = 0; i < size; ++i)
+    BOOST_CHECK_MESSAGE(ask(i) == CES_ERROR_INTERNAL, "byte " << i);
+  CES_CHECK_OK(ask(kHonest));
+}
+
+// `cesh dial` checks the answer to its ATTACH in the same way.
+BOOST_AUTO_TEST_CASE(ADialRefusesAnAnswerThatTheServerDidNotSign) {
+  const std::string hello = "hi";
+  std::atomic<int> lie{-1};
+  LyingEndpoint ep;
+  ep.onVerb = [&](uint8_t verb, uint64_t reqSigHash) {
+    ces::Bytes pre;   // [u64 conn_id][u32 greeting_len][greeting]
+    ces::Buffer::put<uint64_t>(pre, 7);
+    ces::Buffer::put<uint32_t>(pre, static_cast<uint32_t>(hello.size()));
+    pre.insert(pre.end(), hello.begin(), hello.end());
+    ces::Bytes a = ces::buildPerOpResponse(ep.key, verb, CES_OK, pre, reqSigHash);
+    if (lie >= 0) a[lie] ^= 1;
+    return a;
+  };
+  PlexTestPeer server;
+  server.setAcceptor([&ep, &server] { return ep.accept(server.taskIO()); });
+  ces::DialArgs args;
+  args.serverHost = "::1";
+  args.rpcPort = server.start();
+  BOOST_REQUIRE(args.rpcPort != 0);
+  args.pid = 1;
+  auto open = [&](int how) {
+    lie = how;
+    return ces::DialLineSession().open(args);
+  };
+  BOOST_CHECK_EQUAL(open(-1), "");
+  // A byte of the connection id, the greeting, the signature.
+  for (int byte : {8, 13, 80})
+    BOOST_CHECK_EQUAL(open(byte), "attach: the server did not sign this answer");
 }
 
 // Write [u8 verb][envelope] on `stream`, read an error response (the status,
@@ -2821,6 +2927,50 @@ BOOST_AUTO_TEST_CASE(OneBlockHoldsFewChannelsWithNoBind) {
   BOOST_CHECK(!plex.acceptInbound(at("::ffff:203.0.113.77", 2000), 1));
   BOOST_CHECK(plex.acceptInbound(at("::ffff:198.51.100.5", 2000), 1));
   io.stop();
+}
+
+namespace {
+
+// Answers a READ with a good signature and a hash of other bytes, as a client sees
+// it when a party on the path changes the bytes of a file.
+struct ChangedBytesHandler : ces::CesPlexHandler {
+  ces::CesPlexHost* host = nullptr;
+  void serve(std::shared_ptr<minx::RudpStream> stream,
+             ces::BoundChannelContext bound) override {
+    ces::CesPlexProtocol proto;
+    proto.accepts = [](uint8_t) { return true; };
+    proto.dispatch = [](std::shared_ptr<ces::CesPlexRequest> req, ces::Bytes) {
+      const std::string real = "the real content", changed = "the fake content";
+      const minx::Hash h = ces::sha256(
+        reinterpret_cast<const uint8_t*>(real.data()), real.size());
+      ces::Bytes pre;
+      ces::Buffer::put<uint64_t>(pre, real.size());
+      pre.insert(pre.end(), h.begin(), h.end());
+      req->respond(CES_OK, std::move(pre), ces::Bytes(changed.begin(), changed.end()));
+    };
+    ces::cesPlexServe(std::move(stream), std::move(bound), host, std::move(proto));
+  }
+};
+
+} // namespace
+
+// The server signs the hash of the bytes of a READ, and the client compares it.
+BOOST_AUTO_TEST_CASE(AFileReadWithChangedBytesFails) {
+  ChangedBytesHandler handler;
+  CesPlexFixture fx({}, { {"/ces/file/1", &handler} });
+  handler.host = fx.server.get();
+  ces::KeyPair signer;
+  fx.server->_brr(signer.getPublicKeyAsHash(), 10'000'000'000);
+  fx.server->_drainLogic();
+
+  ces::CesFileClient fc;
+  fc.setServerPubkey(fx.server->_serverKeyPair().getPublicKeyAsHash());
+  CES_REQUIRE_OK(fc.connect("localhost", fx.rpcPort, signer));
+  ces::Bytes got;
+  minx::Hash range{};
+  CES_CHECK_RC_EQ(fc.read("/p/x", 0, 16, got, range), CES_ERROR_INTERNAL);
+  BOOST_CHECK(got.empty());
+  fc.disconnect();
 }
 
 BOOST_AUTO_TEST_SUITE_END()

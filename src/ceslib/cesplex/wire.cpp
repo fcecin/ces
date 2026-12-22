@@ -279,27 +279,31 @@ uint64_t sigDedupHash(const Signature& sig) {
     std::span<const uint8_t>(sig.data() + 1, 8), 0);
 }
 
-ces::Bytes buildPerOpResponse(const KeyPair& serverKey,
-                              uint8_t verb,
-                              uint8_t status,
-                              std::span<const uint8_t> preamble,
-                              uint64_t reqSigHash) {
-  const uint64_t timeUs = getMicrosSinceEpoch();
-
-  // Digest binds the verb: status || verb || preamble || time_us ||
-  // req_sig_hash. verb is hashed but not emitted on the wire.
+// Digest binds the verb: status || verb || preamble || time_us ||
+// req_sig_hash. verb is hashed but not emitted on the wire.
+static minx::Hash perOpResponseDigest(uint8_t verb, uint8_t status,
+                                      std::span<const uint8_t> preamble,
+                                      uint64_t timeUs, uint64_t reqSigHash) {
   ces::Buffer hashIn;
   hashIn.put<uint8_t>(status)
         .put<uint8_t>(verb)
         .putBytes(preamble)
         .put<uint64_t>(timeUs)
         .put<uint64_t>(reqSigHash);
-  // Plain single SHA256 of the buffer — identical to ces::sha256, which is
-  // what the client recomputes to verify (kept inline so this low-level
-  // envelope module doesn't pull in a higher-layer header for it).
   minx::Hash digest;
   CryptoPP::SHA256().CalculateDigest(
       digest.data(), hashIn.data(), hashIn.size());
+  return digest;
+}
+
+ces::Bytes buildPerOpResponse(const KeyPair& serverKey,
+                              uint8_t verb,
+                              uint8_t status,
+                              std::span<const uint8_t> preamble,
+                              uint64_t reqSigHash) {
+  const uint64_t timeUs = getMicrosSinceEpoch();
+  const minx::Hash digest =
+      perOpResponseDigest(verb, status, preamble, timeUs, reqSigHash);
 
   // Wire: [status][preamble][time_us][req_sig_hash][sha256][sig].
   ces::Buffer out(
@@ -313,6 +317,29 @@ ces::Bytes buildPerOpResponse(const KeyPair& serverKey,
       std::span<const uint8_t>(digest.data(), digest.size()));
   out.put(sig);
   return std::move(out).take();
+}
+
+bool verifyPerOpResponse(const PublicKey& serverKey,
+                         uint8_t verb,
+                         uint8_t status,
+                         std::span<const uint8_t> preamble,
+                         uint64_t reqSigHash,
+                         std::span<const uint8_t> trailer) {
+  // [time_us][req_sig_hash][sha256][sig].
+  constexpr size_t kDigestOff = CES_PLEX_TIME_US_SIZE + CES_PLEX_REQ_SIG_HASH_SIZE;
+  constexpr size_t kSigOff = kDigestOff + CES_PLEX_SHA256_SIZE;
+  if (trailer.size() != CES_PLEX_RESP_TRAILER_SIZE ||
+      ces::Buffer::peek<uint64_t>(trailer, CES_PLEX_TIME_US_SIZE) != reqSigHash)
+    return false;
+  const minx::Hash digest =
+      perOpResponseDigest(verb, status, preamble,
+                          ces::Buffer::peek<uint64_t>(trailer, 0), reqSigHash);
+  if (std::memcmp(digest.data(), trailer.data() + kDigestOff, digest.size()) != 0)
+    return false;
+  Signature sig{};
+  std::memcpy(sig.data(), trailer.data() + kSigOff, sig.size());
+  return serverKey.verifySignature(
+      std::span<const uint8_t>(digest.data(), digest.size()), sig);
 }
 
 } // namespace ces
