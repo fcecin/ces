@@ -1451,6 +1451,18 @@ BOOST_AUTO_TEST_CASE(AutoexecDisableCommandIsDurable) {
   assertContains(r3.out, "Asset Updated");
 }
 
+// An --in that cannot be read is an error of the user, not a crash.
+BOOST_AUTO_TEST_CASE(ABadInTokenIsAnError) {
+  auto missing = run(cmd("ramfile put nofile --in file:no_such_file.txt --days 2"));
+  BOOST_CHECK_EQUAL(missing.exitCode, 1);
+  assertContains(missing.out, "cannot open no_such_file.txt");
+  assertNotContains(missing.out, "SIGABRT");
+
+  auto hex = run(cmd("ramfile put nofile --in hex:12xy --days 2"));
+  BOOST_CHECK_EQUAL(hex.exitCode, 1);
+  assertNotContains(hex.out, "SIGABRT");
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 // ============================================================================

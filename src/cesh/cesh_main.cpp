@@ -4,7 +4,17 @@
 #include "cesh_run.h"
 #include "platform.h"
 
+#include <exception>
+#include <iostream>
+
 int main(int argc, char* argv[]) {
   ces::platform::initConsole();
-  return ceshRun(argc, argv);
+  try {
+    return ceshRun(argc, argv);
+  } catch (const std::exception& e) {
+    std::cerr << "Error: " << e.what() << "\n";
+  } catch (...) {
+    std::cerr << "Error: unknown exception\n";
+  }
+  return 1;
 }
