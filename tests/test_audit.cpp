@@ -30,6 +30,11 @@
 
 #include <boost/asio/post.hpp>
 #include <boost/json.hpp>
+#include <boost/log/attributes/value_extraction.hpp>
+#include <boost/log/core.hpp>
+#include <boost/log/sinks/sync_frontend.hpp>
+#include <boost/log/sinks/text_ostream_backend.hpp>
+#include <boost/make_shared.hpp>
 #include <boost/test/unit_test.hpp>
 
 #include <cryptopp/aes.h>
@@ -49,6 +54,7 @@
 #include <cstring>
 #include <future>
 #include <limits>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -4904,6 +4910,49 @@ BOOST_AUTO_TEST_CASE(APaymentDoesNotStopAQuarantine) {
   friends.join();
   BOOST_CHECK(hidden);
   BOOST_CHECK(fx.isQuarantined(path));
+}
+
+// A flagged audit that acts on no file has no other trace, so the operator
+// gets a log line with the files.
+BOOST_AUTO_TEST_CASE(AReportIsInTheLogOfTheOperator) {
+  AuditFixture fx([](CesConfig& cfg) {
+    cfg.audit.enableLlm = false;
+    cfg.audit.action = "report";
+  });
+  AuditStage0Rule kw;
+  kw.id = "kw_report";
+  kw.kind = "keyword_flag";
+  kw.pattern = "REPORT_ONLY_MARKER";
+  kw.category = "abuse";
+  kw.score = 950;
+  fx.server->auditHandler()->addStage0Rule(kw);
+  fx.putFile(fx.aliceKey, "/p/reported.txt", "a text with REPORT_ONLY_MARKER");
+
+  namespace bl = boost::log;
+  using Backend = bl::sinks::text_ostream_backend;
+  auto text = boost::make_shared<std::ostringstream>();
+  auto backend = boost::make_shared<Backend>();
+  backend->add_stream(text);
+  auto sink = boost::make_shared<bl::sinks::synchronous_sink<Backend>>(backend);
+  sink->set_formatter([](const bl::record_view& rec, bl::formatting_ostream& os) {
+    if (auto m = bl::extract<std::string>("Message", rec)) os << m.get();
+    if (auto f = bl::extract<std::string>("files", rec)) os << " files=" << f.get();
+  });
+  bl::core::get()->add_sink(sink);
+  blog::set_level("audit", blog::warning);
+  auto rep = fx.runViaWire(
+      fx.bobKey, "audit.submit(audit.read('/p/reported.txt'))");
+  blog::set_level("audit", blog::fatal);
+  bl::core::get()->remove_sink(sink);
+  sink->flush();
+
+  BOOST_CHECK_EQUAL(rep.verdict, "flagged");
+  BOOST_CHECK_EQUAL(rep.action, "report");
+  BOOST_CHECK(!fx.isQuarantined("/p/reported.txt"));
+  BOOST_CHECK_MESSAGE(
+      text->str().find("audit: flagged") != std::string::npos &&
+          text->str().find("/p/reported.txt") != std::string::npos,
+      "no log line for the report: " + text->str());
 }
 
 BOOST_AUTO_TEST_SUITE_END()

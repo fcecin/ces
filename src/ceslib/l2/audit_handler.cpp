@@ -1592,11 +1592,13 @@ AuditDslRunResult AuditHandler::runScript(const minx::Hash& payer,
   class HostBridge final : public AuditDslHost {
    public:
     HostBridge(AuditHandler& h, const minx::Hash& payer,
-               const std::string& payerHex, const std::string& scriptSha,
+               const std::string& payerHex, const std::string& script,
+               const std::string& scriptSha,
                const std::string& policyText, const std::string& policySha)
         : h_(h),
           payer_(payer),
           payerHex_(payerHex),
+          script_(script),
           scriptSha_(scriptSha),
           policyText_(policyText),
           policySha_(policySha) {}
@@ -1888,6 +1890,7 @@ AuditDslRunResult AuditHandler::runScript(const minx::Hash& payer,
               /*explicitSha256Block=*/explicitArtifactShaBlock);
           v.detail = "stage0_flagged";
         }
+        logIfNotActed(sub, v, s0Score, s0Category, s0Reason);
         return v;
       }
 
@@ -1965,6 +1968,7 @@ AuditDslRunResult AuditHandler::runScript(const minx::Hash& payer,
               /*allowAutoBlocklist=*/llmCanInspect);
           v.detail = "llm_flagged";
         }
+        logIfNotActed(sub, v, lres.score, lres.category, lres.reason);
         return v;
       }
 
@@ -1979,6 +1983,25 @@ AuditDslRunResult AuditHandler::runScript(const minx::Hash& payer,
     }
 
    private:
+    // The file handler logs each file that it quarantines or deletes. A flagged
+    // audit that acts on no file has only this line for the operator. The
+    // script holds the keys that open the files.
+    void logIfNotActed(const AuditSubmission& sub, const AuditVerdict& v,
+                       uint32_t score, const std::string& category,
+                       const std::string& reason) const {
+      if (v.filesActed > 0) return;
+      std::string files;
+      for (const auto& s : sub.sources) {
+        if (!files.empty()) files.push_back(' ');
+        files += sanitizeUtf8Str(s.path, 512, true);
+      }
+      const std::string script = sanitizeUtf8Str(script_, 4096, true);
+      LOGWARNING << "audit: flagged, no file acted on"
+                 << SVAL("action", v.action) << SVAL("detail", v.detail)
+                 << VAR(score) << SVAR(category) << SVAR(reason) << SVAR(files)
+                 << SVAL("payer", payerHex_) << SVAR(script);
+    }
+
     struct CachedMeta {
       uint64_t size = 0;
       std::string sha;
@@ -2014,6 +2037,7 @@ AuditDslRunResult AuditHandler::runScript(const minx::Hash& payer,
     AuditHandler& h_;
     minx::Hash payer_;
     std::string payerHex_;
+    const std::string& script_;   // of runScript, which outlives this object
     std::string scriptSha_;
     std::string policyText_;
     std::string policySha_;
@@ -2022,7 +2046,8 @@ AuditDslRunResult AuditHandler::runScript(const minx::Hash& payer,
     uint64_t diskBytesRead_ = 0;
   };
 
-  HostBridge bridge(*this, payer, payerHex, scriptSha, policyText, policySha);
+  HostBridge bridge(*this, payer, payerHex, script, scriptSha, policyText,
+                    policySha);
   return runAuditDsl(script, bridge, &stopped_);
 }
 
