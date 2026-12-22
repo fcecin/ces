@@ -582,16 +582,15 @@ ThinkOutcome ThinkHandler::callAndSettle(Job& job, ThinkBackend& backend,
   uint64_t reserved = 0;
   const uint16_t mult = subsidy_->reserve(expected, reserved);  // 10000 = full
   const uint64_t hold = fullHold - reserved;
-  // List the hold before the burn, so no exhaustion check sees the account
-  // without it.
-  server->accountHolds().add(payer.account, hold);
+  // List the hold in the transaction that burns it, so no exhaustion check sees
+  // one without the other.
   bool held = false;
   server->_l2Transact([&](LedgerTxn& tx) {
     held = tx.debitAccount(payer.account, hold);   // burned; the unused part returns
+    if (held) server->accountHolds().add(payer.account, hold);
   });
   ThinkOutcome o;
   if (!held) {
-    server->accountHolds().remove(payer.account, hold);
     subsidy_->release(reserved);
     o.status = CES_ERROR_INSUFFICIENT_BALANCE;
     return o;

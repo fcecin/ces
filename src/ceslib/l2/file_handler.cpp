@@ -1367,6 +1367,22 @@ debitProgramAccount(CesServer* server, const Sidecar& sc, uint64_t amount) {
           static_cast<uint64_t>(r.newBalance < 0 ? 0 : r.newBalance)};
 }
 
+// True when the file's program account has `need`, with the credits that a call in
+// flight holds for it. One ledger transaction reads both, because a call can end,
+// with its refund, right after an earlier look at the balance.
+bool coveredWithHold(CesServer* server, const Sidecar& sc, uint64_t need) {
+  if (!server || !sidecarHasProgramAccount(sc)) return false;
+  minx::Hash prog{};
+  std::memcpy(prog.data(), sc.program_pubkey.data(), 32);
+  bool covered = false;
+  server->_l2Transact([&](ces::LedgerTxn& t) {
+    const int64_t bal = t.balance(prog);
+    covered = static_cast<__uint128_t>(bal > 0 ? bal : 0) +
+                server->accountHolds().of(prog) >= need;
+  });
+  return covered;
+}
+
 // Credit `amount` into the file's program account. Creates the
 // account from thin air if missing (server-mediated mint).
 void creditProgramAccount(CesServer* server, const Sidecar& sc, uint64_t amount) {
@@ -1381,7 +1397,7 @@ enum class ServiceDebit { Paid, Deferred, Short };
 // Debit `amount` from the wallet of a service in one ledger transaction, and
 // leave `reserve` there. A debit that cannot leave it takes nothing, or the
 // credits above the reserve with `collectPartial`. The transaction reads the
-// holds with the balance. A call lists its hold before the burn and removes it
+// holds with the balance. A call lists its hold with the burn and removes it
 // after the refund, so the sum is never too low.
 ServiceDebit debitServiceWallet(CesServer* server, const Sidecar& sc,
                                 uint64_t amount, uint64_t reserve,
@@ -1598,9 +1614,7 @@ bool chargeRentOrDelete(CesServer* server,
     // A call in flight holds credits of this account that come back when it
     // ends. When they cover the shortfall, the rent waits: it stays owed and
     // the next charge takes it.
-    if (static_cast<uint64_t>(std::max<int64_t>(r.newBalance, 0)) +
-        heldFor(server, sc) >= owed)
-      return true;
+    if (coveredWithHold(server, sc, owed)) return true;
     // Exhausted. Delete content + sidecar, update store meta, and notify.
     removeMeteredFile(server, dir, cPath, sPath, sc);
     return false;
@@ -3693,8 +3707,7 @@ uint64_t gcReclaim(CesServer* server, const std::string& dir, int64_t feeRent) {
       const bool ttlDead = (s.type == kFileTypeFlat) &&
                            isQuarantineTtlExpired(s, now, server);
       uint64_t owed = owedRentOf(s, feeRent, now, indexNow);
-      uint64_t bal = server ? readProgramAccountBalance(server, s) : 0;
-      const bool rentDead = (owed > bal + heldFor(server, s));
+      const bool rentDead = owed > 0 && !coveredWithHold(server, s, owed);
       const bool reservedBanned = s.quarantined && isReservedPublicPath(s.name);
       // For quarantined /p/cas/ and /p/key/ ban records whose rent ran out before
       // quarantineTtlHours: reclaim the content bytes immediately so banned files
@@ -3834,14 +3847,16 @@ void deleteExhaustedSource(CesServer* server, const std::string& sourceName) {
 }
 
 // The flag is set iff the SOURCE itself could not pay (so the adapter knows to
-// delete the exhausted source). A target-side INSUFFICIENT leaves it clear.
-inline L2Billing sourceBilling(minx::Hash sourceProg, bool metered,
-                               bool* sourceInsufficient) {
-  return [sourceProg, metered, sourceInsufficient]
+// delete the exhausted source). A target-side INSUFFICIENT leaves it clear, and so
+// does a hold: a call in flight gives its credits back.
+inline L2Billing sourceBilling(CesServer* server, minx::Hash sourceProg,
+                               bool metered, bool* sourceInsufficient) {
+  return [server, sourceProg, metered, sourceInsufficient]
          (ces::LedgerTxn& t, uint64_t cost) -> L2ChargeResult {
     if (!metered) return { CES_OK, false, false };     // /s/ unmetered
     if (!t.debitAccount(sourceProg, cost)) {
-      if (sourceInsufficient) *sourceInsufficient = true;
+      if (sourceInsufficient)
+        *sourceInsufficient = server->accountHolds().of(sourceProg) == 0;
       return { CES_ERROR_INSUFFICIENT_BALANCE, false };
     }
     return { CES_OK, false };
@@ -3912,7 +3927,7 @@ void execWithSource(CesServer* server, const FileExecReq& req,
   bool sourceInsufficient = false;
   L2Billing bill = serviceAboveReserveBilling(
     server, req.sourceName,
-    sourceBilling(srcProg, metered, &sourceInsufficient),
+    sourceBilling(server, srcProg, metered, &sourceInsufficient),
     srcProg, metered);
   FileExecResp r = run(std::move(bill), srcProg, metered);
   // Delete the source only when the SOURCE itself ran out (not a target-side
@@ -4074,7 +4089,7 @@ void execCreate(CesServer* server, FileExecReq req,
     bool sourceInsufficient = false;
     L2Billing bill = serviceAboveReserveBilling(
       server, req.sourceName,
-      sourceBilling(srcProg, metered, &sourceInsufficient),
+      sourceBilling(server, srcProg, metered, &sourceInsufficient),
       srcProg, metered);
     CreateOutcome out = createCore(
       server, req.name, req.size, req.pricePerKb, req.initialDeposit,
@@ -4200,7 +4215,7 @@ void execKvCreate(CesServer* server, FileExecReq req,
     bool sourceInsufficient = false;
     L2Billing bill = serviceAboveReserveBilling(
       server, req.sourceName,
-      sourceBilling(srcProg, metered, &sourceInsufficient),
+      sourceBilling(server, srcProg, metered, &sourceInsufficient),
       srcProg, metered);
     CreateOutcome out = createCore(
       server, req.name, /*size=*/0, req.pricePerKb, req.initialDeposit,
@@ -5303,7 +5318,7 @@ bool FileHandler::debitBalance(const std::string& name, uint64_t amount,
   // A call in flight holds credits of this account that come back when it
   // ends. When they cover the shortfall the file stays: the debit fails and
   // the caller can try again later.
-  if (insufficient && debit.newBalance + heldFor(server, sc) >= amount) {
+  if (insufficient && coveredWithHold(server, sc, amount)) {
     if (deferred) *deferred = true;
     return false;
   }
@@ -6255,8 +6270,7 @@ size_t FileHandler::sweepQuarantine() {
     bool rentDead = false;
     if (!ttlDead && hasProgramAccount(sc.type)) {
       uint64_t owed = owedRentOf(sc, feeRent, now, indexNow);
-      uint64_t bal = readProgramAccountBalance(server_, sc);
-      rentDead = (owed > bal + heldFor(server_, sc));
+      rentDead = owed > 0 && !coveredWithHold(server_, sc, owed);
     }
     if (!ttlDead && !rentDead) continue;
 

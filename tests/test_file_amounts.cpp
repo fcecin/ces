@@ -8,13 +8,17 @@
 #include <ces/keys.h>
 #include <ces/l2/file_client.h>
 #include <ces/l2/file_handler.h>
+#include <ces/l2/ledger_txn.h>
 #include <ces/server.h>
+#include <ces/util/sync_call.h>
 
 #include <boost/test/unit_test.hpp>
 
+#include <atomic>
 #include <cstring>
 #include <future>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace ces;
@@ -455,6 +459,47 @@ BOOST_AUTO_TEST_CASE(AProgramThatDeletesItsFilePaysItsOwner) {
                  before + static_cast<int64_t>(balance / 2));
   CesFileClient::StatInfo st{};
   BOOST_CHECK_EQUAL(mine.stat(name, st), CES_ERROR_FILE_NOT_FOUND);
+}
+
+// The end of a think call gives the refund and then takes its hold off the
+// list. A debit that fails at that moment must see one of the two.
+BOOST_AUTO_TEST_CASE(ADebitAtTheEndOfACallKeepsTheProgram) {
+  const std::string source = home + "bot.lua", name = home + "notes.txt";
+  make(source);
+  make(name);
+  FileHandler* fh = server->fileHandler();
+  std::array<uint8_t, 32> pk{};
+  BOOST_REQUIRE(fh->readProgramPubkey(source, pk));
+  minx::Hash prog;
+  std::memcpy(prog.data(), pk.data(), pk.size());
+
+  // One call after the other. Each holds all but 10'000, less than one verb.
+  std::atomic<bool> stop{false};
+  std::thread calls([&] {
+    while (!stop.load()) {
+      const int64_t bal = server->_l2ProgramAccountBalanceSync(prog);
+      if (bal <= 10'000) continue;
+      const uint64_t hold = static_cast<uint64_t>(bal) - 10'000;
+      server->accountHolds().add(prog, hold);
+      bool held = false;
+      server->_l2Transact([&](LedgerTxn& t) { held = t.debitAccount(prog, hold); });
+      if (held)
+        server->_l2Transact([&](LedgerTxn& t) { t.credit(prog, static_cast<int64_t>(hold)); });
+      server->accountHolds().remove(prog, hold);
+    }
+  });
+  bool kept = true;
+  int round = 0;
+  for (; round < 2000 && kept; ++round) {   // about 40'000 a round, of 100'000'000
+    FileExecReq r = req(kRead, name, owner);
+    r.sourceName = source;
+    exec(r);
+    runSync(server->_rpcTaskIOExecutor(), [&] { return fh->debitBalance(source, 20'000); });
+    kept = fh->readProgramPubkey(source, pk);
+  }
+  stop = true;
+  calls.join();
+  BOOST_CHECK_MESSAGE(kept, "the program is gone after round " << round);
 }
 
 BOOST_AUTO_TEST_SUITE_END()
