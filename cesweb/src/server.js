@@ -413,8 +413,10 @@ export function createGateway(config, deps = {}) {
       if (!prep.ok) return rejectUpgrade(socket, prep.status || 502, prep.reason || 'Bad Gateway');
 
       const handshake = buildWsHandshake(req, route, config.domain);
-      handedOff = true;
+      // ws does not call back when it refuses the handshake, or when the client
+      // already left. The slot then goes back in `finally`.
       wss.handleUpgrade(req, socket, head, (ws) => {
+        handedOff = true;
         progWs.handle(ws, { ...prep, handshake }, { ip }, reservation);
       });
     } catch (err) {

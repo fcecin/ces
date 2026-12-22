@@ -417,3 +417,59 @@ test('bounded pending queue rejects > 16 frames while spawning and teardown esca
     cleanup();
   }
 });
+
+test('an upgrade that never opens gives its slot back: bad handshake and a client that left', async () => {
+  const { cfg, dir, cleanup } = makeTemp();
+  const fakeDial = createFakeDialScript(dir, 'echo');
+  let releaseResolve;
+  const resolveGate = new Promise((r) => { releaseResolve = r; });
+  const fakeRpc = {
+    async ping() { return { status: 'ok', rpcPort: 53831, serverPublicKey: 'bb'.repeat(32) }; },
+    async serviceResolve(_n, target) {
+      if (target === 'slow') await resolveGate;
+      return { exists: true, isService: true, state: 'online', acceptsConn: true, canWake: true, path: `/p/${target}` };
+    },
+    async close() {},
+  };
+  const resolver = new NodeResolver({ node: cfg.node, rpc: fakeRpc });
+  const serviceProxy = new ServiceProxy({ config: cfg, resolver, rpc: fakeRpc });
+  const progWs = new ProgWsManager({ cesh: fakeDial, resolver, serviceProxy, log: () => {} });
+  const gw = createGateway(cfg, { rpc: fakeRpc, resolver, serviceProxy, progWs, log: () => {} });
+  const { port } = await gw.listen();
+
+  const upgrade = (target, headers) => {
+    const sock = net.connect(port, '127.0.0.1');
+    sock.on('error', () => {});
+    sock.resume();
+    const closed = new Promise((r) => sock.on('close', r));
+    sock.write(
+      `GET /service/${target}/ws HTTP/1.1\r\nHost: 127.0.0.1\r\n` +
+      `Upgrade: websocket\r\nConnection: Upgrade\r\n${headers}\r\n`,
+    );
+    return { sock, closed };
+  };
+
+  try {
+    // 1. No Sec-WebSocket-Key: ws answers 400 and does not call back.
+    await upgrade('a', 'Sec-WebSocket-Version: 13\r\n').closed;
+    assert.equal(progWs.reservedTotal, 0, 'a refused handshake must not keep a slot');
+    assert.equal(progWs.perIp.size, 0);
+
+    // 2. The visitor closes the tab (a FIN, no reset) while the lookup waits.
+    const left = upgrade(
+      'slow',
+      'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n',
+    );
+    await new Promise((r) => setTimeout(r, 40));
+    left.sock.end();
+    await new Promise((r) => setTimeout(r, 40));
+    releaseResolve();
+    await left.closed;
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(progWs.reservedTotal, 0, 'a visitor that left must not keep a slot');
+    assert.equal(progWs.perIp.size, 0);
+  } finally {
+    await gw.close();
+    cleanup();
+  }
+});
