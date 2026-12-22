@@ -1363,6 +1363,19 @@ BOOST_AUTO_TEST_CASE(KeysAddNoSaveWarns) {
   assertNotContains(saved.out, "NOT saved");
 }
 
+// A --server on the command line has priority over $CESH_PROXY too. A proxy
+// leads to its own server, and not to the one that the person typed.
+BOOST_AUTO_TEST_CASE(ServerFlagBeatsTheProxyOfTheEnvironment) {
+  const std::string here = "localhost:" + std::to_string(serverPort);
+  const std::string pre = "CESH_PROXY=127.0.0.1:1 " + ceshBin + " -l fatal --tries 1 ";
+  auto flag = run(inTempDir(pre + "--server " + here + " query " + fundedPubHex()));
+  BOOST_CHECK_EQUAL(flag.exitCode, 0);
+  assertContains(flag.out, "10000000000");
+  // With no --server, the proxy of the environment is used, and fails here.
+  auto env = run(inTempDir("CESH_SERVER=" + here + " " + pre + "query " + fundedPubHex()));
+  BOOST_CHECK_EQUAL(env.exitCode, 1);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 // ============================================================================

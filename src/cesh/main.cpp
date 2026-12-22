@@ -1098,9 +1098,12 @@ int ceshRun(int argc, char* argv[]) {
 
   // ---- Resolve server / proxy: a flag on the command line, else the env ----
 
-  if (const char* e = std::getenv("CESH_SERVER"); e && app.get_option("--server")->count() == 0)
+  // A --server on the command line is the choice of this one command, so it has
+  // priority over $CESH_PROXY too: a proxy leads to its own server only.
+  const bool serverGiven = app.get_option("--server")->count() > 0;
+  if (const char* e = std::getenv("CESH_SERVER"); e && !serverGiven)
     server_arg = e;
-  if (const char* e = std::getenv("CESH_PROXY"); e && app.get_option("--proxy")->count() == 0)
+  if (const char* e = std::getenv("CESH_PROXY"); e && !serverGiven && app.get_option("--proxy")->count() == 0)
     proxy_arg = e;
 
   if (cmd_rpc->parsed()) return runRpc();
