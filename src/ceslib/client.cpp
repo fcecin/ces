@@ -1,4 +1,5 @@
 #include <ces/client.h>
+#include <ces/keyname.h>
 
 #include <minx/blog.h>
 LOG_MODULE("ccl");
@@ -797,6 +798,12 @@ uint8_t CesClient::queryKeyName(const Hash& key, ces::Bytes& outName,
 
 uint8_t CesClient::queryKeyNameByName(const ces::Bytes& name, Hash& outKey,
                                       bool& outFound) {
+  // Nobody has a name of more than 32 bytes. It does not go to the server: it can
+  // be a private key that a person typed in place of a public key.
+  if (name.size() > KEYNAME_NAME_BYTES) {
+    outFound = false;
+    return CES_OK;
+  }
   if (!ensureServerTicket())
     return CES_ERROR_INTERNAL;
   CesQueryKeyNameByName req;

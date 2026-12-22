@@ -267,4 +267,20 @@ BOOST_FIXTURE_TEST_CASE(DailyRentReclaimsAndRebuildsReverse, CesFixture) {
   BOOST_CHECK(!found);
 }
 
+// Nobody has a name of more than 32 bytes. A longer text can be a private key
+// that a person typed by mistake, so the client answers it and sends nothing.
+BOOST_FIXTURE_TEST_CASE(ATextThatIsTooLongForANameStaysHere, CesFixture) {
+  const std::string longest(32, 'n');
+  BOOST_REQUIRE_EQUAL(client->registerKeyName(nb(longest.c_str())), CES_OK);
+  Hash key{};
+  bool found = false;
+  BOOST_CHECK_EQUAL(client->queryKeyNameByName(nb(longest.c_str()), key, found), CES_OK);
+  BOOST_CHECK(found);
+
+  const std::string walletLine = "00" + clientKey.getPrivateKeyHexStr();
+  found = true;
+  BOOST_CHECK_EQUAL(client->queryKeyNameByName(nb(walletLine.c_str()), key, found), CES_OK);
+  BOOST_CHECK(!found);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
