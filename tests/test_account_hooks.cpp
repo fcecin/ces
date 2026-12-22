@@ -457,6 +457,45 @@ BOOST_AUTO_TEST_CASE(HookGasAndScheduledRunKeepTheNonce) {
   BOOST_CHECK_EQUAL(nonce(send), sendNonce);
 }
 
+// Code of a stranger in a hook has the refill ceiling and nothing else: it cannot
+// give away an asset of the account that installed it.
+BOOST_AUTO_TEST_CASE(ForeignHookCannotGiveAwayAssets) {
+  const minx::Hash recvKey = recv.getPublicKeyAsHash(), sendKey = send.getPublicKeyAsHash();
+  const HashPrefix recvPfx = Account::getMapKey(recvKey), sendPfx = Account::getMapKey(sendKey);
+  minx::Hash mine;
+  mine.fill(0x61);
+  BOOST_REQUIRE_EQUAL(server->createAsset(recvKey, recvPfx, mine, AssetData{}, 5, 0),
+                      static_cast<int>(CES_OK));
+
+  // The immutable program of `send`: it gives `mine` to `send`.
+  VmProgram p;
+  Region key = p.allocHash();
+  Region to = p.allocHashPrefix();
+  p.sysRefill({Imm(1'000'000)});
+  p.writeBytesToIo(key.cell, mine.data(), 32);
+  p.writeBytesToIo(to.cell, sendPfx.data(), 8);
+  p.sysGiveAsset({key, to});
+  p.term();
+  minx::Hash trigger;
+  trigger.fill(0x62);
+  BOOST_REQUIRE_EQUAL(
+    server->createAsset(sendKey, sendPfx, trigger, p.buildBootBlock(),
+                        assetBalance(5, false, false, /*immutable=*/true), 0),
+    static_cast<int>(CES_OK));
+  server->_drainLogic();
+
+  AliasData sidecar{};
+  std::memcpy(sidecar.data(), trigger.data(), KEY_SIZE);
+  ces::Buffer::pokeLE<uint64_t>(sidecar.data() + 32, 2'000'000);
+  uint32_t id = 0;
+  BOOST_REQUIRE_EQUAL(setAliasOpContent(*server, recvKey, ALIAS_OP_HOOK_WATCH, sidecar, id),
+                      static_cast<int>(CES_OK));
+  server->_drainLogic();
+
+  BOOST_REQUIRE_EQUAL(sendToRecv(kAbove), static_cast<int>(CES_OK));
+  BOOST_CHECK(server->_adminQueryAsset(mine).owner == recvPfx);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 // ---------------------------------------------------------------------------

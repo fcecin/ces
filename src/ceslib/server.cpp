@@ -599,6 +599,7 @@ public:
       : server_(server),
         caller_(setup.callerPrefix),
         programOwnerPrefix_(setup.programOwnerPrefix),
+        assetWriter_(setup.assetWriterPrefix),
         saveAccountFn_(setup.saveAccountFn),
         saveAssetFn_(setup.saveAssetFn),
         saveAliasFn_(setup.saveAliasFn),
@@ -836,7 +837,7 @@ public:
     auto it = server_.assets_->find(key);
     if (it == server_.assets_->end()) return CES_ERROR_ASSET_NOT_FOUND;
     uint8_t authRc = checkAssetWriteAuth(
-      it->second, caller_, programOwnerPrefix_, this->selfAssetKey);
+      it->second, assetWriter_, programOwnerPrefix_, this->selfAssetKey);
     if (authRc != CES_OK) return authRc;
     maybeSaveAsset(key);
     it->second.setContent(content);
@@ -853,7 +854,7 @@ public:
     // permits programOwner and asset-owned chains, not just strict caller
     // ownership the way the wire CES_UPDATE_ASSET_META does.
     uint8_t authRc = checkAssetWriteAuth(
-      it->second, caller_, programOwnerPrefix_, this->selfAssetKey);
+      it->second, assetWriter_, programOwnerPrefix_, this->selfAssetKey);
     if (authRc != CES_OK) return authRc;
     maybeSaveAsset(key);
     if (newOwner != it->second.getOwnerId())
@@ -904,7 +905,7 @@ public:
     auto it = server_.assets_->find(key);
     if (it == server_.assets_->end()) return CES_ERROR_ASSET_NOT_FOUND;
     uint8_t authRc = checkAssetWriteAuth(
-      it->second, caller_, programOwnerPrefix_, this->selfAssetKey);
+      it->second, assetWriter_, programOwnerPrefix_, this->selfAssetKey);
     if (authRc != CES_OK) return authRc;
     maybeSaveAsset(key);
     if (newOwner != it->second.getOwnerId())
@@ -1126,6 +1127,7 @@ private:
   CesServer& server_;
   HashPrefix caller_;
   HashPrefix programOwnerPrefix_;
+  HashPrefix assetWriter_;
   std::function<void(const HashPrefix&)>                 saveAccountFn_;
   std::function<void(const minx::Hash&)>                 saveAssetFn_;
   std::function<void(uint32_t)>                          saveAliasFn_;
@@ -4670,6 +4672,9 @@ CesServer::VmRunResult CesServer::executeVmRun(const VmRunRequest& req) {
   VmHostSetup setup;
   setup.callerPrefix = req.callerPrefix;
   setup.programOwnerPrefix = req.programOwnerPrefix;
+  // freeBudget marks a hook run: nobody signed it.
+  setup.assetWriterPrefix =
+    req.freeBudget ? req.programOwnerPrefix : req.callerPrefix;
   setup.saveAccountFn = [&](const HashPrefix& id) { saveAccount(id); };
   setup.saveAssetFn = [&](const minx::Hash& key) { saveAsset(key); };
   setup.saveAliasFn = [&](uint32_t id) { saveAlias(id); };

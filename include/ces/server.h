@@ -1882,6 +1882,10 @@ private:
   struct VmHostSetup {
     HashPrefix callerPrefix;
     HashPrefix programOwnerPrefix;
+    // The account whose assets the run may write besides those of its
+    // principal: the caller, who signed the run. A hook run has no signer, so
+    // it is the principal there (empty for a gate and for foreign code).
+    HashPrefix assetWriterPrefix;
 
     // Hook called before mutating an account. Empty = no undo tracking.
     std::function<void(const HashPrefix&)> saveAccountFn;
