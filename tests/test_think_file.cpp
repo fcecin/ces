@@ -7,6 +7,7 @@
 #define BOOST_TEST_DYN_LINK
 #include "test_common.h"
 #include "test_compute_wait.h"
+#include "test_e2e_common.h"
 
 #include <ces/keys.h>
 #include <ces/server.h>
@@ -74,6 +75,7 @@ struct EchoBackend : ThinkBackend {
 struct ThinkFileFixture {
   fs::path dir;
   std::unique_ptr<CesServer> server;
+  uint16_t mainPort = 0;
   uint16_t rpcPort = 0;
   KeyPair owner, other;
   std::shared_ptr<EchoBackend> backend = std::make_shared<EchoBackend>();
@@ -97,7 +99,7 @@ struct ThinkFileFixture {
     cfg.thinkFeeOut = 2'000'000;
     cfg.thinkMaxOutTokens = 100;
     server = std::make_unique<CesServer>(cfg);
-    server->start(0);
+    mainPort = server->start(0);
     rpcPort = server->_rpcBoundPort();
     server->thinkHandler()->_testSetBackend(backend);
     server->_brr(owner.getPublicKeyAsHash(), 10'000'000'000);
@@ -350,6 +352,18 @@ BOOST_AUTO_TEST_CASE(APriceNobodyCanPay) {
                         price << ": " << before.fileBalance << " to " << after.fileBalance);
   }
   BOOST_CHECK_EQUAL(backend->calls.load(), 0);
+}
+
+// `cesh think --file` takes the short names of the file commands.
+BOOST_AUTO_TEST_CASE(Cesh_ABareNameIsInTheHomeOfTheSigner) {
+  putFile(chat(), "og|");
+  const auto r = ces::e2e::runShell(
+    "CESH_WALLET=\"00" + owner.getPrivateKeyHexStr() + "\" " +
+    ces::e2e::findCeshBinary() + " --server localhost:" + std::to_string(mainPort) +
+    " --rpc-port " + std::to_string(rpcPort) +
+    " -l fatal think --file chat.txt 'hi!'", 60);
+  BOOST_CHECK_EQUAL(r.exitCode, 0);
+  BOOST_CHECK_EQUAL(getFile(chat()), "og|hi!Hello there!");
 }
 
 BOOST_AUTO_TEST_SUITE_END()

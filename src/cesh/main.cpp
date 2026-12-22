@@ -3525,7 +3525,8 @@ int ceshRun(int argc, char* argv[]) {
 
       if (cmd_msend->parsed()) {
         uint8_t src = mc.send(mail_to_arg, mail_subject_arg, mail_body_data,
-                              mail_attach_arg);
+                              mail_attach_arg.empty() ? mail_attach_arg
+                                                      : remotePath(mail_attach_arg));
         if (src != CES_OK) {
           std::cerr << "SEND Failed: " << errorString(src) << "\n";
           return 1;
@@ -3598,6 +3599,8 @@ int ceshRun(int argc, char* argv[]) {
         return 1;
       }
 
+      // "" stays "": no conversation file.
+      if (!think_file_arg.empty()) think_file_arg = remotePath(think_file_arg);
       std::string reply;
       uint64_t charged = 0;
       bool endsInNewline = true;

@@ -183,6 +183,18 @@ BOOST_AUTO_TEST_CASE(SendForeignAttachmentFails) {
   BOOST_CHECK(!rec.got);
 }
 
+// A bare name is a file in the home of the signer, as in the file commands.
+BOOST_AUTO_TEST_CASE(SendWithAttachmentByItsBareName) {
+  putFile("/h/" + ownerHex() + "/note.txt", "ATTACH-DATA");
+  RunResult r = ceshMail(
+    "--to u@example.com --subject S --in text:T --attach note.txt");
+  BOOST_CHECK_EQUAL(r.exitCode, 0);
+  BOOST_REQUIRE(waitGot());
+  std::lock_guard<std::mutex> lk(rec.mu);
+  BOOST_CHECK_EQUAL(rec.last.attachmentName, "note.txt");
+  BOOST_CHECK_EQUAL(rec.last.attachmentData, "ATTACH-DATA");
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 #endif  // CES_MAIL
