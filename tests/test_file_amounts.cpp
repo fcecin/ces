@@ -117,6 +117,25 @@ struct FileAmountsFixture {
 
 BOOST_FIXTURE_TEST_SUITE(FileAmountTests, FileAmountsFixture)
 
+// The name of a file is a text in its sidecar. A name with line breaks and quotes
+// stays a text, so it cannot name another owner or the account of a stranger.
+BOOST_AUTO_TEST_CASE(ANameCannotWriteTheSidecar) {
+  const std::string mineHex = owner.getPublicKeyHexStr();
+  const std::string strangerHex = other.getPublicKeyHexStr();
+  const std::string name =
+      "/p/x'''\nversion=5\nsize=1\nprice_per_kb=0\nowner_pubkey='" + mineHex +
+      "'\n#/#\nprogram_pubkey='" + strangerHex + "'\nprogram_privkey='" +
+      mineHex + "'\n[z]\nq='''";
+  const minx::Hash stranger = other.getPublicKeyAsHash();
+  const int64_t before = server->_l2ProgramAccountBalanceSync(stranger);
+  uint64_t bal = 0, cost = 0, left = 0;
+  CES_REQUIRE_OK(mine.create(name, 1, 0, 100'000'000, bal, cost));
+  BOOST_CHECK_LE(balanceOf(name), 100'000'000u);
+  BOOST_CHECK_EQUAL(mine.withdraw(name, 5'000'000'000, left),
+                    CES_ERROR_INSUFFICIENT_BALANCE);
+  BOOST_CHECK_EQUAL(server->_l2ProgramAccountBalanceSync(stranger), before);
+}
+
 // A price above all that an account can hold refuses the read, for a reader on
 // the wire, for an account in the server (builtin:think) and for a program. The
 // file gets nothing.

@@ -962,10 +962,8 @@ void indexSidecar(FileHandler* fh, const Sidecar& sc) {
 }
 
 bool writeSidecar(const std::filesystem::path& path, const Sidecar& s) {
-  // Serialize through tomlplusplus (symmetric with readSidecar) so name is
-  // escaped. A hand-rolled `key = "val"` dump corrupts the sidecar when that
-  // field contains quotes or newlines, which it can:
-  // validateCesFileName only filters '/' and NUL.
+  // Serialize through tomlplusplus (symmetric with readSidecar). A name can have
+  // quotes and line breaks: validateCesFileName only filters '/' and NUL.
   toml::table tbl;
   tbl.insert_or_assign("version", static_cast<int64_t>(s.version));
   tbl.insert_or_assign("name", s.name);
@@ -1033,7 +1031,12 @@ bool writeSidecar(const std::filesystem::path& path, const Sidecar& s) {
     std::error_code permEc;
     std::filesystem::permissions(tmp, std::filesystem::perms::owner_read |
                                         std::filesystem::perms::owner_write, permEc);
-    f << tbl << '\n';
+    // One line for each key, with escapes. By default the formatter writes a text with
+    // line breaks raw between ''', and a name with ''' in it goes on with its own keys.
+    using Fmt = toml::toml_formatter;
+    f << Fmt{tbl, Fmt::default_flags & ~(toml::format_flags::allow_literal_strings |
+                                         toml::format_flags::allow_multi_line_strings)}
+      << '\n';
     f.flush();   // a full disk shows only here
     written = f.good();
   }
