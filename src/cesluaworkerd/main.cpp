@@ -2903,7 +2903,9 @@ int lua_chan_send(lua_State* L) {
       return 1;
     }
   }
-  if (ch->queue.size() >= 1024) {
+  // Each value has a slot in the registry, so the memory limit of the isolate
+  // bounds the queue. A nil has none.
+  if (lua_isnoneornil(L, 2) && ch->queue.size() >= 1024) {
     lua_pushboolean(L, 0);
     return 1;
   }

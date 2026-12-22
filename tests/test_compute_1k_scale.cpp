@@ -1496,4 +1496,37 @@ ces.run()
   cc.disconnect();
 }
 
+// A channel keeps each value that a task sends, in order.
+BOOST_AUTO_TEST_CASE(AChannelKeepsAllValues) {
+  ScaleServer env([](CesConfig& cfg) { cfg.computeWorkerCount = 1; });
+  env.uploadFile(env.alice, "/p/queue.lua", R"lua(
+function on_l2call()
+  local ch, sent = ces.chan(), true
+  for i = 1, 5000 do sent = ch:send(i) and sent end
+  local n, sum = 0, 0
+  while true do
+    local v = ch:recv(0)
+    if v == nil then break end
+    n, sum = n + 1, sum + v
+  end
+  return n .. ":" .. sum .. ":" .. tostring(sent)
+end
+ces.run()
+)lua");
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", env.rpcPort, env.alice));
+  CesComputeClient::ServiceCreateParams p;
+  p.path = "queue@alice";
+  p.codePath = "/p/queue.lua";
+  p.initialDeposit = 20'000'000;
+  p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::Manual);
+  p.autoStart = true;
+  CesComputeClient::ServiceCreateResult r;
+  CES_REQUIRE_OK(cc.serviceCreate(p, r));
+  ces::Bytes rep;
+  CES_REQUIRE_OK(cc.callByName("queue@alice", 0, {}, rep));
+  BOOST_CHECK_EQUAL(std::string(rep.begin(), rep.end()), "5000:12502500:true");
+  cc.disconnect();
+}
+
 BOOST_AUTO_TEST_SUITE_END()
