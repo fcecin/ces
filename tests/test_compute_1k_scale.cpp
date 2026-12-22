@@ -1456,4 +1456,44 @@ BOOST_AUTO_TEST_CASE(ANumberReplyHasTheTextOfLua) {
   cc.disconnect();
 }
 
+// The limit of the channels counts the ones in use, not the ones that wait for
+// the collector.
+BOOST_AUTO_TEST_CASE(ShortLivedChannelsDoNotFillTheLimit) {
+  ScaleServer env([](CesConfig& cfg) { cfg.computeWorkerCount = 1; });
+  env.uploadFile(env.alice, "/p/chans.lua", R"lua(
+function on_l2call(memo)
+  if memo == "keep" then
+    local keep = {}
+    local ok = pcall(function() for i = 1, 65 do keep[i] = ces.chan() end end)
+    return tostring(ok) .. ":" .. #keep
+  end
+  local sum = 0
+  for i = 1, 500 do
+    local ch = ces.chan()
+    ch:send(i)
+    sum = sum + ch:recv()
+  end
+  return tostring(sum)
+end
+ces.run()
+)lua");
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", env.rpcPort, env.alice));
+  CesComputeClient::ServiceCreateParams p;
+  p.path = "chans@alice";
+  p.codePath = "/p/chans.lua";
+  p.initialDeposit = 20'000'000;
+  p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::Manual);
+  p.autoStart = true;
+  CesComputeClient::ServiceCreateResult r;
+  CES_REQUIRE_OK(cc.serviceCreate(p, r));
+  ces::Bytes rep;
+  CES_REQUIRE_OK(cc.callByName("chans@alice", 0, {}, rep));
+  BOOST_CHECK_EQUAL(std::string(rep.begin(), rep.end()), "125250");
+  // The limit stays for channels that are in use.
+  CES_REQUIRE_OK(cc.callByName("chans@alice", 0, {'k', 'e', 'e', 'p'}, rep));
+  BOOST_CHECK_EQUAL(std::string(rep.begin(), rep.end()), "false:64");
+  cc.disconnect();
+}
+
 BOOST_AUTO_TEST_SUITE_END()

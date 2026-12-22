@@ -2872,8 +2872,12 @@ Channel* check_chan(lua_State* L, int idx) {
 
 int lua_chan_new(lua_State* L) {
   Isolate* iso = cur_iso();
-  if (iso && iso->channel_count >= kMaxChannelsPerIsolate)
-    return luaL_error(L, "ces.chan: channel limit exceeded");
+  if (iso && iso->channel_count >= kMaxChannelsPerIsolate) {
+    // The count has the channels that the collector did not free yet.
+    lua_gc(L, LUA_GCCOLLECT, 0);
+    if (iso->channel_count >= kMaxChannelsPerIsolate)
+      return luaL_error(L, "ces.chan: channel limit exceeded");
+  }
   auto** ud = static_cast<Channel**>(lua_newuserdata(L, sizeof(Channel*)));
   *ud = new Channel();
   if (iso) ++iso->channel_count;
