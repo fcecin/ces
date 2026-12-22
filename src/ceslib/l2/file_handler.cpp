@@ -6575,13 +6575,20 @@ std::string FileHandler::readServerFile(const std::string& name) {
   return ss.str();
 }
 
+// A mail attaches what READ gives. The files inside a kv store and the
+// temporary files have no sidecar, and can hold private state or a key.
+static bool attachable(CesServer* server, const std::string& dir,
+                       const std::string& name) {
+  Sidecar sc{};
+  return loadSidecar(server, dir, name, sc) && !sc.quarantined &&
+         !isKvBacked(sc.type);
+}
+
 bool FileHandler::attachmentSize(const std::string& name, uint64_t& outSize) {
   CesServer* server = server_;
   if (!server || validateCesFileName(name) != CES_OK) return false;
   const std::string& dir = server->_config().cesFileStoreDir;
-  Sidecar sc{};
-  if (readSidecar(resolveSidecarPath(dir, name), sc) && sc.quarantined)
-    return false;
+  if (!attachable(server, dir, name)) return false;
   std::error_code ec;
   auto sz = std::filesystem::file_size(resolveContentPath(dir, name), ec);
   if (ec) return false;
@@ -6595,9 +6602,7 @@ uint8_t FileHandler::readAttachment(const std::string& name, uint64_t maxBytes,
   if (!server) return CES_ERROR_INTERNAL;
   if (uint8_t rc = validateCesFileName(name); rc != CES_OK) return rc;
   const std::string& dir = server->_config().cesFileStoreDir;
-  Sidecar sc{};
-  if (readSidecar(resolveSidecarPath(dir, name), sc) && sc.quarantined)
-    return CES_ERROR_FILE_NOT_FOUND;
+  if (!attachable(server, dir, name)) return CES_ERROR_FILE_NOT_FOUND;
   auto cPath = resolveContentPath(dir, name);
   std::error_code ec;
   auto sz = std::filesystem::file_size(cPath, ec);

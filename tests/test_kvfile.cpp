@@ -836,4 +836,21 @@ BOOST_AUTO_TEST_CASE(WireKvDepositFundsCell) {
   fc.disconnect();
 }
 
+// The files of a kv store on the disk are not files of the store: a mail
+// attachment cannot name one.
+BOOST_AUTO_TEST_CASE(TheFilesOfAStoreAreNoAttachment) {
+  const std::string name = home() + "store.kv";
+  createStore(name);
+  CES_REQUIRE_OK(put(name, "k1", "SECRET", 1'000'000'000ull));
+  const std::string log = name + "/00000000000000000000.events";
+  BOOST_REQUIRE(fs::exists(contentPath(log)));
+
+  uint64_t size = 0;
+  BOOST_CHECK(!server->fileHandler()->attachmentSize(log, size));
+  ces::Bytes out;
+  CES_CHECK_RC_EQ(server->fileHandler()->readAttachment(log, 1 << 20, out),
+                  CES_ERROR_FILE_NOT_FOUND);
+  BOOST_CHECK(s_(out).find("SECRET") == std::string::npos);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
