@@ -2583,9 +2583,18 @@ protected:
       case Create:
         rc = client.createAsset(assetId, content_, days_);
         break;
-      case UpdateFull:
-        rc = client.updateAsset(assetId, newOwner_, content_, storedPrice_);
+      case UpdateFull: {
+        // The request also sets the owner and the price. Keep the ones that the
+        // server has now, because the ones on the page can be old.
+        ces::HashPrefix owner{};
+        ces::AssetData old{};
+        uint16_t balance = 0;
+        uint32_t price = 0;
+        rc = client.queryAsset(assetId, owner, old, balance, price);
+        if (rc == ces::CES_OK)
+          rc = client.updateAsset(assetId, owner, content_, price);
         break;
+      }
       case UpdateFast:
         rc = client.updateAssetFast(assetId, content_);
         break;
@@ -2965,8 +2974,10 @@ private slots:
     busy_ = true;
     setStatus("Updating content...", "#dcdcaa");
 
+    // Not the fast update: it costs the same, and is only in the memory of the
+    // server until the next snapshot.
     auto* worker = new AssetActionWorker(
-      AssetActionWorker::UpdateFast, a.server, kp, a.assetKey, this);
+      AssetActionWorker::UpdateFull, a.server, kp, a.assetKey, this);
     worker->setContent(content);
     connectActionResult(worker, idx, "Content updated");
     worker->start();
