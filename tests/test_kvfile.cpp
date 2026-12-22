@@ -883,4 +883,27 @@ BOOST_AUTO_TEST_CASE(AFailedCompactionKeepsTheStoreAndTheServer) {
   valueIs(big + "last");
 }
 
+// A log with a broken end stays until the snapshot that replaces it is on the
+// disk. The first save fails here, as on a full disk, and nothing is lost.
+BOOST_AUTO_TEST_CASE(ABrokenLogStaysUntilItsSnapshotIsThere) {
+  const std::string name = home() + "torn.kv";
+  createStore(name);
+  CES_REQUIRE_OK(put(name, "k", "v", 1'000'000'000'000ull));
+  server->stop();
+  // The first two bytes of a frame that needs 34.
+  std::ofstream((contentPath(name) / "00000000000000000000.events").string(),
+                std::ios::binary | std::ios::app) << "\x1f\x01";
+  const fs::path block = contentPath(name) / "00000000000000000001.snapshot";
+  fs::create_directory(block);
+  restartServer();   // the second stop does nothing
+
+  auto get = [&] { auto r = req(KV_GET, name); r.key = b_("k"); return exec(r); };
+  CES_CHECK_RC_EQ(get().status, CES_ERROR_INTERNAL);   // the store does not open
+  fs::remove(block);                                   // the disk has space again
+  auto rp = get();
+  CES_REQUIRE_OK(rp.status);
+  BOOST_REQUIRE(rp.found);
+  BOOST_CHECK_EQUAL(s_(rp.value), "v");
+}
+
 BOOST_AUTO_TEST_SUITE_END()
