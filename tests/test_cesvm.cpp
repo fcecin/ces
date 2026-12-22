@@ -3916,4 +3916,65 @@ BOOST_AUTO_TEST_CASE(ScheduleFeeDoesNotWrap) {
   }
 }
 
+namespace {
+// A server that keeps the time field of the last run request.
+struct RunTimeSpy : CesServer {
+  using CesServer::CesServer;
+  std::atomic<uint64_t> runTime{1}, aliasTime{1};
+  void incomingMessage(const minx::SockAddr& addr, const minx::MinxMessage& msg) override {
+    if (!msg.data.empty()) {
+      const uint8_t op = static_cast<uint8_t>(msg.data[0]);
+      if (op == CES_RUN_ASSET) {
+        CesRunAsset r;
+        r.fromBytes(msg.data);
+        if (r.reqNonce != CES_NONCELESS) runTime = r.time;
+      } else if (op == CES_RUN_ALIAS) {
+        CesRunAlias r;
+        r.fromBytes(msg.data);
+        if (r.reqNonce != CES_NONCELESS) aliasTime = r.time;
+      }
+    }
+    CesServer::incomingMessage(addr, msg);
+  }
+};
+}  // namespace
+
+// A run with a nonce carries no time. A time after the clock of the server means
+// a later run, so a client with a fast clock would never see its result.
+BOOST_AUTO_TEST_CASE(ARunWithANonceIsForNow) {
+  const fs::path dir = makeUniqueTempDir("ces_run_time");
+  minx::Hash priv;
+  priv.fill(0xE7);
+  {
+    RunTimeSpy srv(makeTestConfig(dir, priv, std::numeric_limits<uint64_t>::max()));
+    const uint16_t port = srv.start(0);
+    BOOST_REQUIRE_GT(port, 0);
+    KeyPair key;
+    srv._brr(key.getPublicKeyAsHash(), 10'000'000'000);
+    srv._drainLogic();
+    CesClient cli(testServerEp(port), false);
+    cli.start(0);
+    cli.setKey(key);
+    BOOST_REQUIRE(cli.connect());
+
+    VmProgram p;
+    p.term();
+    minx::Hash prog;
+    prog.fill(0x3E);
+    CES_REQUIRE_OK(cli.createAsset(prog, p.buildBootBlock(), 5));
+    uint64_t vmError = 0, used = 0;
+    ces::Bytes out;
+    CES_CHECK_OK(cli.runAsset(prog, 100'000'000, {}, vmError, used, out));
+    BOOST_CHECK_EQUAL(srv.runTime.load(), 0u);
+    BOOST_CHECK_GT(used, 0u);
+
+    cli.runAlias(12345, 1'000'000, {}, vmError, used, out);   // no such cell
+    BOOST_CHECK_EQUAL(srv.aliasTime.load(), 0u);
+    cli.stop();
+    srv.stop();
+  }
+  boost::system::error_code ec;
+  fs::remove_all(dir, ec);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

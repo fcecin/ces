@@ -1000,7 +1000,9 @@ uint8_t CesClient::runAsset(const Hash& assetId, uint64_t budget,
   req.assetId = assetId;
   req.budget = budget;
   req.allowance = allowance;
-  req.time = getMicrosSinceEpoch();
+  // Only a nonceless run needs a time, for its dedup window. With a nonce, a time
+  // after the clock of the server means "run it then".
+  req.time = nonceless ? getMicrosSinceEpoch() : 0;
   req.input = input;
 
   // Nonceless mode uses a server-assigned nonce, so the nonce match is
@@ -1048,7 +1050,7 @@ uint8_t CesClient::runAlias(uint32_t aliasId, uint64_t budget,
   req.aliasId = aliasId;
   req.budget = budget;
   req.allowance = allowance;
-  req.time = getMicrosSinceEpoch();
+  req.time = nonceless ? getMicrosSinceEpoch() : 0;
   req.input = input;
 
   uint8_t rc = sendSigned(req, runAliasGen_, runAliasResultCode_, [&] {
