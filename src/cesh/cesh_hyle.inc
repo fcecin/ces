@@ -383,7 +383,7 @@ int runHyle(const HyleCli& c) {
       const std::string& dest = op[0];
       if (dest.rfind("e:", 0) == 0) {
         to.push_back(hyle::services::ENTRY_PREFIX);
-        const std::string nm = dest.substr(2);
+        const std::string nm = hyResolveName(dest.substr(2));
         to.insert(to.end(), nm.begin(), nm.end());
       } else {
         uint8_t pk[32];

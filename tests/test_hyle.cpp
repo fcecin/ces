@@ -956,6 +956,11 @@ BOOST_FIXTURE_TEST_CASE(CeshClientDrivesTheChain, HyleFixture) {
   e2e::assertContains(e2e::runExpect(ph + "put hex:00ff41 --in text:binname --wait").out, "applied",
                       "put a binary-named entry");
   BOOST_TEST(e2e::runExpect(ph + "get hex:00ff41").out == "binname", "binary name reads back");
+  // A transfer names an entry as put and get do, so it funds that entry.
+  e2e::assertContains(e2e::runExpect(ph + "transfer e:hex:00ff41 700 --wait").out, "applied",
+                      "fund a binary-named entry");
+  e2e::assertContains(e2e::runExpect(phq + "entry hex:00ff41").out, "balance=700",
+                      "the credits are in the entry");
 
   // Binary value: put every byte 0x00..0xff from a file, read it back to a file, compare.
   {
