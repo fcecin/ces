@@ -19,6 +19,7 @@
 #include <io.h>
 #else
 #include <cerrno>
+#include <poll.h>
 #include <termios.h>
 #include <unistd.h>
 #endif
@@ -48,6 +49,14 @@ std::ptrdiff_t writeStdoutRaw(const void* buf, std::size_t len) {
   for (;;) {
     ssize_t n = ::write(STDOUT_FILENO, buf, len);
     if (n < 0 && errno == EINTR) continue;
+    // On a terminal, stdin and stdout are one open file. An async reader of
+    // stdin makes stdout non-blocking too, so wait here until it has room.
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+      pollfd p{STDOUT_FILENO, POLLOUT, 0};
+      if (::poll(&p, 1, -1) < 0 && errno != EINTR)
+        return static_cast<std::ptrdiff_t>(-1);
+      continue;
+    }
     return static_cast<std::ptrdiff_t>(n);
   }
 #endif

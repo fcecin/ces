@@ -808,4 +808,64 @@ BOOST_AUTO_TEST_CASE(ServerKeyPinsAWalletDial) {
   killScript(pid);
 }
 
+// A terminal that reads slowly gets all of a large output, and gets its
+// blocking mode back at the end.
+BOOST_AUTO_TEST_CASE(ASlowTerminalGetsAllTheOutput) {
+  const std::string path = "/h/" + ownerKey.getPublicKeyHexStr() + "/burst.lua";
+  uploadScript(path,
+    "ces.conn.set_listener({ hello = 'ready\\n', on_data = function(c, d)\n"
+    "  for i = 1, 200 do c:write(string.rep('x', 999) .. '\\n') end\n"
+    "  c:write('end\\n') end })\nces.run()\n");
+  uint64_t pid = launchScript(path);
+  BOOST_REQUIRE(ces::waitInstanceListening(*server, pid));
+  const std::string cesh = ces::e2e::findCeshBinary();
+  const std::string wallet = ownerWalletInline(ownerKey);
+  const std::string port = std::to_string(rpcPort), id = std::to_string(pid);
+
+  int master = -1, slave = -1;
+  BOOST_REQUIRE_EQUAL(::openpty(&master, &slave, nullptr, nullptr, nullptr), 0);
+  pid_t child = ::fork();
+  BOOST_REQUIRE(child >= 0);
+  if (child == 0) {
+    ::setsid();
+    ::ioctl(slave, TIOCSCTTY, 0);
+    ::dup2(slave, 0); ::dup2(slave, 1); ::dup2(slave, 2);
+    ::close(master);
+    if (slave > 2) ::close(slave);
+    ::setenv("CESH_WALLET", wallet.c_str(), 1);
+    ::execl(cesh.c_str(), "cesh", "-l", "fatal", "--server", "localhost", "--rpc-port",
+            port.c_str(), "dial", id.c_str(), static_cast<char*>(nullptr));
+    ::_exit(127);
+  }
+  auto readUntil = [&](const std::string& want) {
+    std::string got;
+    auto end = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    while (got.find(want) == std::string::npos && std::chrono::steady_clock::now() < end) {
+      pollfd p{master, POLLIN, 0};
+      if (::poll(&p, 1, 50) <= 0) continue;
+      char buf[4096];
+      ssize_t n = ::read(master, buf, sizeof buf);
+      if (n > 0) got.append(buf, static_cast<size_t>(n));
+    }
+    return got;
+  };
+  BOOST_REQUIRE(readUntil("ready\r\n").find("ready\r\n") != std::string::npos);
+  BOOST_REQUIRE_EQUAL(::write(master, "go\r", 3), 3);
+  // Read nothing for a time, so that the terminal is full.
+  std::this_thread::sleep_for(std::chrono::seconds(1));
+  const std::string got = readUntil("end\r\n");
+  BOOST_CHECK_EQUAL(std::count(got.begin(), got.end(), 'x'), 200 * 999);
+
+  // The dial is still there, and Ctrl+C ends it.
+  BOOST_REQUIRE_EQUAL(::write(master, "\x03", 1), 1);
+  int st = 0;
+  BOOST_REQUIRE(waitForExit(child, st, std::chrono::seconds(10)));
+  BOOST_CHECK(WIFEXITED(st));
+  BOOST_CHECK_EQUAL(WEXITSTATUS(st), 130);
+  BOOST_CHECK_EQUAL(::fcntl(slave, F_GETFL) & O_NONBLOCK, 0);
+  ::close(master);
+  ::close(slave);
+  killScript(pid);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

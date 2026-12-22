@@ -47,6 +47,7 @@
 #else
 #include <unistd.h>           // STDIN_FILENO, STDOUT_FILENO, ::write
 #include <errno.h>
+#include <fcntl.h>
 #include <termios.h>
 #endif
 
@@ -650,6 +651,9 @@ public:
     }
     return code;
 #else
+    // The async reads make the open file of stdin non-blocking. A terminal
+    // shares that file with the shell, so it gets its flags back at the end.
+    const int stdinFlags = ::fcntl(STDIN_FILENO, F_GETFL);
     auto stdinFd = std::make_shared<
       boost::asio::posix::stream_descriptor>(taskIO_, STDIN_FILENO);
 
@@ -757,6 +761,7 @@ public:
     boost::system::error_code cec;
     stdinFd->cancel(cec);
     signals->cancel(cec);
+    if (stdinFlags >= 0) ::fcntl(STDIN_FILENO, F_SETFL, stdinFlags);
     return code;
 #endif
   }
