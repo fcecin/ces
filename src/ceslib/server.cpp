@@ -7156,6 +7156,9 @@ void CesServer::upsertPeer(const minx::Hash& ckey, const std::string& address,
     LOGDEBUG << "peer address rejected (not host:port)" << SVAR(address);
     return;
   }
+  // A proof of work can name any key, also ours. The work that the miner pays
+  // back to us would then count as new inbound work, without end.
+  if (inboundCredit > 0 && ckey == serverKeyPair_.getPublicKeyAsHash()) return;
   std::lock_guard lock(peerTableMutex_);
   for (auto& p : peerTable_) {
     if (p.ckey == ckey) {

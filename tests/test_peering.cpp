@@ -1572,6 +1572,26 @@ BOOST_AUTO_TEST_CASE(NoWorkForAnInboundPeerBeyondItsOwn) {
   bfs::remove_all(dir, ec);
 }
 
+// A proof of work that names the server's own key makes it no peer of itself. The
+// operator can still add it, and then a proof of work adds no debt.
+BOOST_AUTO_TEST_CASE(AProofOfWorkForOurOwnKeyMakesNoPeer) {
+  bfs::path dir = makeUniqueTempDir("ces_peer_self");
+  minx::Hash priv; priv.fill(0xD2);
+  {
+    CesServer srv(makePeeringConfig(dir, priv));
+    const minx::Hash me = srv._serverKeyPair().getPublicKeyAsHash();
+    srv._upsertPeerForTest(me, "1.2.3.4:5000", 100);
+    BOOST_CHECK(srv._peerSnapshot().empty());
+
+    srv._upsertPeerForTest(me, "1.2.3.4:5000", 0);   // as the operator does
+    BOOST_REQUIRE_EQUAL(srv._peerSnapshot().size(), 1u);
+    srv._upsertPeerForTest(me, "1.2.3.4:5000", 100);
+    BOOST_CHECK_EQUAL(srv._peerSnapshot()[0].totalInboundPoW, 0u);
+  }
+  boost::system::error_code ec;
+  bfs::remove_all(dir, ec);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 // Resolver::fillHost — give an advertised peer address a routable host from the
