@@ -1170,6 +1170,25 @@ BOOST_AUTO_TEST_CASE(CeshWritesToAChainWithASpaceInItsName) {
   stopExt(n);
 }
 
+// `info` counts the state one time for each block, and not for each question.
+BOOST_AUTO_TEST_CASE(ManyInfoLinesDoNotStopTheChain) {
+  HyleFixture f(/*rentRate=*/0, /*paceMs=*/1000);
+  BOOST_REQUIRE(f.faucet(100000));
+  const std::string blob(400 * 1024, '\xA7');
+  for (int i = 0; i < 20; i++)
+    BOOST_REQUIRE(f.submitApplied(encEntry(hyle::services::make_entry_put(
+        f.user, sv("b" + std::to_string(i)), f.seqOf(f.user.pub), 0, sv(blob), sv(kChain)))));
+
+  std::string lines;
+  for (int i = 0; i < 300; i++) lines += "info\n";
+  const auto t0 = std::chrono::steady_clock::now();
+  BOOST_REQUIRE(peerWrite(*f.peer, ces::Bytes(lines.begin(), lines.end())));
+  for (int i = 0; i < 300; i++)
+    BOOST_REQUIRE(HyleFixture::numField(f.lines->nextLine(std::chrono::seconds(60)), "entries") == 20u);
+  const auto took = std::chrono::steady_clock::now() - t0;
+  BOOST_TEST(took < std::chrono::seconds(3));
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 #endif  // CES_HYLE
