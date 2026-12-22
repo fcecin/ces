@@ -155,6 +155,12 @@ static QString formatKeyLabel(int index, const ces::KeyPair& kp,
   return s;
 }
 
+// The owner of an asset that belongs to this key, in the form of TrackedAsset.
+static QString ownerHexOf(const ces::KeyPair& kp) {
+  return QString::fromStdString(ces::hashPrefixToString(
+    ces::Account::getMapKey(kp.getPublicKeyAsHash())));
+}
+
 // =============================================================================
 // KeyManagerWidget — wallet key management
 // =============================================================================
@@ -3418,16 +3424,23 @@ private slots:
       AssetActionWorker::Create, server, kp, assetKeyHex, this);
     worker->setContent(content);
     worker->setDays(static_cast<uint16_t>(daysSpin_->value()));
+    // What the list of assets gets. The Browse page signs with the key of the
+    // owner, so it must know the owner from the start.
+    TrackedAsset ta;
+    ta.assetKey = assetKeyHex;
+    ta.server = server;
+    ta.known = true;
+    ta.owner = ownerHexOf(kp);
+    ta.contentHex = QByteArray(reinterpret_cast<const char*>(content.data()),
+                               static_cast<qsizetype>(content.size())).toHex();
+    ta.days = static_cast<uint16_t>(std::min(daysSpin_->value(), 4095));
     connect(worker, &AssetActionWorker::actionResult,
-      this, [this, assetKeyHex, server](bool ok, uint8_t, QString error) {
+      this, [this, ta, assetKeyHex, server](bool ok, uint8_t, QString error) {
         busy_ = false;
         if (ok) {
           setStatus("Asset created!", "#4ec9b0");
           log("Created asset: " + assetKeyHex + "@" + server);
-          TrackedAsset ta;
-          ta.assetKey = assetKeyHex;
-          ta.server = server;
-          config_.addTrackedAsset(ta);
+          config_.putTrackedAsset(ta);
           emit assetCreated(assetKeyHex, server);
         } else {
           setStatus("Create failed: " + error, "#f44747");
@@ -3770,17 +3783,21 @@ private slots:
       AssetActionWorker::Buy, lastServer_, kp, lastAssetKey_, this);
     worker->setBuyAmount(amount);
     connect(worker, &AssetActionWorker::actionResult,
-      this, [this](bool ok2, uint8_t, QString error) {
+      this, [this, owner = ownerHexOf(kp)](bool ok2, uint8_t, QString error) {
         busy_ = false;
         buyBtn_->setEnabled(true);
         if (ok2) {
           setStatus("Purchase successful!", "#4ec9b0");
           log("Bought asset: " + lastAssetKey_ + "@" + lastServer_);
-          // Auto-track
+          // Auto-track, with the new owner. A sale sets the price to 0.
           TrackedAsset ta;
           ta.assetKey = lastAssetKey_;
           ta.server = lastServer_;
-          config_.addTrackedAsset(ta);
+          ta.known = true;
+          ta.owner = owner;
+          ta.contentHex = lastContentHex_;
+          ta.days = lastDays_;
+          config_.putTrackedAsset(ta);
           emit assetBought(lastAssetKey_, lastServer_);
           // Re-query to see new ownership
           QTimer::singleShot(200, this, &MarketplaceWidget::onQuery);

@@ -250,6 +250,16 @@ struct AppConfig {
     return true;
   }
 
+  // Add the asset, or replace what the list has of it.
+  void putTrackedAsset(const TrackedAsset& a) {
+    const int idx = findTrackedAsset(a.assetKey, a.server);
+    if (idx < 0)
+      trackedAssets.append(a);
+    else
+      trackedAssets[idx] = a;
+    save();
+  }
+
   bool removeTrackedAsset(const QString& assetKey, const QString& server) {
     int idx = findTrackedAsset(assetKey, server);
     if (idx < 0) return false;
