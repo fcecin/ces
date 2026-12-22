@@ -1054,4 +1054,26 @@ BOOST_AUTO_TEST_CASE(IterStopsAtTheBudget) {
   BOOST_CHECK_EQUAL(count(30), 6u);    // the sixth key is past the budget
 }
 
+// A directory that the server cannot open, as the `lost+found` of a volume, does
+// not hide the files that come after it.
+BOOST_AUTO_TEST_CASE(AClosedDirectoryHidesNoFile) {
+  createStore(home() + "a.kv");
+  uint64_t files = 0, bytes = 0, files2 = 0, bytes2 = 0;
+  totals(files, bytes);
+  BOOST_REQUIRE_EQUAL(files, 1u);
+
+  const fs::path root = server->_config().cesFileStoreDir;
+  std::vector<fs::path> closed;
+  for (int i = 0; i < 50; ++i) {
+    closed.push_back(root / ("closed" + std::to_string(i)));
+    fs::create_directory(closed.back());
+    fs::permissions(closed.back(), fs::no_perms);
+  }
+  restartServer();
+  totals(files2, bytes2);
+  for (const auto& p : closed) fs::permissions(p, fs::owner_all);   // for the cleanup
+  BOOST_CHECK_EQUAL(files2, files);
+  BOOST_CHECK_EQUAL(bytes2, bytes);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

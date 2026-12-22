@@ -1840,7 +1840,8 @@ void regenerateServerIndex(CesServer* server, const std::string& dir) {
 
   const std::string suffix = kSidecarSuffix;
   std::vector<std::string> names;   // CES names, e.g. "/s/dice.lua"
-  for (auto it = fs::recursive_directory_iterator(sRoot, ec);
+  for (auto it = fs::recursive_directory_iterator(
+           sRoot, fs::directory_options::skip_permission_denied, ec);
        !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
     if (!it->is_regular_file()) continue;
     std::string fn = it->path().filename().string();
@@ -3635,7 +3636,10 @@ void walkFileStore(const std::filesystem::path& root,
   std::error_code ec;
   if (!fs::exists(root, ec)) return;
   const std::string suffix = kSidecarSuffix;
-  for (auto it = fs::recursive_directory_iterator(root, ec);
+  // A directory that the server may not open, such as the `lost+found` of a
+  // volume, must not end the walk.
+  for (auto it = fs::recursive_directory_iterator(
+           root, fs::directory_options::skip_permission_denied, ec);
        !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
     if (!it->is_regular_file()) continue;
     auto p = it->path();
@@ -3649,6 +3653,9 @@ void walkFileStore(const std::filesystem::path& root,
     auto contentPath = p;
     contentPath.replace_filename(fn.substr(0, fn.size() - suffix.size()));
     visitor(p, contentPath, s);
+  }
+  if (ec) {
+    LOGWARNING << "file store walk ended early" << SVAR(ec.message());
   }
 }
 
@@ -6337,7 +6344,8 @@ void reconcileServerZone(CesServer* server, const std::string& dir) {
   if (!fs::exists(sRoot, ec)) return;
 
   const std::string suffix = kSidecarSuffix;
-  for (auto it = fs::recursive_directory_iterator(sRoot, ec);
+  for (auto it = fs::recursive_directory_iterator(
+           sRoot, fs::directory_options::skip_permission_denied, ec);
        !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
     if (!it->is_regular_file()) continue;
     auto cPath = it->path();
@@ -6384,7 +6392,8 @@ void FileHandler::sweepExtensionBudget() {
   if (!fs::exists(sRoot, ec)) return;
   const std::string suffix = kSidecarSuffix;
   size_t topped = 0;
-  for (auto it = fs::recursive_directory_iterator(sRoot, ec);
+  for (auto it = fs::recursive_directory_iterator(
+           sRoot, fs::directory_options::skip_permission_denied, ec);
        !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
     if (!it->is_regular_file()) continue;
     std::string fn = it->path().filename().string();
