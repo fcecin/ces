@@ -42,6 +42,24 @@ inline QString formatAmount(uint64_t raw) {
 }
 
 // =============================================================================
+// Text in the content of an asset
+// =============================================================================
+
+// The text in these bytes, or an empty string when they are no text. A text is
+// UTF-8 with no control character, and zeros fill the bytes after it. With
+// `lines` it can have line breaks and tabs.
+inline QString assetText(QByteArray raw, bool lines) {
+  while (raw.endsWith('\0')) raw.chop(1);
+  const QString text = QString::fromUtf8(raw);
+  if (text.toUtf8() != raw) return {};  // fromUtf8 replaces what is no UTF-8
+  for (const QChar c : text) {
+    if (lines && (c == u'\n' || c == u'\r' || c == u'\t')) continue;
+    if (c.category() == QChar::Other_Control) return {};
+  }
+  return text;
+}
+
+// =============================================================================
 // TrackedAsset — persisted asset entry for the wallet
 // =============================================================================
 
@@ -92,17 +110,9 @@ struct TrackedAsset {
   // Try to display content as text, fall back to hex
   QString contentDisplay() const {
     if (contentHex.isEmpty()) return "(no data)";
-    QByteArray raw = QByteArray::fromHex(contentHex.toLatin1());
-    bool isText = true;
-    int len = 0;
-    for (int i = 0; i < raw.size(); ++i) {
-      uint8_t c = static_cast<uint8_t>(raw[i]);
-      if (c == 0) break;
-      if (c < 32 || c > 126) { isText = false; break; }
-      len++;
-    }
-    if (len > 0 && isText)
-      return QString::fromLatin1(raw.data(), len);
+    const QString text =
+      assetText(QByteArray::fromHex(contentHex.toLatin1()), /*lines=*/false);
+    if (!text.isEmpty()) return text;
     if (contentHex.size() > 64)
       return contentHex.left(64) + "...";
     return contentHex;

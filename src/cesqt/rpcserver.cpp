@@ -1,5 +1,7 @@
 #include "rpcserver.h"
 
+#include "appmodel.h"
+
 #include <ces/util/resolver.h>
 #include <ces/util/wallet.h>
 
@@ -323,9 +325,11 @@ QJsonObject RpcServer::dispatch(const QJsonObject& request, int keyIndex) {
       if (rc != ces::CES_OK)
         return errorResult(-32000, ces::errorString(rc));
 
-      // Format content as text if printable, else hex
-      QString contentStr = QString::fromStdString(
-        ces::contentToDisplayString(content));
+      // The text that was stored, or all 210 bytes as hex when they are no text
+      const QByteArray raw(reinterpret_cast<const char*>(content.data()),
+                           static_cast<qsizetype>(content.size()));
+      QString contentStr = assetText(raw, /*lines=*/true);
+      if (contentStr.isEmpty()) contentStr = raw.toHex();
       QString ownerHex;
       for (auto b : owner) ownerHex += QString("%1").arg(b, 2, 16, QChar('0'));
 

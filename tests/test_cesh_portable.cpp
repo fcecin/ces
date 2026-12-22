@@ -396,4 +396,23 @@ BOOST_AUTO_TEST_CASE(AssetContent_DisplayHidesNothing) {
   BOOST_CHECK_EQUAL(ces::contentToDisplayString(d), std::string(210, 'x'));
 }
 
+// The content of an asset is a text in UTF-8, and is shown as it was written.
+// All other bytes are hex, in full, so nothing is hidden and no control
+// character reaches a terminal.
+BOOST_AUTO_TEST_CASE(AssetContent_ATextComesBackAsItWasWritten) {
+  auto shown = [](const std::string& bytes) {
+    ces::AssetData d{};
+    std::memcpy(d.data(), bytes.data(), bytes.size());
+    return ces::contentToDisplayString(d);
+  };
+  const std::string note = "Ol\xC3\xA1, Jo\xC3\xA3o \xE2\x82\xAC 5";
+  BOOST_CHECK_EQUAL(shown(note), note);
+  BOOST_CHECK_EQUAL(shown("score"), "score");
+  BOOST_CHECK_EQUAL(shown(std::string(210, 'x')), std::string(210, 'x'));
+
+  BOOST_CHECK_EQUAL(shown(std::string("score\0\0*", 8)).substr(0, 16), "73636f726500002a");
+  for (const std::string bad : {"a\nb", "\x1B[2J", "\xC2\x9B" "2J", "\x7F", "\xC3", "\xFF\xFE"})
+    BOOST_CHECK_EQUAL(shown(bad).size(), 420u);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

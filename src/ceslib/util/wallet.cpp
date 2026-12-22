@@ -1,5 +1,6 @@
 #include <ces/util/wallet.h>
 
+#include <ces/l2/think_backend.h>  // thinkValidUtf8
 #include <ces/util/hex.h>
 #include <ces/util/resolver.h>
 #include <ces/util/fileperm.h>
@@ -300,26 +301,31 @@ AssetData parseHexContent(const std::string& hexStr) {
   return data;
 }
 
-std::string contentToDisplayString(const AssetData& data) {
-  // Heuristic: detect pure printable-ASCII with a NUL-terminator pattern
-  // and render as text. Otherwise emit the full content as hex (210 bytes
-  // = 420 chars), no truncation, so binary asset content round-trips
-  // losslessly.
-  bool isText = true;
-  size_t len = 0;
-  for (auto c : data) {
-    if (c == 0)
-      break;
-    if (c < 32 || c > 126)
-      isText = false;
-    len++;
+// True when `s` is UTF-8 with no control character (C0, DEL, C1), so a terminal
+// can show it.
+static bool isPrintableUtf8(std::string_view s) {
+  if (!thinkValidUtf8(s))
+    return false;
+  for (size_t i = 0; i < s.size(); ++i) {
+    const auto c = static_cast<unsigned char>(s[i]);
+    if (c < 0x20 || c == 0x7F)
+      return false;
+    // C1 is C2 80 to C2 9F. In valid UTF-8 another byte follows each C2.
+    if (c == 0xC2 && static_cast<unsigned char>(s[i + 1]) < 0xA0)
+      return false;
   }
-  // Only zeros can follow the text. Any other byte is content too, and the text
-  // alone would hide it.
-  if (std::any_of(data.begin() + len, data.end(), [](uint8_t c) { return c != 0; }))
-    isText = false;
-  if (len > 0 && isText)
-    return std::string(reinterpret_cast<const char*>(data.data()), len);
+  return true;
+}
+
+std::string contentToDisplayString(const AssetData& data) {
+  // Zeros fill the content after a text. All other content is hex (210 bytes =
+  // 420 chars) with nothing cut, so binary content round-trips.
+  size_t len = data.size();
+  while (len > 0 && data[len - 1] == 0)
+    --len;
+  const std::string text(reinterpret_cast<const char*>(data.data()), len);
+  if (len > 0 && isPrintableUtf8(text))
+    return text;
 
   std::stringstream ss;
   ss << std::hex << std::setfill('0');

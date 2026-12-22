@@ -553,4 +553,14 @@ BOOST_AUTO_TEST_CASE(ATextThatIsNoOriginGetsNoKey) {
   }
 }
 
+// A page gets the text back that it saved, with its accents and line breaks.
+BOOST_AUTO_TEST_CASE(ATextComesBackAsItWasSaved) {
+  const std::string text = "Ol\xC3\xA1, Jo\xC3\xA3o\\nlinha 2";  // \n of JSON
+  auto r1 = rpcCall(rpcPort, testOrigin, "createAsset",
+    "{\"key\":\"note\",\"content\":\"" + text + "\",\"days\":10}");
+  BOOST_CHECK_MESSAGE(r1.find("\"ok\"") != std::string::npos, r1);
+  auto r2 = rpcCall(rpcPort, testOrigin, "queryAsset", "{\"key\":\"note\"}");
+  BOOST_CHECK_MESSAGE(r2.find("\"content\":\"" + text + "\"") != std::string::npos, r2);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
