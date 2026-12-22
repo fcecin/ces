@@ -610,6 +610,8 @@ local LOG_MS   = 60000    -- registry summary to the server log
 local PULL_FLOOR_MS = 60000     -- min gap between sample-pulls (still learning)
 local PULL_CEIL_MS  = 1800000   -- max gap between sample-pulls (converged)
 local SAMPLE_K      = 16        -- addresses per published / pulled sample
+local VISIT_SLOTS   = 100       -- peer-table slots read from one host in one visit;
+                                -- the host itself says how long its table is
 
 local function now_ms() return math.floor(ces.now() / 1000) end
 
@@ -713,7 +715,9 @@ function Agent:crawl()
   if not self.cur then
     local addr = self:next_target()
     if not addr then return end
-    self.cur, self.slot = addr, 0
+    local rec = self.reg:get(addr)
+    self.cur, self.slot = addr, rec and rec.next_slot or 0
+    self.visit_end = self.slot + VISIT_SLOTS
     local info = ces.ping(addr, self.probe_ms)
     if info and info.pubkey and #info.pubkey == 32 then
       self.reg:seen(addr, info.pubkey, info.rpc_port)   -- ALIVE (or latched SELF)
@@ -732,7 +736,14 @@ function Agent:crawl()
     self.reg:hear(r.address, "crawl")           -- a rumor; validated when we crawl it
   end
   self.slot = self.slot + 1
-  if self.slot >= r.count then self.cur = nil end   -- table fully read; next host
+  local rec = self.reg:get(self.cur)
+  if self.slot >= r.count then                  -- table fully read; next host
+    if rec then rec.next_slot = nil end
+    self.cur = nil
+  elseif self.slot >= self.visit_end then       -- a long table: go on at the next visit
+    if rec then rec.next_slot = self.slot end
+    self.cur = nil
+  end
 end
 
 -- Next address to crawl, round-robin over the registry, skipping ourselves and

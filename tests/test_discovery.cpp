@@ -133,4 +133,37 @@ BOOST_AUTO_TEST_CASE(KeepsThePeersOfTheOperator) {
   stopExt(a);
 }
 
+// A server with a long peer table does not hold the crawl. The next server gets its
+// turn, and is found.
+BOOST_AUTO_TEST_CASE(ALongTableDoesNotHoldTheCrawl) {
+  blog::init();
+  blog::set_level(blog::fatal);
+  const std::string childBin = ces::e2e::findBinary("cesluajitd");
+  ExtNode b, c;
+  startExtNode(b, 1, childBin, "", "");
+  startExtNode(c, 2, childBin, "", "");
+  const std::string bAddr = "localhost:" + std::to_string(b.mainPort);
+  for (uint32_t i = 1; i <= 5000; ++i) {
+    minx::Hash key{};
+    std::memcpy(key.data(), &i, sizeof(i));
+    b.server->_upsertPeerForTest(key, bAddr, 0);
+  }
+
+  const std::string conf =
+    "seeds = " + bAddr + ", localhost:" + std::to_string(c.mainPort) +
+    "\ncrawl_ms = 5\nmaint_ms = 300\nprobe_ms = 1000\nactive_target = 20"
+    "\nmin_peer_target = 0\npeer_min_credit = 0\nsave_ms = 600000\n";
+  ExtNode a;
+  startExtNode(a, 0, childBin, "discovery", conf, /*computePorts=*/16);
+  bool found = false;
+  for (int t = 0; t < 120 && !found; ++t) {   // up to 12 s
+    found = peerSet(a.server.get()).count(c.pub) > 0;
+    if (!found) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
+  BOOST_CHECK_MESSAGE(found, "the crawl still reads the table of B");
+  stopExt(a);
+  stopExt(b);
+  stopExt(c);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
