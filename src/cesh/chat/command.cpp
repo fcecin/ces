@@ -398,7 +398,12 @@ int runChat(const ChatArgs& args, ChatGlobals g) {
         };
       }
       Chat chat(std::move(opt), std::move(hooks), std::move(memory));
-      chat.run();
+      try {
+        chat.run();
+      } catch (...) {
+        tui.stop();   // the terminal comes back, also when the chat fails
+        throw;
+      }
       tui.stop();
       return 0;
     }

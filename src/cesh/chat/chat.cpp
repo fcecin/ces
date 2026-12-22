@@ -1,6 +1,7 @@
 #include "chat/chat.h"
 #include "platform.h"
 
+#include <ces/l2/think_backend.h>
 #include <ces/util/fileperm.h>
 
 #include <boost/json.hpp>
@@ -537,16 +538,70 @@ std::vector<ToolCall> toolCallsOf(const std::string& text) {
   return out;
 }
 
+// `s` with a '?' for each byte that is not UTF-8. A command can print any
+// byte, and cap() can cut a character in two. A request with such a byte is
+// refused, and the byte would stay in the conversation.
+std::string utf8Of(const std::string& s) {
+  if (ces::thinkValidUtf8(s)) return s;
+  std::string o;
+  o.reserve(s.size());
+  for (size_t i = 0; i < s.size();) {
+    const auto c = static_cast<unsigned char>(s[i]);
+    const size_t n = c < 0x80 ? 1 : c < 0xE0 ? 2 : c < 0xF0 ? 3 : 4;
+    if (i + n <= s.size() && ces::thinkValidUtf8(std::string_view(s).substr(i, n))) {
+      o.append(s, i, n);
+      i += n;
+    } else {
+      o += '?';
+      ++i;
+    }
+  }
+  return o;
+}
+
+// The tool calls of a message, in the form that thinkChatCheck takes. The model
+// writes the function name, so it can be a bad one. A call with no id goes:
+// toolCallsOf gives it no result.
+json::array goodCalls(const std::string& text) {
+  json::array out;
+  boost::system::error_code ec;
+  const json::value v = json::parse(text, ec);
+  if (ec || !v.is_array()) return out;
+  auto str = [](const json::value* x) {
+    return x && x->is_string() ? std::string(x->as_string()) : std::string();
+  };
+  for (const json::value& c : v.as_array()) {
+    if (!c.is_object()) continue;
+    const json::object& o = c.as_object();
+    const std::string id = str(o.if_contains("id"));
+    if (id.empty()) continue;
+    const json::value* fn = o.if_contains("function");
+    const json::object* f = fn && fn->is_object() ? &fn->as_object() : nullptr;
+    std::string name = str(f ? f->if_contains("name") : nullptr);
+    if (name.empty() || name.size() > 64 ||
+        name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") !=
+            std::string::npos)
+      name = "unknown";
+    json::object call{{"id", id}, {"type", "function"},
+                      {"function", json::object{{"name", name},
+                                                {"arguments", str(f ? f->if_contains("arguments") : nullptr)}}}};
+    if (const json::value* x = o.if_contains("extra_content"); x && x->is_object()) call["extra_content"] = *x;
+    out.push_back(std::move(call));
+  }
+  return out;
+}
+
 std::string chatRequest(const std::string& system, const std::vector<Message>& messages, bool tools) {
   json::array ms;
-  ms.push_back(json::object{{"role", "system"}, {"content", system}});
+  ms.push_back(json::object{{"role", "system"}, {"content", utf8Of(system)}});
   std::vector<std::string> waiting;   // the calls that have no result yet
   auto close = [&] {
     for (auto& id : waiting)
       ms.push_back(json::object{{"role", "tool"}, {"tool_call_id", id}, {"content", "did not run"}});
     waiting.clear();
   };
-  auto user = [&](const std::string& content) {
+  auto user = [&](const std::string& text) {
+    const std::string content = utf8Of(text);
     json::object& last = ms.back().as_object();
     if (last.at("role").as_string() == "user")
       last["content"] = std::string(last.at("content").as_string()) + "\n\n" + content;
@@ -558,7 +613,7 @@ std::string chatRequest(const std::string& system, const std::vector<Message>& m
       auto it = std::find(waiting.begin(), waiting.end(), m.toolCallId);
       if (it != waiting.end()) {
         waiting.erase(it);
-        ms.push_back(json::object{{"role", "tool"}, {"tool_call_id", m.toolCallId}, {"content", m.content}});
+        ms.push_back(json::object{{"role", "tool"}, {"tool_call_id", m.toolCallId}, {"content", utf8Of(m.content)}});
       } else {
         close();
         user("[chat] " + m.content);   // its call was folded or cut
@@ -569,14 +624,9 @@ std::string chatRequest(const std::string& system, const std::vector<Message>& m
     if (m.role == "assistant") {
       json::object a{{"role", "assistant"}, {"content", m.content}};
       if (!m.reasoning.empty()) a["reasoning_content"] = m.reasoning;
-      boost::system::error_code ec;
-      json::value calls = m.toolCalls.empty() ? json::value() : json::parse(m.toolCalls, ec);
-      if (!ec && calls.is_array() && !calls.as_array().empty()) {
-        for (const json::value& c : calls.as_array())
-          if (c.is_object() && c.as_object().if_contains("id"))
-            waiting.push_back(std::string(c.as_object().at("id").as_string()));
-        a["tool_calls"] = std::move(calls);
-      }
+      json::array calls = goodCalls(m.toolCalls);
+      for (const json::value& c : calls) waiting.push_back(std::string(c.as_object().at("id").as_string()));
+      if (!calls.empty()) a["tool_calls"] = std::move(calls);
       ms.push_back(std::move(a));
     } else {
       user(m.content);

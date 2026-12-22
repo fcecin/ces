@@ -1256,6 +1256,35 @@ BOOST_AUTO_TEST_CASE(Keys_TheModelDoesNotNameTheFile) {
   }
 }
 
+// Whatever a command prints and the model writes, the next request passes the
+// check of ces, so the conversation goes on.
+BOOST_AUTO_TEST_CASE(Request_PassesTheCheckWhateverCameIn) {
+  auto passes = [](const std::string& req) {
+    std::string clean, why;
+    BOOST_CHECK_MESSAGE(ces::thinkChatCheck(req, clean, &why), why);
+  };
+  Script s;
+  s.out = std::string(8190, 'x') + "€ and more";   // the cut at 8 KB is inside the euro sign
+  s.replies = {Say("I will look.", {"query @0"}), "Done."};
+  Chat chat(testOptions(), s.hooks(), Memory());
+  BOOST_REQUIRE_NO_THROW(chat.turn("look"));
+  BOOST_CHECK_EQUAL(s.thinks, 2u);
+  passes(chat.request());
+  BOOST_CHECK(has(chat.request(), "xx??"));   // the two bytes of the euro sign that were kept
+
+  std::vector<Message> ms = {
+    {"user", "hi \xff", "", "", ""},
+    {"assistant", "",
+     R"([{"id":"a","type":"function","function":{"name":"cesh query","arguments":"{}"}},)"
+     R"({"id":5,"function":{"name":"cesh","arguments":"{}"}},)"
+     R"({"function":{"name":"cesh","arguments":"{}"}}])", "", ""},
+    {"tool", "not run", "", "", "a"}};
+  std::string req;
+  BOOST_REQUIRE_NO_THROW(req = chatRequest("SYS", ms));
+  passes(req);
+  BOOST_CHECK(has(req, "hi ?"));
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 #ifndef CES_CLIENT_ONLY
