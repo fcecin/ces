@@ -84,6 +84,9 @@ DiskPut putDiskFileChunks(const std::function<CesClient&()>& getMain, CesFileCli
   // STAT first to decide CREATE vs RESIZE path.
   CesFileClient::StatInfo info;
   const uint8_t src = fc.stat(remote, info);
+  // For each path in /m/ the server says NOT_OWNER, to its owner too, with a file
+  // there or not. So a put there tries the CREATE.
+  const bool hidden = src == CES_ERROR_NOT_OWNER && remote.rfind("/m/", 0) == 0;
   if (src == CES_OK) {
     if (!serverZone) {
       // Top up for the write cost, the upfront rent on any growth (burned), and a
@@ -104,14 +107,27 @@ DiskPut putDiskFileChunks(const std::function<CesClient&()>& getMain, CesFileCli
       if (!step("resize", fc.resize(remote, totalSize, newSize))) return out;
       out.changed = true;
     }
-  } else if (src == CES_ERROR_FILE_NOT_FOUND) {
+  } else if (src == CES_ERROR_FILE_NOT_FOUND || hidden) {
     // The default deposit: the burned upfront rent, the write cost, and a 15-min
     // rent float that stays after the WRITE.
     const uint64_t first = serverZone ? 0
       : deposit > 0 ? deposit : upfrontRent(totalSize, feeFileRent) * 2 + writeCost;
     uint64_t bal = 0, cost = 0;
-    if (!step("create", fc.create(remote, totalSize, /*pricePerKb=*/0, first, bal, cost)))
+    const uint8_t rc = fc.create(remote, totalSize, /*pricePerKb=*/0, first, bal, cost);
+    if (hidden && rc == CES_ERROR_FILE_EXISTS) {
+      // An old file, whose size and balance nobody can ask for. The default deposit
+      // fills its balance up to `first`. An explicit one comes on top.
+      const std::optional<uint64_t> upTo =
+        deposit > 0 ? std::nullopt : std::optional<uint64_t>(first);
+      if (first > 0) {
+        if (!step("deposit", fc.deposit(remote, first, bal, upTo))) return out;
+        out.changed = true;
+      }
+      uint64_t newSize = 0;
+      if (!step("resize", fc.resize(remote, totalSize, newSize))) return out;
+    } else if (!step("create", rc)) {
       return out;
+    }
     out.changed = true;
   } else {
     step("STAT", src);

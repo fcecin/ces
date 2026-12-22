@@ -72,7 +72,7 @@ the next request connects again.
 | `cross_transfer` | yes | `to`, `amount`, `dest_server` | the same, and `dest_server` |
 | `keyname_register` | yes | `name` | `name`, `key` |
 | `alias_set` | yes | `id`, and `text` or `offset` with `data` or `data_b64` | `aliasId` |
-| `file_put` | yes | `path`, `deposit`, and one of `data`, `data_b64` and `file_path` | as `file_stat` |
+| `file_put` | yes | `path`, `deposit`, and one of `data`, `data_b64` and `file_path` | as `file_stat`; in `/m/` only `remote` and `owner` |
 | `file_get` | yes | `path`, `out_path`, `max_bytes`, `max_price_per_kb` | as `file_stat`, and `data_b64` or `out_path` |
 | `file_stat` | yes | `path` | as `cesh -q file stat` |
 | `file_deposit` | yes | `path`, `amount` | `remote`, `balance` |

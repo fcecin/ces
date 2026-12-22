@@ -501,4 +501,26 @@ BOOST_AUTO_TEST_CASE(AnInterruptEndsADownload) {
   fc.disconnect();
 }
 
+// The server shows nothing of the private zone, to its owner either. A put makes
+// a file there all the same, and a second put replaces it.
+BOOST_AUTO_TEST_CASE(PutIntoTheOwnPrivateZone) {
+  const std::string path = "/m/" + fundedPubHex() + "/chat.txt";
+  auto onServer = [&] {
+    return readFileStr((fs::path(server->_config().cesFileStoreDir) / path.substr(1)).string());
+  };
+  for (const std::string body : {"a long first version", "v2", "a longer third version"}) {
+    auto local = writeTempFile(tempDir, "private.txt", body);
+    auto r = runShell(cmd("file put " + local + " " + path));
+    BOOST_CHECK_MESSAGE(r.exitCode == 0, r.out);
+    BOOST_CHECK_EQUAL(onServer(), body);
+  }
+
+  // The zone of another key stays closed.
+  auto local = writeTempFile(tempDir, "private.txt", "x");
+  auto foreign = runShell(cmdW(secondWalletHex, "file put " + local + " " + path));
+  BOOST_CHECK_NE(foreign.exitCode, 0);
+  assertContains(foreign.out, "CES_ERROR_NOT_OWNER");
+  BOOST_CHECK_EQUAL(onServer(), "a longer third version");
+}
+
 BOOST_AUTO_TEST_SUITE_END()

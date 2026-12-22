@@ -381,6 +381,8 @@ json::object filePut(Session& s, Params& p) {
   if (!localErr.empty()) throw RpcError("LOCAL_FILE", !put.changed, localErr);
   if (put.what.empty()) check("file_put", rc);   // the connection failed
   if (put.rc != CES_OK) fail("file_put: " + put.what, put.rc, !put.changed && refused(put.rc));
+  // Nobody can stat the private zone, its owner included.
+  if (path.rfind("/m/", 0) == 0) return {{"remote", path}, {"owner", s.signerHex()}};
   try {
     return statOf(s, path);
   } catch (const RpcError& e) {
