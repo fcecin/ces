@@ -533,4 +533,26 @@ BOOST_AUTO_TEST_CASE(GetToAFullDiskFails) {
   assertContains(r.out, "cannot write the output");
 }
 
+// A download goes through a link and into a pipe, and keeps the mode of the old
+// file. It does not put a new file in their place.
+BOOST_AUTO_TEST_CASE(GetKeepsLinksPipesAndModes) {
+  auto local = writeTempFile(tempDir, "src.bin", "new content");
+  BOOST_REQUIRE_EQUAL(runShell(cmd("file put " + local + " /p/src.bin")).exitCode, 0);
+
+  const fs::path target = tempDir / "target.txt", link = tempDir / "link.txt";
+  writeTempFile(tempDir, "target.txt", "old");
+  const auto ownerOnly = fs::perms::owner_read | fs::perms::owner_write;
+  fs::permissions(target, ownerOnly);
+  fs::create_symlink(target, link);
+  BOOST_CHECK_EQUAL(runShell(cmd("file get /p/src.bin link.txt")).exitCode, 0);
+  BOOST_CHECK(fs::is_symlink(link));
+  BOOST_CHECK_EQUAL(readFileStr(target.string()), "new content");
+  BOOST_CHECK(fs::status(target).permissions() == ownerOnly);
+
+  auto r = runShell("cd " + tempDir.string() + " && mkfifo pipe && (timeout 20 cat pipe > got &) && " +
+                    cmd("file get /p/src.bin pipe") + " && sleep 1 && test -p pipe");
+  BOOST_CHECK_MESSAGE(r.exitCode == 0, r.out);
+  BOOST_CHECK_EQUAL(readFileStr((tempDir / "got").string()), "new content");
+}
+
 BOOST_AUTO_TEST_SUITE_END()

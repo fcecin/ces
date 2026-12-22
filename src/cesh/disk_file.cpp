@@ -230,25 +230,45 @@ DiskGet getDiskFile(CesFileClient& fc, const std::string& remote, uint64_t size,
 DiskGet getDiskFileTo(CesFileClient& fc, const std::string& remote, uint64_t size,
                       const std::string& path,
                       std::optional<uint64_t> maxPricePerKb) {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  auto fill = [&](std::ofstream& out) {
+    DiskGet got = getDiskFile(fc, remote, size, [&out](const ces::Bytes& chunk) {
+      out.write(reinterpret_cast<const char*>(chunk.data()),
+                static_cast<std::streamsize>(chunk.size()));
+      return static_cast<bool>(out);
+    }, maxPricePerKb);
+    out.close();
+    if (got.ok() && !out) got = {CES_OK, "failed to flush " + path, got.anyRead};
+    return got;
+  };
+
+  const fs::file_status st = fs::status(path, ec);   // follows a link
   // Each read is paid, so find this before the first one.
-  std::error_code dirEc;
-  if (std::filesystem::is_directory(path, dirEc))
+  if (fs::is_directory(st))
     return {CES_OK, "the local destination is a directory: " + path, false};
+  if (fs::exists(st) && !fs::is_regular_file(st)) {
+    // A device or a pipe takes the bytes. A rename would put a file in its place.
+    std::ofstream out(path, std::ios::binary);
+    if (!out) return {CES_OK, "cannot open local destination: " + path, false};
+    return fill(out);
+  }
+  // Through a link, replace the file that it names, and not the link.
+  fs::path dst(path);
+  if (fs::is_symlink(fs::symlink_status(dst, ec))) {
+    const fs::path real = fs::canonical(dst, ec);
+    if (!ec) dst = real;
+  }
   const uint64_t seq = gPartSeq.fetch_add(1, std::memory_order_relaxed);
-  const std::filesystem::path part(
-      path + ".part." + std::to_string(currentPid()) + "." + std::to_string(seq));
+  const fs::path part(
+      dst.string() + ".part." + std::to_string(currentPid()) + "." + std::to_string(seq));
   std::ofstream out(part, std::ios::binary | std::ios::trunc);
   if (!out) return {CES_OK, "cannot open local destination: " + path, false};
-  DiskGet got = getDiskFile(fc, remote, size, [&out](const ces::Bytes& chunk) {
-    out.write(reinterpret_cast<const char*>(chunk.data()),
-              static_cast<std::streamsize>(chunk.size()));
-    return static_cast<bool>(out);
-  }, maxPricePerKb);
-  out.close();
-  std::error_code ec;
-  if (got.ok() && !out) got = {CES_OK, "failed to flush " + path, got.anyRead};
-  if (got.ok() && !platform::replaceFileAtomic(part, path, ec))
+  // The mode of the old file, before the first byte is in the new one.
+  if (fs::is_regular_file(st)) fs::permissions(part, st.permissions(), ec);
+  DiskGet got = fill(out);
+  if (got.ok() && !platform::replaceFileAtomic(part, dst, ec))
     got = {CES_OK, "rename to " + path + " failed: " + ec.message(), got.anyRead};
-  if (!got.ok()) std::filesystem::remove(part, ec);
+  if (!got.ok()) fs::remove(part, ec);
   return got;
 }
