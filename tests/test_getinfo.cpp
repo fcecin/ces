@@ -239,4 +239,36 @@ BOOST_AUTO_TEST_CASE(SetRemoteEndpointRedirectBetweenLiveServers) {
   fs::remove_all(dirB, ec);
 }
 
+// Nothing signs the key in an INFO. A client keeps the key of its handshake until it
+// connects again, so a server cannot show one key and sign with another.
+BOOST_AUTO_TEST_CASE(AConnectedClientKeepsTheServerKey) {
+  blog::init();
+  fs::path dir = makeUniqueTempDir("ces_getinfo_key");
+  minx::Hash priv; priv.fill(0xD3);
+  CesServer server(
+    makeTestConfig(dir, priv, std::numeric_limits<uint64_t>::max()));
+  const uint16_t port = server.start(0);
+  BOOST_REQUIRE(port > 0);
+
+  KeyPair clientKey;
+  CesClient client(testServerEp(port), false);
+  client.setKey(clientKey);
+  BOOST_REQUIRE(client.start(0));
+  BOOST_REQUIRE(client.connect());
+  const minx::Hash key = client.getServerKey();
+  const minx::Hash other = makeHash("another-server");
+
+  client.incomingInfo(testServerEp(port), makeInfo(other));
+  BOOST_TEST((client.getServerKey() == key));
+
+  BOOST_REQUIRE(client.disconnect());
+  client.incomingInfo(testServerEp(port), makeInfo(other));
+  BOOST_TEST((client.getServerKey() == other));
+
+  client.stop();
+  server.stop();
+  boost::system::error_code ec;
+  fs::remove_all(dir, ec);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

@@ -105,7 +105,7 @@ Nobody pays for a channel before its bind. So a channel that does not bind in 30
 
 Accounts, transfers, assets and queries use MINX `MESSAGE` datagrams on the main port.
 
-**The server key.** The client takes the server key from each `INFO` that it accepts, and keeps no key between runs. `INFO` is not signed, so a party that answers a `GET_INFO` can give its own key. Then the client's signed requests name that party, and no other server accepts them. The `INFO` also gives the rpc port, so that party also picks the port that the client dials for CesPlex. A caller that knows the key must compare it (`getServerKey`). The peer miner does this. The client checks each signed reply with the key from the `INFO`.
+**The server key.** The client takes the server key from the `INFO` of its handshake, and keeps no key between runs. Until its next handshake it drops an `INFO` with another key. `INFO` is not signed, so a party that answers a `GET_INFO` can give its own key. Then the client's signed requests name that party, and no other server accepts them. The `INFO` also gives the rpc port, so that party also picks the port that the client dials for CesPlex. A caller that knows the key must compare it (`getServerKey`). The peer miner does this. The client checks each signed reply with the key from the `INFO`.
 
 **Signed requests.** The client signs each request with its account key. The signed bytes include:
 - `serverId`, the first 8 bytes of the server key. The server drops a request for another `serverId`, so a copy fails at each other server.

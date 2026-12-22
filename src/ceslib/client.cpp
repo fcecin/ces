@@ -1306,6 +1306,9 @@ void CesClient::incomingInfo(const minx::SockAddr& addr,
                              const minx::MinxInfo& msg) {
   // INFO is unsigned and sets serverKey_; drop one from a previous server.
   if (!isCurrentPeer(addr)) return;
+  // A connected client keeps the key of its handshake. Else a server could show
+  // the key of another one, and then sign its answers with its own.
+  if (connected_ && msg.skey != serverKey_) return;
   LOGTRACE << "incomingInfo" << VAR(msg.data.size());
   serverTicket_ = msg.gpassword;
   serverTicketLastTime_ = minx::getSecsSinceEpoch();

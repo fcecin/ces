@@ -363,7 +363,7 @@ private:
   int tries_ = 3;
   int retryIntervalMs_ = 3000;
   ApplicationCallback appCallback_;
-  bool connected_ = false;
+  std::atomic<bool> connected_ = false;   // also read on the IO thread
   minx::Hash serverKey_;
   uint8_t serverMinDiff_ = 0;
   uint64_t serverMinPoWTimestamp_ = 0;

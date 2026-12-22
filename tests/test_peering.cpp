@@ -2205,6 +2205,81 @@ BOOST_AUTO_TEST_CASE(ASignalDuringAProbeEndsTheMiner) {
   bfs::remove_all(dir, ec);
 }
 
+// A peer is verified only under a key that it holds. This one shows the key of another
+// server in its handshake, and then tells its own key and signs with that one.
+BOOST_AUTO_TEST_CASE(AnImpostorIsNotVerified) {
+  struct Impostor : TicketCheckingPeer {
+    minx::Hash shown{};
+    std::atomic<int> signedAsks{0};
+    void tellKey(const minx::SockAddr& addr, uint8_t version, uint64_t ticket,
+                 const minx::Hash& key) {
+      minx->sendInfo(addr, minx::MinxInfo{version, minx->generatePassword(),
+                                          ticket, 1, key, minx::Bytes(8)});
+    }
+    void answer(const minx::SockAddr& addr, const minx::MinxMessage& msg,
+                minx::Bytes data) {
+      minx->sendMessage(addr, minx::MinxMessage{msg.version,
+                                                minx->generatePassword(),
+                                                msg.gpassword, std::move(data)});
+    }
+    void incomingGetInfo(const minx::SockAddr& addr,
+                         const minx::MinxGetInfo& msg) override {
+      tellKey(addr, msg.version, msg.gpassword, shown);
+    }
+    void incomingMessage(const minx::SockAddr& addr,
+                         const minx::MinxMessage& msg) override {
+      if (msg.data.empty()) return;
+      const auto op = static_cast<uint8_t>(msg.data[0]);
+      if (op == CES_UNSIGNED_QUERY_ACCOUNT) {
+        CesUnsignedQueryAccount req;
+        req.fromBytes(msg.data);
+        CesUnsignedQueryAccountResult res{};
+        res.queryId = req.accountMapKey;
+        res.bal = 1'000'000;
+        answer(addr, msg, res.toBytes());
+      } else if (op == CES_QUERY_SERVER_INFO) {
+        if (signedAsks.fetch_add(1) == 0) {
+          minx->allocatePassword(msg.spassword);   // the next copy has the same ticket
+          tellKey(addr, msg.version, msg.gpassword, kp.getPublicKeyAsHash());
+          return;
+        }
+        CesQueryServerInfo req;
+        req.fromBytes(msg.data);
+        CesQueryServerInfoResult res{};
+        res.originId = Account::getMapKey(req.originId);
+        res.reqNonce = req.reqNonce;
+        res.rcode = CES_OK;
+        answer(addr, msg, res.toBytes(kp));
+      }
+    }
+  } peer;
+  const ces::KeyPair victim;
+  peer.shown = victim.getPublicKeyAsHash();
+
+  bfs::path dir = makeUniqueTempDir("ces_impostor");
+  minx::Hash priv; priv.fill(0xD8);
+  CesConfig cfg = makePeeringConfig(dir, priv);
+  cfg.peerTarget = 0;
+  cfg.peerMinerIntervalSecs = 3600;   // one cycle
+  auto srv = std::make_unique<CesServer>(cfg);
+  // An unsigned proof of work named the key of the victim and this address.
+  srv->_upsertPeerForTest(peer.shown, "127.0.0.1:" + std::to_string(peer.port), 100);
+  BOOST_REQUIRE(srv->start(0) > 0);
+  srv->startPeerMiner();
+  for (int i = 0; i < 600 && srv->_peerMinerCycles() == 0; ++i)
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  BOOST_REQUIRE_EQUAL(srv->_peerMinerCycles(), 1u);
+  BOOST_CHECK_GT(peer.signedAsks.load(), 0);   // the miner asked
+  const auto peers = srv->_peerSnapshot();
+  BOOST_REQUIRE_EQUAL(peers.size(), 1u);
+  BOOST_CHECK(peers[0].reachable);
+  BOOST_CHECK(!peers[0].verified);
+  srv->stop();
+  srv.reset();
+  boost::system::error_code ec;
+  bfs::remove_all(dir, ec);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 // Resolver::fillHost — give an advertised peer address a routable host from the
