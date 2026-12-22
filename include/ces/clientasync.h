@@ -57,6 +57,10 @@ public:
                           : static_cast<int>(n * LOAD_PERCENT_SCALE / MAX_QUEUE);
   }
 
+  // No operation waits or runs. An operation counts from the call of
+  // openTransfer or gossip until its end.
+  bool idle() const { return pendingCount_.load() == 0; }
+
   void close();
 
   // The peer is at `ep` now. The ops that wait go there at their next try.

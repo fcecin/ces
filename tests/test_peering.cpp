@@ -8,6 +8,7 @@
  */
 
 #include "test_common.h"
+#include "test_compute_wait.h"
 
 #include <ces/buffer.h>
 #include <ces/clientasync.h>
@@ -2120,6 +2121,59 @@ BOOST_AUTO_TEST_CASE(AnOperationToASilentPeerEnds) {
   const auto [rc, paid] = f.get();
   BOOST_CHECK_EQUAL(int(rc), int(CES_ERROR_TIMEOUT));
   BOOST_CHECK_EQUAL(paid, 0u);
+}
+
+// A peer that leaves the table does not keep a client, and its socket.
+BOOST_AUTO_TEST_CASE(SettlementClientsEndWithTheirPeer) {
+  bfs::path dirA = makeUniqueTempDir("ces_clients_a");
+  bfs::path dirB = makeUniqueTempDir("ces_clients_b");
+  minx::Hash privA, privB;
+  privA.fill(0xA6);
+  privB.fill(0xB6);
+  const minx::Hash keyA = ces::KeyPair(privA).getPublicKeyAsHash();
+  const minx::Hash keyB = ces::KeyPair(privB).getPublicKeyAsHash();
+  CesConfig cfgA = makePeeringConfig(dirA, privA);
+  cfgA.maxPeers = 2;
+  auto serverA = std::make_unique<CesServer>(cfgA);
+  auto serverB = std::make_unique<CesServer>(makePeeringConfig(dirB, privB));
+  BOOST_REQUIRE(serverA->start(0) > 0);
+  const uint16_t portB = serverB->start(0);
+  BOOST_REQUIRE(portB > 0);
+  serverB->_brr(keyA, 1'000'000);   // the reserve of A on B
+  serverB->_drainLogic();
+
+  // One gossip to a peer, which then leaves the table.
+  const auto useOnce = [&](const minx::Hash& key) {
+    serverA->_markPeerReachable(key, "127.0.0.1:" + std::to_string(portB));
+    BOOST_REQUIRE_EQUAL(
+      serverA->originateGossip(ces::Bytes{'x'}, 1000, minx::Hash{}), 1000u);
+    serverA->_drainLogic();
+    BOOST_REQUIRE(serverA->_removePeer(key));
+  };
+  useOnce(keyB);
+  // B answers, and its client has nothing more to do. The next client ends it.
+  BOOST_REQUIRE(ces::waitUntil(
+    [&] { return serverA->_settlementClientCount(/*busyOnly=*/true) == 0; }));
+  BOOST_CHECK_EQUAL(serverA->_settlementClientCount(), 1u);
+
+  // No server has these keys, so the work of their clients lasts some seconds.
+  minx::Hash key;
+  key.fill(0x10);
+  useOnce(key);
+  BOOST_CHECK_EQUAL(serverA->_settlementClientCount(), 1u);
+  for (uint8_t i = 1; i <= 20; ++i) {
+    key[0] = i;
+    useOnce(key);
+  }
+  BOOST_CHECK_LE(serverA->_settlementClientCount(), 6u);   // as the table: 3 * maxPeers
+
+  serverA->stop();
+  serverB->stop();
+  serverA.reset();
+  serverB.reset();
+  boost::system::error_code ec;
+  bfs::remove_all(dirA, ec);
+  bfs::remove_all(dirB, ec);
 }
 
 // Takes the signal away at the end of a case.

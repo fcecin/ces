@@ -60,10 +60,10 @@ void CesClientAsync::setEndpoint(const boost::asio::ip::udp::endpoint& ep) {
 }
 
 void CesClientAsync::openTransfer(const Hash& destKey, uint64_t amount, Callback cb) {
+  ++pendingCount_;
   boost::asio::post(io_, [this, destKey, amount, cb = std::move(cb)]() mutable {
-    if (closed_) { cb(CES_ERROR_INTERNAL); return; }
-    if (queue_.size() >= MAX_QUEUE) { cb(CES_ERROR_QUEUE_FULL); return; }
-    ++pendingCount_;
+    if (closed_) { --pendingCount_; cb(CES_ERROR_INTERNAL); return; }
+    if (queue_.size() >= MAX_QUEUE) { --pendingCount_; cb(CES_ERROR_QUEUE_FULL); return; }
 
     QueuedOp op;
     op.destKey = destKey;
@@ -95,10 +95,11 @@ void CesClientAsync::openTransfer(const Hash& destKey, uint64_t amount, Callback
 void CesClientAsync::gossip(const Hash& authorId, const Hash& msgId,
                             const Hash& dest, uint64_t budget,
                             const ces::Bytes& msg, GossipCallback cb) {
+  ++pendingCount_;
   boost::asio::post(io_, [this, authorId, msgId, dest, budget, msg,
                           cb = std::move(cb)]() mutable {
-    if (closed_) { cb(CES_ERROR_INTERNAL, 0); return; }
-    if (queue_.size() >= MAX_QUEUE) { cb(CES_ERROR_QUEUE_FULL, 0); return; }
+    if (closed_) { --pendingCount_; cb(CES_ERROR_INTERNAL, 0); return; }
+    if (queue_.size() >= MAX_QUEUE) { --pendingCount_; cb(CES_ERROR_QUEUE_FULL, 0); return; }
     // Gossip yields to settlement: ride this client only when nothing is backed
     // up waiting for a channel. Any settlement backlog rules gossip off this peer
     // (best-effort burn, paid 0) so cross-transfers own the channels. In-flight
@@ -110,10 +111,10 @@ void CesClientAsync::gossip(const Hash& authorId, const Hash& msgId,
         return ch.state != ChState::Busy;
       }));
     if (!queue_.empty() && queue_.size() >= freeChannels) {
+      --pendingCount_;
       cb(CES_ERROR_QUEUE_FULL, 0);
       return;
     }
-    ++pendingCount_;
 
     QueuedOp op;
     op.kind = OpKind::Gossip;
@@ -397,16 +398,18 @@ void CesClientAsync::startSweepTimer() {
 
 void CesClientAsync::failAll(uint8_t rc) {
   for (auto& ch : channels_) {
-    if (ch.state == ChState::Busy)
+    if (ch.state == ChState::Busy) {
+      --pendingCount_;
       fireOpCallback(ch.currentOp, rc, 0);
+    }
     ch.state = ChState::Idle;
     ch.currentOp = {};
   }
   while (!queue_.empty()) {
+    --pendingCount_;
     fireOpCallback(queue_.front(), rc, 0);
     queue_.pop_front();
   }
-  pendingCount_.store(0, std::memory_order_relaxed);
 }
 
 // ---- Helpers ----

@@ -2921,15 +2921,6 @@ uint8_t CesServer::crossTransfer(const minx::Hash& originKey,
 
   accounts_.checkFlush();
 
-  // SETTLE_OUT watch: record this cross-send in the sender's history. Watch
-  // only (an outbound gate is a porous soft guardrail, not put on the
-  // settlement path) and fired only after the local debit + vostro credit
-  // stand. The origin/peerVostro handles above must not be reused after this
-  // (the run may rehash the maps); the settlement dispatch below uses captured
-  // values, so they are not.
-  fireAccountHook(originKey, ALIAS_OP_HOOK_WATCH, INVOKE_HOOK_SETTLE_OUT,
-                  destKey, amount);
-
   // 5. Dispatch remote transfer (settlementClient is non-null here). The
   // callback fires when the settlement ends; it logs only a failure: the peer
   // refused the settlement, it did not confirm it within the dedup window, or
@@ -2950,6 +2941,13 @@ uint8_t CesServer::crossTransfer(const minx::Hash& originKey,
                 << BVAR(originKey) << BVAR(destKey) << BVAR(peerKey);
       }
     });
+
+  // SETTLE_OUT watch: record this cross-send in the sender's history. Watch only.
+  // It runs last: the run may rehash the maps and end settlement clients, so
+  // nothing above may be used after it.
+  fireAccountHook(originKey, ALIAS_OP_HOOK_WATCH, INVOKE_HOOK_SETTLE_OUT,
+                  destKey, amount);
+
   checkAutoSnapshot();
   return CES_OK;
 }
@@ -7222,6 +7220,7 @@ CesClientAsync* CesServer::getOrCreateSettlementClient(
       LOGDEBUG << "settlement: the peer has no endpoint yet" << SVAR(address);
       return nullptr;
     }
+    dropUnusedSettlementClients();
     auto client = std::make_unique<CesClientAsync>(
       settlementIO_, ep, serverKeyPair_, peerKey);
     auto* ptr = client.get();
@@ -7232,6 +7231,38 @@ CesClientAsync* CesServer::getOrCreateSettlementClient(
                << VAR(address);
     return nullptr;
   }
+}
+
+void CesServer::dropUnusedSettlementClients() {
+  std::set<minx::Hash> live;
+  {
+    std::lock_guard lock(peerTableMutex_);
+    for (const auto& p : peerTable_) live.insert(p.ckey);
+  }
+  for (auto it = settlementClients_.begin(); it != settlementClients_.end();) {
+    const bool keep =
+      live.count(it->first) ||
+      (!it->second->idle() && settlementClients_.size() < maxInmemPeers());
+    if (keep) {
+      ++it;
+      continue;
+    }
+    std::shared_ptr<CesClientAsync> old(std::move(it->second));
+    it = settlementClients_.erase(it);
+    // close() belongs to the settlement thread. The handlers that it ends come
+    // before the second task, which holds the last reference.
+    boost::asio::post(settlementIO_, [this, old]() {
+      old->close();
+      boost::asio::post(settlementIO_, [old]() {});
+    });
+  }
+}
+
+size_t CesServer::_settlementClientCount(bool busyOnly) {
+  return logicSync([this, busyOnly]() -> size_t {
+    return std::count_if(settlementClients_.begin(), settlementClients_.end(),
+                         [&](const auto& c) { return !busyOnly || !c.second->idle(); });
+  });
 }
 
 // =============================================================================

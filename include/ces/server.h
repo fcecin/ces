@@ -1108,6 +1108,10 @@ public:
   void _markPeerReachable(const minx::Hash& ckey, const std::string& address);
   bool _isPeerReachable(const minx::Hash& ckey);
 
+  // Test hook: how many settlement clients the server has, or how many of them
+  // have work.
+  size_t _settlementClientCount(bool busyOnly = false);
+
   // True iff `ckey` is currently in the peer table (membership, not
   // reachability). The /ces/peer/1 bind gate uses it.
   bool _isPeerByKey(const minx::Hash& ckey);
@@ -2743,6 +2747,10 @@ private:
   std::map<minx::Hash, std::unique_ptr<CesClientAsync>> settlementClients_;
   CesClientAsync* getOrCreateSettlementClient(const std::string& address,
                                                const minx::Hash& peerKey);
+  // End each client whose peer left the table and that has nothing in flight.
+  // When there are as many clients as the table can have peers, one with work in
+  // flight ends too. On logicStrand_, the only place that gives a client work.
+  void dropUnusedSettlementClients();
 
 };
 
