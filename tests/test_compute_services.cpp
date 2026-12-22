@@ -2593,4 +2593,69 @@ BOOST_AUTO_TEST_CASE(ARefusedCreateReadsTheCodeOneTime) {
   cc.disconnect();
 }
 
+// The rent of a file ran out, so the file is gone and does not keep its name. A
+// CREATE at its path removes the old file and makes the new one.
+BOOST_AUTO_TEST_CASE(ACreateTakesTheNameOfAnExpiredFile) {
+  // 1000 bytes pay 1000 raw a day, so 100 days are more than the deposit.
+  const std::string note = home(alice) + "note.txt";
+  uploadFile(alice, note, std::string(1000, 'x'), /*deposit=*/50'000);
+  ageRent(note, 100 * kDayUs);
+  uploadFile(alice, note, "new text");
+  BOOST_CHECK_EQUAL(fs::file_size(contentOf(note)), 8u);
+
+  // The shell of a service pays 4096 raw a day.
+  uploadFile(alice, "/p/app.lua", "function on_l2call(m) return m end\nces.run()\n");
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", rpcPort, alice));
+  CesComputeClient::ServiceCreateParams p;
+  p.path = "app@alice";
+  p.codePath = "/p/app.lua";
+  p.initialDeposit = 10'000;
+  p.autoStart = false;
+  CesComputeClient::ServiceCreateResult first, second;
+  CES_REQUIRE_OK(cc.serviceCreate(p, first));
+  ageRent(home(alice) + "app", 3 * kDayUs);
+  CES_REQUIRE_OK(cc.serviceCreate(p, second));
+  BOOST_CHECK(second.programPubkey != first.programPubkey);
+  BOOST_CHECK_EQUAL(wallet(second.programPubkey), 10'000u);
+
+  // A service that can pay its rent keeps its name.
+  CES_CHECK_RC_EQ(cc.serviceCreate(p, second), CES_ERROR_PATH_CONFLICT);
+  cc.disconnect();
+}
+
+// A program still runs from the expired file, and it has an open bill. The new
+// file at its path does not pay that bill.
+BOOST_FIXTURE_TEST_CASE(ANewFileDoesNotPayForTheOldProgram, ServiceBillFixture) {
+  const std::string path = home(alice) + "run.lua";
+  // A LAUNCH takes 900 seconds of slot fee.
+  uploadFile(alice, path, "function on_l2call() return 'ok' end\nces.run()\n",
+             /*deposit=*/1'000'000'000);
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", rpcPort, alice));
+  uint64_t pid = 0, startedAt = 0;
+  CES_REQUIRE_OK(cc.launch(path, pid, startedAt));
+  std::array<uint8_t, 32> key{};
+  BOOST_REQUIRE(server->fileHandler()->readProgramPubkey(path, key));
+  minx::Hash prog{};
+  std::memcpy(prog.data(), key.data(), 32);
+
+  // A hold makes the bill of the tick wait, so more than 200'000 stay open.
+  lowerWallet(key, 1000);
+  server->accountHolds().add(prog, 1'000'000'000'000ull);
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  tick();
+  server->accountHolds().remove(prog, 1'000'000'000'000ull);
+  BOOST_REQUIRE(running(pid));
+
+  // 100 days of rent on 47 bytes are more than 1000. The new file has less than
+  // the open bill, so a debit would delete it.
+  ageRent(path, 100 * kDayUs);
+  uploadFile(alice, path, "new text", /*deposit=*/50'000);
+  BOOST_REQUIRE(waitInstanceGone(*server, pid));
+  BOOST_REQUIRE(server->fileHandler()->readProgramPubkey(path, key));
+  BOOST_CHECK_GT(wallet(key), 40'000u);
+  cc.disconnect();
+}
+
 BOOST_AUTO_TEST_SUITE_END()

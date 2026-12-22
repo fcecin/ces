@@ -1015,7 +1015,12 @@ void killByPid(ComputeHandler& H, uint64_t pid) {
   if (!H.stopped_.load() && inst->pendingDebit > 0) {
     uint64_t pd = inst->pendingDebit;
     inst->pendingDebit = 0;
-    if (!isServerZone(inst->sourceName))
+    // After a removal a new file can stand at the path. It does not pay the bill
+    // of a program that ran from the old one.
+    std::array<uint8_t, 32> key{};
+    if (!isServerZone(inst->sourceName) &&
+        fhReadProgramPubkey(H.server_, inst->sourceName, key) &&
+        key == inst->programPubkey)
       fhDebitBalance(H.server_, inst->sourceName, pd, nullptr,
                      /*collectPartial=*/true);
   }

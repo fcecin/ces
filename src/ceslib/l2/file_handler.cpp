@@ -1967,6 +1967,15 @@ CreateOutcome createCore(CesServer* server, const std::string& name,
   // rent, no GC and no owner reaches the file.
   if (!thinkValidUtf8(name)) return { CES_ERROR_BAD_NAME, 0, 0 };
   const auto& cfg = server->_config();
+  // A file that cannot pay its rent goes at the next touch. A CREATE at its path
+  // is one, so an expired file does not keep its name.
+  {
+    const auto oldPath = resolveSidecarPath(cfg.cesFileStoreDir, name);
+    Sidecar old{};
+    if (readSidecar(oldPath, old) && !old.quarantined)
+      chargeRentOrDelete(server, resolveContentPath(cfg.cesFileStoreDir, name),
+                         oldPath, old, cfg.feeFileRent, cfg.cesFileStoreDir);
+  }
   uint8_t rc = checkPathConflict(cfg.cesFileStoreDir, name, /*createMode=*/true);
   if (rc != CES_OK) return { rc, 0, 0 };
   const bool serverZone = isServerZone(name);
