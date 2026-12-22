@@ -525,6 +525,58 @@ BOOST_FIXTURE_TEST_CASE(ScheduledRunOfAProgramThatIsGone, OverflowFixture) {
   BOOST_CHECK_EQUAL(circ(), circBefore);
 }
 
+// A program pays three days of rent for an account that its transfer makes, as
+// the wire does. A transfer that fails makes no account and pays no rent.
+BOOST_AUTO_TEST_CASE(AProgramPaysForAnAccountThatItMakes) {
+  fs::path dir = makeUniqueTempDir("ces_vm_open");
+  minx::Hash priv;
+  priv.fill(0xEE);
+  CesConfig cfg = makeTestConfig(dir, priv, std::numeric_limits<uint64_t>::max());
+  cfg.feeTx = cfg.feeQuery = cfg.feeAsset = 0;
+  cfg.feeAccount = 50'000;
+  {
+    CesServer srv(cfg);
+    BOOST_REQUIRE(srv.start(0) > 0);
+    KeyPair payer;
+    const minx::Hash pk = payer.getPublicKeyAsHash();
+    srv._brr(pk, 1'000'000'000);
+    srv._drainLogic();
+    uint8_t n = 0;
+    for (uint64_t sys : {static_cast<uint64_t>(SYS_TRANSFER),
+                         static_cast<uint64_t>(SYS_OWNER_TRANSFER)}) {
+      KeyPair fresh;
+      const minx::Hash fk = fresh.getPublicKeyAsHash();
+      // What the payer loses in one run that sends `amount` to the new key.
+      auto cost = [&](uint64_t amount) {
+        VmProgram pgm;
+        Region key = pgm.allocHash();
+        pgm.writeBytesToIo(key.cell, fk.data(), 32);
+        pgm.hostv(sys, {key, Imm(amount)});   // goes on after a refusal
+        pgm.term();
+        minx::Hash progId;
+        progId.fill(++n);
+        CES_REQUIRE_OK(srv.createAsset(pk, Account::getMapKey(pk), progId,
+                                       pgm.buildBootBlock(), /*days=*/100, 0));
+        const int64_t before = srv._balanceOf(pk);
+        srv._executeScheduledRunSync(Account::getMapKey(pk), progId, 10'000'000,
+                                     std::numeric_limits<uint64_t>::max(), {});
+        srv._drainLogic();
+        return before - srv._balanceOf(pk);
+      };
+      const int64_t refused = cost(2'000'000'000);   // more than the payer has
+      BOOST_CHECK(!srv._accountExists(fk));
+      const int64_t opened = cost(1'000);
+      BOOST_CHECK(srv._accountExists(fk));
+      const int64_t again = cost(1'000);
+      BOOST_CHECK_EQUAL(refused, again - 1'000);
+      BOOST_CHECK_EQUAL(opened - again, 150'000);
+    }
+    srv.stop();
+  }
+  boost::system::error_code ec;
+  fs::remove_all(dir, ec);
+}
+
 // A program makes no account past max_accounts, as a transfer on the wire.
 BOOST_AUTO_TEST_CASE(AProgramMakesNoAccountPastTheCap) {
   fs::path dir = makeUniqueTempDir("ces_vm_cap");

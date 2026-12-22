@@ -638,9 +638,14 @@ public:
     // see today's bp too.
     this->feeAssetRaw     = server_.cfg_.feeAsset;
     this->assetRentMultBp = server_.getFeeMult(FeeKind::AssetRent);
+    this->feeAccountRaw     = server_.cfg_.feeAccount;
+    this->accountRentMultBp = server_.getFeeMult(FeeKind::AccountRent);
   }
 
   // ---- Reads --------------------------------------------------------------
+  bool accountExists(const HashPrefix& id) override {
+    return server_.accounts_->find(id) != server_.accounts_->end();
+  }
   int64_t readAccountBalance(const HashPrefix& id) override {
     auto aa = server_.accounts_.get(id);
     return aa.exists() ? aa.balance() : 0;

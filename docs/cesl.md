@@ -270,6 +270,10 @@ CES error code instead (0 = success), for programs that want to branch
 on failure. The plain variant's value is the syscall's R result
 (balance for `read_account`, 1/0 for `verify_sig`, and so on).
 
+A `transfer` or an `owner_transfer` to a key with no account makes the
+account. The budget then also pays three days of account rent, as a
+transfer on the wire does.
+
 Spending syscalls (`transfer`, `deposit`, `buy_asset`,
 `cross_transfer`) draw from the caller's account and are capped by the
 run's allowance; `withdraw` and `owner_transfer` draw from the program

@@ -1135,6 +1135,12 @@ bool CesVM::billCredits(uint64_t raw) {
   return true;
 }
 
+// Three days of rent, as on the wire, when a transfer to `dest` makes an account.
+static uint64_t newAccountRent(CesVMHost& host, const minx::Hash& dest) {
+  if (host.accountExists(getHashPrefix(dest))) return 0;
+  return computePrepayCost(host.feeAccountRaw, host.accountRentMultBp, 3, 0);
+}
+
 void CesVM::giveBackRent(const CesVMHost& host, uint64_t rent) {
   budgetUsed_ -= rent - std::min(rent, host.feeQuery);
   io_[CESVM_IO_BUDGET_REMAINING] = budget_ - budgetUsed_;
@@ -1215,7 +1221,10 @@ void CesVM::hostCall(CesVMHost& host) {
     // user's allowance. Halts the VM (CESVM_BUDGET) if budget is
     // insufficient — symmetric with how bill() handles gas exhaustion.
     if (!billCredits(host.feeTx)) return;
+    const uint64_t rent = newAccountRent(host, dest);
+    if (!billCredits(rent)) return;
     S() = host.transfer(dest, io_[5]);
+    if (S() != CES_OK) giveBackRent(host, rent);
     break;
   }
 
@@ -1228,7 +1237,10 @@ void CesVM::hostCall(CesVMHost& host) {
     readIoBytes(io_[4], dest.data(), dest.size());
     if (term_) return;
     if (!billCredits(host.feeTx)) return;
+    const uint64_t rent = newAccountRent(host, dest);
+    if (!billCredits(rent)) return;
     S() = host.ownerTransfer(dest, io_[5]);
+    if (S() != CES_OK) giveBackRent(host, rent);
     break;
   }
 

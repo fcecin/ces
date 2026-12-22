@@ -737,6 +737,8 @@ public:
   { notImpl("readAccountNonce"); }
   virtual uint32_t readAccountAliasId(const HashPrefix&)
   { notImpl("readAccountAliasId"); }
+  // A transfer to a key with no account makes one, and pays its rent.
+  virtual bool     accountExists(const HashPrefix&) { return true; }
   virtual bool     readAsset(const minx::Hash&, HashPrefix&, AssetData&,
                              uint16_t&, uint32_t&)
   { notImpl("readAsset"); }
@@ -894,6 +896,9 @@ public:
   // kPrepaidDiscountWindowDays — no extra hooks needed.
   uint64_t feeAssetRaw      = 0;
   uint16_t assetRentMultBp  = 10000;
+  // The same two inputs for an account that a transfer makes.
+  uint64_t feeAccountRaw     = 0;
+  uint16_t accountRentMultBp = 10000;
 
   // Per-run cap on total caller-account debit through `debitCaller`. Initial
   // value is mirrored into io[CESVM_IO_ALLOWANCE] at execute() entry and is
