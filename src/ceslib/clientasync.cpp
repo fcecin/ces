@@ -14,26 +14,26 @@ static constexpr size_t MINX_ENVELOPE_BYTES =
   + sizeof(uint64_t)           // gpassword
   + sizeof(uint64_t);          // spassword
 
+// The socket is v6 dual-stack; a plain-IPv4 destination endpoint can't be sent
+// on it (the AF_INET sockaddr is rejected).
+static boost::asio::ip::udp::endpoint
+v4Mapped(const boost::asio::ip::udp::endpoint& ep) {
+  if (!ep.address().is_v4()) return ep;
+  return {boost::asio::ip::make_address_v6(boost::asio::ip::v4_mapped,
+                                           ep.address().to_v4()),
+          ep.port()};
+}
+
 CesClientAsync::CesClientAsync(boost::asio::io_context& io,
                                const boost::asio::ip::udp::endpoint& serverEndpoint,
                                const KeyPair& keyPair,
                                const Hash& peerServerKey,
                                size_t numChannels)
     : io_(io), socket_(io, boost::asio::ip::udp::v6()),
-      serverEp_(serverEndpoint), sweepTimer_(io), keyPair_(keyPair),
+      serverEp_(v4Mapped(serverEndpoint)), sweepTimer_(io), keyPair_(keyPair),
       peerServerKey_(peerServerKey) {
   boost::system::error_code ec;
   socket_.set_option(boost::asio::ip::v6_only(false), ec);
-  // The socket is v6 dual-stack; a plain-IPv4 destination endpoint can't be sent
-  // on it (the AF_INET sockaddr is rejected). Normalize a v4 endpoint to
-  // v4-mapped-v6 (::ffff:a.b.c.d) so a peer whose address resolves to plain IPv4
-  // — a v4 literal or a v4-first DNS result — is actually reachable. The CesPlex
-  // session path already does this; settlement was the outbound path missing it.
-  if (serverEp_.address().is_v4())
-    serverEp_ = boost::asio::ip::udp::endpoint(
-      boost::asio::ip::make_address_v6(boost::asio::ip::v4_mapped,
-                                       serverEp_.address().to_v4()),
-      serverEp_.port());
   channels_.resize(numChannels);
   LOGDEBUG << "CesClientAsync: " << numChannels << " channels to " << serverEp_;
   startReceive();
@@ -50,6 +50,12 @@ void CesClientAsync::close() {
 }
 
 // ---- Public API ----
+
+void CesClientAsync::setEndpoint(const boost::asio::ip::udp::endpoint& ep) {
+  boost::asio::post(io_, [this, ep = v4Mapped(ep)]() {
+    if (!closed_) serverEp_ = ep;
+  });
+}
 
 void CesClientAsync::openTransfer(const Hash& destKey, uint64_t amount, Callback cb) {
   boost::asio::post(io_, [this, destKey, amount, cb = std::move(cb)]() mutable {

@@ -2701,8 +2701,8 @@ private:
   std::unique_ptr<boost::asio::executor_work_guard<IOContext::executor_type>>
     settlementWorkGuard_;
   std::thread settlementThread_;
-  std::unordered_map<std::string, std::unique_ptr<CesClientAsync>>
-    settlementClients_;
+  // By the key of the peer: its address can change.
+  std::map<minx::Hash, std::unique_ptr<CesClientAsync>> settlementClients_;
   CesClientAsync* getOrCreateSettlementClient(const std::string& address,
                                                const minx::Hash& peerKey);
 

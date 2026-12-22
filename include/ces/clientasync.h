@@ -59,6 +59,9 @@ public:
 
   void close();
 
+  // The peer is at `ep` now. The ops that wait go there at their next try.
+  void setEndpoint(const boost::asio::ip::udp::endpoint& ep);
+
   // Test hooks. Each posts to the io_context. `_testForgetTickets` replaces
   // every held ticket with a value the server never issued. `_testAgeTickets`
   // moves the time each held ticket was received back by `age`.

@@ -7095,9 +7095,6 @@ void CesServer::deliverGossipLocal(const Hash& author, const Hash& sender,
 
 CesClientAsync* CesServer::getOrCreateSettlementClient(
     const std::string& address, const minx::Hash& peerKey) {
-  auto it = settlementClients_.find(address);
-  if (it != settlementClients_.end())
-    return it->second.get();
   try {
     // Prefer the endpoint the peer miner already resolved off-strand. A
     // cross-transfer only reaches here for a `reachable` peer, and the miner
@@ -7116,11 +7113,18 @@ CesClientAsync* CesServer::getOrCreateSettlementClient(
         }
       }
     }
+    if (auto it = settlementClients_.find(peerKey);
+        it != settlementClients_.end()) {
+      // The miner resolves the address again at each pass, so a peer that
+      // moved gets its settlements at the new place.
+      if (haveEp) it->second->setEndpoint(ep);
+      return it->second.get();
+    }
     if (!haveEp) ep = Resolver::resolveUdp(address);
     auto client = std::make_unique<CesClientAsync>(
       settlementIO_, ep, serverKeyPair_, peerKey);
     auto* ptr = client.get();
-    settlementClients_[address] = std::move(client);
+    settlementClients_[peerKey] = std::move(client);
     return ptr;
   } catch (std::exception& e) {
     LOGWARNING << "getOrCreateSettlementClient: " << e.what()

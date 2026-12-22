@@ -1592,6 +1592,71 @@ BOOST_AUTO_TEST_CASE(AProofOfWorkForOurOwnKeyMakesNoPeer) {
   bfs::remove_all(dir, ec);
 }
 
+// The server at an address gets a new key. The settlements use the key that the
+// peer table has now, not the one of the first client for that address.
+BOOST_AUTO_TEST_CASE(SettlementFollowsTheKeyOfThePeer) {
+  bfs::path dirA = makeUniqueTempDir("ces_rekey_a");
+  bfs::path dirB = makeUniqueTempDir("ces_rekey_b");
+  minx::Hash privA; privA.fill(0xA3);
+  minx::Hash privB; privB.fill(0xB3);
+  ces::KeyPair kpA(privA), kpB(privB), oldB, alice, bob;
+  auto serverA = std::make_unique<CesServer>(makePeeringConfig(dirA, privA));
+  auto serverB = std::make_unique<CesServer>(makePeeringConfig(dirB, privB));
+  const uint16_t portA = serverA->start(0), portB = serverB->start(0);
+  BOOST_REQUIRE(portA > 0 && portB > 0);
+  const std::string addrB = "127.0.0.1:" + std::to_string(portB);
+  serverA->_brr(alice.getPublicKeyAsHash(), 10000);
+  serverA->_drainLogic();
+  serverB->_brr(kpA.getPublicKeyAsHash(), 50000);   // A's reserve on B
+  serverB->_drainLogic();
+
+  // A gossip makes the client for this address with the old key.
+  serverA->_markPeerReachable(oldB.getPublicKeyAsHash(), addrB);
+  BOOST_REQUIRE_EQUAL(serverA->originateGossip(ces::Bytes{'x'}, 1000, Hash{}), 1000u);
+  serverA->_drainLogic();
+  BOOST_REQUIRE(serverA->_removePeer(oldB.getPublicKeyAsHash()));
+  serverA->_markPeerReachable(kpB.getPublicKeyAsHash(), addrB);
+
+  CesClient client(testServerEp(portA), false);
+  client.setKey(alice);
+  client.start(0);
+  BOOST_REQUIRE(client.connect());
+  int64_t left = 0;
+  CES_CHECK_OK(client.crossTransfer(bob.getPublicKeyAsHash(), 5000, addrB, left));
+  client.disconnect();
+  client.stop();
+
+  waitForBalance(serverB, Account::getMapKey(bob.getPublicKeyAsHash()), 5000);
+  BOOST_CHECK_EQUAL(serverB->_balanceOf(bob.getPublicKeyAsHash()), 5000);
+  serverA->stop();
+  serverB->stop();
+  serverA.reset();
+  serverB.reset();
+  boost::system::error_code ec;
+  bfs::remove_all(dirA, ec);
+  bfs::remove_all(dirB, ec);
+}
+
+// A settlement that waits for a peer that moved goes to its new place.
+BOOST_AUTO_TEST_CASE(SettlementFollowsTheEndpointOfThePeer) {
+  boost::asio::io_context io;
+  boost::asio::ip::udp::socket nobody(
+    io, boost::asio::ip::udp::endpoint(
+          boost::asio::ip::make_address("127.0.0.1"), 0));   // never answers
+  TicketCheckingPeer peer;
+  ces::KeyPair kpA, bob;
+  SettlementSender a(nobody.local_endpoint().port(), kpA,
+                     peer.kp.getPublicKeyAsHash());
+  auto p = std::make_shared<std::promise<uint8_t>>();
+  auto f = p->get_future();
+  a.client->openTransfer(bob.getPublicKeyAsHash(), 1000,
+                         [p](uint8_t rc) { p->set_value(rc); });
+  a.client->setEndpoint(boost::asio::ip::udp::endpoint(
+    boost::asio::ip::make_address("127.0.0.1"), peer.port));
+  BOOST_REQUIRE(f.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+  CES_CHECK_OK(f.get());
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 // Resolver::fillHost — give an advertised peer address a routable host from the
