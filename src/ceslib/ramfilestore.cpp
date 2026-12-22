@@ -20,6 +20,10 @@ namespace ces {
 // Retry this many times before surfacing the error.
 static constexpr int MAX_CHUNK_COLLISION_RETRIES = 10;
 
+// How many times an upload looks for a chunk that got no answer. One look waits
+// about 9 s when the network is gone.
+static constexpr int MAX_CHUNK_NO_ANSWER_LOOKS = 5;
+
 // Upper bound on the bytes ramfileGet pre-reserves from a head's declared
 // size, so a corrupt/hostile head can't request a giant allocation up front.
 // The output still grows past this if the real chain actually carries more.
@@ -158,6 +162,24 @@ static uint8_t catchUpKeys(CesClient& client, const RamfileHeader& header,
   return CES_OK;
 }
 
+// Create one chunk. The chunks before it are paid, and only this process has
+// their keys, so a short gap in the network must not end the upload. With no
+// answer, look for the chunk, and send it again.
+static uint8_t createChunk(CesClient& client, const minx::Hash& key,
+                           const AssetData& content, uint16_t days) {
+  uint8_t rc = client.createAsset(key, content, days);
+  for (int i = 0; i < MAX_CHUNK_NO_ANSWER_LOOKS &&
+                  (rc == CES_ERROR_TIMEOUT || rc == CES_ERROR_INTERNAL); ++i) {
+    AssetData there;
+    const uint8_t seen = fetchAsset(client, key, there);
+    if (seen == CES_OK)
+      return there == content ? CES_OK : CES_ERROR_ASSET_EXISTS;
+    if (seen == CES_ERROR_ASSET_NOT_FOUND)
+      rc = client.createAsset(key, content, days);
+  }
+  return rc;
+}
+
 // Create a chain of chunks covering `data[0..totalLen)` by splitting it into
 // RAMFILE_CHUNK_DATA_SIZE-sized pieces, working backward so each chunk can embed
 // the key of its successor. `terminalNextKey` is the "next" pointer of the
@@ -192,7 +214,7 @@ static uint8_t createChunkChain(CesClient& client,
     uint8_t rc = CES_ERROR_INTERNAL;
     for (int attempt = 0; attempt < MAX_CHUNK_COLLISION_RETRIES; ++attempt) {
       for (auto& b : chunkKey) b = static_cast<uint8_t>(rng());
-      rc = client.createAsset(chunkKey, content, days);
+      rc = createChunk(client, chunkKey, content, days);
       if (rc == CES_OK) break;
       if (rc != CES_ERROR_ASSET_EXISTS) return rc;
     }
@@ -237,7 +259,7 @@ uint8_t ramfilePut(CesClient& client, const minx::Hash& headKey,
                                       now, now,
                                       metadata, metaLen, firstChunkKey);
 
-  rc = client.createAsset(headKey, headContent, days);
+  rc = createChunk(client, headKey, headContent, days);
   if (rc != CES_OK) return rc;
 
   if (progress)

@@ -721,4 +721,29 @@ BOOST_FIXTURE_TEST_CASE(PutOnATakenNamePaysNothing, CesFixture) {
   BOOST_CHECK_EQUAL(after, before);
 }
 
+// A short gap in the network does not lose an upload that is half paid.
+BOOST_FIXTURE_TEST_CASE(PutSurvivesAGap, CesFixture) {
+  client->setTries(1);
+  client->setRetryIntervalMs(200);
+  ces::Bytes data(60 * RAMFILE_CHUNK_DATA_SIZE, 0x5A);
+  minx::Hash key; key.fill(0); key[0] = 0xDB;
+
+  // The gap starts when some chunks are paid, and is longer than one wait.
+  const int64_t start = server->_balanceOf(clientKey.getPublicKeyAsHash());
+  std::thread gap([&] {
+    while (server->_balanceOf(clientKey.getPublicKeyAsHash()) == start)
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    server->pause();
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    server->resume();
+  });
+  const uint8_t rc = ramfilePut(*client, key, data.data(), data.size(), 1);
+  gap.join();
+  CES_REQUIRE_OK(rc);
+
+  ces::Bytes got;
+  CES_REQUIRE_OK(ramfileGet(*client, key, got));
+  BOOST_CHECK(got == data);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
