@@ -1300,6 +1300,23 @@ void markRentCharged(Sidecar& sc, uint64_t nowUs, uint64_t indexNow) {
   sc.has_rent_index = true;
 }
 
+// Set the size of a flat file at (nowUs, indexNow). When the file grows, its mark
+// moves up, so the rent that is not charged yet stays the same and the new bytes
+// pay from now on.
+void setFlatSize(Sidecar& sc, uint64_t newSize, uint64_t nowUs,
+                 uint64_t indexNow) {
+  if (newSize > sc.size) {
+    auto moved = [&](uint64_t mark, uint64_t now) -> uint64_t {
+      if (mark >= now) return mark;
+      return now - static_cast<uint64_t>(
+                       static_cast<__uint128_t>(now - mark) * sc.size / newSize);
+    };
+    sc.last_rent_us = moved(sc.last_rent_us, nowUs);
+    if (sc.has_rent_index) sc.rent_index = moved(sc.rent_index, indexNow);
+  }
+  sc.size = newSize;
+}
+
 // Credits that a call in flight holds for the file's program account
 // (util/account_holds.h). They come back when the call ends.
 uint64_t heldFor(CesServer* server, const Sidecar& sc) {
@@ -2927,7 +2944,8 @@ AppendOutcome appendCore(CesServer* server, const std::string& name,
     return { CES_ERROR_INTERNAL, 0, 0 };
   Sidecar sc2{};
   if (!readSidecar(sPath, sc2)) return { CES_ERROR_INTERNAL, 0, 0 };
-  sc2.size = oldSize + length;
+  setFlatSize(sc2, oldSize + length, getMicrosSinceEpoch(),
+              server->fileHandler()->rentIndex());
   sc2.modified_us = std::max(sc2.modified_us + 1, getMicrosSinceEpoch());
   sc2.program_hash.fill(0);
   if (!writeSidecar(sPath, sc2)) return { CES_ERROR_INTERNAL, 0, 0 };
@@ -3058,7 +3076,8 @@ ResizeOutcome resizeCore(CesServer* server, const std::string& name,
   if (ec) return { CES_ERROR_INTERNAL, 0, 0 };
   Sidecar sc2{};
   if (!readSidecar(sPath, sc2)) return { CES_ERROR_INTERNAL, 0, 0 };
-  sc2.size = newSize;
+  setFlatSize(sc2, newSize, getMicrosSinceEpoch(),
+              server->fileHandler()->rentIndex());
   sc2.modified_us = std::max(sc2.modified_us + 1, getMicrosSinceEpoch());
   sc2.program_hash.fill(0);
   if (!writeSidecar(sPath, sc2)) return { CES_ERROR_INTERNAL, 0, 0 };

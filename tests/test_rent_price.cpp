@@ -418,4 +418,33 @@ BOOST_AUTO_TEST_CASE(FreeRent_StaysFreeAfterARestart) {
   CES_REQUIRE_OK(stat(a, info));
 }
 
+// New bytes pay rent from the moment they are there. A file of 1 byte owes less
+// than 1 raw for a long time, so its last charge is far back when it grows.
+BOOST_AUTO_TEST_CASE(Growth_PaysNothingForTheTimeBefore) {
+  fh()->_testPinRentBp(10000);
+  const std::string home = "/h/" + ownerKey.getPublicKeyHexStr() + "/";
+  const uint64_t big = 256 * 1024;
+  CesFileClient fc;
+  fc.setServerPubkey(server->_serverKeyPair().getPublicKeyAsHash());
+  CES_REQUIRE_OK(fc.connect("localhost", rpcPort, ownerKey));
+  for (bool append : {false, true}) {
+    const std::string a = home + (append ? "appended" : "resized");
+    CES_REQUIRE_OK(create(a, 1, 1'000'000));
+    ageFile(a, 20 * kHourUs, 10000);   // 1 byte owes 0.8 raw for 20 hours
+    uint64_t bal = 0, size = 0;
+    if (append) {
+      CES_REQUIRE_OK(fc.append(a, ces::Bytes(big - 1, 'x'), bal, size));
+    } else {
+      CES_REQUIRE_OK(fc.resize(a, big, size));
+    }
+    BOOST_REQUIRE_EQUAL(size, big);
+    // The 15 minutes upfront (2730) and the write fee (256) are gone, and nothing
+    // else. The rent of 256 KiB for 20 hours would be 218453.
+    CesFileClient::StatInfo info;
+    CES_REQUIRE_OK(fc.stat(a, info));
+    BOOST_CHECK_GE(info.fileBalance + 50, 1'000'000u - 2'730u - 256u);
+  }
+  fc.disconnect();
+}
+
 BOOST_AUTO_TEST_SUITE_END()
