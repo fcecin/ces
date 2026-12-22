@@ -666,6 +666,31 @@ BOOST_AUTO_TEST_CASE(ChatEnd_JsonBothWays) {
   BOOST_CHECK(!thinkChatEndParse(R"({"finish_reason":1})", back));
 }
 
+// Some APIs send whole tool calls with no index. Each id is a call, and a
+// delta with no id goes on the last one.
+BOOST_AUTO_TEST_CASE(Sse_ToolCallsWithNoIndex) {
+  const std::string a =
+    R"({"id":"c1","type":"function","function":{"name":"shell","arguments":"{\"command\":\"ls\"}"}})";
+  const std::string b =
+    R"({"id":"c2","type":"function","function":{"name":"shell","arguments":"{\"command\":\"pwd\"}"}})";
+  auto ev = [](const std::string& calls) {
+    return "data: {\"choices\":[{\"delta\":{\"tool_calls\":[" + calls + "]}}]}\n\n";
+  };
+  auto calls = [](const std::string& sse) {
+    ThinkSseParser p;
+    BOOST_REQUIRE(p.feed(sse, [](std::string_view) { return true; }));
+    return p.chatEnd().toolCalls;
+  };
+  const std::string both = "[" + a + "," + b + "]";
+  BOOST_CHECK_EQUAL(calls(ev(a + "," + b)), both);
+  BOOST_CHECK_EQUAL(calls(ev(a) + ev(b)), both);
+  // The parts of one call.
+  BOOST_CHECK_EQUAL(
+    calls(ev(R"({"id":"c1","type":"function","function":{"name":"shell","arguments":"{\"command\":"}})") +
+          ev(R"({"index":null,"function":{"arguments":"\"ls\"}"}})")),
+    "[" + a + "]");
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 // ===========================================================================

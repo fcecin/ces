@@ -505,12 +505,18 @@ bool ThinkSseParser::toolDeltas(const json::value* v) {
   for (const json::value& d : v->as_array()) {
     if (!d.is_object()) return false;
     const json::object& o = d.as_object();
-    // A delta names its call by index. One with no index goes on the last.
+    // A delta names its call by index. One with no index goes on the last,
+    // but a new id is a new call: some APIs send whole calls with no index.
     uint64_t i = calls_.empty() ? 0 : calls_.size() - 1;
-    if (const json::value* ix = o.if_contains("index")) {
+    const json::value* ix = o.if_contains("index");
+    if (ix && !ix->is_null()) {
       if (ix->is_uint64()) i = ix->as_uint64();
       else if (ix->is_int64() && ix->as_int64() >= 0) i = static_cast<uint64_t>(ix->as_int64());
       else return false;
+    } else if (const json::value* id = o.if_contains("id");
+               !calls_.empty() && isString(id) && !id->as_string().empty() &&
+               std::string_view(id->as_string()) != calls_.back().id) {
+      i = calls_.size();
     }
     if (i >= kMaxCalls) return false;
     if (calls_.size() <= i) calls_.resize(i + 1);
