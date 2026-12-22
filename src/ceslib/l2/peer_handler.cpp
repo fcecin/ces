@@ -75,12 +75,6 @@ constexpr uint32_t kMaxPeerFrame = 256 * 1024;
 // Only a QoS choice: both lanes feed one handler and pieces reassemble by offset.
 constexpr uint32_t kBulkThreshold = 60 * 1024;
 
-uint64_t nowMicros() {
-  return static_cast<uint64_t>(
-    std::chrono::duration_cast<std::chrono::microseconds>(
-      std::chrono::system_clock::now().time_since_epoch()).count());
-}
-
 }  // namespace
 
 struct OutFrame {
@@ -350,7 +344,7 @@ void PeerHandler::dialChannel(std::shared_ptr<PeerLink> link, bool bulk) {
   ch.channelId = static_cast<uint32_t>(rd());
   ch.stream = std::make_shared<minx::RudpStream>(exec);
 
-  rudp->tick(nowMicros());
+  rudp->tick(getMonotonicMicros());
   if (!rudp->registerChannel(link->endpoint, ch.channelId, ch.stream)) {
     closeChannel(link, bulk);
     return;

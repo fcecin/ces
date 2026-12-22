@@ -241,6 +241,14 @@ inline uint64_t getMicrosSinceEpoch() {
       std::chrono::system_clock::now().time_since_epoch()).count());
 }
 
+/// Microseconds of a clock that never jumps. For durations, and for the clock of a
+/// Rudp: a step of the time of the day would end its channels and bill hours.
+inline uint64_t getMonotonicMicros() {
+  return static_cast<uint64_t>(
+    std::chrono::duration_cast<std::chrono::microseconds>(
+      std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
 // Heap-backed CES wire-bytes type. Defined here (alongside Hash /
 // HashPrefix / HashTail) because half the codebase references it as a
 // data type — function signatures, struct members — without needing

@@ -7,7 +7,7 @@
 // stays its own bespoke, multi-tenant strand and does NOT use this).
 
 #include <ces/cesplex/endpoint.h>
-#include <ces/types.h>          // getMicrosSinceEpoch
+#include <ces/types.h>          // getMonotonicMicros
 #include <ces/util/helpers.h>   // runGuardedThread
 
 #include <minx/blog.h>
@@ -80,7 +80,7 @@ CesPlexEndpoint::CesPlexEndpoint(uint16_t port,
         [this](const minx::SockAddr& peer, uint64_t key,
                const minx::Bytes& payload) {
           if (rudp_)
-            rudp_->onPacket(peer, key, payload, getMicrosSinceEpoch());
+            rudp_->onPacket(peer, key, payload, getMonotonicMicros());
         });
     minx_->setExtensionHandler(std::move(stdExt).build());
   }
@@ -136,7 +136,7 @@ void CesPlexEndpoint::scheduleTick() {
   tickTimer_->expires_after(std::chrono::milliseconds(10));
   tickTimer_->async_wait([this](const boost::system::error_code& ec) {
     if (ec || !running_.load() || !rudp_) return;
-    rudp_->tick(getMicrosSinceEpoch());
+    rudp_->tick(getMonotonicMicros());
     scheduleTick();
   });
 }

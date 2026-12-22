@@ -317,7 +317,7 @@ void luarpc_do_connect(minx::SockAddr peer, std::array<uint8_t, 32> expectPk,
     return;
   }
   // Seed Rudp's clock so the fresh channel isn't idle-GC'd on the next tick.
-  g_luarpc_rudp->tick(ces::getMicrosSinceEpoch());
+  g_luarpc_rudp->tick(ces::getMonotonicMicros());
   std::random_device rd;
   uint32_t channel = static_cast<uint32_t>(rd());
   auto stream = std::make_shared<minx::RudpStream>(g_luarpc_io->get_executor());

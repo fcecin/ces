@@ -353,9 +353,7 @@ constexpr uint32_t kMaxStreamFrame = 1024 * 1024;   // one reply frame
 constexpr auto kConnectTimeout = std::chrono::seconds(10);
 
 uint64_t nowMicros() {
-  return static_cast<uint64_t>(
-    std::chrono::duration_cast<std::chrono::microseconds>(
-      std::chrono::system_clock::now().time_since_epoch()).count());
+  return getMonotonicMicros();
 }
 
 class NoopMinxListener : public minx::MinxListener {};

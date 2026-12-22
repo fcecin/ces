@@ -640,4 +640,23 @@ BOOST_AUTO_TEST_CASE(RealNetUsageIsPriced) {
   fs::remove_all(dir);
 }
 
+// The channels of the server have a clock that never jumps. With the time of the
+// day, a step of more than the idle time ends each channel, and bills its buffers
+// for the hours that did not pass.
+BOOST_FIXTURE_TEST_CASE(TheChannelsHaveAClockThatNeverJumps, NetBillFixture) {
+  NbTestPeer peer;
+  BOOST_REQUIRE(peer.start() != 0);
+  auto stream = peer.selectAndOpen(rpcPort, "/ces/test/echo/1", testKey);
+  BOOST_REQUIRE(stream != nullptr);
+
+  const auto rows = server->_channelMeter()->snapshot();
+  BOOST_REQUIRE_EQUAL(rows.size(), 1u);
+  const auto now = static_cast<uint64_t>(
+    std::chrono::duration_cast<std::chrono::microseconds>(
+      std::chrono::steady_clock::now().time_since_epoch()).count());
+  BOOST_CHECK_GT(rows[0].metrics.openedAtUs, 0u);
+  BOOST_CHECK_LE(rows[0].metrics.openedAtUs, now);
+  peer.closeStream();
+}
+
 BOOST_AUTO_TEST_SUITE_END()

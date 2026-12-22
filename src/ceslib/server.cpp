@@ -426,7 +426,7 @@ public:
     // stamps the channel's lastActivityUs from currentTimeUs_,
     // which is zero until the first tick(). The next tick() would
     // then jump the clock and idle-GC the fresh channel.
-    rudp_.tick(getMicrosSinceEpoch());
+    rudp_.tick(getMonotonicMicros());
     // Bind the stream to the channel — RUDP starts the handshake on
     // the next pulse and routes per-channel events into the stream
     // automatically. Failure means the per-peer channel cap is
@@ -1818,7 +1818,7 @@ uint16_t CesServer::start(uint16_t serverPort) {
         [this](const minx::SockAddr& peer, uint64_t key,
                const minx::Bytes& payload) {
           if (rpcRudp_) {
-            rpcRudp_->onPacket(peer, key, payload, getMicrosSinceEpoch());
+            rpcRudp_->onPacket(peer, key, payload, getMonotonicMicros());
           }
         });
       rpcMinx_->setExtensionHandler(std::move(stdExt).build());
@@ -1880,7 +1880,7 @@ uint16_t CesServer::start(uint16_t serverPort) {
         timer->async_wait(
           [this, scheduleTick](const boost::system::error_code& ec) {
             if (ec || !running_ || !rpcRudp_) return;
-            rpcRudp_->tick(getMicrosSinceEpoch());
+            rpcRudp_->tick(getMonotonicMicros());
             (*scheduleTick)();
           });
       };

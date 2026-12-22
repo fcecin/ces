@@ -145,7 +145,7 @@ public:
         [this](const minx::SockAddr& peer, uint64_t key,
                const minx::Bytes& payload) {
           packetsIn_.fetch_add(1);
-          if (rudp_) rudp_->onPacket(peer, key, payload, nowMicros());
+          if (rudp_) rudp_->onPacket(peer, key, payload, ces::getMonotonicMicros());
         });
       minx_->setExtensionHandler(std::move(stdExt).build());
     }
@@ -244,7 +244,7 @@ public:
     std::promise<bool> done;
     auto fut = done.get_future();
     boost::asio::post(taskIO_, [this, targetPort, channel, &done]() {
-      rudp_->tick(nowMicros());
+      rudp_->tick(ces::getMonotonicMicros());
       silent_ = std::make_shared<minx::RudpStream>(taskIO_.get_executor());
       done.set_value(rudp_->registerChannel(
         minx::SockAddr(boost::asio::ip::address_v6::loopback(), targetPort),
@@ -321,7 +321,7 @@ public:
     boost::asio::post(taskIO_,
       [this, protoName, signer, opts, done, result, mu, cv]() {
       // Seed Rudp's clock before registerChannel (avoid idle-GC).
-      rudp_->tick(nowMicros());
+      rudp_->tick(ces::getMonotonicMicros());
       stream_ = std::make_shared<minx::RudpStream>(
         taskIO_.get_executor());
       if (!rudp_->registerChannel(
@@ -378,7 +378,7 @@ private:
     tickTimer_->async_wait(
       [this](const boost::system::error_code& ec) {
         if (ec || !rudp_) return;
-        rudp_->tick(nowMicros());
+        rudp_->tick(ces::getMonotonicMicros());
         scheduleTick();
       });
   }
