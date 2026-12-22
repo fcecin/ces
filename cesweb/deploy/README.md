@@ -30,7 +30,10 @@ ssh $HOST 'ufw allow 80,443/tcp && ufw allow 443/udp'
 
 ## Deploy
 
+The script copies `node_modules` from this machine, so install it first.
+
 ```bash
+( cd .. && npm install --omit=dev )
 HOST=root@server DOMAIN=ces.pubcom.org bash deploy.sh
 SKIP_BUILD=0 BUILD_FLAGS="--think --agent" HOST=root@server DOMAIN=ces.pubcom.org bash deploy.sh
 ```

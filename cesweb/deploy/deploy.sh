@@ -29,12 +29,15 @@ ssh -o BatchMode=yes "$HOST" '
 '
 
 if [ -x "$CES/build/release/cesh" ]; then
-  echo "==> shipping release cesh + shared libs"
-  rsync -avzL \
-    "$CES/build/release/cesh" \
-    "$CES/build/release/_deps/randomx-build/librandomx.so" \
-    "$CES/build/release/_deps/crc32c-build/libcrc32c.so.1" \
-    "$HOST:/opt/cesweb/"
+  echo "==> shipping release cesh"
+  # The build links these libraries into cesh. An old build directory still has them
+  # as shared libraries, and its cesh needs them.
+  SHIP=("$CES/build/release/cesh")
+  for so in "$CES/build/release/_deps/randomx-build/librandomx.so" \
+            "$CES/build/release/_deps/crc32c-build/libcrc32c.so.1"; do
+    if [ -e "$so" ]; then SHIP+=("$so"); fi
+  done
+  rsync -avzL "${SHIP[@]}" "$HOST:/opt/cesweb/"
 fi
 
 echo "==> shipping src/, package.json, node_modules"
