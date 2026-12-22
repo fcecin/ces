@@ -1722,4 +1722,59 @@ BOOST_AUTO_TEST_CASE(AHandlerKeepsAMicroServiceWhoseMainChunkFails) {
   cc.disconnect();
 }
 
+// A program that loads its data for longer than 5 s starts, and answers when it
+// is ready. One that fails after that time goes away. One that is done before
+// ces.run() is a start that worked.
+BOOST_AUTO_TEST_CASE(AStartThatLoadsForLongWorks) {
+  ScaleServer env([](CesConfig& cfg) {
+    cfg.computeMaxInstances = 8;
+    cfg.computeWorkerCount = 1;
+  });
+  // The sleeps stand for host calls that read the data.
+  env.uploadFile(env.alice, "/p/loads.lua",
+                 "function on_l2call() return 'ready' end\nces.sleep(6000)\nces.run()\n");
+  env.uploadFile(env.alice, "/p/late.lua", "ces.sleep(5600)\nerror('late')\n");
+  env.uploadFile(env.alice, "/p/done.lua", "ces.kv:put('did', 'it', 100000)\nces.exit()\n");
+  env.uploadFile(env.alice, "/p/norun.lua", "ces.spawn(function() end)\n");
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", env.rpcPort, env.alice));
+  auto make = [&](CesComputeClient& c, const std::string& name, ServiceWakePolicy wake,
+                  bool start, CesComputeClient::ServiceCreateResult& r) {
+    CesComputeClient::ServiceCreateParams p;
+    p.path = name + "@alice";
+    p.codePath = "/p/" + name + ".lua";
+    p.initialDeposit = 20'000'000;
+    p.wakePolicy = static_cast<uint8_t>(wake);
+    p.autoStart = start;
+    return c.serviceCreate(p, r);
+  };
+  CesComputeClient::ServiceCreateResult loads, late;
+  CES_REQUIRE_OK(make(cc, "loads", ServiceWakePolicy::WakeOnCall, false, loads));
+
+  uint8_t lateRc = CES_ERROR_INTERNAL;
+  std::thread other([&] {
+    CesComputeClient c;
+    if (c.connect("127.0.0.1", env.rpcPort, env.alice) != CES_OK) return;
+    lateRc = make(c, "late", ServiceWakePolicy::Manual, true, late);
+    c.disconnect();
+  });
+  ces::Bytes rep;
+  CES_CHECK_OK(cc.callByName("loads@alice", 0, {}, rep));
+  BOOST_CHECK_EQUAL(std::string(rep.begin(), rep.end()), "ready");
+  other.join();
+  CES_CHECK_OK(lateRc);
+  BOOST_CHECK_GT(late.pid, 0u);
+  BOOST_CHECK(waitInstanceGone(*env.server, late.pid));
+
+  for (const std::string name : {"done", "norun"}) {
+    BOOST_TEST_CONTEXT(name) {
+      CesComputeClient::ServiceCreateResult r;
+      CES_CHECK_OK(make(cc, name, ServiceWakePolicy::Manual, true, r));
+      BOOST_CHECK_GT(r.pid, 0u);
+      BOOST_CHECK(waitInstanceGone(*env.server, r.pid));
+    }
+  }
+  cc.disconnect();
+}
+
 BOOST_AUTO_TEST_SUITE_END()

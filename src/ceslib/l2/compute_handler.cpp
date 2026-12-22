@@ -3661,6 +3661,19 @@ void handleWorkerDeath(std::shared_ptr<WorkerProc> w) {
   refreshPoolMemUsedBytes(H);
 }
 
+// The worker says that this isolate is gone. Its instance goes too.
+void workerIsolateEnded(const std::shared_ptr<WorkerProc>& w, uint64_t pid,
+                        const std::string& diag) {
+  ComputeHandler& H = *w->owner;
+  auto it = H.instances_.find(pid);
+  if (it == H.instances_.end() || it->second->worker != w) return;
+  auto inst = it->second;
+  if (!diag.empty()) inst->lastLog = diag;
+  inst->workerAlreadyExited = true;
+  if (inst->hibernating) inst->hibernateAllowRewake = true;
+  killByPid(H, pid);
+}
+
 void handleWorkerFrame(std::shared_ptr<WorkerProc> w) {
   const auto& body = w->rxBodyBuf;
   if (body.size() < kWorkerFrameHdrLen) return;
@@ -3703,7 +3716,12 @@ void handleWorkerFrame(std::shared_ptr<WorkerProc> w) {
     uint8_t st = payload[8];
     std::string err(reinterpret_cast<const char*>(payload + 9), payloadLen - 9);
     auto psit = w->pendingSpawns.find(pid);
-    if (psit == w->pendingSpawns.end()) return;
+    if (psit == w->pendingSpawns.end()) {
+      // The answer of this start went out before (allocateAndSpawnOnWorker). An
+      // isolate that ends before ces.run() sends this frame and no EXITED.
+      if (st != 0) workerIsolateEnded(w, pid, err);
+      return;
+    }
     auto ps = psit->second;
     w->pendingSpawns.erase(psit);
     if (ps->settled) return;
@@ -3736,15 +3754,12 @@ void handleWorkerFrame(std::shared_ptr<WorkerProc> w) {
     if (auto iit = H.instances_.find(pid); iit != H.instances_.end()) {
       auto inst = iit->second;
       if (inst->worker != w) return;
-      if (!diag.empty()) inst->lastLog = diag;
-      inst->workerAlreadyExited = true;
-      if (inst->hibernating) inst->hibernateAllowRewake = true;
       if (reason == 2 || reason == 3) {
         LOGWARNING << "worker isolate terminated"
                    << VAR(w->workerId) << VAR(pid) << VAR(int(reason))
                    << SVAR(inst->sourceName) << SVAR(diag);
       }
-      killByPid(H, pid);
+      workerIsolateEnded(w, pid, diag);
     }
     return;
   }
@@ -4068,12 +4083,10 @@ void allocateAndSpawnOnWorker(
           if (ec || ps->settled) return;
           ps->settled = true;
           w->pendingSpawns.erase(pidCopy);
-          LOGWARNING << "worker isolate spawn timed out"
-                     << VAR(w->workerId) << VAR(pidCopy);
-          killByPid(*w->owner, pidCopy);
           ps->slot.reset();
-          // Tenant script failed to call ces.run() within 5s: do not refund upfront.
-          if (ps->done) ps->done(0, /*hostFailure=*/false);
+          // The program is still at its top, for example it loads its data. It
+          // lives and pays, so the start worked, as on the dedicated tier.
+          if (ps->done) ps->done(pidCopy, /*hostFailure=*/false);
         });
 
         // Compute per-isolate hard byte ceiling for isolate_alloc.
@@ -6378,7 +6391,7 @@ void ComputeHandler::ensureServiceRunning(
   auto finishWake = [this, servicePath, upfront, serverZone](uint64_t pid, bool hostFailure) {
     if (pid == 0 && hostFailure && upfront > 0 && !serverZone && server_) {
       // Refund upfront commitment only on host/worker failure (never on tenant
-      // script errors, ces.exit(), or 5s init timeouts).
+      // script errors).
       fhCreditBalance(server_, servicePath, upfront);
     }
     auto it = pendingWakes_.find(servicePath);

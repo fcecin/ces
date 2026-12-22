@@ -3244,6 +3244,8 @@ void resume_coro(Isolate* iso, lua_State* co, int nargs, uint64_t budget_ns) {
     return;
   }
   if (iso->exiting) {
+    // A program can be done before ces.run(). Its start worked.
+    emit_spawn_ack_if_needed(iso, SPAWN_STATUS_OK);
     mark_dead(iso, EXIT_REASON_NORMAL, "ces.exit");
     return;
   }
@@ -3306,7 +3308,8 @@ void resume_coro(Isolate* iso, lua_State* co, int nargs, uint64_t budget_ns) {
     return;
   }
 
-  // Main chunk returned without calling ces.run(): match cesluajitd exit semantics.
+  // Main chunk returned without calling ces.run(): the program ends, as in
+  // cesluajitd, also with a task that did not start yet.
   if (co == iso->main_co) {
     iso->main_co = nullptr;
     if (r != 0) {
@@ -3316,8 +3319,7 @@ void resume_coro(Isolate* iso, lua_State* co, int nargs, uint64_t budget_ns) {
         return;
       iso->in_run_loop = true;
       emit_spawn_ack_if_needed(iso, SPAWN_STATUS_OK);
-    } else if (!iso->in_run_loop && iso->error_co.empty() &&
-               iso->ready.empty()) {
+    } else if (!iso->in_run_loop) {
       emit_spawn_ack_if_needed(iso, SPAWN_STATUS_OK);
       mark_dead(iso, EXIT_REASON_NORMAL, "main chunk returned");
       return;
