@@ -121,4 +121,23 @@ BOOST_AUTO_TEST_CASE(Secp_HighSMalleatedSignatureRejected) {
   BOOST_CHECK(!kp.getPublicKey().verifySignature(data, malled));
 }
 
+// For the all-zero key, ed25519 takes this signature on one message of four, and
+// it needs no secret. The ledger reads a zero prefix as nobody.
+BOOST_AUTO_TEST_CASE(TheZeroPrefixSignsNothing) {
+  Signature sig{};
+  sig[0] = static_cast<uint8_t>(SigType::ED25519);
+  sig[1] = 1;
+  for (uint8_t last : {uint8_t{0x00}, uint8_t{0x80}}) {
+    minx::Hash key{};
+    key[31] = last;
+    int taken = 0;
+    for (uint8_t i = 0; i < 64; ++i) {
+      std::array<uint8_t, 32> message{};
+      message[0] = i;
+      taken += PublicKey(key).verifySignature(message, sig);
+    }
+    BOOST_CHECK_EQUAL(taken, 0);
+  }
+}
+
 BOOST_AUTO_TEST_SUITE_END()

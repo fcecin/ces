@@ -85,6 +85,10 @@ public:
 
   bool verifySignature(std::span<const uint8_t> data,
                        const Signature& signature) const {
+    // A zero prefix names nobody in the ledger, and ed25519 has a key there
+    // for which anyone can make a signature.
+    if (getHashPrefix(key_) == HashPrefix{}) return false;
+
     SigType sigType = static_cast<SigType>(signature[0]);
     const uint8_t* rawSigData = signature.data() + 1;
 
