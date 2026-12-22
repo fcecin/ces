@@ -2266,4 +2266,57 @@ ces.run()
   cc.disconnect();
 }
 
+// The compiler runs in C, where no hook runs. A program text that takes it very long
+// does not stop the other services of the worker, and its own start fails.
+BOOST_AUTO_TEST_CASE(ASlowCompileDoesNotStopTheWorker) {
+  ScaleServer env([](CesConfig& cfg) {
+    cfg.computeMaxInstances = 8;
+    cfg.computeWorkerCount = 1;   // both services share one worker
+  });
+  env.uploadFile(env.alice, "/p/calm.lua",
+                 "function on_l2call() return 'ok' end\nces.run()\n");
+  std::string chain = "if''then ";
+  for (int i = 0; i < 80'000; ++i) chain += "elseif''then ";
+  chain += "end\nces.run()\n";
+  env.uploadFile(env.alice, "/p/chain.lua", chain);
+
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", env.rpcPort, env.alice));
+  uint64_t calmPid = 0;
+  for (const std::string name : {"calm", "chain"}) {
+    CesComputeClient::ServiceCreateParams p;
+    p.path = name + "@alice";
+    p.codePath = "/p/" + name + ".lua";
+    p.initialDeposit = 20'000'000;
+    p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::Manual);
+    p.autoStart = name == "calm";
+    CesComputeClient::ServiceCreateResult r;
+    CES_REQUIRE_OK(cc.serviceCreate(p, r));
+    if (name == "calm") calmPid = r.pid;
+  }
+  BOOST_REQUIRE(env.server->computeHandler()->testInstanceOnWorker(calmPid));
+
+  std::atomic<uint8_t> startRc{CES_OK};
+  std::thread starter([&] {
+    CesComputeClient c;
+    if (c.connect("127.0.0.1", env.rpcPort, env.alice) != CES_OK) return;
+    uint64_t pid = 0, at = 0;
+    startRc = c.serviceStart("chain@alice", pid, at);
+    c.disconnect();
+  });
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  const auto t0 = std::chrono::steady_clock::now();
+  ces::Bytes rep;
+  const uint8_t rc = cc.callByName("calm@alice", 0, {}, rep);
+  const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now() - t0).count();
+  starter.join();
+  CES_CHECK_OK(rc);
+  BOOST_CHECK_LT(ms, 2000);
+  BOOST_CHECK_NE(startRc.load(), CES_OK);
+  BOOST_CHECK(runSync(env.server->_rpcTaskIOExecutor(),
+                      [&] { return env.server->computeHandler()->instanceExists(calmPid); }));
+  cc.disconnect();
+}
+
 BOOST_AUTO_TEST_SUITE_END()

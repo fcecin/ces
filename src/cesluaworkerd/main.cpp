@@ -3845,6 +3845,40 @@ void step_isolate(Isolate* iso) {
 // Control frame handlers (SPAWN, KILL) + Isolate frame routing
 // ---------------------------------------------------------------------------
 
+// The text of a program for the compiler, in pieces, with a look at the clock before
+// each one. The compiler runs in C with no hook, and some texts take it n*n steps, such
+// as a chain of n elseif.
+struct SourceReader {
+  const char* at;
+  size_t left;
+  uint64_t until_ns;
+  bool late = false;
+
+  static const char* next(lua_State*, void* ud, size_t* size) {
+    auto* r = static_cast<SourceReader*>(ud);
+    if (r->left > 0 && thread_cpu_ns() >= r->until_ns) r->late = true;
+    const char* p = r->at;
+    const size_t n = r->late ? 0 : std::min<size_t>(r->left, 4096);
+    r->at += n;
+    r->left -= n;
+    *size = n;
+    return n > 0 ? p : nullptr;
+  }
+};
+
+// Compile the text of a program, as luaL_loadbufferx does. It has the time of the main
+// chunk (4 slices) and 100 ns for each byte, more than a normal text needs.
+int load_program(const Isolate& iso, lua_State* L, const char* src, size_t len) {
+  SourceReader r{src, len,
+                 thread_cpu_ns() + 4 * iso.quantum_ns + 100 * static_cast<uint64_t>(len)};
+  const int rc = lua_loadx(L, SourceReader::next, &r, "=program", "t");
+  if (!r.late) return rc;
+  // The compiler saw only a part of the text, so its result means nothing.
+  lua_pop(L, 1);
+  lua_pushstring(L, "the program takes too long to compile");
+  return LUA_ERRSYNTAX;
+}
+
 void handle_spawn(Worker& w, const uint8_t* body, size_t len) {
   // [u64 inst_id][u64 mem_max][u32 quantum_ms][u8 reserved][u8 flags][bootstrap...]
   constexpr size_t kSpawnHdr = 8 + 8 + 4 + 1 + 1;
@@ -3963,7 +3997,7 @@ void handle_spawn(Worker& w, const uint8_t* body, size_t len) {
   bool initOk = protected_run(raw, [&](lua_State* L2) {
     load_safe_libs(L2);
     install_ces_api(raw);
-    if (luaL_loadbufferx(L2, src, src_len, "=program", "t") != 0) {
+    if (load_program(*raw, L2, src, src_len) != 0) {
       std::string err = lua_err_str(L2);
       host_log(raw, 4, "load failed: " + err);
       emit_spawn_ack_if_needed(raw, SPAWN_STATUS_LOAD, err);
