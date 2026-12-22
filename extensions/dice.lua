@@ -9,8 +9,8 @@
 -- Game (MVP):
 --   1. User dials /s/dice.lua via cesh dial.
 --   2. Program greets, prints the house pubkey + bet protocol.
---   3. User does an out-of-band CES_TRANSFER of N credits to the
---      house pubkey (e.g. `cesh transfer N <house-pubkey>`).
+--   3. User does an out-of-band CES_TRANSFER of N raw units to the
+--      house pubkey (e.g. `cesh transfer <house-pubkey> N`).
 --   4. User types `play` in the dial.
 --   5. Program reads the user's account, verifies
 --      lastXferDest == house prefix and
@@ -102,7 +102,7 @@ end
 local HELP_LINES = {
   "commands:",
   "  play       play your deposited bet",
-  "  balance    credits deposited & available to play",
+  "  balance    raw units deposited & available to play",
   "  self       your pubkey + CES account balance",
   "  help       this message",
   "  quit       close the connection",
@@ -123,9 +123,10 @@ local function greeting_text()
     "",
     "  house pubkey: " .. hex(HOUSE_PUBKEY),
     "",
-    "  to bet: transfer N credits to the house pubkey (e.g.",
-    "  `cesh transfer N <house-pubkey>`), then type `play` here.",
+    "  to bet N raw units (100000000 raw units are 1 credit), send them to",
+    "  the house: `cesh transfer <house-pubkey> N`, then type `play` here.",
     "  heads pays 2N, tails pays 0. each transfer is one bet.",
+    "  all numbers here are raw units.",
     "",
     "  do not bet your full balance. the ledger deletes an account at 0,",
     "  and the bet is lost with it. leave 1000000 raw units (0.01 credits).",

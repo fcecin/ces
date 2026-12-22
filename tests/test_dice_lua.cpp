@@ -22,6 +22,7 @@
 // test_lua_conn.cpp via test_lua_conn_common.h.
 
 #define BOOST_TEST_DYN_LINK
+#include "cesh_run.h"
 #include "test_lua_conn_common.h"
 
 #include <boost/asio/executor_work_guard.hpp>
@@ -420,6 +421,34 @@ BOOST_AUTO_TEST_CASE(ABetOfTheFullBalanceIsExplained) {
   const std::string r = playOnce(peer, rd);
   BOOST_CHECK_MESSAGE(r.find("your account has no credits") != std::string::npos, r);
   peer.closeStream();
+}
+
+// The command that the greeting shows is one that cesh takes.
+BOOST_AUTO_TEST_CASE(TheGreetingShowsACommandThatWorks) {
+  const std::string path = "/h/" + ownerKey.getPublicKeyHexStr() + "/dice.lua";
+  uploadScript(path, readDiceSource());
+  const uint64_t pid = launchScript(path);
+  BOOST_REQUIRE(waitInstanceListening(*server, pid));
+  PlexLuaPeer peer;
+  BOOST_REQUIRE(peer.start() != 0);
+  ces::BindDigest digest{};
+  BOOST_REQUIRE(peer.bind(rpcPort, userKey, digest));
+  const std::string hello = peer.attach(userKey, digest, pid).hello;
+  peer.closeStream();
+
+  const size_t at = hello.find("`cesh transfer ");
+  BOOST_REQUIRE_MESSAGE(at != std::string::npos, hello);
+  std::istringstream words(hello.substr(at + 1, hello.find('`', at + 1) - at - 1));
+  std::vector<std::string> args{"--parse-only", "--server", "localhost:1"};
+  std::string w;
+  words >> w;                                     // "cesh"
+  while (words >> w) {
+    if (w == "N") w = "100";
+    if (w == "<house-pubkey>") w = userKey.getPublicKeyHexStr();
+    args.push_back(w);
+  }
+  const CeshResult r = ceshCapture(args);
+  BOOST_CHECK_MESSAGE(r.code == 0, r.out + r.err);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

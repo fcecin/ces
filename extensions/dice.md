@@ -106,6 +106,8 @@ Inside the dial, `help`, `balance`, `quit` work as expected.
 
 ## Bet rules
 
+- **All amounts are raw units.** 100000000 raw units are 1 credit.
+  A bet of 5 credits is `transfer <house-pub> 500000000`.
 - **One transfer = one bet.** Each deposit can be played exactly
   once. Replay attempts get `that deposit was already played`.
 - **Bet amount = your last transfer.** No need to type the amount
