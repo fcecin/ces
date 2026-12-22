@@ -3,6 +3,7 @@
 #include "test_compute_wait.h"
 
 #include <ces/l2/compute_client.h>
+#include <ces/extension_manager.h>
 
 using namespace ces;
 using namespace ces::exttest;
@@ -251,6 +252,62 @@ BOOST_FIXTURE_TEST_CASE(OneDialRegistersOneTime, LuaConnFixture) {
   BOOST_CHECK_MESSAGE(page.find("checks=1.") != std::string::npos,
                       page.substr(page.find("checks=") == std::string::npos
                                     ? 0 : page.find("checks="), 20));
+}
+
+// An application that ended goes from the page. Its port is free, and the next
+// program that starts gets it.
+BOOST_AUTO_TEST_CASE(AnEndedApplicationLeavesThePage) {
+  ExtNode n;
+  startExtNode(n, 93, ces::e2e::findBinary("cesluajitd"),
+               std::vector<std::string>{"cwb", "vellum"}, "", 8);
+  KeyPair browser;
+  n.server->_brr(browser.getPublicKeyAsHash(), 100'000'000'000ull);
+  n.server->_drainLogic();
+  uint64_t cwb = 0;
+  BOOST_REQUIRE(waitUntil([&] {
+    CesComputeClient cc;
+    cc.setServerPubkey(n.pub);
+    std::vector<CesComputeClient::InstanceInfo> rows;
+    if (cc.connect("127.0.0.1", n.rpcPort, browser) == CES_OK &&
+        cc.instances("/s/cwb.lua", rows) == CES_OK && !rows.empty())
+      cwb = rows[0].pid;
+    cc.disconnect();
+    return cwb != 0;
+  }, kTestWaitLimit, std::chrono::milliseconds(100)));
+  BOOST_REQUIRE(waitInstanceListening(*n.server, cwb));
+
+  auto listed = [&] {
+    PlexLuaPeer p;
+    BOOST_REQUIRE(p.start() != 0);
+    ces::BindDigest bindDigest{};
+    BOOST_REQUIRE(p.bind(n.rpcPort, browser, bindDigest));
+    auto r = p.attach(browser, bindDigest, cwb);
+    CES_REQUIRE_RC_EQ(r.status, CES_OK);
+    const std::string q = "GET / HTTP/1.1\r\n\r\n";
+    BOOST_REQUIRE(peerWrite(p, ces::Bytes(q.begin(), q.end())));
+    std::string page;
+    for (;;) {
+      ces::Bytes chunk;
+      if (peerReadSome(p, chunk, 65536) == 0) break;
+      page.append(chunk.begin(), chunk.end());
+    }
+    return page.find(">Vellum</a>") != std::string::npos;
+  };
+  // Vellum registers at its start. When cwb was not ready then, start Vellum again.
+  bool there = false;
+  for (int i = 0; i < 5 && !there; ++i) {
+    there = waitUntil(listed, std::chrono::seconds(4), std::chrono::milliseconds(200));
+    if (there) break;
+    std::string err;
+    extensionDisable(n.server.get(), "vellum");
+    BOOST_REQUIRE_MESSAGE(extensionEnable(n.server.get(), "vellum", err), err);
+  }
+  BOOST_REQUIRE_MESSAGE(there, "Vellum never registered");
+
+  BOOST_REQUIRE(extensionDisable(n.server.get(), "vellum"));
+  BOOST_CHECK(waitUntil([&] { return !listed(); }, std::chrono::seconds(10),
+                        std::chrono::milliseconds(200)));
+  stopExt(n);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

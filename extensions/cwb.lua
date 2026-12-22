@@ -90,22 +90,34 @@ h1{font-size:34px;font-weight:700;margin:0 0 6px}.sub{font-family:sans-serif;fon
   return table.concat(b)
 end
 
-local function same_instance(source, rpc_port, pubkey)
+-- The running instances of `source`, or nil when the server gave no answer.
+local function instances_of(source)
   local info = ces.server_info and ces.server_info() or nil
-  if type(info) ~= "table" then return false end
+  if type(info) ~= "table" then return nil end
   local rpc = tonumber(info.rpc_port) or 0
-  if rpc == 0 then return false end
+  if rpc == 0 then return nil end
   -- Validation is service-to-service traffic on this CES host. Using the
   -- advertised public name here incorrectly depends on NAT hairpinning.
   local cc = ces.compute_client("127.0.0.1:" .. rpc)
-  if not cc then return false end
-  local rows = cc:instances(source) or {}
+  if not cc then return nil end
+  local rows = cc:instances(source)
   cc:close()
+  return rows
+end
+
+local function runs(rows, rpc_port, pubkey)
   for _, row in ipairs(rows) do
     if tonumber(row.rpc_port) == rpc_port and row.program_pubkey == pubkey then
       return true
     end
   end
+  return false
+end
+
+local function same_instance(source, rpc_port, pubkey)
+  local rows = instances_of(source)
+  if not rows then return false end
+  if runs(rows, rpc_port, pubkey) then return true end
   local function hx(s)
     return (tostring(s or ""):gsub(".", function(c)
       return string.format("%02x", string.byte(c))
@@ -118,6 +130,23 @@ local function same_instance(source, rpc_port, pubkey)
         :format(tostring(row.rpc_port), hx(row.program_pubkey):sub(1, 16)))
   end
   return false
+end
+
+-- An entry is good only while its program runs. The port of a dead program goes to
+-- the next one that starts, and that can be a program of any user. So ask the server
+-- before a page goes out, at most one time in a second for all visitors.
+local checked = 0
+local function drop_dead_apps()
+  local t = now_s()
+  if t == checked then return end
+  checked = t
+  for _, app in ipairs(live_apps()) do
+    local rows = instances_of(app.source)
+    if rows and not runs(rows, app.rpc_port, app.program_pubkey) and
+       apps[app.name] == app then          -- it can register again meanwhile
+      apps[app.name] = nil
+    end
+  end
 end
 
 local function register(line, pubkey)
@@ -165,6 +194,7 @@ ces.conn.set_listener({
       if not req or req.method ~= "GET" then
         conn:write(http("<h1>Bad request</h1>", 400))
       elseif req.path == "/" or req.path == "/index.html" then
+        drop_dead_apps()
         conn:write(http(page_html()))
       else
         conn:write(http("<h1>Not found</h1>", 404))
