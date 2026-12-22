@@ -1234,4 +1234,28 @@ BOOST_FIXTURE_TEST_CASE(FileClientNoRpcPort, LuaNoPortFixture) {
   BOOST_CHECK_EQUAL(bal, 67);
 }
 
+// A verb reads the id of its handle one time. With two reads, an __index of the
+// program could give the pointer of one client and the busy mark of another.
+BOOST_FIXTURE_TEST_CASE(AVerbReadsTheHandleOneTime, LuaRpcFixture) {
+  const auto serverPk = server->_serverKeyPair().getPublicKeyAsHash();
+  const std::string path = "/h/" + ownerKey.getPublicKeyHexStr() + "/oneread.bin";
+  const auto progPk = deploy(path,
+    "function on_l2call()\n"
+    "  local fc, err = ces.file_client('127.0.0.1:" + std::to_string(rpcPort) + "', '"
+      + luaBytes(serverPk.data(), 32) + "')\n"
+    "  if not fc then return tostring(err) end\n"
+    "  local reads = 0\n"
+    "  local h = setmetatable({}, { __index = function(_, k)\n"
+    "    if k == 'id' then reads = reads + 1 end\n"
+    "    return fc[k]\n"
+    "  end })\n"
+    "  local st, code = fc.stat(h, '/p/none')\n"
+    "  fc:close()\n"
+    "  return reads .. ' ' .. tostring(code == ces.err.FILE_NOT_FOUND)\n"
+    "end\n"
+    "ces.run()\n");
+  server->_brr(progPk, 1'000'000'000);
+  BOOST_CHECK_EQUAL(callText(launch(path), ""), "1 true");
+}
+
 BOOST_AUTO_TEST_SUITE_END()

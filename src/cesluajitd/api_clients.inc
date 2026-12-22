@@ -43,11 +43,16 @@ std::map<uint64_t, LuaComputeClientEntry> g_compute_clients;  // Lua-thread-only
 std::map<uint64_t, LuaThinkClientEntry>   g_think_clients;    // Lua-thread-only
 uint64_t g_client_next_id = 1;
 
+// The id of the handle at `idx`. The first read puts the number in the place of
+// the handle, so an __index of the program cannot give one verb two ids.
 uint64_t client_handle_id(lua_State* L, int idx) {
-  lua_getfield(L, idx, "id");
-  uint64_t id = static_cast<uint64_t>(lua_tonumber(L, -1));
-  lua_pop(L, 1);
-  return id;
+  if (lua_type(L, idx) != LUA_TNUMBER) {
+    lua_getfield(L, idx, "id");
+    lua_pushnumber(L, lua_tonumber(L, -1));
+    lua_replace(L, idx);
+    lua_pop(L, 1);
+  }
+  return static_cast<uint64_t>(lua_tonumber(L, idx));
 }
 uint64_t client_arg_u64(lua_State* L, int idx) {
   const lua_Number v = luaL_checknumber(L, idx);
