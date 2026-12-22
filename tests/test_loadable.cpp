@@ -26,7 +26,8 @@ BOOST_AUTO_TEST_CASE(PathRule) {
     BOOST_CHECK_MESSAGE(isLoadablePath(p), "refused [" << p << "]");
   for (const char* p : {"", "/vs1.lua", "./vs1.lua", "../vs1.lua", "a/../b.lua", "a/./b.lua",
                         "a//b.lua", "a/", ".", "..", "vs1/.vs1.lua", ".a", "a b.lua", "a\\b.lua",
-                        "a:b", "a*", "\xc3\xa9.lua", "~/a.lua"})
+                        "a:b", "a*", "\xc3\xa9.lua", "~/a.lua",
+                        "vs1/vs1.lua.sidecar.toml", "vs1/vs1.lua.sidecar.toml.tmp.3"})
     BOOST_CHECK_MESSAGE(!isLoadablePath(p), "took [" << p << "]");
   BOOST_CHECK(!isLoadablePath(std::string_view("a\0b", 3)));
   BOOST_CHECK(isLoadablePath(std::string(kLoadablePathMax, 'a')));
@@ -167,6 +168,24 @@ BOOST_AUTO_TEST_CASE(ALoadableIsAFileOfS) {
     "ces.run()\n");
   BOOST_REQUIRE(waitInstanceListening(*server, pid));
   has(dial(pid), "copied put\n");
+  kill(pid);
+}
+
+// The sidecar of a loadable has the private key of its account, and its text is
+// good Lua. A program cannot load it.
+BOOST_AUTO_TEST_CASE(ASidecarIsNoLoadable) {
+  deploy("t/a.lua", "return 'a'\n");
+  CesFileClient::StatInfo si;
+  CES_REQUIRE_OK(fileClient(ownerKey)->stat("/s/loadables/t/a.lua", si));
+  BOOST_REQUIRE(fs::exists(treeFile("t/a.lua.sidecar.toml")));
+
+  uint64_t pid = launch("key.lua",
+    "local ok = pcall(ces.load, 't/a.lua.sidecar.toml')\n"
+    "local report = 'ok ' .. tostring(ok) .. ' key ' .. tostring(program_privkey) .. '\\n'\n"
+    "ces.conn.set_listener({ on_open = function(c) c:write(report) end })\n"
+    "ces.run()\n");
+  BOOST_REQUIRE(waitInstanceListening(*server, pid));
+  has(dial(pid), "ok false key nil\n");
   kill(pid);
 }
 

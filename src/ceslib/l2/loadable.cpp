@@ -11,6 +11,8 @@ bool isLoadablePath(std::string_view path) {
                                                  ? std::string_view::npos
                                                  : slash - start);
     if (part.empty() || part.front() == '.') return false;
+    // A sidecar has the private key of an account, and its text is good Lua.
+    if (part.find(".sidecar.toml") != std::string_view::npos) return false;
     for (char c : part) {
       bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
                 (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_';
