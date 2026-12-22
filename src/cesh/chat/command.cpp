@@ -250,6 +250,7 @@ int runChat(const ChatArgs& args, ChatGlobals g) {
       t.ok = o != nullptr;
       t.text = text("content");
       t.reasoning = text("reasoning_content");
+      t.cut = text("finish_reason") == "length";
       if (calls && calls->is_array() && !calls->as_array().empty()) t.toolCalls = boost::json::serialize(*calls);
       if (!t.ok) t.error = "the answer is not JSON";
     }

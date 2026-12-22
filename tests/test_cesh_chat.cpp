@@ -1463,6 +1463,33 @@ BOOST_AUTO_TEST_CASE(Turn_FlagsGoToEachCommand) {
   }
 }
 
+// A reply that reached the longest reply of the server says so, to the user and
+// to the model. Else the model writes the same call again.
+BOOST_AUTO_TEST_CASE(Turn_ACutReplySaysSo) {
+  Script s;
+  Hooks h = s.hooks();
+  std::vector<std::string> requests;
+  h.think = [&](const std::string& req) {
+    requests.push_back(req);
+    ThinkReply r;
+    r.ok = true;
+    r.maxOutTokens = 4096;
+    if (requests.size() == 1) {
+      r.cut = true;
+      r.toolCalls = R"([{"id":"a","type":"function","function":{"name":"cesh",)"
+                    R"("arguments":"{\"command\":\"write shop.lua\",\"content\":\"local a"}}])";
+    } else {
+      r.text = "It is too long for one reply.";
+    }
+    return r;
+  };
+  Chat chat(testOptions(), h, Memory());
+  chat.turn("write a program of 600 lines");
+  BOOST_REQUIRE_EQUAL(requests.size(), 2u);
+  BOOST_CHECK(has(requests[1], "your reply was cut at the longest reply of this server (4096 tokens)"));
+  BOOST_CHECK(shows(s, "(the answer is cut: it reached the longest reply of this server (4096 tokens))"));
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 #ifndef CES_CLIENT_ONLY

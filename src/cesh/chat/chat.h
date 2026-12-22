@@ -131,6 +131,7 @@ struct ThinkReply {
   std::string toolCalls;   // the JSON array of the tool calls of the reply, or "" for none
   std::string reasoning;   // the reasoning of the reply, or "" for none
   std::string error;
+  bool cut = false;        // the reply ends at the longest reply of the server
   int64_t charged = -1;   // raw units that the call cost the signer; -1 = not known
   // What the call used, when the server reports it (-1 = not known).
   int64_t promptTokens = -1;

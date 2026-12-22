@@ -1330,6 +1330,12 @@ void Chat::turn(const std::string& userLine) {
     std::vector<ToolCall> calls = toolCallsOf(r.toolCalls);
     messages_.push_back({"assistant", prose, calls.empty() ? "" : r.toolCalls, r.reasoning, ""});
     if (!prose.empty()) show(prose);
+    // A reply that is too long ends in the middle of a sentence, or of the
+    // arguments of its last call.
+    const std::string longest =
+        "the longest reply of this server" +
+        (outMax_ ? " (" + std::to_string(outMax_) + " tokens)" : std::string());
+    if (r.cut) show("(the answer is cut: it reached " + longest + ")");
     // A reply of commands with no words is the answer: when each command
     // succeeds, the user has the output, and the turn ends. A turn where the
     // model said what it will do is a task of steps: it goes on until the
@@ -1341,7 +1347,10 @@ void Chat::turn(const std::string& userLine) {
       const ToolCall& c = calls[k];
       std::string result;
       if (!c.error.empty()) {
-        result = "not run; " + c.error;
+        result = "not run; " +
+                 (r.cut ? "your reply was cut at " + longest + ", so this call is not complete. The same "
+                          "call will be cut again: write a shorter file, or tell the user that it is too long"
+                        : c.error);
         settled = false;
       } else if (k >= opt_.maxCommands) {
         result = "not run; only the first " + std::to_string(opt_.maxCommands) + " commands of a reply run";
@@ -1361,6 +1370,7 @@ void Chat::turn(const std::string& userLine) {
       note("that answer cost the signer " + credits(r.charged) + " credits; this chat has cost " +
            credits(spent_) + " credits");
     }
+    if (r.cut && calls.empty()) note("your last answer was cut at " + longest + ". The user saw only this part");
     if (calls.empty() || stopped()) return;
     if (declined_) {
       // The user's no ends the turn: the model waits for the next line
