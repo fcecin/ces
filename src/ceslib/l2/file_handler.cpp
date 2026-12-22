@@ -5023,37 +5023,71 @@ uint64_t kvLastActivityUs(const std::filesystem::path& cPath, const Sidecar& sc)
   return last;
 }
 
+// The metered kv-backed stores. The content of a store is a directory with the
+// sidecar next to it, so this reads no sidecar of a flat file.
+std::vector<std::string> meteredStoreNames(const std::string& dir) {
+  namespace fs = std::filesystem;
+  std::vector<std::string> names;
+  std::error_code ec;
+  for (auto it = fs::recursive_directory_iterator(dir, ec);
+       !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
+    std::error_code dec;
+    if (!it->is_directory(dec)) continue;
+    fs::path sp = it->path();
+    sp += kSidecarSuffix;
+    Sidecar s{};
+    if (readSidecar(sp, s) && isKvBacked(s.type) && !isServerZone(s.name))
+      names.push_back(s.name);
+  }
+  return names;
+}
+
 } // namespace
 
 void FileHandler::sweepKvRent() {
+  for (const auto& name : meteredStoreNames(server_->_config().cesFileStoreDir))
+    sweepKvStore(name);
+}
+
+void FileHandler::sweepKvRentInTurns() {
+  sweepKvStoresFrom(std::make_shared<const std::vector<std::string>>(
+                        meteredStoreNames(server_->_config().cesFileStoreDir)),
+                    0);
+}
+
+void FileHandler::sweepKvStoresFrom(
+    std::shared_ptr<const std::vector<std::string>> names, size_t at) {
+  if (stopped_.load() || at >= names->size()) return;
+  sweepKvStore((*names)[at]);
+  CesServer* server = server_;
+  if (auto ex = server->_rpcTaskIOExecutor())
+    boost::asio::post(ex, [server, names, at]() {
+      if (FileHandler* fh = server->fileHandler())
+        fh->sweepKvStoresFrom(names, at + 1);
+    });
+}
+
+void FileHandler::sweepKvStore(const std::string& name) {
   CesServer* server = server_;
   const auto& cfg = server->_config();
   const int64_t feeRent = cfg.feeFileRent;
   const uint64_t now = getMicrosSinceEpoch();
 
-  // Collect metered kv-backed store names first (the walk does not hold the kv mutex).
-  std::vector<std::string> stores;
-  walkFileStore(cfg.cesFileStoreDir,
-    [&](const std::filesystem::path&, const std::filesystem::path&, Sidecar& s) {
-      if (isKvBacked(s.type) && !isServerZone(s.name)) stores.push_back(s.name);
-    });
-
-  for (const auto& name : stores) {
-    // logkv update/flush throw on a disk error. This runs on rpcTaskIO_, so an
-    // escaped throw would terminate the server; contain it per store (one bad
-    // store is skipped, the rest still sweep).
-    try {
+  // logkv update/flush throw on a disk error. This runs on rpcTaskIO_, so an
+  // escaped throw would terminate the server; contain it per store (one bad
+  // store is skipped, the rest still sweep).
+  try {
       auto sPath = resolveSidecarPath(cfg.cesFileStoreDir, name);
       Sidecar sc{};
-      if (!readSidecar(sPath, sc)) continue;       // GC'd between walk and now
-      if (!isKvBacked(sc.type)) continue;
+      if (!readSidecar(sPath, sc)) return;       // removed between walk and now
+      if (!isKvBacked(sc.type)) return;
 
       uint64_t liveBytes = 0;
       bool emptyStore = false;
       {
         std::lock_guard<std::mutex> kvLk(server->fileHandler()->kv_->mutex);
         KvStore* st = kvStoreOpenLocked(server, cfg.cesFileStoreDir, name);
-        if (!st) continue;
+        if (!st) return;
         std::vector<logkv::Bytes> toErase;
         std::vector<std::pair<logkv::Bytes, logkv::Bytes>> toUpdate;
         for (auto& kv : st->getObjects()) {
@@ -5102,11 +5136,10 @@ void FileHandler::sweepKvRent() {
             removeMeteredFile(server, cfg.cesFileStoreDir, cPath, sPath, cur);
         }
       }
-    } catch (const std::exception& e) {
-      LOGDEBUG << "kv rent sweep skipped a store" << SVAR(name) << SVAR(e.what());
-    } catch (...) {
-      LOGDEBUG << "kv rent sweep skipped a store" << SVAR(name);
-    }
+  } catch (const std::exception& e) {
+    LOGDEBUG << "kv rent sweep skipped a store" << SVAR(name) << SVAR(e.what());
+  } catch (...) {
+    LOGDEBUG << "kv rent sweep skipped a store" << SVAR(name);
   }
 }
 

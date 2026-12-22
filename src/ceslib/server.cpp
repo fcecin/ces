@@ -5947,9 +5947,10 @@ void CesServer::dailyTaskTick(const boost::system::error_code& ec) {
   if (fileHandler_) {
     if (auto ex = _rpcTaskIOExecutor()) {
       boost::asio::post(ex, [this]() {
-        fileHandler_->sweepKvRent();
         fileHandler_->sweepExtensionBudget();
         fileHandler_->sweepQuarantine();
+        // Last, because it goes on in later tasks, one for each store.
+        fileHandler_->sweepKvRentInTurns();
       });
     }
   }
@@ -5982,7 +5983,8 @@ void CesServer::_runDailyMaintenance() {
   // The file sweeps run on rpcTaskIO_. Wait for them, so the caller sees their
   // result. The caller must not be on rpcTaskIO_ or on a task thread.
   if (fileHandler_)
-    if (auto ex = _rpcTaskIOExecutor()) runSync(ex, []() {});
+    if (auto ex = _rpcTaskIOExecutor())
+      runSync(ex, [this]() { fileHandler_->sweepKvRent(); });
 }
 
 void CesServer::_brr(const minx::Hash& accountKey, int64_t amount) {

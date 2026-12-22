@@ -251,8 +251,12 @@ public:
   // Daily per-key rent sweep for kv files and services: count each cell's
   // rent down in its prepaid header and evict cells whose balance hits 0.
   // Removes a kv file that is empty and idle for a day. MUST run OFF
-  // logicStrand_.
+  // logicStrand_. Sweeps all stores before it returns.
   void sweepKvRent();
+  // The same for the daily pass. Call it on rpcTaskIO_. Each store is a task of
+  // its own there, so the other work of that thread goes on between two stores,
+  // and this returns after the first one.
+  void sweepKvRentInTurns();
 
   // /s/ file read/write/remove for L2 cross-handler use (the extension
   // manager). Read returns "" and write/remove false if not /s/.
@@ -525,6 +529,9 @@ public:
   std::unique_ptr<FileKvCache> kv_;
 
 private:
+  void sweepKvStore(const std::string& name);
+  void sweepKvStoresFrom(std::shared_ptr<const std::vector<std::string>> names,
+                         size_t at);
   std::atomic<bool> stopped_{false};
   uint16_t bpFor(uint64_t bytes) const;
   std::mutex rentMu_;                     // guards the three below

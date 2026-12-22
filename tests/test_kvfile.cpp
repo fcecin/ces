@@ -16,6 +16,8 @@
 #include "test_common.h"
 
 #include <ces/l2/file_handler.h>
+#include <ces/util/sync_call.h>
+#include <boost/asio/post.hpp>
 #include <ces/l2/file_client.h>
 #include <ces/server.h>
 #include <ces/keys.h>
@@ -32,6 +34,7 @@
 #include <csignal>
 #include <cstring>
 #include <fstream>
+#include <future>
 #include <optional>
 #include <string>
 #include <thread>
@@ -932,6 +935,36 @@ BOOST_AUTO_TEST_CASE(AFullDiskDoesNotCutTheLaterValues) {
     auto r = req(KV_GET, name); r.key = b_(k);
     BOOST_CHECK_MESSAGE(exec(r).found, k);
   }
+}
+
+// The daily pass takes one store at a time, so the other work of the rpc thread
+// runs between two stores. In the end all stores are swept.
+BOOST_AUTO_TEST_CASE(TheDailyPassLetsOtherWorkRun) {
+  std::vector<std::string> names;
+  for (int i = 0; i < 4; ++i) {
+    names.push_back(home() + "turn" + std::to_string(i) + ".kv");
+    createStore(names.back());
+    CES_REQUIRE_OK(put(names.back(), "poor", "x", 100));   // the pass erases it
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  auto left = [&] {
+    size_t n = 0;
+    for (const auto& name : names) {
+      auto r = req(KV_GET, name); r.key = b_("poor");
+      n += exec(r).found ? 1 : 0;
+    }
+    return n;
+  };
+  auto ex = server->_rpcTaskIOExecutor();
+  std::promise<size_t> between;
+  auto fut = between.get_future();
+  boost::asio::post(ex, [&] {
+    server->_fireDailyTimer();                                   // posts the pass
+    boost::asio::post(ex, [&] { between.set_value(left()); });   // comes after it
+  });
+  BOOST_CHECK_GT(fut.get(), 0u);
+  for (int i = 0; i < 100 && runSync(ex, left) > 0; ++i) {}
+  BOOST_CHECK_EQUAL(runSync(ex, left), 0u);
 }
 
 BOOST_AUTO_TEST_SUITE_END()
