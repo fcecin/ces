@@ -19,7 +19,6 @@
 //                   compact <start | folded N | dropped N>
 //                                         the older turns (N bytes) fold
 //                                         into the summary
-//                   drop <text>           reply text that the chat removed
 //                   prompt <text>         with --trace: the prompt sent
 //                   reply <text>          with --trace: the model's reply
 //                   ask <question>        wait for yes or no

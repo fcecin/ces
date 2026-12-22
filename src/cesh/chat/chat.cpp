@@ -28,11 +28,6 @@ std::string trim(const std::string& s) {
   return s.substr(a, b - a);
 }
 
-// cesh global options that take a value, so their value is not a command.
-const std::set<std::string> kGlobalWithValue = {
-  "-l", "--log", "--server", "--tries", "--port", "--proxy", "--rpc-port",
-  "--server-key", "-a", "--actor", "-r", "--wallet"};
-
 // Commands that have subcommands, so the table needs two words.
 const std::set<std::string> kGroups = {
   "keys", "keyname", "alias", "file", "compute", "asset", "ramfile", "mail",
