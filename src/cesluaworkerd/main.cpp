@@ -2258,6 +2258,15 @@ void remove_conn(lua_State* L, uint64_t id) {
   lua_pop(L, 1);
 }
 
+// Forget a connection that the program closed. No CONN_CLOSED comes for it.
+void forget_conn(Isolate* iso, uint64_t id) {
+  auto it = iso->conn_exec.find(id);
+  if (it == iso->conn_exec.end()) return;
+  for (const auto& pf : it->second.pending)
+    iso->conn_pending_bytes -= std::min(iso->conn_pending_bytes, pf.body.size());
+  iso->conn_exec.erase(it);
+}
+
 int lua_ces_conn_write(lua_State* L) {
   Isolate* iso = cur_iso();
   if (!lua_istable(L, 1)) {
@@ -2309,6 +2318,7 @@ int lua_ces_conn_close(lua_State* L) {
   lua_pushboolean(L, 1);
   lua_setfield(L, 1, "closed");
   remove_conn(L, id);
+  forget_conn(iso, id);
   lua_pushboolean(L, 1);
   return 1;
 }
@@ -3552,8 +3562,10 @@ void dispatch_isolate_frame(Worker& w, uint64_t inst_id, Frame f) {
              f.tag == TAG_CONN_CLOSED) {
     if (f.body.size() >= 8) {
       uint64_t cid = get_u64(f.body.data());
-      if (f.tag == TAG_CONN_OPENED && !iso->conn_exec.count(cid) &&
-          iso->conn_exec.size() >= kMaxConnsPerIsolate) {
+      const bool known = iso->conn_exec.count(cid) != 0;
+      // A late frame of a connection that this side closed or refused.
+      if (!known && f.tag != TAG_CONN_OPENED) return;
+      if (!known && iso->conn_exec.size() >= kMaxConnsPerIsolate) {
         std::vector<uint8_t> cb;
         put_u64(cb, cid);
         w.enqueue_frame(inst_id, TAG_CONN_CLOSE, 0, cb.data(), cb.size());

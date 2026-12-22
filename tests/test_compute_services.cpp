@@ -2256,4 +2256,40 @@ ces.run()
   cc.disconnect();
 }
 
+// A service that closes each connection itself takes more connections than an
+// isolate can have open at one time.
+BOOST_AUTO_TEST_CASE(AServiceThatClosesItsConnectionsTakesMore) {
+  const std::string code = R"lua(
+ces.conn.set_listener({
+  on_data = function(conn, data)
+    conn:write("ECHO:" .. data)
+    conn:close()
+  end
+})
+ces.run()
+)lua";
+  uploadFile(alice, "/p/closer.lua", code);
+
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", rpcPort, alice));
+  CesComputeClient::ServiceCreateParams p;
+  p.path = "closer@alice";
+  p.codePath = "/p/closer.lua";
+  p.initialDeposit = 20'000'000;
+  p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::Manual);
+  p.tier = static_cast<uint8_t>(ServiceTier::Micro);
+  p.autoStart = true;
+  CesComputeClient::ServiceCreateResult cr;
+  CES_REQUIRE_OK(cc.serviceCreate(p, cr));
+
+  for (int i = 0; i < 260; ++i) {
+    BOOST_TEST_CONTEXT("connection " << i) {
+      std::string greeting, recv;
+      CES_REQUIRE_OK(attachByNameExchange(visitor, "closer@alice", "hi\n", greeting, recv));
+      BOOST_REQUIRE_EQUAL(recv, "ECHO:hi\n");
+    }
+  }
+  cc.disconnect();
+}
+
 BOOST_AUTO_TEST_SUITE_END()
