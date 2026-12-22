@@ -10,6 +10,7 @@
 
 #include <ces/cesproxy.h>
 #include <ces/buffer.h>
+#include <ces/l2/ledger_txn.h>
 
 #include <boost/asio.hpp>
 #include <boost/endian/conversion.hpp>
@@ -699,6 +700,49 @@ BOOST_AUTO_TEST_CASE(SignedGossipThroughProxy) {
   BOOST_CHECK_EQUAL(resp[18], ces::CES_GOSSIP_RESULT);
 
   client.close();
+}
+
+// A slow server gets more than one copy of a request, does the first one and
+// refuses the others. The client must not call the payment refused.
+BOOST_AUTO_TEST_CASE(ALaterCopyDoesNotMakeAPaymentLookRefused) {
+  const KeyPair shop;
+  const minx::Hash to = shop.getPublicKeyAsHash();
+  server->_brr(to, 1'000'000);
+  server->_drainLogic();
+  const int64_t before = server->_l2ProgramAccountBalanceSync(to);
+
+  CesClient client(tcp::endpoint(asio::ip::make_address("127.0.0.1"), proxyPort),
+                   /*useDataset=*/false);
+  BOOST_REQUIRE(client.start(0));
+  client.setKey(fundedKey);
+  client.setRetryIntervalMs(300);
+  BOOST_REQUIRE(client.connect());
+
+  // The client asks for its nonce first. When the server has answered that, stop
+  // the ledger for 700 ms, so that three copies of the request wait there.
+  auto whileSlow = [&](auto request) {
+    const uint64_t answers = server->getTxCount();
+    std::thread pause([&] {
+      while (server->getTxCount() == answers) std::this_thread::yield();
+      server->_l2Transact([](LedgerTxn&) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(700));
+      });
+    });
+    const uint8_t rc = request();
+    pause.join();
+    return rc;
+  };
+
+  int64_t left = 0;
+  const uint8_t rc = whileSlow([&] { return client.transfer(to, 5000, left); });
+  BOOST_CHECK_MESSAGE(rc == CES_OK || rc == CES_ERROR_TIMEOUT, errorString(rc));
+  server->_drainLogic();
+  BOOST_CHECK_EQUAL(server->_l2ProgramAccountBalanceSync(to), before + 5000);
+
+  // A real refusal keeps its code, also when later copies went out.
+  CES_CHECK_RC_EQ(whileSlow([&] { return client.transfer(to, 90'000'000'000, left); }),
+                  CES_ERROR_INSUFFICIENT_BALANCE);
+  client.stop();
 }
 
 BOOST_AUTO_TEST_SUITE_END()

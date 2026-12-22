@@ -305,6 +305,10 @@ public:
 private:
   uint8_t getMyNonce(uint32_t& outNextNonce);
 
+  // `rc` answers a later copy of a request with the nonce `reqNonce`. True when
+  // an earlier copy can have done the work, so `rc` is not a refusal of it.
+  bool earlierCopyRan(uint8_t rc, uint32_t reqNonce);
+
   // True iff `addr` is the server currently pointed at; always true in TCP
   // proxy mode. The incoming* handlers call it to drop a reply from a previous
   // server, which the re-pointable open socket can still deliver.
@@ -320,7 +324,8 @@ private:
   // identity fields (typically checking reqNonce and originId/ownerId).
   //
   // Returns `resultCode` on success, CES_ERROR_INTERNAL on interrupt or
-  // handshake failure, CES_ERROR_TIMEOUT after all retries exhausted.
+  // handshake failure, CES_ERROR_TIMEOUT when the outcome is not known: no
+  // answer to any copy, or only a refusal of a later copy (earlierCopyRan).
   template <typename Req, typename MatchFn>
   uint8_t sendSigned(Req& req, std::atomic<uint64_t>& gen,
                      const uint8_t& resultCode, MatchFn&& matchFn) {
@@ -336,7 +341,11 @@ private:
       auto res = ces::waitFor(retryIntervalMs_, [&]() {
         return g < gen.load() && matchFn();
       });
-      if (res == ces::WaitResult::Success) return resultCode;
+      if (res == ces::WaitResult::Success) {
+        const uint8_t rc = resultCode;
+        if (i > 0 && earlierCopyRan(rc, req.reqNonce)) return CES_ERROR_TIMEOUT;
+        return rc;
+      }
       if (res == ces::WaitResult::Interrupted) return CES_ERROR_INTERNAL;
     }
     return CES_ERROR_TIMEOUT;
