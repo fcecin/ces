@@ -411,6 +411,7 @@ MineResult mineOnce(CesClient& client, int extraDifficulty,
     w.emplace(std::move(*found));
   }
 
+  const int found = minx::getDifficulty(w->solution);
   int attempts = 0;
   while (ces::notInterrupted()) {
     minx::Hash b;
@@ -421,20 +422,20 @@ MineResult mineOnce(CesClient& client, int extraDifficulty,
       statusCallback(r);
 
     if (r == minx::MINX_SOLUTION_SPENT)
-      return {true, credit, r};
+      return {true, credit, r, found};
 
     if (r == minx::MINX_SOLUTION_UNTIMELY)
-      return {false, 0, r};
+      return {false, 0, r, found};
 
     if (r == minx::MINX_SOLUTION_UNKNOWN) {
       if (++attempts > MINE_UNKNOWN_RESPONSE_RETRIES)
-        return {false, 0, r};
+        return {false, 0, r, found};
     }
 
     ces::sleep(MINE_POLL_INTERVAL_MS);
   }
 
-  return {false, 0, 0};
+  return {false, 0, 0, found};
 }
 
 } // namespace ces

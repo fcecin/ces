@@ -1520,6 +1520,58 @@ BOOST_AUTO_TEST_CASE(SettlementRetriesUnderSteadyTraffic) {
   BOOST_CHECK_GT(confirmed.load(), 0);
 }
 
+// A MINX peer that answers a handshake and an account query, and counts the
+// handshakes. The peer miner makes one to probe, and one more to mine.
+struct MinedPeer : TicketCheckingPeer {
+  const uint8_t difficulty;
+  const int engineAnswers;   // how many answers say that a PoW engine is there
+  std::atomic<int> infos{0};
+  MinedPeer(uint8_t diff, int engine) : difficulty(diff), engineAnswers(engine) {}
+
+  void incomingGetInfo(const minx::SockAddr& addr,
+                       const minx::MinxGetInfo& msg) override {
+    minx::Bytes data(8);     // the last byte: bit 0 = a PoW engine
+    data[7] = infos.fetch_add(1) < engineAnswers ? 1 : 0;
+    minx->sendInfo(addr, minx::MinxInfo{msg.version, minx->generatePassword(),
+                                        msg.gpassword, difficulty,
+                                        kp.getPublicKeyAsHash(), std::move(data)});
+  }
+  void incomingMessage(const minx::SockAddr& addr,
+                       const minx::MinxMessage& msg) override {
+    CesUnsignedQueryAccount req;
+    try { req.fromBytes(msg.data); } catch (...) { return; }
+    CesUnsignedQueryAccountResult res{};
+    res.queryId = req.accountMapKey;
+    minx->sendMessage(addr, minx::MinxMessage{msg.version, minx->generatePassword(),
+                                              msg.gpassword, res.toBytes()});
+  }
+};
+
+// An inbound peer gets no more work than it proved. This one proved one
+// solution of difficulty 15, and takes none below 24.
+BOOST_AUTO_TEST_CASE(NoWorkForAnInboundPeerBeyondItsOwn) {
+  bfs::path dir = makeUniqueTempDir("ces_recip");
+  minx::Hash priv; priv.fill(0xA5);
+  CesConfig cfg = makePeeringConfig(dir, priv);
+  cfg.peerTarget = 0;
+  cfg.peerPowInboundReciprocationBps = 10000;
+  cfg.peerMinerIntervalSecs = 3600;   // one cycle
+  MinedPeer peer(24, 1);
+  auto srv = std::make_unique<CesServer>(cfg);
+  srv->_upsertPeerForTest(peer.kp.getPublicKeyAsHash(),
+                          "127.0.0.1:" + std::to_string(peer.port), 16'384'000);
+  BOOST_REQUIRE(srv->start(0) > 0);
+  srv->startPeerMiner();
+  for (int i = 0; i < 300 && srv->_peerMinerCycles() == 0; ++i)
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  BOOST_REQUIRE_EQUAL(srv->_peerMinerCycles(), 1u);
+  BOOST_CHECK_EQUAL(peer.infos.load(), 1);
+  srv->stop();
+  srv.reset();
+  boost::system::error_code ec;
+  bfs::remove_all(dir, ec);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 // Resolver::fillHost — give an advertised peer address a routable host from the

@@ -226,6 +226,12 @@ constexpr uint64_t POW_REWARD_BASE = 1000;
 // The exponential reward is bounded; the solution's validity is not.
 constexpr int MAX_POW_DIFFICULTY = 54;
 
+// What a CES server pays for a solution of this difficulty.
+static uint64_t powReward(int difficulty) {
+  return (uint64_t{1} << (std::clamp(difficulty, 1, MAX_POW_DIFFICULTY) - 1)) *
+         POW_REWARD_BASE;
+}
+
 // Reply retransmission schedule (UDP loss recovery on server -> client).
 // Each delay is relative to the previous retransmission, not the original send.
 constexpr int REPLY_FAST_DELAY_MS      = 250;  // first retransmit after initial
@@ -8277,6 +8283,7 @@ void CesServer::peerMinerLoop() {
     for (int i = 0; i < static_cast<int>(candidates.size()); ++i) {
       auto& peer = candidates[i];
       if (peer.declaredAddress.empty()) continue;
+      uint8_t peerDiff = 0;   // its minimum, from the handshake below
 
       // Always probe every peer for reachability — a free connect + handshake
       // + unsigned balance query, independent of whether we'll mine it. Mining
@@ -8323,6 +8330,7 @@ void CesServer::peerMinerLoop() {
         // peer table (and ces.peers()) expose where to reach the peer's CesPlex
         // handlers, no separate ces.ping needed on the discovery hot path.
         peer.rpcPort = client.getServerRpcPort();
+        peerDiff = client.getMinDifficulty();
         peer.pingFailures = 0;
         peer.lastCheckTime = minx::getSecsSinceEpoch();
 
@@ -8378,6 +8386,11 @@ void CesServer::peerMinerLoop() {
       // Outbound needs a valid reserve reading; inbound is self-measured.
       if (peer.outbound && peer.ourBalanceThere < 0) continue;
       int64_t gap = mineTarget(peer) - mineProgress(peer);
+      // An inbound peer gets no more than its own work. When the smallest
+      // solution that it takes is worth more, wait until it proved more.
+      if (!peer.outbound && gap > 0 &&
+          powReward(peerDiff) > static_cast<uint64_t>(gap))
+        continue;
       if (gap > bestGap) {
         bestGap = gap;
         bestIdx = i;
@@ -8493,10 +8506,14 @@ void CesServer::peerMinerLoop() {
               peerMinerHashesTried_ = 0;
               peerMinerExpectedHashes_ = 0;
             }
+            // Inbound: count the work that we did, not the credit that the peer
+            // reports. A peer that reports 0 would get work for ever.
+            if (!peer.outbound && result.difficulty > 0)
+              peer.totalOutboundPoW += powReward(result.difficulty);
             if (result.success) {
               LOGDEBUG << "peer miner: mined " << result.credit
                        << " credits on " << peer.declaredAddress;
-              peer.totalOutboundPoW += result.credit;
+              if (peer.outbound) peer.totalOutboundPoW += result.credit;
               if (peer.ourBalanceThere >= 0)
                 peer.ourBalanceThere += static_cast<int64_t>(result.credit);
             } else {

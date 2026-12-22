@@ -182,6 +182,8 @@ struct MineResult {
   bool success = false;
   uint64_t credit = 0;
   int status = 0;  // last proveWork return code
+  int difficulty = 0;  // of the solution that was found, also when the server
+                       // did not take it; 0 = no solution
 };
 
 // Mine once: find a solution and submit it. Blocks until complete or
