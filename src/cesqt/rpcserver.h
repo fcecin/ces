@@ -48,8 +48,10 @@ struct RpcWalletBridge {
   std::function<std::string(int index)> pubKeyHex;
   // Get label at index.
   std::function<std::string(int index)> label;
-  // Save wallet and refresh UI.
-  std::function<void()> saveAndRefresh;
+  // Save wallet and refresh UI. False when the wallet was not saved.
+  std::function<bool()> saveAndRefresh;
+  // Remove the key at index from the wallet in memory.
+  std::function<void(int index)> removeKey;
   // Get cached account balances.
   std::function<QList<CachedAccount>()> getAccounts;
   // Get current server string.

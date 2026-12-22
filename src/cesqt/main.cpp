@@ -400,13 +400,15 @@ private:
   }
 
 public:
-  void saveAndRefresh() {
+  bool saveAndRefresh() {
+    bool saved = false;
     try {
       wallet_.saveToFile(walletPath_);
       walletLabel_->setText(QString("Wallet: %1 (%2 keys)")
         .arg(QString::fromStdString(walletPath_))
         .arg(wallet_.size()));
       log(QString("Wallet saved (%1 keys).").arg(wallet_.size()));
+      saved = true;
     } catch (std::exception& e) {
       log(QString("Save error: %1").arg(e.what()));
       QMessageBox::warning(this, "Save Error",
@@ -414,6 +416,7 @@ public:
     }
     refreshTable();
     emit walletChanged();
+    return saved;
   }
 
   void refreshTable() {
@@ -4286,7 +4289,12 @@ public:
       return keyManager_->wallet().keyPair(i).getPublicKeyHexStr();
     };
     bridge.label = [this](int i) { return keyManager_->wallet().label(i); };
-    bridge.saveAndRefresh = [this]() { keyManager_->saveAndRefresh(); };
+    bridge.saveAndRefresh = [this]() { return keyManager_->saveAndRefresh(); };
+    bridge.removeKey = [this](int i) {
+      keyManager_->wallet().removeKey(i);
+      keyManager_->refreshTable();
+      emit keyManager_->walletChanged();
+    };
     bridge.getAccounts = [this]() -> QList<CachedAccount> {
       QList<CachedAccount> result;
       for (auto& a : walletWidget_->getAccounts())

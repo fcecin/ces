@@ -271,7 +271,14 @@ int RpcServer::resolveOrigin(const QString& origin) {
   }
 
   idx = bridge_.generateKey(label);
-  bridge_.saveAndRefresh();
+  if (!bridge_.saveAndRefresh()) {
+    // The key is only in memory, and is gone at the end of the program. The
+    // site must not use it, and no credit must go to it.
+    idx = bridge_.findByLabel(label);
+    if (idx >= 0) bridge_.removeKey(idx);
+    log("RPC: the wallet was not saved, so there is no account for " + origin);
+    return -1;
+  }
   log("RPC: approved origin " + origin + " → @" + QString::number(idx));
   tryAutoFund(idx);
   return idx;

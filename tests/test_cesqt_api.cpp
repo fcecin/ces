@@ -563,4 +563,25 @@ BOOST_AUTO_TEST_CASE(ATextComesBackAsItWasSaved) {
   BOOST_CHECK_MESSAGE(r2.find("\"content\":\"" + text + "\"") != std::string::npos, r2);
 }
 
+// A key that cannot be saved is given to nobody, and gets no credit.
+BOOST_AUTO_TEST_CASE(ASiteGetsNoKeyWhenTheWalletCannotBeSaved) {
+  // Wait until the wallet knows the balances. A new site gets its credit then.
+  std::this_thread::sleep_for(std::chrono::milliseconds(2000));
+  const fs::path wallet = tempDir / "cesqtdata" / "wallet";
+  fs::remove(wallet);
+  fs::create_directories(wallet);
+  server->_drainLogic();
+  const int64_t before = server->_balanceOf(fundedKey.getPublicKeyAsHash());
+
+  // The window with the error waits for a click, so there is no answer.
+  run("curl -s -m 2 -X POST http://localhost:" + std::to_string(rpcPort) +
+      "/ -H 'Origin: https://unsaved.example' -d '{\"method\":\"getAccount\"}'");
+  // SIGTERM closes the window, and the code after it runs.
+  kill(cesqtPid, SIGTERM);
+  std::this_thread::sleep_for(std::chrono::milliseconds(3000));
+  if (kill(cesqtPid, 0) != 0) cesqtPid = 0;  // nothing is left for the destructor
+  server->_drainLogic();
+  BOOST_CHECK_EQUAL(server->_balanceOf(fundedKey.getPublicKeyAsHash()), before);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
