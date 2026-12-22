@@ -5,6 +5,7 @@
 
 #include <QMessageBox>
 #include <QJsonArray>
+#include <QPointer>
 
 #include "console.h"
 
@@ -36,13 +37,18 @@ void RpcServer::stop() {
 
 void RpcServer::onNewConnection() {
   while (auto* socket = server_->nextPendingConnection()) {
-    connect(socket, &QTcpSocket::readyRead, this, &RpcServer::onReadyRead);
+    // Queued: the question of a new site runs an event loop, and there the socket
+    // can be deleted. That must not happen inside a signal of the socket.
+    connect(socket, &QTcpSocket::readyRead, this, &RpcServer::onReadyRead,
+            Qt::QueuedConnection);
     connect(socket, &QTcpSocket::disconnected, this, &RpcServer::onDisconnected);
   }
 }
 
 void RpcServer::onReadyRead() {
-  auto* socket = qobject_cast<QTcpSocket*>(sender());
+  // The question of resolveOrigin runs an event loop. The page can go away
+  // there, and then onDisconnected deletes the socket. QPointer becomes null.
+  QPointer<QTcpSocket> socket = qobject_cast<QTcpSocket*>(sender());
   if (!socket) return;
 
   QByteArray data = socket->property("_buf").toByteArray();
@@ -100,6 +106,7 @@ void RpcServer::onReadyRead() {
   auto id = rpcReq.value("id");
 
   int keyIndex = resolveOrigin(req.origin);
+  if (!socket) return;  // nobody waits for the reply any more
   if (keyIndex < 0) {
     QJsonObject errResp;
     errResp["jsonrpc"] = "2.0";
@@ -202,6 +209,10 @@ int RpcServer::resolveOrigin(const QString& origin) {
       log("RPC: denied origin " + origin);
       return -1;
     }
+    // Another request of the same site can have its key by now. It ran while
+    // this question was open.
+    idx = bridge_.findByLabel(label);
+    if (idx >= 0) return idx;
   } else {
     log("RPC: auto-approved origin " + origin);
   }

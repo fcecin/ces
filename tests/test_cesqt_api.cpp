@@ -67,7 +67,8 @@ struct CesqtApiFixture {
   std::string testOrigin = "https://test.example.com";
 
   explicit CesqtApiFixture(int64_t fundedAmount = 10'000'000'000,
-                           int64_t originAmount = 1'000'000'000) {
+                           int64_t originAmount = 1'000'000'000,
+                           bool autoApprove = true) {
     blog::init();
     blog::set_level(blog::fatal);
 
@@ -125,7 +126,7 @@ struct CesqtApiFixture {
     std::string cmd = "QT_QPA_PLATFORM=offscreen " + cesqtBin +
       " --datadir " + dataDir.string() +
       " --rpcport " + std::to_string(rpcPort) +
-      " --autoapprove" +
+      (autoApprove ? " --autoapprove" : "") +
       " --no-daemon > " + (tempDir / "cesqt.log").string() + " 2>&1 & echo $!";
     auto r = run(cmd);
     BOOST_REQUIRE_EQUAL(r.exitCode, 0);
@@ -162,6 +163,11 @@ struct CesqtApiFixture {
 
 struct PoorOwnerCesqtFixture : CesqtApiFixture {
   PoorOwnerCesqtFixture() : CesqtApiFixture(100'000'000, 1'000'000'000) {}
+};
+
+// cesqt asks the person for each new site, as it does for a user.
+struct AskingCesqtFixture : CesqtApiFixture {
+  AskingCesqtFixture() : CesqtApiFixture(10'000'000'000, 1'000'000'000, false) {}
 };
 
 // ============================================================================
@@ -355,6 +361,28 @@ BOOST_AUTO_TEST_CASE(AWalletThatDoesNotLoadIsNotWrittenOver) {
   std::ifstream in((dir / "wallet").string());
   const std::string now{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
   BOOST_CHECK_MESSAGE(now == text, "the wallet file was written over");
+}
+
+// The page can go away while the question is open. The answer must not use its
+// connection any more.
+BOOST_FIXTURE_TEST_CASE(PageGoesAwayDuringTheQuestion, AskingCesqtFixture) {
+  // curl gives up after one second, so its connection closes under the question.
+  run("curl -s -m 1 -X POST http://localhost:" + std::to_string(rpcPort) +
+      "/ -H 'Origin: https://new.example' -d '{\"method\":\"ping\"}'");
+  std::this_thread::sleep_for(std::chrono::milliseconds(500));
+
+  // SIGTERM closes the question with its No, and then ends the program.
+  kill(cesqtPid, SIGTERM);
+  bool gone = false;
+  for (int i = 0; i < 100 && !gone; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    gone = kill(cesqtPid, 0) != 0;
+  }
+  BOOST_CHECK_MESSAGE(gone, "cesqt did not end on SIGTERM");
+  if (gone) cesqtPid = 0;  // nothing is left for the destructor
+  const std::string log = run("cat " + (tempDir / "cesqt.log").string()).out;
+  BOOST_CHECK_MESSAGE(log.find("SIGSEGV") == std::string::npos &&
+                        log.find("AddressSanitizer") == std::string::npos, log);
 }
 
 BOOST_AUTO_TEST_SUITE_END()
