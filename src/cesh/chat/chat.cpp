@@ -484,14 +484,24 @@ bool Memory::load() {
 
 bool Memory::save() const {
   if (path_.empty()) return true;
+  // The notes go to a new file, which takes the place of the old one when it is
+  // complete. So a full disk or a crash keeps the old notes. A link stays one.
+  std::error_code ec;
+  std::filesystem::path file = std::filesystem::weakly_canonical(path_, ec);
+  if (ec) file = path_;
+  std::filesystem::path tmp = file;
+  tmp += ".tmp";
   {
-    std::ofstream f(path_, std::ios::trunc);
-    if (!f) return false;
+    std::ofstream f(tmp, std::ios::trunc);
     f << text();
-    if (!f) return false;
+    f.close();   // a small file goes out here, so a full disk shows only now
+    // The notes are the user's (names, keys, servers): owner-only, as the wallet.
+    if (!f || !ces::setSecurePermission(tmp).empty()) {
+      std::filesystem::remove(tmp, ec);
+      return false;
+    }
   }
-  // The notes are the user's (names, keys, servers): owner-only, as the wallet.
-  return ces::setSecurePermission(path_).empty();
+  return ces::platform::replaceFileAtomic(tmp, file, ec);
 }
 
 void Memory::set(const std::string& name, const std::string& text) {
@@ -949,7 +959,11 @@ std::string Chat::runFile(const std::string& verb, const std::string& name, cons
   {
     std::ofstream f(tmp, std::ios::trunc | std::ios::binary);
     f << body;
-    if (!f) return head + "the file could not be written\n\n";
+    f.close();   // a small file goes out here, so a full disk shows only now
+    if (!f) {
+      fs::remove(tmp, ec);
+      return head + "the file could not be written\n\n";
+    }
   }
   ces::setSecurePermission(tmp);
   if (!ces::platform::replaceFileAtomic(tmp, file, ec))

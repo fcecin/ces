@@ -1351,6 +1351,39 @@ BOOST_AUTO_TEST_CASE(Turn_TwoChatsKeepEachOthersNotes) {
 #endif
 }
 
+// A write that the disk refuses keeps the old file and the old notes, and says
+// that it failed.
+BOOST_AUTO_TEST_CASE(Files_AFullDiskKeepsTheOldFile) {
+  auto dir = makeUniqueTempDir("chatfull");
+  const std::string program = (dir / "a.lua").string(), notes = (dir / "m.md").string();
+  auto contentOf = [](const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(f), {});
+  };
+  std::ofstream(program) << "the old program\n";
+  Memory m(notes);
+  m.set("ana", "a1d9");
+  BOOST_REQUIRE(m.save());
+
+  Script s;
+  s.replies = {writes("", "a.lua", "the new program\n"), "It failed."};
+  s.answers = {true};
+  Options o = testOptions();
+  o.scratchDir = dir.string();
+  Chat chat(o, s.hooks(), Memory());
+  m.set("bob", "77aa");
+  bool saved = true;
+  {
+    FullDisk full;
+    saved = m.save();
+    chat.turn("change it");
+  }
+  BOOST_CHECK(!saved);
+  BOOST_CHECK(has(contentOf(notes), "- ana: a1d9"));
+  BOOST_CHECK_EQUAL(contentOf(program), "the old program\n");
+  BOOST_CHECK(has(chat.transcript(), "the file could not be written"));
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 #ifndef CES_CLIENT_ONLY
