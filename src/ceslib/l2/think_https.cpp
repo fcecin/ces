@@ -326,15 +326,15 @@ ThinkOutcome ThinkHttpsBackend::run(
           c.out.billing = ThinkOutcome::kUsage;
         }
       });
-  bool cancelled = false;
   while (!c.finished) {
     ioc.run_for(std::chrono::milliseconds(100));
     if (ioc.stopped() && !c.finished) ioc.restart();
-    if (!cancelled && stop.load() && !c.finished && c.low) {
+    // On each turn, not once. A cancel ends only what waits now: a connect goes
+    // on with the next address, and a read that just ended with the next read.
+    if (stop.load() && !c.finished && c.low) {
       // This thread runs the io_context, so the socket is safe to touch.
       // c.low is set only while the coroutine that owns the stream lives.
       c.low->cancel();
-      cancelled = true;
     }
   }
   return c.out;

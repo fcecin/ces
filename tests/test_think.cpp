@@ -1425,5 +1425,52 @@ BOOST_AUTO_TEST_CASE(Https_AQueueIsNoWork) {
   BOOST_CHECK_EQUAL(o.billing, ThinkOutcome::kEstimate);
 }
 
+// A stop ends a call that waits in a connect, also when the host has a second
+// address to try.
+BOOST_AUTO_TEST_CASE(Https_StopEndsAConnectWithTwoAddresses) {
+  using boost::asio::ip::tcp;
+  boost::asio::io_context io;
+  tcp::resolver res(io);
+  boost::system::error_code ec;
+  const auto found = res.resolve("localhost", "80", ec);
+  if (ec || found.size() < 2) {
+    BOOST_TEST_MESSAGE("localhost has one address here; nothing to check");
+    return;
+  }
+  // Two listeners on one port, each with a full queue: a connect waits.
+  tcp::acceptor a4(io), a6(io);
+  tcp::socket f4(io), f6(io);
+  bool ready = false;
+  for (int i = 0; i < 20 && !ready; ++i) {
+    a4 = tcp::acceptor(io, tcp::endpoint(boost::asio::ip::address_v4::loopback(), 0), false);
+    a6 = tcp::acceptor(io);
+    a6.open(tcp::v6());
+    a6.set_option(boost::asio::ip::v6_only(true));
+    a6.bind({boost::asio::ip::address_v6::loopback(), a4.local_endpoint().port()}, ec);
+    ready = !ec;
+  }
+  BOOST_REQUIRE(ready);
+  a4.listen(0);
+  a6.listen(0);
+  f4.connect(a4.local_endpoint());
+  f6.connect(a6.local_endpoint());
+
+  ThinkHttpsConfig c;
+  c.baseUrl = "http://localhost:" + std::to_string(a4.local_endpoint().port());
+  c.model = "m";
+  c.timeout = std::chrono::seconds(15);
+  ThinkHttpsBackend b(c);
+  std::atomic<bool> stop{false};
+  std::thread stopper([&] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    stop = true;
+  });
+  const auto t0 = std::chrono::steady_clock::now();
+  ThinkOutcome o = b.run({"hi"}, 10, stop, [](std::string_view) { return true; });
+  stopper.join();
+  BOOST_CHECK_NE(o.status, CES_OK);
+  BOOST_CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5));
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 #endif  // CES_THINK
