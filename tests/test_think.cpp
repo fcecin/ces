@@ -416,6 +416,19 @@ BOOST_AUTO_TEST_CASE(RequestJson_GeminiAndOpenAiDialects) {
 
   std::string loc = thinkRequestJson("qwen", {"hi"}, 32, false, local);
   BOOST_CHECK(loc.find("\"thinking\"") == std::string::npos);
+
+  // OpenAI has its own name for the longest reply. Its reasoning models refuse
+  // the old one.
+  for (const char* url : {"https://api.openai.com/v1", "https://eu.api.openai.com/v1"}) {
+    const std::string oa = thinkRequestJson("gpt-5", {"hi"}, 32, false, url, "low");
+    BOOST_CHECK(oa.find("\"max_completion_tokens\":32") != std::string::npos);
+    BOOST_CHECK(oa.find("\"max_tokens\"") == std::string::npos);
+    BOOST_CHECK(oa.find("\"reasoning_effort\":\"low\"") != std::string::npos);
+  }
+  for (const std::string& url : {std::string(gemini), std::string(deepseek), std::string(local),
+                                 std::string("https://notopenai.com/v1")})
+    BOOST_CHECK(thinkRequestJson("m", {"hi"}, 32, false, url).find("\"max_tokens\":32") !=
+                std::string::npos);
 }
 
 BOOST_AUTO_TEST_CASE(ErrorMessage_JsonOrRaw) {

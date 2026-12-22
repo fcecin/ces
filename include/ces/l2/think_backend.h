@@ -120,7 +120,8 @@ bool thinkChatCheck(std::string_view request, std::string& out,
 
 // The chat-completions request body of one call. It has the configured
 // model, the messages of the input (one user message for a prompt),
-// max_tokens, and streaming with usage.
+// max_tokens (max_completion_tokens for OpenAI URLs), and streaming with
+// usage.
 // Reasoning controls follow the endpoint:
 // - non-empty `reasoningEffort` sets OpenAI/Gemini "reasoning_effort".
 // - DeepSeek URLs (or empty `baseUrl`) set DeepSeek "thinking.type".

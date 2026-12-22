@@ -236,17 +236,21 @@ std::string checkToolChoice(const json::value& v, json::value& out) {
   return {};
 }
 
-bool isDeepSeekBaseUrl(const std::string& baseUrl) {
-  if (baseUrl.empty()) return true;
+// True when the host of `baseUrl` is `domain`, or a host under it.
+bool hostIsIn(const std::string& baseUrl, const std::string& domain) {
   bool tls = false;
   std::string host, port, prefix;
   if (!thinkParseBaseUrl(baseUrl, tls, host, port, prefix)) return false;
   for (char& c : host)
     c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-  const std::string suffix = ".deepseek.com";
-  return host == "deepseek.com" ||
+  const std::string suffix = "." + domain;
+  return host == domain ||
          (host.size() >= suffix.size() &&
           host.compare(host.size() - suffix.size(), suffix.size(), suffix) == 0);
+}
+
+bool isDeepSeekBaseUrl(const std::string& baseUrl) {
+  return baseUrl.empty() || hostIsIn(baseUrl, "deepseek.com");
 }
 
 }  // namespace
@@ -313,7 +317,9 @@ std::string thinkRequestJson(const std::string& model, const ThinkInput& input,
     msg["content"] = input.text;
     req["messages"] = json::array{std::move(msg)};
   }
-  req["max_tokens"] = maxOut;
+  // The reasoning models of OpenAI refuse max_tokens. All its models take the
+  // new name, and the other APIs take the old one.
+  req[hostIsIn(baseUrl, "openai.com") ? "max_completion_tokens" : "max_tokens"] = maxOut;
   req["stream"] = true;
   req["stream_options"] = json::object{{"include_usage", true}};
   if (!reasoningEffort.empty()) {
