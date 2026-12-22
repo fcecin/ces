@@ -1507,7 +1507,7 @@ CesServer::CesServer(const CesConfig& config)
     // Mark as outbound
     std::lock_guard lock(peerTableMutex_);
     for (auto& p : peerTable_) {
-      if (p.ckey == key) { p.outbound = true; break; }
+      if (p.ckey == key) { p.outbound = p.pinned = true; break; }
     }
   }
 
@@ -7261,7 +7261,8 @@ void CesServer::upsertPeer(const minx::Hash& ckey, const std::string& address,
       // authoritative. On any real address change, reset the probe state so the
       // newcomer is re-checked — and re-verified — from scratch.
       bool fromInbound = (inboundCredit > 0);
-      bool mayWrite = !address.empty() && (!fromInbound || !p.verified);
+      bool mayWrite = !address.empty() &&
+                      (!fromInbound || (!p.verified && !p.pinned));
       // A peer re-added under a different address representation (a hostname vs the
       // IP it resolves to) is not a real change: keep the binding so a re-add never
       // resets/re-verifies a settled entry. Resolution stays off-strand (resolvedIP
@@ -7604,13 +7605,14 @@ std::vector<CesServer::PeerInfo> CesServer::_peerSnapshot() {
 }
 
 void CesServer::_addOutboundPeer(const minx::Hash& ckey,
-                                 const std::string& address) {
+                                 const std::string& address, bool pinned) {
   upsertPeer(ckey, address, 0);  // locks peerTableMutex_ internally
   {
     std::lock_guard lock(peerTableMutex_);
     for (auto& p : peerTable_) {
       if (p.ckey == ckey) {
         p.outbound = true;
+        if (pinned) p.pinned = true;
         break;
       }
     }
@@ -8237,6 +8239,7 @@ void CesServer::loadPeerData() {
           pe.reachable = (*t)["reachable"].value_or(false);
           pe.verified = (*t)["verified"].value_or(false);
           pe.outbound = (*t)["outbound"].value_or(false);
+          pe.pinned = (*t)["pinned"].value_or(false);
           pe.pingFailures = static_cast<uint32_t>(
             (*t)["ping_failures"].value_or(int64_t(0)));
           peerTable_.push_back(pe);
@@ -8258,7 +8261,9 @@ void CesServer::savePeerData() {
   const uint64_t nowSecs = minx::getSecsSinceEpoch();
   auto sorted = peerTable_;
   sorted.erase(std::remove_if(sorted.begin(), sorted.end(),
-    [&](const PeerEntry& p) { return p.bannedUntil != 0 && nowSecs < p.bannedUntil; }),
+    [&](const PeerEntry& p) {
+      return !p.pinned && p.bannedUntil != 0 && nowSecs < p.bannedUntil;
+    }),
     sorted.end());
   std::sort(sorted.begin(), sorted.end(), keepPeerFirst);
   if (sorted.size() > maxPersistedPeers()) sorted.resize(maxPersistedPeers());
@@ -8284,6 +8289,7 @@ void CesServer::savePeerData() {
       f << "reachable = " << (pe.reachable ? "true" : "false") << "\n";
       f << "verified = " << (pe.verified ? "true" : "false") << "\n";
       f << "outbound = " << (pe.outbound ? "true" : "false") << "\n";
+      f << "pinned = " << (pe.pinned ? "true" : "false") << "\n";
       f << "ping_failures = " << pe.pingFailures << "\n\n";
     }
     replaceFile(path, f.str());
@@ -8342,11 +8348,18 @@ void CesServer::peerMinerLoop() {
     {
       std::lock_guard lock(peerTableMutex_);
       const uint64_t nowSecs = minx::getSecsSinceEpoch();
+      // A pinned peer stays in the table. A ban of it just ends.
+      for (auto& p : peerTable_)
+        if (p.pinned && p.bannedUntil != 0 && nowSecs >= p.bannedUntil) {
+          p.bannedUntil = 0;
+          p.grief = 0;
+        }
       // A grief ban that has expired removes the peer outright: it re-enters fresh
       // (grief 0) if it returns and is worth re-discovering, otherwise it is gone.
       // Combined with the ping-failure eviction in one pass.
       auto it = std::remove_if(peerTable_.begin(), peerTable_.end(),
         [&](const PeerEntry& p) {
+          if (p.pinned) return false;
           if (p.pingFailures >= PEER_EVICTION_THRESHOLD) return true;
           if (p.bannedUntil != 0 && nowSecs >= p.bannedUntil) return true;
           return false;
@@ -8378,9 +8391,11 @@ void CesServer::peerMinerLoop() {
     std::sort(candidates.begin(), candidates.end(), keepPeerFirst);
     if (candidates.size() > maxPersistedPeers()) candidates.resize(maxPersistedPeers());
 
-    // Two disjoint mining modes, selected by peer.outbound:
-    //   outbound (trusted): maintain a CREDIT LEVEL — target = peerTarget,
+    // Mining modes:
+    //   pinned (trusted): maintain a CREDIT LEVEL — target = peerTarget,
     //     progress = our queried reserve there (ourBalanceThere).
+    //   outbound, not pinned (an extension found it): the same target one time.
+    //     Progress is our self-counted PoW, because the peer reports what it likes.
     //   inbound (untrusted): pure PoW reciprocation — target = H_in * bps /
     //     10000, progress = our self-counted lifetime PoW on them
     //     (totalOutboundPoW). Never trusts a remote balance reading. bps =
@@ -8396,11 +8411,11 @@ void CesServer::peerMinerLoop() {
                                   + (hin % 10000) * inboundBps / 10000);
     };
     auto mineProgress = [](const PeerEntry& p) -> int64_t {
-      // Outbound peering needs BOTH a credit reserve and a PoW stake at target;
+      // A pinned peer needs BOTH a credit reserve and a PoW stake at target;
       // mine while either lags. Using min() means funding (peerfunder, a peer's
       // bonus) can fill the reserve but cannot stand in for our PoW: a funded
       // reserve with zero PoW still mines until the PoW reaches target.
-      return p.outbound
+      return p.pinned
           ? std::min(p.ourBalanceThere, static_cast<int64_t>(p.totalOutboundPoW))
           : static_cast<int64_t>(p.totalOutboundPoW);
     };
@@ -8548,9 +8563,9 @@ void CesServer::peerMinerLoop() {
       // Outbound needs a valid reserve reading; inbound is self-measured.
       if (peer.outbound && peer.ourBalanceThere < 0) continue;
       int64_t gap = mineTarget(peer) - mineProgress(peer);
-      // An inbound peer gets no more than its own work. When the smallest
+      // A peer that is not pinned gets no more than its target. When the smallest
       // solution that it takes is worth more, wait until it proved more.
-      if (!peer.outbound && gap > 0 &&
+      if (!peer.pinned && gap > 0 &&
           powReward(peerDiff) > static_cast<uint64_t>(gap))
         continue;
       if (gap > bestGap) {
@@ -8668,9 +8683,9 @@ void CesServer::peerMinerLoop() {
               peerMinerHashesTried_ = 0;
               peerMinerExpectedHashes_ = 0;
             }
-            // Inbound: count the work that we did, not the credit that the peer
-            // reports. A peer that reports 0 would get work for ever.
-            if (!peer.outbound && result.difficulty > 0)
+            // Not pinned: count the work that we did, not the credit that the
+            // peer reports. A peer that reports 0 would get work for ever.
+            if (!peer.pinned && result.difficulty > 0)
               peer.totalOutboundPoW += powReward(result.difficulty);
             if (result.success) {
               // The peer wrote this number into its receipt. No server pays more
@@ -8679,7 +8694,7 @@ void CesServer::peerMinerLoop() {
                 std::min(result.credit, powReward(result.difficulty));
               LOGDEBUG << "peer miner: mined " << credit
                        << " credits on " << peer.declaredAddress;
-              if (peer.outbound) peer.totalOutboundPoW += credit;
+              if (peer.pinned) peer.totalOutboundPoW += credit;
               moveReserve(peer.ckey, static_cast<int64_t>(credit));
             } else {
               LOGDEBUG << "peer miner: mine failed on " << peer.declaredAddress

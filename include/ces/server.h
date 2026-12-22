@@ -1355,7 +1355,9 @@ public:
   // Add (or upgrade an existing entry to) an outbound peer — one we mine to
   // peerTarget and can cross-transfer through. Persists immediately so it
   // survives restart even if the miner hasn't ticked yet.
-  void _addOutboundPeer(const minx::Hash& ckey, const std::string& address);
+  // `pinned`: the operator chose this peer. False for a peer that an extension found.
+  void _addOutboundPeer(const minx::Hash& ckey, const std::string& address,
+                        bool pinned = true);
   // Remove a peer entirely. Returns true if an entry was erased.
   bool _removePeer(const minx::Hash& ckey);
 
@@ -2615,6 +2617,10 @@ private:
     bool reachable = false;
     bool verified = false;
     bool outbound = false;
+    // The operator chose it ([[peers]], the dashboard). Only then the miner
+    // believes the reserve that the peer reports. The miner never deletes such an
+    // entry, and a proof of work never moves its address.
+    bool pinned = false;
     uint32_t pingFailures = 0;
     uint16_t rpcPort = 0;   // peer's CesPlex rpc port, learned at probe time
     // Grief: raised by extensions (ces.grief_peer, amount = confidence) when a peer
@@ -2630,8 +2636,10 @@ private:
   };
 
   // The order in which the peer file and the peer miner keep peers when there
-  // are more than max_peers: the operator's own peers, then the most inbound PoW.
+  // are more than max_peers: the operator's own peers, the ones that an extension
+  // found, then the most inbound PoW.
   static bool keepPeerFirst(const PeerEntry& a, const PeerEntry& b) {
+    if (a.pinned != b.pinned) return a.pinned;
     if (a.outbound != b.outbound) return a.outbound;
     return a.totalInboundPoW > b.totalInboundPoW;
   }

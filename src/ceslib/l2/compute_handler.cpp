@@ -2438,7 +2438,7 @@ void handleChildApiCall(std::shared_ptr<Instance> inst,
     minx::Hash ckey{};
     std::memcpy(ckey.data(), mbody, 32);
     std::string address(reinterpret_cast<const char*>(mbody + 32), mlen - 32);
-    server->_addOutboundPeer(ckey, address);
+    server->_addOutboundPeer(ckey, address, /*pinned=*/false);
     sendApiReply(inst, corr_id, kApiStatusOk);
     return;
   }

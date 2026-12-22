@@ -1923,6 +1923,57 @@ BOOST_AUTO_TEST_CASE(ACrossTransferOverTheReserveTakesNothing) {
   bfs::remove_all(dir, ec);
 }
 
+// A server that an extension found gets no work beyond the target. This one takes no
+// solution that is worth less than 84 credits, and the target is one credit.
+BOOST_AUTO_TEST_CASE(NoWorkForAFoundPeerBeyondTheTarget) {
+  bfs::path dir = makeUniqueTempDir("ces_found");
+  minx::Hash priv; priv.fill(0xD4);
+  CesConfig cfg = makePeeringConfig(dir, priv);
+  cfg.peerTarget = 100'000'000;
+  cfg.peerMinerIntervalSecs = 3600;   // one cycle
+  MinedPeer peer(24, 1);
+  auto srv = std::make_unique<CesServer>(cfg);
+  srv->_addOutboundPeer(peer.kp.getPublicKeyAsHash(),
+                        "127.0.0.1:" + std::to_string(peer.port), /*pinned=*/false);
+  BOOST_REQUIRE(srv->start(0) > 0);
+  srv->startPeerMiner();
+  for (int i = 0; i < 300 && srv->_peerMinerCycles() == 0; ++i)
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  BOOST_REQUIRE_EQUAL(srv->_peerMinerCycles(), 1u);
+  BOOST_CHECK_EQUAL(peer.infos.load(), 1);
+  srv->stop();
+  srv.reset();
+  boost::system::error_code ec;
+  bfs::remove_all(dir, ec);
+}
+
+// A stranger cannot move a peer that the operator added, and a ban does not delete
+// it, also when the server restarts. A peer that an extension found goes, as before.
+BOOST_AUTO_TEST_CASE(APeerOfTheOperatorStays) {
+  bfs::path dir = makeUniqueTempDir("ces_pinned");
+  minx::Hash priv; priv.fill(0xD5);
+  const CesConfig cfg = makePeeringConfig(dir, priv);
+  minx::Hash mine; mine.fill(0x41);
+  minx::Hash found; found.fill(0x42);
+  {
+    CesServer srv(cfg);
+    srv._addOutboundPeer(mine, "10.0.1.1:5000");
+    srv._addOutboundPeer(found, "10.0.1.2:5000", /*pinned=*/false);
+    srv._upsertPeerForTest(mine, "6.6.6.6:5000", 100);   // an unsigned proof of work
+    srv.banPeer(mine);
+    srv.banPeer(found);
+  }
+  CesServer again(cfg);
+  const auto peers = again._peerSnapshot();
+  BOOST_REQUIRE_EQUAL(peers.size(), 1u);
+  BOOST_CHECK(peers[0].ckey == mine);
+  BOOST_CHECK_EQUAL(peers[0].declaredAddress, "10.0.1.1:5000");
+  BOOST_CHECK(peers[0].outbound);
+  BOOST_CHECK_EQUAL(peers[0].bannedUntil, 0u);
+  boost::system::error_code ec;
+  bfs::remove_all(dir, ec);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 // Resolver::fillHost — give an advertised peer address a routable host from the
