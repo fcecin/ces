@@ -21,7 +21,11 @@ using namespace ces;
 
 namespace {
 
+constexpr uint8_t kWrite    = 0x02;
 constexpr uint8_t kRead     = 0x03;
+constexpr uint8_t kWithdraw = 0x06;
+constexpr uint8_t kAppend   = 0x09;
+constexpr uint8_t kResize   = 0x0a;
 constexpr uint8_t kKvCreate = 0x0b;
 constexpr uint8_t kKvPut    = 0x0c;
 
@@ -212,6 +216,55 @@ BOOST_AUTO_TEST_CASE(AnUnmeteredReadPaysNobody) {
   minx::Hash h;
   CES_CHECK_OK(theirs.read(name, 0, 1, out, h));
   BOOST_CHECK_GT(balanceOf(name), before);   // a paid read pays the price
+}
+
+// A program that withdraws from its own source file pays the fee from the same
+// account. The verb makes no credits.
+BOOST_AUTO_TEST_CASE(AProgramWithdrawsFromItsOwnFile) {
+  const std::string source = home + "self.lua";
+  make(source);
+  FileExecReq r = req(kWithdraw, source, owner);
+  r.sourceName = source;
+  for (uint64_t keep : {uint64_t(0), uint64_t(1), uint64_t(19'999)}) {
+    BOOST_TEST_CONTEXT(keep) {
+      const uint64_t before = balanceOf(source);
+      r.amount = before - keep;
+      BOOST_CHECK_EQUAL(exec(r), CES_ERROR_INSUFFICIENT_BALANCE);
+      BOOST_CHECK_LE(balanceOf(source), before);
+    }
+  }
+  // What the account has after the fee can move, and only the fee is gone.
+  const uint64_t before = balanceOf(source);
+  r.amount = before - 20'000;
+  CES_CHECK_OK(exec(r));
+  BOOST_CHECK_LE(balanceOf(source), before - 20'000);
+}
+
+// The fee and the cost of a change come out of one account when a program
+// changes its own source file. An account with less than both changes nothing.
+BOOST_AUTO_TEST_CASE(AProgramThatCannotPayItsOwnChange) {
+  constexpr uint64_t kCost = 1'000;   // of the write of 1 KB
+  for (uint8_t verb : {kWrite, kAppend, kResize}) {
+    BOOST_TEST_CONTEXT(int(verb)) {
+      const std::string source = home + "self" + std::to_string(verb) + ".lua";
+      const uint64_t all = make(source);
+      uint64_t left = 0;
+      CES_REQUIRE_OK(mine.withdraw(source, all - 20'000 - kCost / 2, left));
+      FileExecReq r = req(verb, source, owner);
+      r.sourceName = source;
+      r.body = {'x'};
+      r.size = 2'000'000;   // with an upfront rent of more than the rest
+      BOOST_CHECK_EQUAL(exec(r), CES_ERROR_INSUFFICIENT_BALANCE);
+      CesFileClient::StatInfo st{};
+      CES_REQUIRE_OK(mine.stat(source, st));
+      BOOST_CHECK_EQUAL(st.size, 1u);
+      ces::Bytes out;
+      minx::Hash h;
+      CES_REQUIRE_OK(mine.read(source, 0, 1, out, h));
+      BOOST_REQUIRE_EQUAL(out.size(), 1u);
+      BOOST_CHECK_EQUAL(int(out[0]), 0);
+    }
+  }
 }
 
 BOOST_AUTO_TEST_SUITE_END()

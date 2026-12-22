@@ -2116,7 +2116,10 @@ WriteOutcome writeCore(CesServer* server, const std::string& name,
     L2ChargeResult c = bill(t, cfg.feeQuery);
     if (c.rc != CES_OK) { status = c.rc; return; }
     if (c.duplicate) { duplicate = true; status = CES_OK; newBal = static_cast<uint64_t>(t.balance(prog)); return; }
-    if (writeCost > 0) t.debitAccount(prog, writeCost);
+    // The query fee can come from this same account.
+    if (writeCost > 0 && !t.debitAccount(prog, writeCost)) {
+      status = CES_ERROR_INSUFFICIENT_BALANCE; return;
+    }
     newBal = static_cast<uint64_t>(t.balance(prog));
     status = CES_OK;
   });
@@ -2470,7 +2473,10 @@ WithdrawOutcome withdrawCore(CesServer* server, const std::string& name,
     L2ChargeResult c = bill(t, cfg.feeQuery);
     if (c.rc != CES_OK) { status = c.rc; return; }
     if (c.duplicate) { status = CES_OK; bal = static_cast<uint64_t>(t.balance(prog)); return; }
-    t.debitAccount(prog, amount);                  // balance checked above
+    // The query fee can come from this same account.
+    if (amount > 0 && !t.debitAccount(prog, amount)) {
+      status = CES_ERROR_INSUFFICIENT_BALANCE; return;
+    }
     if (creditDest) t.credit(*creditDest, static_cast<int64_t>(amount));
     status = CES_OK; bal = static_cast<uint64_t>(t.balance(prog)); mutated = true;
   });
@@ -2849,7 +2855,9 @@ AppendOutcome appendCore(CesServer* server, const std::string& name,
     L2ChargeResult c = bill(t, cfg.feeQuery);
     if (c.rc != CES_OK) { status = c.rc; return; }
     if (c.duplicate) { duplicate = true; status = CES_OK; newBal = static_cast<uint64_t>(t.balance(prog)); return; }
-    if (totalDebit > 0) t.debitAccount(prog, totalDebit);
+    if (totalDebit > 0 && !t.debitAccount(prog, totalDebit)) {
+      status = CES_ERROR_INSUFFICIENT_BALANCE; return;
+    }
     newBal = static_cast<uint64_t>(t.balance(prog));
     status = CES_OK;
   });
@@ -2988,7 +2996,9 @@ ResizeOutcome resizeCore(CesServer* server, const std::string& name,
     L2ChargeResult c = bill(t, cfg.feeQuery);
     if (c.rc != CES_OK) { status = c.rc; return; }
     if (c.duplicate) { duplicate = true; status = CES_OK; bal = static_cast<uint64_t>(t.balance(prog)); return; }
-    if (upfront > 0) t.debitAccount(prog, upfront);
+    if (upfront > 0 && !t.debitAccount(prog, upfront)) {
+      status = CES_ERROR_INSUFFICIENT_BALANCE; return;
+    }
     bal = static_cast<uint64_t>(t.balance(prog));
     status = CES_OK;
   });
