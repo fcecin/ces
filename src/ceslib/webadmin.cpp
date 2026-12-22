@@ -3113,11 +3113,11 @@ async function doInspect(){const addr=$('#inspAddr').value.trim();if(!addr){toas
       <div id="mineResult"></div></div>`;
   }catch(e){toast('inspect failed','err');}finally{b.disabled=false;b.textContent='Inspect';}}
 async function mineRemote(addr){const c=$('#mineCount').value||'1';const b=$('#mineBtn');b.disabled=true;b.textContent='Mining…';
-  try{const r=await post('/api/mine',{address:addr,count:c});
+  try{const r=await post('/api/mine',{address:addr,count:c},6*3600*1000);
     if(r.ok)$('#mineResult').innerHTML=`<div class="hint" style="color:var(--accent)">mined ${fmtCredits(r.credit)} credits</div>`;
     else $('#mineResult').innerHTML=`<div class="hint" style="color:var(--danger)">mining failed${r.error?': '+esc(r.error):' (status '+r.status+')'}</div>`;
     r.ok?toast('mined '+fmtCredits(r.credit),'ok'):toast('mining failed','err');
-  }catch(e){toast('mine failed','err');}finally{b.disabled=false;b.textContent='Mine on it';}}
+  }catch(e){toast(e.name==='AbortError'?'still mining on the server':'mine failed','err');}finally{b.disabled=false;b.textContent='Mine on it';}}
 async function addInspected(key,addr){const r=await post('/api/peer_add',{key,address:addr});
   r.ok?toast('added as peer — see Peers tab','ok'):toast(r.error||'failed','err');}
 

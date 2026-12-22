@@ -642,4 +642,10 @@ BOOST_AUTO_TEST_CASE(LogLevelSetAndReport) {
   blog::set_level(blog::info);  // restore (blog state is process-global)
 }
 
+// The page waits longer than the 20 s of a normal action for a mined solution.
+BOOST_AUTO_TEST_CASE(TheMineActionHasItsOwnTimeLimit) {
+  auto r = httpReq(port, "GET", "/");
+  BOOST_CHECK(has(r.body, "post('/api/mine',{address:addr,count:c},6*3600*1000)"));
+}
+
 BOOST_AUTO_TEST_SUITE_END()

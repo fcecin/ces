@@ -7608,7 +7608,8 @@ CesServer::RemoteMineResult CesServer::_mineRemoteServer(
     appData["server"] = cfg_.serverName.empty()
       ? (":" + std::to_string(boundPort_)) : cfg_.serverName;
     for (int i = 0; i < count && ces::notInterrupted(); ++i) {
-      auto m = mineOnce(client, 1, appData);
+      // In windows, so that a stop does not wait for a solution.
+      auto m = mineOnce(client, 1, appData, 1, nullptr, [](uint64_t) {}, 256);
       if (m.success) { r.ok = true; r.credit += m.credit; }
       else { r.status = m.status; break; }
     }
