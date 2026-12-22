@@ -160,7 +160,7 @@ struct PeerServerFixture {
     cfg.rpcAutoPort = true;
     cfg.cesplexMounts["/ces/peer/1"] = "builtin:peer";  // wire the mesh
     server = std::make_unique<CesServer>(cfg);
-    server->start();
+    server->start(0);
     rpcPort = server->_rpcBoundPort();
     BOOST_REQUIRE(rpcPort != 0);
   }

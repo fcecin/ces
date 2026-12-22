@@ -463,7 +463,7 @@ struct CesPlexFixture {
     cfg.feeFileRent = 1;
 
     server = std::make_unique<CesServer>(cfg);
-    server->start();
+    server->start(0);
     rpcPort = server->_rpcBoundPort();
     BOOST_REQUIRE_MESSAGE(rpcPort != 0,
       "CesServer failed to bind secondary port for CesPlex test");
