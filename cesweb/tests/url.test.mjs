@@ -202,7 +202,7 @@ test('subdomain mode handles trailing DNS dot and rejects invalid/multi-label ho
     mountPrefix: '',
     subdomain: true,
   });
-  // Primary domain is unaffected.
+  // Main gateway domain is unaffected.
   assert.deepEqual(parseUrl('/', 'ces.pubcom.org', subCfg), { kind: 'portal' });
   // Multi-label or invalid labels under service_domain NEVER fall through to portal.
   assert.equal(parseUrl('/', 'a.b.svc.ces.pubcom.org', subCfg).kind, 'bad_request');

@@ -434,6 +434,7 @@ std::string buildStatus(CesServer& s) {
   o << "{";
   o << "\"pubkey\":" << jstr(hexOfHash(s._serverKeyPair().getPublicKeyAsHash()));
   o << ",\"serverName\":" << jstr(c.serverName);
+  o << ",\"webGateway\":" << jstr(c.webGateway);
   o << ",\"boundAddrs\":[";
   {
     auto ips = hostIpList();
@@ -3013,6 +3014,7 @@ async function loadOverview(){
   $('#ovIdent').innerHTML=`<table class="kvtable">
     <tr><td>public key</td><td class="mono" style="word-break:break-all">${esc(s.pubkey)}</td></tr>
     <tr><td>server name</td><td>${esc(s.serverName||'—')}</td></tr>
+    <tr><td>web gateway</td><td class="mono">${esc(s.webGateway||'—')}</td></tr>
     <tr><td>bound address</td><td class="mono">${(()=>{const b=boundAddrs(s);return b.length?b.map(esc).join('<br>'):'—';})()}</td></tr>
     <tr><td>version</td><td class="mono">${esc(s.version||'—')}</td></tr>
     <tr><td>CES / RPC ports</td><td class="num">${s.port} / ${s.rpcPort||'off'}</td></tr>

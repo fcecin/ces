@@ -20,7 +20,7 @@ export const DEFAULT_CONFIG = Object.freeze({
   max_response_bytes: 8388608,
   legacy_pid: false,
   service_domain: '',
-  nodes: ['127.0.0.1:53830'],
+  node: '127.0.0.1:53830',
 });
 
 const KNOWN_KEYS = new Set(Object.keys(DEFAULT_CONFIG));
@@ -248,7 +248,7 @@ export function validateConfig(raw) {
   }
   const cfg = { ...DEFAULT_CONFIG, ...raw };
 
-  for (const k of ['listen', 'domain', 'title', 'tagline', 'cesh', 'wallet', 'cache_dir', 'service_domain']) {
+  for (const k of ['listen', 'domain', 'title', 'tagline', 'cesh', 'wallet', 'cache_dir', 'service_domain', 'node']) {
     if (typeof cfg[k] !== 'string') {
       throw new Error(`config '${k}' must be a string`);
     }
@@ -277,16 +277,10 @@ export function validateConfig(raw) {
       throw new Error(`config '${k}' must be an integer between ${min} and ${max}`);
     }
   }
-  if (!Array.isArray(cfg.nodes) || cfg.nodes.length === 0) {
-    throw new Error(`config 'nodes' must be a non-empty array of host:port strings`);
-  }
-  const nodes = [];
-  for (const n of cfg.nodes) {
-    const { host, port } = parseHostPort(n, { allowZeroPort: false });
-    const normalized = host.includes(':') ? `[${host}]:${port}` : `${host}:${port}`;
-    nodes.push(normalized);
-  }
-  cfg.nodes = nodes;
+  const nodeParsed = parseHostPort(cfg.node, { allowZeroPort: false });
+  cfg.node = nodeParsed.host.includes(':')
+    ? `[${nodeParsed.host}]:${nodeParsed.port}`
+    : `${nodeParsed.host}:${nodeParsed.port}`;
 
   const listenParsed = parseHostPort(cfg.listen, { allowZeroPort: true });
   cfg.bind = listenParsed.host;
@@ -333,10 +327,8 @@ legacy_pid = false
 # for per-service origins (e.g. "svc.ces.pubcom.org"). Empty disables subdomain mode.
 service_domain = ""
 
-# Ordered local CES nodes: primary first, local fleet peers next.
-nodes = [
-  "127.0.0.1:53830",
-]
+# CES server address (host:port) fronted by this gateway.
+node = "127.0.0.1:53830"
 `;
 }
 
@@ -350,7 +342,7 @@ Options:
   --cesh <path>            Override path to cesh binary
   --wallet <path>          Override path to wallet file
   --cache-dir <path>       Override static cache directory
-  --nodes <h:p[,h:p...]>   Override ordered CES node list
+  --node <host:port>       Override CES server address
   --domain <host>          Override public domain name
   --service-domain <host>  Override wildcard service domain
   --legacy-pid <bool>      Enable or disable /i/<pid>/ routes (true|false)
@@ -365,7 +357,6 @@ export function parseCli(argv) {
     help: false,
     overrides: {},
   };
-  let cliNodes = null;
 
   const needVal = (flag, i) => {
     if (i + 1 >= argv.length) throw new Error(`missing value for ${flag}`);
@@ -397,15 +388,12 @@ export function parseCli(argv) {
       if (v === 'true' || v === '1') opts.overrides.legacy_pid = true;
       else if (v === 'false' || v === '0') opts.overrides.legacy_pid = false;
       else throw new Error(`invalid boolean for --legacy-pid: '${v}'`);
-    } else if (arg === '--nodes') {
-      const v = needVal(arg, i++);
-      const parts = v.split(',').map((s) => s.trim()).filter(Boolean);
-      cliNodes = cliNodes ? cliNodes.concat(parts) : parts;
+    } else if (arg === '--node') {
+      opts.overrides.node = needVal(arg, i++);
     } else {
       throw new Error(`unknown option '${arg}'`);
     }
   }
-  if (cliNodes !== null) opts.overrides.nodes = cliNodes;
   return opts;
 }
 

@@ -1,4 +1,4 @@
-# cesweb v2 production configuration template for ces.pubcom.org (5-node local fleet)
+# cesweb v2 production configuration template for ces.pubcom.org
 
 listen = "127.0.0.1:8088"
 domain = "ces.pubcom.org"
@@ -23,11 +23,5 @@ legacy_pid = false
 # origin instead of sharing the gateway origin under /service/ and /@user/app/.
 service_domain = ""
 
-# Primary CES node first, followed by local fleet peers.
-nodes = [
-  "127.0.0.1:53830",
-  "127.0.0.1:53840",
-  "127.0.0.1:53850",
-  "127.0.0.1:53860",
-  "127.0.0.1:53870",
-]
+# CES server address (host:port) fronted by this gateway.
+node = "127.0.0.1:53830"

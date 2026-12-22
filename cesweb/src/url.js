@@ -1,7 +1,7 @@
 // src/url.js - clean URL grammar for cesweb v2.
 //
-// Zero <host>-<port> parsing. All routes target the configured local CES node
-// fleet exclusively.
+// Zero <host>-<port> parsing. All routes target the configured CES server
+// exclusively.
 
 const USER_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}$/;
 const APP_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;

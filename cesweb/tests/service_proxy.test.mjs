@@ -1,5 +1,5 @@
 // tests/service_proxy.test.mjs - comprehensive unit + HTTP integration tests for
-// ServiceProxy, MeshResolver, wake coalescing/cooldowns, queueing/disconnects,
+// ServiceProxy, NodeResolver, wake coalescing/cooldowns, queueing/disconnects,
 // micro-cache + Vary + ArrayBuffer detachment, 408/413, strict header validation,
 // split pos/neg LRU, rate limiting, and portal clickjacking headers.
 
@@ -11,7 +11,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { validateConfig } from '../src/config.js';
-import { MeshResolver } from '../src/mesh.js';
+import { NodeResolver } from '../src/resolver.js';
 import { TokenBucketPool } from '../src/ratelimit.js';
 import { RpcError } from '../src/rpc.js';
 import { parseCacheableTtlMs, parseUpstreamHttpResponse, ServiceProxy } from '../src/service_proxy.js';
@@ -30,7 +30,7 @@ function makeTempConfig(overrides = {}) {
   const cfg = validateConfig({
     listen: '127.0.0.1:0',
     cache_dir: dir,
-    nodes: ['127.0.0.1:53830'],
+    node: '127.0.0.1:53830',
     ...overrides,
   });
   return { cfg, dir, cleanup: () => fs.rmSync(dir, { recursive: true, force: true }) };
@@ -96,6 +96,18 @@ test('pre-dial truth gate enforces 404, 503 paused, 402 starved (0 wake), 502 no
     assert.equal(rPortal.status, 200);
     assert.equal(rPortal.headers['x-frame-options'], 'DENY');
     assert.match(rPortal.headers['content-security-policy'], /frame-ancestors 'none'/);
+    assert.match(rPortal.body.toString(), /<span class="dot ok"><\/span><strong>online<\/strong>/);
+    assert.doesNotMatch(rPortal.body.toString(), /nodes online/);
+
+    const rHealth = await rawHttpRequest(port, { path: '/healthz' });
+    assert.equal(rHealth.status, 200);
+    const health = JSON.parse(rHealth.body.toString());
+    assert.equal(health.ok, true);
+    assert.equal(health.node_up, true);
+    assert.equal(health.online_services, 0);
+    assert.equal(health.hibernated_services, 0);
+    assert.equal(health.nodes_up, undefined);
+    assert.equal(health.nodes_total, undefined);
 
     const r404 = await rawHttpRequest(port, { path: '/service/missing/' });
     assert.equal(r404.status, 404);
@@ -222,17 +234,17 @@ test('NOT_OWNER leader wake failure propagates to all waiting followers (no stam
     async close() {},
   };
 
-  const mesh = new MeshResolver({ nodes: cfg.nodes, rpc: fakeRpc, now: () => fakeNow });
+  const resolver = new NodeResolver({ node: cfg.node, rpc: fakeRpc, now: () => fakeNow });
   const serviceProxy = new ServiceProxy({
     config: cfg,
-    mesh,
+    resolver,
     rpc: fakeRpc,
     now: () => fakeNow,
     maxWakesPerWindow: 2,
     wakeWindowMs: 10000,
     wakeFailBackoffMs: 5000,
   });
-  const gw = createGateway(cfg, { rpc: fakeRpc, mesh, serviceProxy, log: () => {} });
+  const gw = createGateway(cfg, { rpc: fakeRpc, resolver, serviceProxy, log: () => {} });
   const { port } = await gw.listen();
   try {
     // 1. 10 concurrent requests hit a third-party hibernated service whose leader attach fails with 402.
@@ -285,27 +297,27 @@ test('split positive/negative LRU prevents random-miss floods from evicting live
     async close() {},
   };
 
-  const mesh = new MeshResolver({
-    nodes: cfg.nodes,
+  const resolver = new NodeResolver({
+    node: cfg.node,
     rpc: fakeRpc,
     maxPosEntries: 4,
     maxNegEntries: 4,
   });
   // Warm live service in positive cache.
-  assert.equal((await mesh.resolveService('live')).found, true);
+  assert.equal((await resolver.resolveService('live')).found, true);
   assert.equal(resolveLiveCount, 1);
 
   // Flood 20 distinct missing services (5x maxNegEntries).
   for (let i = 0; i < 20; i++) {
-    assert.equal((await mesh.resolveService(`rand-${i}`)).found, false);
+    assert.equal((await resolver.resolveService(`rand-${i}`)).found, false);
   }
   // Positive cache MUST still hold 'live' (zero extra resolve RPC!).
-  assert.equal((await mesh.resolveService('live')).found, true);
+  assert.equal((await resolver.resolveService('live')).found, true);
   assert.equal(resolveLiveCount, 1, 'miss flood must NEVER evict positive service cache');
 
   // Verify 429 miss rate limiter on gateway.
   const missLimiter = new TokenBucketPool({ perIpRps: 1, perIpBurst: 2, globalRps: 100, globalBurst: 100 });
-  const gw = createGateway(cfg, { rpc: fakeRpc, mesh, missLimiter, log: () => {} });
+  const gw = createGateway(cfg, { rpc: fakeRpc, resolver, missLimiter, log: () => {} });
   const { port } = await gw.listen();
   try {
     const r1 = await rawHttpRequest(port, { path: '/service/miss-a/' });
@@ -343,16 +355,16 @@ test('per-service concurrency queue cancels queued POST-with-body on client disc
     async close() {},
   };
 
-  const mesh = new MeshResolver({ nodes: cfg.nodes, rpc: fakeRpc });
+  const resolver = new NodeResolver({ node: cfg.node, rpc: fakeRpc });
   const serviceProxy = new ServiceProxy({
     config: cfg,
-    mesh,
+    resolver,
     rpc: fakeRpc,
     maxConcurrentPerService: 1,
     maxQueuePerService: 1,
     queueTimeoutMs: 5000,
   });
-  const gw = createGateway(cfg, { rpc: fakeRpc, mesh, serviceProxy, log: () => {} });
+  const gw = createGateway(cfg, { rpc: fakeRpc, resolver, serviceProxy, log: () => {} });
   const { port } = await gw.listen();
   try {
     // 1. First request occupies the 1 active slot.
@@ -542,14 +554,14 @@ test('Slowloris body timeout returns 408 Request Timeout with Connection: close'
     async close() {},
   };
 
-  const mesh = new MeshResolver({ nodes: cfg.nodes, rpc: fakeRpc });
+  const resolver = new NodeResolver({ node: cfg.node, rpc: fakeRpc });
   const serviceProxy = new ServiceProxy({
     config: cfg,
-    mesh,
+    resolver,
     rpc: fakeRpc,
     bodyTimeoutMs: 80,
   });
-  const gw = createGateway(cfg, { rpc: fakeRpc, mesh, serviceProxy, log: () => {} });
+  const gw = createGateway(cfg, { rpc: fakeRpc, resolver, serviceProxy, log: () => {} });
   const { port } = await gw.listen();
   try {
     const resp = await new Promise((resolve, reject) => {
@@ -726,21 +738,29 @@ test('enforces 413 oversize body, strict upstream header/TE/CL validation -> 502
   }
 });
 
-test('retries once on stale COMPUTE_INSTANCE_NOT_FOUND and fleet mesh picks best replica', async () => {
+test('retries once on stale COMPUTE_INSTANCE_NOT_FOUND and reports offline node cleanly on portal and /healthz', async () => {
   const { cfg, cleanup } = makeTempConfig({
-    nodes: ['127.0.0.1:53830', '127.0.0.1:53840'],
+    node: '127.0.0.1:53840',
   });
   let resolveCount = 0;
   let luaCount = 0;
   let startCount = 0;
+  let nodeDown = false;
 
   const fakeRpc = {
+    async ping(node) {
+      assert.equal(node, '127.0.0.1:53840');
+      if (nodeDown) throw new RpcError('RPC_ERROR', 'connection refused', true);
+      return { status: 'ok', rpcPort: 53841 };
+    },
+    async serviceList() {
+      return { services: [] };
+    },
     async serviceResolve(node) {
+      assert.equal(node, '127.0.0.1:53840');
+      if (nodeDown) throw new RpcError('RPC_ERROR', 'connection refused', true);
       resolveCount++;
-      if (node === '127.0.0.1:53830') {
-        return { exists: true, isService: true, state: 'offline', canWake: false, path: '/p/flaky' };
-      }
-      if (resolveCount <= 2) {
+      if (resolveCount === 1) {
         return { exists: true, isService: true, state: 'online', acceptsConn: true, canWake: true, path: '/p/flaky' };
       }
       return { exists: true, isService: true, state: 'hibernated', acceptsConn: false, canWake: true, path: '/p/flaky' };
@@ -761,7 +781,9 @@ test('retries once on stale COMPUTE_INSTANCE_NOT_FOUND and fleet mesh picks best
     async close() {},
   };
 
-  const gw = createGateway(cfg, { rpc: fakeRpc, log: () => {} });
+  let fakeNow = 1000;
+  const resolver = new NodeResolver({ node: cfg.node, rpc: fakeRpc, now: () => fakeNow });
+  const gw = createGateway(cfg, { rpc: fakeRpc, resolver, log: () => {} });
   const { port } = await gw.listen();
   try {
     const r = await rawHttpRequest(port, { path: '/service/flaky/' });
@@ -769,6 +791,24 @@ test('retries once on stale COMPUTE_INSTANCE_NOT_FOUND and fleet mesh picks best
     assert.equal(r.body.toString(), 'recovered');
     assert.equal(startCount, 1);
     assert.equal(luaCount, 2);
+
+    // When the CES node goes offline, portal shows offline, /healthz returns 503 with node_up=false,
+    // and uncached service lookups return 502 with singular node wording.
+    nodeDown = true;
+    fakeNow += 20000;
+    const rDownHealth = await rawHttpRequest(port, { path: '/healthz' });
+    assert.equal(rDownHealth.status, 503);
+    const downHealth = JSON.parse(rDownHealth.body.toString());
+    assert.equal(downHealth.ok, false);
+    assert.equal(downHealth.node_up, false);
+
+    const rDownPortal = await rawHttpRequest(port, { path: '/' });
+    assert.equal(rDownPortal.status, 200);
+    assert.match(rDownPortal.body.toString(), /<span class="dot off"><\/span><strong>offline<\/strong>/);
+
+    const rDownSvc = await rawHttpRequest(port, { path: '/service/other/' });
+    assert.equal(rDownSvc.status, 502);
+    assert.match(rDownSvc.body.toString(), /The CES node did not respond\./);
   } finally {
     await gw.close();
     cleanup();

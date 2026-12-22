@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { validateConfig } from '../src/config.js';
 import { FileCache } from '../src/file_cache.js';
-import { MeshResolver } from '../src/mesh.js';
+import { NodeResolver } from '../src/resolver.js';
 import { RpcError } from '../src/rpc.js';
 import { createGateway } from '../src/server.js';
 
@@ -33,7 +33,7 @@ function makeTemp(overrides = {}) {
   const cfg = validateConfig({
     listen: '127.0.0.1:0',
     cache_dir: dir,
-    nodes: ['127.0.0.1:53830'],
+    node: '127.0.0.1:53830',
     ...overrides,
   });
   return { cfg, dir, cleanup: () => fs.rmSync(dir, { recursive: true, force: true }) };
@@ -107,9 +107,9 @@ test('resolveFile 5s negative cache stops repeated 404 storms + untrusted single
     async close() {},
   };
 
-  const mesh = new MeshResolver({ nodes: cfg.nodes, rpc: fakeRpc });
-  const fileCache = new FileCache({ cacheDir: dir, cacheMb: 1, mesh, rpc: fakeRpc, log: () => {} });
-  const gw = createGateway(cfg, { rpc: fakeRpc, mesh, fileCache, log: () => {} });
+  const resolver = new NodeResolver({ node: cfg.node, rpc: fakeRpc });
+  const fileCache = new FileCache({ cacheDir: dir, cacheMb: 1, resolver, rpc: fakeRpc, log: () => {} });
+  const gw = createGateway(cfg, { rpc: fakeRpc, resolver, fileCache, log: () => {} });
   const { port } = await gw.listen();
   try {
     // 1. Repeated 404 on missing file hits negative cache after first miss.
@@ -255,17 +255,17 @@ test('immutable versioned blobs keep serveEntry safe across concurrent backgroun
     async close() {},
   };
 
-  const mesh = new MeshResolver({ nodes: cfg.nodes, rpc: fakeRpc, now: () => fakeNow });
+  const resolver = new NodeResolver({ node: cfg.node, rpc: fakeRpc, now: () => fakeNow });
   const fileCache = new FileCache({
     cacheDir: dir,
     cacheMb: 1,
-    mesh,
+    resolver,
     rpc: fakeRpc,
     now: () => fakeNow,
     revalidateTtlMs: 100,
     log: () => {},
   });
-  const gw = createGateway(cfg, { rpc: fakeRpc, mesh, fileCache, log: () => {} });
+  const gw = createGateway(cfg, { rpc: fakeRpc, resolver, fileCache, log: () => {} });
   const { port } = await gw.listen();
   try {
     const r1 = await reqHttp(port, { path: '/p/doc.txt' });
@@ -376,12 +376,12 @@ test('bounded disk LRU evicts oldest unused entries and background revalidation 
     },
   };
 
-  const mesh = new MeshResolver({ nodes: cfg.nodes, rpc: fakeRpc, now: () => fakeNow });
+  const resolver = new NodeResolver({ node: cfg.node, rpc: fakeRpc, now: () => fakeNow });
   const cache = new FileCache({
     cacheDir: dir,
     cacheMb: 1,
     untrustedMaxFileBytes: 1000,
-    mesh,
+    resolver,
     rpc: fakeRpc,
     now: () => fakeNow,
     revalidateTtlMs: 50,
@@ -417,24 +417,15 @@ test('bounded disk LRU evicts oldest unused entries and background revalidation 
   }
 });
 
-test('fleet file fallback serves static file hosted on a local peer node', async () => {
-  const { cfg, cleanup } = makeTemp({
-    nodes: ['127.0.0.1:53830', '127.0.0.1:53840'],
-  });
-  const payload = Buffer.from('from-peer-node');
+test('single-node 404 wording and unreachable backend 502 handling', async () => {
+  const { cfg, cleanup } = makeTemp();
+  let unreachable = false;
 
   const fakeRpc = {
-    async fileStat(node, p) {
-      if (node === '127.0.0.1:53830') throw new RpcError('FILE_NOT_FOUND', 'not on primary', true);
-      if (node === '127.0.0.1:53840' && p === '/p/peer.txt') {
-        return { remote: p, size: payload.length, pricePerKb: 0, modifiedUs: 5000 };
-      }
+    async fileStat(node) {
+      assert.equal(node, '127.0.0.1:53830');
+      if (unreachable) throw new RpcError('RPC_ERROR', 'connection refused', true);
       throw new RpcError('FILE_NOT_FOUND', 'missing', true);
-    },
-    async fileGet(node, params) {
-      assert.equal(node, '127.0.0.1:53840');
-      fs.writeFileSync(params.out_path, payload);
-      return { remote: params.path, size: payload.length, pricePerKb: 0, modifiedUs: 5000 };
     },
     async close() {},
   };
@@ -442,9 +433,13 @@ test('fleet file fallback serves static file hosted on a local peer node', async
   const gw = createGateway(cfg, { rpc: fakeRpc, log: () => {} });
   const { port } = await gw.listen();
   try {
-    const r = await reqHttp(port, { path: '/p/peer.txt' });
-    assert.equal(r.status, 200);
-    assert.equal(r.body.toString(), 'from-peer-node');
+    const r404 = await reqHttp(port, { path: '/p/missing-one.txt' });
+    assert.equal(r404.status, 404);
+    assert.match(r404.body.toString(), /not found on the CES node\./);
+
+    unreachable = true;
+    const r502 = await reqHttp(port, { path: '/p/down-file.txt' });
+    assert.equal(r502.status, 502);
   } finally {
     await gw.close();
     cleanup();

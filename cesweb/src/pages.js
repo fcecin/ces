@@ -173,12 +173,11 @@ ${body}
 }
 
 export function renderPortal(config, pulse) {
-  const nodesUp = pulse ? pulse.nodes_up : 0;
-  const nodesTotal = pulse ? pulse.nodes_total : config.nodes.length;
+  const nodeUp = Boolean(pulse && pulse.node_up);
   const onlineCount = pulse ? pulse.online_services : 0;
   const hibCount = pulse ? pulse.hibernated_services : 0;
   const services = pulse && Array.isArray(pulse.services) ? pulse.services : [];
-  const dotCls = nodesUp === nodesTotal && nodesTotal > 0 ? 'ok' : (nodesUp > 0 ? 'warn' : 'off');
+  const dotCls = nodeUp ? 'ok' : 'off';
 
   const onlineLabel = onlineCount === 1 ? 'service online' : 'services online';
   const hibLabel = hibCount === 1 ? 'service hibernated' : 'services hibernated';
@@ -203,7 +202,7 @@ export function renderPortal(config, pulse) {
 
   const body = `<h1>${esc(config.title)}</h1>${taglineHtml}
 <div class="pulse">
-  <span><span class="dot ${dotCls}"></span><strong>${nodesUp}/${nodesTotal}</strong> nodes online</span>
+  <span><span class="dot ${dotCls}"></span><strong>${nodeUp ? 'online' : 'offline'}</strong></span>
   <span><strong>${onlineCount}</strong> ${onlineLabel}</span>
   <span><strong>${hibCount}</strong> ${hibLabel}</span>
 </div>

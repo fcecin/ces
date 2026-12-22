@@ -14,7 +14,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { WebSocket } from 'ws';
 import { validateConfig } from '../src/config.js';
-import { MeshResolver } from '../src/mesh.js';
+import { NodeResolver } from '../src/resolver.js';
 import { ProgWsManager } from '../src/progws.js';
 import { RpcError } from '../src/rpc.js';
 import { ServiceProxy } from '../src/service_proxy.js';
@@ -73,7 +73,7 @@ function makeTemp(overrides = {}) {
   const cfg = validateConfig({
     listen: '127.0.0.1:0',
     cache_dir: dir,
-    nodes: ['127.0.0.1:53830'],
+    node: '127.0.0.1:53830',
     ...overrides,
   });
   return { cfg, dir, cleanup: () => fs.rmSync(dir, { recursive: true, force: true }) };
@@ -113,16 +113,16 @@ test('WS pre-resolves, wake-coalesces once, enforces maxPayload, and preserves t
     async close() {},
   };
 
-  const mesh = new MeshResolver({ nodes: cfg.nodes, rpc: fakeRpc });
-  const serviceProxy = new ServiceProxy({ config: cfg, mesh, rpc: fakeRpc });
+  const resolver = new NodeResolver({ node: cfg.node, rpc: fakeRpc });
+  const serviceProxy = new ServiceProxy({ config: cfg, resolver, rpc: fakeRpc });
   const progWs = new ProgWsManager({
     cesh: fakeDial,
-    mesh,
+    resolver,
     serviceProxy,
     maxMsg: 1024,
     log: () => {},
   });
-  const gw = createGateway(cfg, { rpc: fakeRpc, mesh, serviceProxy, progWs, log: () => {} });
+  const gw = createGateway(cfg, { rpc: fakeRpc, resolver, serviceProxy, progWs, log: () => {} });
   const { port } = await gw.listen();
 
   try {
@@ -219,17 +219,17 @@ test('mid-upgrade ECONNRESET survives cleanly and atomic WS reserveSlot prevents
     async close() {},
   };
 
-  const mesh = new MeshResolver({ nodes: cfg.nodes, rpc: fakeRpc });
-  const serviceProxy = new ServiceProxy({ config: cfg, mesh, rpc: fakeRpc });
+  const resolver = new NodeResolver({ node: cfg.node, rpc: fakeRpc });
+  const serviceProxy = new ServiceProxy({ config: cfg, resolver, rpc: fakeRpc });
   const progWs = new ProgWsManager({
     cesh: fakeDial,
-    mesh,
+    resolver,
     serviceProxy,
     maxTotal: 2,
     maxPerIp: 2,
     log: () => {},
   });
-  const gw = createGateway(cfg, { rpc: fakeRpc, mesh, serviceProxy, progWs, log: () => {} });
+  const gw = createGateway(cfg, { rpc: fakeRpc, resolver, serviceProxy, progWs, log: () => {} });
   const { port } = await gw.listen();
 
   try {
@@ -257,7 +257,7 @@ test('mid-upgrade ECONNRESET survives cleanly and atomic WS reserveSlot prevents
 
     let gate2Release;
     const gate2 = new Promise((r) => { gate2Release = r; });
-    mesh.invalidateAllServices();
+    resolver.invalidateAllServices();
     fakeRpc.serviceResolve = async (_n, target) => {
       await gate2;
       return { exists: true, isService: true, state: 'online', acceptsConn: true, canWake: true, path: `/p/${target}` };
@@ -300,15 +300,15 @@ test('NOT_OWNER WS wake holds followers behind leader dial and propagates leader
     async close() {},
   };
 
-  const mesh = new MeshResolver({ nodes: cfg.nodes, rpc: fakeRpc });
-  const serviceProxy = new ServiceProxy({ config: cfg, mesh, rpc: fakeRpc });
+  const resolver = new NodeResolver({ node: cfg.node, rpc: fakeRpc });
+  const serviceProxy = new ServiceProxy({ config: cfg, resolver, rpc: fakeRpc });
   const progWs = new ProgWsManager({
     cesh: failDial,
-    mesh,
+    resolver,
     serviceProxy,
     log: () => {},
   });
-  const gw = createGateway(cfg, { rpc: fakeRpc, mesh, serviceProxy, progWs, log: () => {} });
+  const gw = createGateway(cfg, { rpc: fakeRpc, resolver, serviceProxy, progWs, log: () => {} });
   const { port } = await gw.listen();
 
   try {
@@ -353,10 +353,10 @@ test('bounded pending queue rejects > 16 frames while spawning and teardown esca
       return { exists: true, isService: true, state: 'online', acceptsConn: true, canWake: true, path: '/p/s' };
     },
   };
-  const mesh = new MeshResolver({ nodes: cfg.nodes, rpc: fakeRpc });
+  const resolver = new NodeResolver({ node: cfg.node, rpc: fakeRpc });
   const mgr = new ProgWsManager({
     cesh: stubChildScript,
-    mesh,
+    resolver,
     maxPendingFrames: 16,
     maxPendingBytes: 256 * 1024,
     killGraceMs: 120,
@@ -381,7 +381,7 @@ test('bounded pending queue rejects > 16 frames while spawning and teardown esca
     let spawnedChild = null;
     const mgrKill = new ProgWsManager({
       cesh: stubChildScript,
-      mesh,
+      resolver,
       killGraceMs: 120,
       spawnFn: (cmd, args, opts) => {
         spawnedChild = spawn(cmd, args, opts);

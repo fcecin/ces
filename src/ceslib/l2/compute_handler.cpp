@@ -2346,6 +2346,7 @@ void handleChildApiCall(std::shared_ptr<Instance> inst,
     };
     const std::pair<std::string, const std::string*> strs[] = {
       {"version", &c.version}, {"server_name", &c.serverName},
+      {"web_gateway", &c.webGateway},
     };
     ces::Bytes body;
     ces::Buffer::put<uint16_t>(body, static_cast<uint16_t>(sizeof(ints) / sizeof(ints[0])));

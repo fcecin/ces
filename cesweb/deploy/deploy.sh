@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Deploy cesweb v2 to a host (set HOST=user@server).
-# Additive and safe: never touches /opt/ces data, keys, or the running CES nodes.
+# Additive and safe: never touches /opt/ces data, keys, or the running CES server.
 #
 # Usage:
 #   HOST=root@server bash deploy.sh              # SKIP_BUILD=1 default (ships JS + Caddyfile + unit)
@@ -48,6 +48,11 @@ sed "s/ces\.pubcom\.org/$DOMAIN/g" "$HERE/cesweb.toml" > "$TMP/cesweb.toml"
 
 ssh -o BatchMode=yes "$HOST" '[ -f /opt/cesweb/cesweb.toml ]' \
   || rsync -avz "$TMP/cesweb.toml" "$HOST:/opt/cesweb/cesweb.toml"
+
+if ssh -o BatchMode=yes "$HOST" "grep -Eq '^[[:space:]]*nodes[[:space:]]*=' /opt/cesweb/cesweb.toml"; then
+  echo 'error: /opt/cesweb/cesweb.toml still uses legacy nodes = [...]; set node = "127.0.0.1:53830"' >&2
+  exit 1
+fi
 
 rsync -avz "$HERE/cesweb.service" "$HOST:/etc/systemd/system/cesweb.service"
 rsync -avz "$TMP/Caddyfile" "$HOST:/etc/caddy/Caddyfile.cesweb.tmp"

@@ -1,7 +1,7 @@
 {
   "name": "cesweb",
   "version": "2.0.0",
-  "description": "General-purpose HTTP and WebSocket gateway for CES nodes and Compute Services.",
+  "description": "General-purpose HTTP and WebSocket gateway for a CES server and its Compute Services.",
   "type": "module",
   "bin": {
     "cesweb": "src/server.js"

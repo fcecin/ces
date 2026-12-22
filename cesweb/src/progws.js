@@ -37,7 +37,7 @@ export class ProgWsManager {
   constructor(opts = {}) {
     this.cesh = opts.cesh || 'cesh';
     this.wallet = opts.wallet || '';
-    this.mesh = opts.mesh;
+    this.resolver = opts.resolver;
     this.serviceProxy = opts.serviceProxy;
     this.spawnFn = opts.spawnFn || spawn;
     this.log = opts.log || (() => {});
@@ -108,13 +108,14 @@ export class ProgWsManager {
   // Pre-resolve and wake-coalesce a service target BEFORE spawning `cesh dial`.
   async prepareTarget(route) {
     if (route.kind === 'pid') {
-      const pidRes = await this.mesh.resolvePid(route.pidStr);
-      if (pidRes.allNodesDown) return { ok: false, status: 502, reason: 'backend node unreachable' };
+      const pidRes = await this.resolver.resolvePid(route.pidStr);
+      if (pidRes.busy) return { ok: false, status: 503, reason: 'gateway rpc busy' };
+      if (pidRes.nodeDown) return { ok: false, status: 502, reason: 'backend node unreachable' };
       if (!pidRes.found) return { ok: false, status: 404, reason: 'instance not found' };
       const node = pidRes.node;
       let rpcInfo;
       try {
-        rpcInfo = await this.mesh.resolveNodeRpc(node);
+        rpcInfo = await this.resolver.resolveNodeRpc();
       } catch {
         return { ok: false, status: 502, reason: 'backend node unreachable' };
       }
@@ -133,18 +134,18 @@ export class ProgWsManager {
 
     let target;
     if (route.kind === 'user_service') {
-      const handle = await this.mesh.resolveHandle(route.user);
+      const handle = await this.resolver.resolveHandle(route.user);
       if (handle.busy) return { ok: false, status: 503, reason: 'gateway rpc busy' };
-      if (handle.allNodesDown) return { ok: false, status: 502, reason: 'backend unreachable' };
+      if (handle.nodeDown) return { ok: false, status: 502, reason: 'backend unreachable' };
       if (!handle.found) return { ok: false, status: 404, reason: 'user handle not found' };
       target = `/h/${handle.pubkey}/${route.app}`;
     } else {
       target = route.target;
     }
 
-    const resolved = await this.mesh.resolveService(target);
+    const resolved = await this.resolver.resolveService(target);
     if (resolved.busy) return { ok: false, status: 503, reason: 'gateway rpc busy' };
-    if (resolved.allNodesDown) return { ok: false, status: 502, reason: 'backend unreachable' };
+    if (resolved.nodeDown) return { ok: false, status: 502, reason: 'backend unreachable' };
     if (!resolved.found || !resolved.info || !resolved.info.exists) {
       return { ok: false, status: 404, reason: 'service not found' };
     }
@@ -173,7 +174,7 @@ export class ProgWsManager {
 
     let rpcInfo;
     try {
-      rpcInfo = await this.mesh.resolveNodeRpc(resolved.node);
+      rpcInfo = await this.resolver.resolveNodeRpc();
     } catch {
       if (finishWake) finishWake(false, 'node rpc unreachable');
       return { ok: false, status: 502, reason: 'node rpc unreachable' };

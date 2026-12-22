@@ -243,7 +243,7 @@ ces.run()
       cesh: CESH_BIN,
       wallet: gwWallet,
       cache_dir: cacheDir,
-      nodes: [nodeAddr],
+      node: nodeAddr,
     });
     gw = createGateway(cfg, { log: () => {} });
     const { port } = await gw.listen();
@@ -251,15 +251,16 @@ ces.run()
     // 2. GET / portal, GET /healthz, GET /dev (410)
     const rPortal = await httpReq(port, { path: '/' });
     assert.equal(rPortal.status, 200);
-    assert.match(rPortal.body.toString(), /1\/1.*nodes online/);
+    assert.match(rPortal.body.toString(), /<span class="dot ok"><\/span><strong>online<\/strong>/);
     assert.match(rPortal.body.toString(), /ces\.test\.local/);
 
     const rHealth = await httpReq(port, { path: '/healthz' });
     assert.equal(rHealth.status, 200);
     const health = JSON.parse(rHealth.body.toString());
     assert.equal(health.ok, true);
-    assert.equal(health.nodes_up, 1);
-    assert.equal(health.nodes_total, 1);
+    assert.equal(health.node_up, true);
+    assert.equal(health.nodes_up, undefined);
+    assert.equal(health.nodes_total, undefined);
 
     const rDev = await httpReq(port, { path: '/dev' });
     assert.equal(rDev.status, 410);

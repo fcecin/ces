@@ -73,7 +73,7 @@ export class FileCache {
     this.maxBytes = (opts.cacheMb ?? 256) * 1024 * 1024;
     this.untrustedMaxFileBytes = opts.untrustedMaxFileBytes ??
       Math.min(32 * 1024 * 1024, Math.floor(this.maxBytes / 4));
-    this.mesh = opts.mesh;
+    this.resolver = opts.resolver;
     this.rpc = opts.rpc;
     this.now = opts.now || (() => Date.now());
     this.log = opts.log || (() => {});
@@ -358,8 +358,8 @@ export class FileCache {
     this.revalidating.add(cesPath);
 
     const run = async () => {
-      const probe = await this.mesh.resolveFile(cesPath, { bypassNegCache: true });
-      if (probe.allNodesDown || probe.busy) return;
+      const probe = await this.resolver.resolveFile(cesPath, { bypassNegCache: true });
+      if (probe.nodeDown || probe.busy) return;
       if (!probe.found) {
         if (probe.code === 'FILE_NOT_FOUND') this._removeEntry(cesPath);
         return;
@@ -404,11 +404,11 @@ export class FileCache {
     if (inFlight) return inFlight;
 
     const p = (async () => {
-      const probe = await this.mesh.resolveFile(cesPath);
+      const probe = await this.resolver.resolveFile(cesPath);
       if (probe.busy) {
         return { ok: false, status: 503, kind: 'busy' };
       }
-      if (probe.allNodesDown) {
+      if (probe.nodeDown) {
         return { ok: false, status: 502, kind: 'unreachable' };
       }
       if (!probe.found) {
@@ -421,7 +421,7 @@ export class FileCache {
         // Directory hint: probe <cesPath>/index.html when last segment has no dot.
         const lastSeg = cesPath.slice(cesPath.lastIndexOf('/') + 1);
         if (lastSeg && !lastSeg.includes('.') && !cesPath.endsWith('/index.html')) {
-          const dirProbe = await this.mesh.resolveFile(`${cesPath}/index.html`);
+          const dirProbe = await this.resolver.resolveFile(`${cesPath}/index.html`);
           if (dirProbe.found) {
             return { ok: false, status: 301, kind: 'is_dir' };
           }

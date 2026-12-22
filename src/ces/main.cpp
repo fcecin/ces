@@ -163,6 +163,11 @@ fee_discount_enabled = )" << (DEFAULT_FEE_DISCOUNT_ENABLED ? "true" : "false") <
 # If set, included in PoW submissions to peer servers.
 # server_name = "myserver.example.com:53830"
 
+# Public HTTP(S) web gateway origin serving this server (optional, e.g. cesweb).
+# If set, exposed in CES_QUERY_SERVER_INFO (webGateway) and ces.server_info()
+# (web_gateway). Must be an http:// or https:// origin with no path or query.
+# web_gateway = "https://myserver.example.com"
+
 # Peering: target credit balance to maintain on each peer server
 peer_target = )" << DEFAULT_PEER_TARGET << R"(
 
@@ -572,6 +577,7 @@ int main(int argc, char* argv[]) {
   std::string optConfigFile;
   std::string optServerKeyFile;
   std::string optServerName;
+  std::string optWebGateway;
   uint64_t optPeerTarget = DEFAULT_PEER_TARGET;
   uint64_t optPeerPowInboundReciprocationBps = DEFAULT_PEER_POW_INBOUND_RECIPROCATION_BPS;
   int optPeerMinerInterval = DEFAULT_PEER_MINER_INTERVAL_SECS;
@@ -755,6 +761,9 @@ int main(int argc, char* argv[]) {
       ->expected(0, 1);
     app.add_option("--servername", optServerName,
       "Server's public address (e.g. myserver.com:53830)");
+    app.add_option("--webgateway", optWebGateway,
+      "Public HTTP(S) web gateway origin serving this server "
+      "(e.g. https://ces.pubcom.org)");
     app.add_option("--peertarget", optPeerTarget,
       "Credit target on each peer server")
       ->default_val(std::to_string(DEFAULT_PEER_TARGET));
@@ -1098,6 +1107,7 @@ int main(int argc, char* argv[]) {
       applyIfDefault("flush_value", optFlushValue, "--flushvalue");
       applyIfDefault("max_log_size_gb", optMaxLogSizeGB, "--maxlogsize");
       applyIfDefault("server_name", optServerName, "--servername");
+      applyIfDefault("web_gateway", optWebGateway, "--webgateway");
       applyIfDefault("peer_target", optPeerTarget, "--peertarget");
       applyIfDefault("peer_pow_inbound_reciprocation_bps",
                      optPeerPowInboundReciprocationBps,
@@ -1585,6 +1595,16 @@ int main(int argc, char* argv[]) {
     s.erase(s.find_last_not_of(" \t\r\n") + 1);
     config.serverName = s;
   }
+  // Trim, validate, and normalize optional web_gateway origin URL.
+  {
+    std::string webGatewayErr;
+    if (!ces::normalizeWebGateway(optWebGateway, config.webGateway,
+                                  &webGatewayErr)) {
+      std::cerr << "Error: invalid web_gateway (" << webGatewayErr << "): "
+                << optWebGateway << "\n";
+      return 1;
+    }
+  }
   config.peerTarget = optPeerTarget;
   config.peerPowInboundReciprocationBps = optPeerPowInboundReciprocationBps;
   config.peerMinerIntervalSecs = optPeerMinerInterval;
@@ -1734,7 +1754,7 @@ int main(int argc, char* argv[]) {
           << VAR(config.feeTx) << VAR(config.feeQuery) << VAR(config.feeVmMult)
           << VAR(config.minAsset) << VAR(config.maxAsset)
           << VAR(config.flushValue) << VAR(config.maxLogBytes)
-          << VAR(config.serverName) << VAR(config.peerTarget)
+          << VAR(config.serverName) << VAR(config.webGateway) << VAR(config.peerTarget)
           << VAR(config.peerPowInboundReciprocationBps)
           << VAR(config.rpcPort)
           << VAR(config.cesFileStoreMaxBytes)

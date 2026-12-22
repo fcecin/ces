@@ -34,10 +34,16 @@ test('generateConfigToml round-trips through parseToml and validateConfig', () =
   assert.equal(cfg.max_response_bytes, 8388608);
   assert.equal(cfg.legacy_pid, false);
   assert.equal(cfg.service_domain, '');
-  assert.deepEqual(cfg.nodes, ['127.0.0.1:53830']);
+  assert.equal(cfg.node, '127.0.0.1:53830');
+  assert.equal(cfg.nodes, undefined);
+
+  // deploy/cesweb.toml template must also round-trip cleanly.
+  const deployToml = fs.readFileSync(new URL('../deploy/cesweb.toml', import.meta.url), 'utf8');
+  const deployCfg = validateConfig(parseToml(deployToml));
+  assert.equal(deployCfg.node, '127.0.0.1:53830');
 });
 
-test('parseToml handles comments, escapes, literal strings, underscores, multiline arrays, and strict commas', () => {
+test('parseToml handles comments, escapes, literal strings, underscores, IPv6 node, and strict array commas', () => {
   const raw = `
 # Leading comment
 listen = "127.0.0.1:9000" # inline comment
@@ -46,11 +52,7 @@ tagline = 'literal # not a comment'
 cache_mb = 1_024
 legacy_pid = true
 service_domain = "SVC.Example.ORG."
-nodes = [
-  "127.0.0.1:53830", # primary
-  '127.0.0.1:53840',
-  "[::1]:53850",
-]
+node = "[::1]:53850" # IPv6 CES server
 `;
   const cfg = validateConfig(parseToml(raw));
   assert.equal(cfg.bind, '127.0.0.1');
@@ -60,14 +62,20 @@ nodes = [
   assert.equal(cfg.cache_mb, 1024);
   assert.equal(cfg.legacy_pid, true);
   assert.equal(cfg.service_domain, 'svc.example.org');
-  assert.deepEqual(cfg.nodes, ['127.0.0.1:53830', '127.0.0.1:53840', '[::1]:53850']);
+  assert.equal(cfg.node, '[::1]:53850');
+
+  // Legacy nodes = [...] parses cleanly in TOML and is rejected as an unknown key by validateConfig.
+  assert.throws(
+    () => validateConfig(parseToml('nodes = [\n  "127.0.0.1:53830",\n]')),
+    /unknown config key 'nodes'/,
+  );
 
   // Strict comma state rejects leading or double commas while allowing trailing comma.
-  assert.throws(() => parseToml('nodes = [, "127.0.0.1:53830"]'), /quoted strings/);
-  assert.throws(() => parseToml('nodes = ["127.0.0.1:53830",, "127.0.0.1:53840"]'), /quoted strings/);
+  assert.throws(() => parseToml('arr = [, "127.0.0.1:53830"]'), /quoted strings/);
+  assert.throws(() => parseToml('arr = ["127.0.0.1:53830",, "127.0.0.1:53840"]'), /quoted strings/);
 });
 
-test('validateConfig enforces cesh rpc body/response caps, non-empty paths, and rejects bad inputs', () => {
+test('validateConfig enforces cesh rpc body/response caps, non-empty paths, single node, and rejects bad inputs', () => {
   assert.equal(MAX_BODY_BYTES_CAP, 8 * 1024 * 1024 - 65536);
   assert.equal(MAX_RESPONSE_BYTES_CAP, 12 * 1024 * 1024 - 4096);
 
@@ -77,8 +85,10 @@ test('validateConfig enforces cesh rpc body/response caps, non-empty paths, and 
   assert.throws(() => validateConfig({ max_response_bytes: MAX_RESPONSE_BYTES_CAP + 1 }), /max_response_bytes/);
 
   assert.throws(() => validateConfig({ bogus_key: 1 }), /unknown config key/);
-  assert.throws(() => validateConfig({ nodes: [] }), /non-empty array/);
-  assert.throws(() => validateConfig({ nodes: ['127.0.0.1:0'] }), /port out of range/);
+  assert.throws(() => validateConfig({ nodes: ['127.0.0.1:53830'] }), /unknown config key 'nodes'/);
+  assert.throws(() => validateConfig({ node: '' }), /invalid host:port/);
+  assert.throws(() => validateConfig({ node: ['127.0.0.1:53830'] }), /must be a string/);
+  assert.throws(() => validateConfig({ node: '127.0.0.1:0' }), /port out of range/);
   assert.throws(() => validateConfig({ listen: '127.0.0.1:99999' }), /port out of range/);
   assert.throws(() => validateConfig({ cache_mb: 0 }), /cache_mb/);
   assert.throws(() => validateConfig({ legacy_pid: 'yes' }), /boolean/);
@@ -98,14 +108,14 @@ test('loadConfig merges TOML file with CLI overrides and supports --generate-con
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cesweb-cfg-'));
   try {
     const cfgPath = path.join(dir, 'cesweb.toml');
-    fs.writeFileSync(cfgPath, 'listen = "127.0.0.1:8088"\ncache_mb = 128\nnodes = ["127.0.0.1:53830"]\n');
+    fs.writeFileSync(cfgPath, 'listen = "127.0.0.1:8088"\ncache_mb = 128\nnode = "127.0.0.1:53830"\n');
     const loaded = loadConfig([
       '--config', cfgPath,
       '--listen', '127.0.0.1:0',
       '--cesh', '/tmp/cesh',
       '--wallet', '/tmp/w.txt',
       '--cache-dir', dir,
-      '--nodes', '127.0.0.1:53830,127.0.0.1:53840',
+      '--node', '127.0.0.1:53840',
       '--legacy-pid', 'true',
     ]);
     assert.equal(loaded.generateConfig, false);
@@ -114,11 +124,12 @@ test('loadConfig merges TOML file with CLI overrides and supports --generate-con
     assert.equal(loaded.config.cesh, '/tmp/cesh');
     assert.equal(loaded.config.wallet, '/tmp/w.txt');
     assert.equal(loaded.config.cache_dir, dir);
-    assert.deepEqual(loaded.config.nodes, ['127.0.0.1:53830', '127.0.0.1:53840']);
+    assert.equal(loaded.config.node, '127.0.0.1:53840');
     assert.equal(loaded.config.legacy_pid, true);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 
+  assert.throws(() => loadConfig(['--nodes', '127.0.0.1:53830']), /unknown option '--nodes'/);
   assert.throws(() => loadConfig(['--unknown-flag']), /unknown option/);
 });

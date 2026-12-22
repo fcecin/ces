@@ -247,6 +247,12 @@ struct CesConfig {
   // If empty, falls back to ":port".
   std::string serverName;
 
+  // Public HTTP(S) web gateway origin serving this server (optional, e.g.
+  // "https://ces.pubcom.org"). Exposed in CES_QUERY_SERVER_INFO as
+  // "webGateway" and Lua ces.server_info() as "web_gateway".
+  // The operator sets this value; clients must not treat it as verified.
+  std::string webGateway;
+
   // Peering
   struct PeerConfig {
     std::string pubKeyHex; // 64-char hex
@@ -798,6 +804,15 @@ inline std::string basisPointsText(uint32_t bp) {
   }
   return out;
 }
+
+// Validate and normalize an optional web_gateway origin URL.
+// Empty/whitespace-only input normalizes to "" and returns true.
+// Non-empty input must be an http:// or https:// origin with no path, query,
+// fragment, userinfo, ASCII control characters, or interior whitespace, and
+// trimmed length <= 256. Scheme and host are lowercased and trailing '/'
+// characters are stripped.
+bool normalizeWebGateway(const std::string& raw, std::string& out,
+                         std::string* err = nullptr);
 
 class CesServer : public minx::MinxListener, public CesPlexHost {
   friend class CesRpcRudpListener;

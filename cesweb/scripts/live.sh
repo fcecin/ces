@@ -99,7 +99,7 @@ node "$HERE/src/server.js" \
   --cesh "$CESH" \
   --wallet "$WALLET" \
   --cache-dir "$WORK/cache" \
-  --nodes "127.0.0.1:$CESPORT" \
+  --node "127.0.0.1:$CESPORT" \
   > "$WORK/web.log" 2>&1 &
 WP=$!
 sleep 1

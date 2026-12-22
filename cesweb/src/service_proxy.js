@@ -534,7 +534,7 @@ function readRequestBody(req, maxBytes, timeoutMs = 15000) {
 export class ServiceProxy {
   constructor(opts = {}) {
     this.config = opts.config;
-    this.mesh = opts.mesh;
+    this.resolver = opts.resolver;
     this.rpc = opts.rpc;
     this.missLimiter = opts.missLimiter || null;
     this.now = opts.now || (() => Date.now());
@@ -642,8 +642,8 @@ export class ServiceProxy {
     this._recordWakeAttempt(key);
 
     const invalidate = () => {
-      this.mesh.invalidateService(target);
-      if (canon !== target) this.mesh.invalidateService(canon);
+      this.resolver.invalidateService(target);
+      if (canon !== target) this.resolver.invalidateService(canon);
     };
 
     let resolveWake;
@@ -879,8 +879,8 @@ export class ServiceProxy {
     if (resolved.busy) {
       return { ok: false, status: 503, kind: 'busy', detail: 'Gateway RPC worker is at capacity.' };
     }
-    if (resolved.allNodesDown) {
-      return { ok: false, status: 502, heading: 'Backend Unreachable', detail: 'No configured CES nodes responded.' };
+    if (resolved.nodeDown) {
+      return { ok: false, status: 502, heading: 'Backend Unreachable', detail: 'The CES node did not respond.' };
     }
     if (!resolved.found || !resolved.info || !resolved.info.exists) {
       return { ok: false, status: 404, kind: 'not_found', detail: `Service '${label}' was not found.` };
@@ -1009,18 +1009,18 @@ export class ServiceProxy {
     let label;
     if (route.kind === 'user_service') {
       label = `/@${route.user}/${route.app}`;
-      if (!this.mesh.hasCachedHandle(route.user)) {
+      if (!this.resolver.hasCachedHandle(route.user)) {
         const rl = this._consumeMissQuota(clientIp);
         if (!rl.allowed) {
           return this._sendServiceError(res, method, { kind: 'rate_limited', retryAfterSec: rl.retryAfterSec }, label);
         }
       }
-      const handle = await this.mesh.resolveHandle(route.user);
+      const handle = await this.resolver.resolveHandle(route.user);
       if (handle.busy) {
         return this._sendServiceError(res, method, { status: 503, kind: 'busy' }, label);
       }
-      if (handle.allNodesDown) {
-        return this._sendServiceError(res, method, { status: 502, heading: 'Backend Unreachable', detail: 'No configured CES nodes responded.' }, label);
+      if (handle.nodeDown) {
+        return this._sendServiceError(res, method, { status: 502, heading: 'Backend Unreachable', detail: 'The CES node did not respond.' }, label);
       }
       if (!handle.found) {
         return this._sendServiceError(res, method, { status: 404, kind: 'not_found', detail: `Handle '@${route.user}' is not registered.` }, label);
@@ -1039,7 +1039,7 @@ export class ServiceProxy {
     const body = bodyRes.body;
 
     // Rate limit uncached service lookup misses.
-    if (!this.mesh.hasCachedService(target)) {
+    if (!this.resolver.hasCachedService(target)) {
       const rl = this._consumeMissQuota(clientIp);
       if (!rl.allowed) {
         return this._sendServiceError(res, method, { kind: 'rate_limited', retryAfterSec: rl.retryAfterSec }, label);
@@ -1047,7 +1047,7 @@ export class ServiceProxy {
     }
 
     // Pre-dial truth gate.
-    let resolved = await this.mesh.resolveService(target);
+    let resolved = await this.resolver.resolveService(target);
     let gateCheck = this._truthGate(resolved, label);
     if (!gateCheck.ok) {
       return this._sendServiceError(res, method, gateCheck, label);
@@ -1090,7 +1090,7 @@ export class ServiceProxy {
     const executeUpstream = async () => {
       for (let attempt = 0; attempt < 2; attempt++) {
         if (attempt > 0) {
-          resolved = await this.mesh.resolveService(target);
+          resolved = await this.resolver.resolveService(target);
           gateCheck = this._truthGate(resolved, label);
           if (!gateCheck.ok) return gateCheck;
           node = gateCheck.node;
@@ -1130,8 +1130,8 @@ export class ServiceProxy {
         } catch (err) {
           const code = err && err.code ? err.code : '';
           if (attempt === 0 && code === 'COMPUTE_INSTANCE_NOT_FOUND' && err.preExec !== false) {
-            this.mesh.invalidateService(target);
-            if (dialTarget !== target) this.mesh.invalidateService(dialTarget);
+            this.resolver.invalidateService(target);
+            if (dialTarget !== target) this.resolver.invalidateService(dialTarget);
             continue;
           }
           return this._mapRpcError(err, info);
@@ -1210,12 +1210,19 @@ export class ServiceProxy {
     const label = `/i/${route.pidStr}`;
 
     // Check negative PID cache before touching rate limiter or RPC.
-    const cachedNeg = this.mesh.pidNegCache?.get(route.pidStr, this.now());
+    const cachedNeg = this.resolver.pidNegCache?.get(route.pidStr, this.now());
     if (cachedNeg && !cachedNeg.found) {
-      return this._sendServiceError(res, method, { ok: false, status: 404, kind: 'not_found', detail: `Instance ${route.pidStr} was not found.` }, label);
+      return this._sendServiceError(
+        res,
+        method,
+        cachedNeg.nodeDown
+          ? { ok: false, status: 502, heading: 'Backend Unreachable', detail: 'The CES node did not respond.' }
+          : { ok: false, status: 404, kind: 'not_found', detail: `Instance ${route.pidStr} was not found.` },
+        label,
+      );
     }
 
-    if (!this.mesh.hasCachedPid(route.pidStr)) {
+    if (!this.resolver.hasCachedPid(route.pidStr)) {
       const rl = this._consumeMissQuota(clientIp);
       if (!rl.allowed) {
         return this._sendServiceError(res, method, { kind: 'rate_limited', retryAfterSec: rl.retryAfterSec }, label);
@@ -1228,44 +1235,34 @@ export class ServiceProxy {
     }
 
     const body = bodyRes.body;
-    let lastErr = { ok: false, status: 404, kind: 'not_found', detail: `Instance ${route.pidStr} was not found.` };
-    let allNotFound = true;
-
-    for (const node of this.mesh.nodes) {
-      const serviceKey = `${node}\0pid:${route.pidStr}`;
-      const release = await this.gate.acquire(serviceKey, res);
-      if (!release) {
-        return this._sendServiceError(res, method, { ok: false, status: 503, kind: 'busy' }, label);
-      }
-      try {
-        const out = await this._callLuaHttpParsed(node, { pid: route.pid }, req, route, body);
-        if (!out.ok) {
-          if (out.kind === 'too_large') {
-            return sendHtml(
-              res,
-              413,
-              renderError(413, 'Payload Too Large', out.detail, { target: label }),
-              { 'cache-control': 'no-store', connection: 'close' },
-              method,
-            );
-          }
-          return this._sendServiceError(res, method, out, label);
-        }
-        return this._emitParsedResponse(req, res, out.parsed);
-      } catch (err) {
-        if (err && err.code === 'COMPUTE_INSTANCE_NOT_FOUND') {
-          lastErr = this._mapRpcError(err, null);
-          continue;
-        }
-        allNotFound = false;
-        return this._sendServiceError(res, method, this._mapRpcError(err, null), label);
-      } finally {
-        release();
-      }
+    const node = this.resolver.node;
+    const serviceKey = `${node}\0pid:${route.pidStr}`;
+    const release = await this.gate.acquire(serviceKey, res);
+    if (!release) {
+      return this._sendServiceError(res, method, { ok: false, status: 503, kind: 'busy' }, label);
     }
-    if (allNotFound && typeof this.mesh.markPidNotFound === 'function') {
-      this.mesh.markPidNotFound(route.pidStr);
+    try {
+      const out = await this._callLuaHttpParsed(node, { pid: route.pid }, req, route, body);
+      if (!out.ok) {
+        if (out.kind === 'too_large') {
+          return sendHtml(
+            res,
+            413,
+            renderError(413, 'Payload Too Large', out.detail, { target: label }),
+            { 'cache-control': 'no-store', connection: 'close' },
+            method,
+          );
+        }
+        return this._sendServiceError(res, method, out, label);
+      }
+      return this._emitParsedResponse(req, res, out.parsed);
+    } catch (err) {
+      if (err && err.code === 'COMPUTE_INSTANCE_NOT_FOUND' && typeof this.resolver.markPidNotFound === 'function') {
+        this.resolver.markPidNotFound(route.pidStr);
+      }
+      return this._sendServiceError(res, method, this._mapRpcError(err, null), label);
+    } finally {
+      release();
     }
-    return this._sendServiceError(res, method, lastErr, label);
   }
 }

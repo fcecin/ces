@@ -1,7 +1,7 @@
 # cesweb v2 deploy
 
-Run cesweb v2 behind Caddy on a Linux host. cesweb is a client of the local CES
-node(s) configured in `/opt/cesweb/cesweb.toml` and never touches `/opt/ces`.
+Run cesweb v2 behind Caddy on a Linux host. Each cesweb instance fronts a single
+CES server configured in `/opt/cesweb/cesweb.toml` and never touches `/opt/ces`.
 
 ## Architecture
 
@@ -11,7 +11,7 @@ browser --HTTPS :443--> Caddy --127.0.0.1:8088--> cesweb (Node, user=cesweb)
                                                      |--> cesh rpc (bulk file_get)
                                                      +--> cesh dial (WebSockets)
                                                             |
-                                                      local CES node fleet
+                                                        CES server (config.node)
 ```
 
 - Caddy terminates TLS automatically (HTTP/2, HTTP/3, zstd/gzip, WebSockets).

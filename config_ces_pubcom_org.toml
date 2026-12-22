@@ -15,6 +15,8 @@ server_key_file = "./private-key-config.toml"
 
 # Public address advertised to peers for discovery.
 server_name = "ces.pubcom.org:53830"
+# Public HTTPS web gateway origin serving this server.
+web_gateway = "https://ces.pubcom.org"
 
 # Production scarcity: ~minutes per solution on modern hardware (default 10 is dev-fast).
 min_difficulty = 15
@@ -88,8 +90,8 @@ fee_file_read = -1
 # a shared cesluaworkerd process (micro tier) by default. A dedicated instance
 # or an extension is one cesluajitd process of at most 256 MiB of address
 # space. compute_mem_budget (16 GiB) is the memory limit of all compute
-# processes together (cgroup v2 memory.max). The four mesh nodes on the same
-# host have 4 GiB each, so compute uses 32 GiB of the 64 GiB at most. The
+# processes together (cgroup v2 memory.max). The four other CES servers on the
+# same host have 4 GiB each, so compute uses 32 GiB of the 64 GiB at most. The
 # child and worker binaries are auto-discovered next to ces.
 compute_max_instances = 1000
 compute_process_mem_max = 268435456

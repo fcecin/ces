@@ -6,7 +6,7 @@ import { pathToFileURL } from 'node:url';
 import { WebSocketServer } from 'ws';
 import { generateConfigToml, loadConfig, usageText } from './config.js';
 import { FileCache } from './file_cache.js';
-import { MeshResolver } from './mesh.js';
+import { NodeResolver } from './resolver.js';
 import { renderError, renderPortal, sendHtml, sendJson } from './pages.js';
 import { buildWsHandshake, ProgWsManager } from './progws.js';
 import { TokenBucketPool } from './ratelimit.js';
@@ -116,7 +116,7 @@ function sendStaticError(res, method, err, target, rawUrl) {
     return sendHtml(
       res,
       404,
-      renderError(404, 'Not Found', 'This file was not found on the configured CES nodes.', { target }),
+      renderError(404, 'Not Found', 'This file was not found on the CES node.', { target }),
       { 'cache-control': 'no-store' },
       method,
     );
@@ -156,8 +156,8 @@ export function createGateway(config, deps = {}) {
     wallet: config.wallet,
     log,
   });
-  const mesh = deps.mesh || new MeshResolver({
-    nodes: config.nodes,
+  const resolver = deps.resolver || new NodeResolver({
+    node: config.node,
     rpc,
   });
   const missLimiter = deps.missLimiter !== undefined
@@ -166,13 +166,13 @@ export function createGateway(config, deps = {}) {
   const fileCache = deps.fileCache || new FileCache({
     cacheDir: config.cache_dir,
     cacheMb: config.cache_mb,
-    mesh,
+    resolver,
     rpc,
     log,
   });
   const serviceProxy = deps.serviceProxy || new ServiceProxy({
     config,
-    mesh,
+    resolver,
     rpc,
     missLimiter,
     log,
@@ -180,7 +180,7 @@ export function createGateway(config, deps = {}) {
   const progWs = deps.progWs || new ProgWsManager({
     cesh: config.cesh,
     wallet: config.wallet,
-    mesh,
+    resolver,
     serviceProxy,
     log,
   });
@@ -192,7 +192,7 @@ export function createGateway(config, deps = {}) {
 
   const serveStaticPath = async (req, res, method, cesPath, trusted, label, clientIp) => {
     for (let attempt = 0; attempt < 2; attempt++) {
-      if (!fileCache.hasCached(cesPath) && !mesh.hasCachedFileMiss(cesPath) && missLimiter) {
+      if (!fileCache.hasCached(cesPath) && !resolver.hasCachedFileMiss(cesPath) && missLimiter) {
         const rl = missLimiter.take(clientIp);
         if (!rl.allowed) {
           return sendHtml(
@@ -271,7 +271,7 @@ export function createGateway(config, deps = {}) {
       }
 
       if (route.kind === 'portal') {
-        const pulse = await mesh.fleetPulse();
+        const pulse = await resolver.nodePulse();
         return sendHtml(
           res,
           200,
@@ -282,15 +282,14 @@ export function createGateway(config, deps = {}) {
       }
 
       if (route.kind === 'healthz') {
-        const pulse = await mesh.fleetPulse();
-        const ok = pulse.nodes_up > 0;
+        const pulse = await resolver.nodePulse();
+        const ok = Boolean(pulse.node_up);
         return sendJson(
           res,
           ok ? 200 : 503,
           {
             ok,
-            nodes_up: pulse.nodes_up,
-            nodes_total: pulse.nodes_total,
+            node_up: ok,
             online_services: pulse.online_services,
             hibernated_services: pulse.hibernated_services,
             ws_active: progWs.count(),
@@ -302,7 +301,7 @@ export function createGateway(config, deps = {}) {
 
       if (route.kind === 'user_file') {
         const label = `/@${route.user}/files/${route.relPath}`;
-        if (!mesh.hasCachedHandle(route.user) && missLimiter) {
+        if (!resolver.hasCachedHandle(route.user) && missLimiter) {
           const rl = missLimiter.take(clientIp);
           if (!rl.allowed) {
             return sendHtml(
@@ -314,11 +313,11 @@ export function createGateway(config, deps = {}) {
             );
           }
         }
-        const handle = await mesh.resolveHandle(route.user);
+        const handle = await resolver.resolveHandle(route.user);
         if (handle.busy) {
           return sendStaticError(res, method, { status: 503, kind: 'busy' }, label, req.url);
         }
-        if (handle.allNodesDown) {
+        if (handle.nodeDown) {
           return sendStaticError(res, method, { status: 502, kind: 'unreachable' }, label, req.url);
         }
         if (!handle.found) {
@@ -388,11 +387,15 @@ export function createGateway(config, deps = {}) {
       }
 
       const ip = extractClientIp(req);
-      // Rate-limit uncached WS lookup misses.
+      // Rate-limit uncached WS lookup misses (including uncached apps under a cached handle).
+      const cachedH = route.kind === 'user_service' ? resolver.cachedHandle(route.user) : null;
+      const wsSvcTarget = route.kind === 'service'
+        ? route.target
+        : (cachedH && cachedH.found && cachedH.pubkey ? `/h/${cachedH.pubkey}/${route.app}` : null);
       const needsLookup =
-        (route.kind === 'user_service' && !mesh.hasCachedHandle(route.user)) ||
-        (route.kind === 'service' && !mesh.hasCachedService(route.target)) ||
-        (route.kind === 'pid' && !mesh.hasCachedPid(route.pidStr));
+        (route.kind === 'user_service' && !cachedH) ||
+        (wsSvcTarget !== null && !resolver.hasCachedService(wsSvcTarget)) ||
+        (route.kind === 'pid' && !resolver.hasCachedPid(route.pidStr));
       if (needsLookup && missLimiter) {
         const rl = missLimiter.take(ip);
         if (!rl.allowed) return rejectUpgrade(socket, 429, 'Too Many Requests');
@@ -432,7 +435,7 @@ export function createGateway(config, deps = {}) {
   return {
     server,
     rpc,
-    mesh,
+    resolver,
     missLimiter,
     fileCache,
     serviceProxy,
@@ -508,7 +511,7 @@ async function main() {
 
   const bound = await gw.listen();
   console.error(
-    `[cesweb] listening on ${bound.url} domain=${config.domain} nodes=${config.nodes.join(',')} cache=${config.cache_dir}`,
+    `[cesweb] listening on ${bound.url} domain=${config.domain} node=${config.node} cache=${config.cache_dir}`,
   );
 }
 

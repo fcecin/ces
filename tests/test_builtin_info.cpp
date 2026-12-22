@@ -98,6 +98,21 @@ BOOST_AUTO_TEST_CASE(ServerInfoListsTheBuiltins) {
   BOOST_CHECK(!has(es, "cesFileStoreMaxBytes"));
 }
 
+// When cfg.webGateway is empty, CES_QUERY_SERVER_INFO omits webGateway and
+// config export omits web_gateway.
+BOOST_AUTO_TEST_CASE(ServerInfoOmitsEmptyWebGateway) {
+  std::vector<ServerInfoEntry> es;
+  CES_REQUIRE_OK(client->queryServerInfo(es));
+  BOOST_CHECK(!has(es, "webGateway"));
+
+  const std::string path = server->_exportConfig();
+  BOOST_REQUIRE(!path.empty());
+  std::ifstream f(path);
+  const std::string toml((std::istreambuf_iterator<char>(f)),
+                         std::istreambuf_iterator<char>());
+  BOOST_CHECK(toml.find("web_gateway") == std::string::npos);
+}
+
 // A server-info reply is one datagram. With the longest hello it stays under
 // kMaxInfoReplyBytes: with the MINX header, the UDP payload that fits the
 // minimum IPv6 MTU.
@@ -417,4 +432,113 @@ BOOST_FIXTURE_TEST_CASE(AFailedRpcBindLeavesNoBuiltins, RpcBindFailsFixture) {
   CES_REQUIRE_OK(client->queryServerInfo(es));
   BOOST_CHECK_EQUAL(get(es, "builtin"), "");
   CES_REQUIRE_RC_EQ(client->queryBuiltinInfo("file", es), CES_ERROR_TARGET_NOT_FOUND);
+}
+
+// When cfg.webGateway is configured, CES_QUERY_SERVER_INFO returns it and
+// _exportConfig() persists web_gateway.
+struct WebGatewayFixture : BuiltinInfoFixture {
+  WebGatewayFixture() : BuiltinInfoFixture([](CesConfig& c) {
+    c.webGateway = "https://ces.pubcom.org";
+  }) {}
+};
+
+BOOST_FIXTURE_TEST_CASE(ServerInfoReturnsConfiguredWebGateway, WebGatewayFixture) {
+  std::vector<ServerInfoEntry> es;
+  CES_REQUIRE_OK(client->queryServerInfo(es));
+  BOOST_CHECK(has(es, "webGateway"));
+  BOOST_CHECK_EQUAL(get(es, "webGateway"), "https://ces.pubcom.org");
+
+  // Also stays within the single-datagram reply budget alongside max hello and a
+  // maximum-length (256-byte) webGateway.
+  server->_setHello(std::string(CesServer::HELLO_MAX_BYTES, 'h'));
+  es.clear();
+  CES_REQUIRE_OK(client->queryServerInfo(es));
+  CesQueryServerInfoResult r;
+  r.rcode = CES_OK;
+  r.entries = es;
+  const size_t bytes = 1 + r.getPayloadSize() + sizeof(Signature);
+  BOOST_CHECK_LE(bytes, kMaxInfoReplyBytes);
+  // Worst-case 256-byte webGateway (234 extra bytes over "https://ces.pubcom.org")
+  // still stays well below the single-datagram ceiling.
+  BOOST_CHECK_LE(bytes + (256u - std::string("https://ces.pubcom.org").size()),
+                 kMaxInfoReplyBytes);
+
+  const std::string path = server->_exportConfig();
+  BOOST_REQUIRE(!path.empty());
+  std::ifstream f(path);
+  const std::string toml((std::istreambuf_iterator<char>(f)),
+                         std::istreambuf_iterator<char>());
+  BOOST_CHECK(toml.find("web_gateway = \"https://ces.pubcom.org\"\n") !=
+              std::string::npos);
+}
+
+BOOST_AUTO_TEST_CASE(NormalizeWebGatewayValidation) {
+  auto ok = [](const std::string& in, const std::string& want) {
+    std::string out, err;
+    BOOST_TEST_CONTEXT("input='" << in << "'") {
+      BOOST_CHECK(normalizeWebGateway(in, out, &err));
+      BOOST_CHECK_EQUAL(out, want);
+    }
+  };
+  auto bad = [](const std::string& in) {
+    std::string out = "stale", err;
+    BOOST_TEST_CONTEXT("input='" << in << "'") {
+      BOOST_CHECK(!normalizeWebGateway(in, out, &err));
+      BOOST_CHECK(out.empty());
+      BOOST_CHECK(!err.empty());
+    }
+  };
+
+  ok("", "");
+  ok("   \t\r\n  ", "");
+  ok("https://ces.pubcom.org", "https://ces.pubcom.org");
+  ok("https://ces.pubcom.org/", "https://ces.pubcom.org");
+  ok("https://ces.pubcom.org///", "https://ces.pubcom.org");
+  ok("  HTTPS://CES.Pubcom.Org/  ", "https://ces.pubcom.org");
+  ok("https://ces.pubcom.org:443", "https://ces.pubcom.org");
+  ok("https://ces.pubcom.org:443/", "https://ces.pubcom.org");
+  ok("http://ces.pubcom.org:80/", "http://ces.pubcom.org");
+  ok("https://ces.pubcom.org:8443/", "https://ces.pubcom.org:8443");
+  ok("http://127.0.0.1:8088", "http://127.0.0.1:8088");
+  ok("http://127.0.0.1:8088/", "http://127.0.0.1:8088");
+  ok("http://[::1]:8088/", "http://[::1]:8088");
+  ok("https://[2001:DB8::1]:443/", "https://[2001:db8::1]");
+  ok("https://[2001:DB8::1]", "https://[2001:db8::1]");
+  ok("https://" + std::string(248, 'a'), "https://" + std::string(248, 'a'));
+
+  bad("ces.pubcom.org");
+  bad("ftp://ces.pubcom.org");
+  bad("javascript:alert(1)");
+  bad("https://");
+  bad("https:///");
+  bad("https://ces.pubcom.org/path");
+  bad("https://ces.pubcom.org/path/");
+  bad("https://ces.pubcom.org?q=1");
+  bad("https://ces.pubcom.org/?q=1");
+  bad("https://ces.pubcom.org#frag");
+  bad("https://ces.pubcom.org/#frag");
+  bad("https://user@ces.pubcom.org");
+  bad("https://user:pass@ces.pubcom.org");
+  bad("https://ces.pubcom.org\\foo");
+  bad("https://ces pubcom.org");
+  bad("https://ces\t.pubcom.org");
+  bad("https://ces.pubcom.org\x01");
+  bad("https://ces.pubcom.org\x7f");
+  bad(std::string("https://ces.pubcom.org\0x", 24));
+  bad("https://" + std::string(249, 'a'));
+  bad("https://ces.pubcom.org:");
+  bad("https://ces.pubcom.org:0");
+  bad("https://ces.pubcom.org:080");
+  bad("https://ces.pubcom.org:65536");
+  bad("https://ces.pubcom.org:abc");
+  bad("https://:8080");
+  bad("https://-bad.example.com");
+  bad("https://bad-.example.com");
+  bad("https://a.-bad.example.com");
+  bad("https://bad..example.com");
+  bad("https://ces.pubcom.org.");
+  bad("https://[::1");
+  bad("https://[notipv6]");
+  bad("https://[:]");
+  bad("https://[1:2]");
 }

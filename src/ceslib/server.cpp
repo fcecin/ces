@@ -54,6 +54,149 @@ LOG_MODULE("csv");
 
 namespace ces {
 
+bool normalizeWebGateway(const std::string& raw, std::string& out,
+                         std::string* err) {
+  auto fail = [&](const char* msg) {
+    out.clear();
+    if (err) *err = msg;
+    return false;
+  };
+
+  const size_t first = raw.find_first_not_of(" \t\r\n");
+  if (first == std::string::npos) {
+    out.clear();
+    return true;
+  }
+  const size_t last = raw.find_last_not_of(" \t\r\n");
+  const std::string s = raw.substr(first, last - first + 1);
+
+  if (s.size() > 256)
+    return fail("must be at most 256 bytes");
+
+  for (unsigned char c : s) {
+    if (c < 0x20 || c == 0x7f)
+      return fail("must not contain ASCII control characters");
+    if (c == ' ')
+      return fail("must not contain whitespace");
+    if (c >= 0x80)
+      return fail("must use ASCII characters (use punycode for IDN hosts)");
+  }
+
+  auto toLowerAscii = [](char c) -> char {
+    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+  };
+
+  std::string scheme;
+  size_t pos = 0;
+  if (s.size() >= 8) {
+    std::string p8;
+    p8.reserve(8);
+    for (size_t i = 0; i < 8; ++i) p8.push_back(toLowerAscii(s[i]));
+    if (p8 == "https://") {
+      scheme = "https";
+      pos = 8;
+    }
+  }
+  if (scheme.empty() && s.size() >= 7) {
+    std::string p7;
+    p7.reserve(7);
+    for (size_t i = 0; i < 7; ++i) p7.push_back(toLowerAscii(s[i]));
+    if (p7 == "http://") {
+      scheme = "http";
+      pos = 7;
+    }
+  }
+  if (scheme.empty())
+    return fail("must start with https:// or http://");
+
+  std::string authority = s.substr(pos);
+  while (!authority.empty() && authority.back() == '/')
+    authority.pop_back();
+  if (authority.empty())
+    return fail("missing host after scheme://");
+
+  if (authority.find_first_of("/?#@\\") != std::string::npos)
+    return fail("must be an origin only (no path, query, fragment, or userinfo)");
+
+  std::string host;
+  std::string portStr;
+  bool hasPort = false;
+  if (authority.front() == '[') {
+    const size_t rb = authority.find(']');
+    if (rb == std::string::npos || rb == 1)
+      return fail("invalid IPv6 host literal");
+    host = authority.substr(0, rb + 1);
+    bool hasColon = false;
+    for (size_t i = 1; i < rb; ++i) {
+      const char c = toLowerAscii(host[i]);
+      if (c == ':') hasColon = true;
+      const bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+                      c == ':' || c == '.';
+      if (!ok)
+        return fail("invalid character in IPv6 host literal");
+      host[i] = c;
+    }
+    if (!hasColon)
+      return fail("invalid IPv6 host literal");
+    boost::system::error_code ec;
+    const auto v6 = boost::asio::ip::make_address_v6(host.substr(1, rb - 1), ec);
+    if (ec || v6.scope_id() != 0)
+      return fail("invalid IPv6 host literal");
+    if (rb + 1 < authority.size()) {
+      if (authority[rb + 1] != ':')
+        return fail("unexpected characters after IPv6 host literal");
+      hasPort = true;
+      portStr = authority.substr(rb + 2);
+    }
+  } else {
+    if (authority.find_first_of("[]") != std::string::npos)
+      return fail("unexpected bracket in host");
+    const size_t colon = authority.find(':');
+    if (colon != std::string::npos) {
+      host = authority.substr(0, colon);
+      hasPort = true;
+      portStr = authority.substr(colon + 1);
+    } else {
+      host = authority;
+    }
+    if (host.empty())
+      return fail("empty host");
+    bool hasAlnum = false;
+    for (char& ch : host) {
+      ch = toLowerAscii(ch);
+      const bool isAlnum = (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9');
+      if (isAlnum) hasAlnum = true;
+      if (!isAlnum && ch != '.' && ch != '-')
+        return fail("invalid character in host");
+    }
+    if (!hasAlnum || host.front() == '-' || host.back() == '-' ||
+        host.front() == '.' || host.back() == '.' ||
+        host.find("..") != std::string::npos ||
+        host.find(".-") != std::string::npos ||
+        host.find("-.") != std::string::npos)
+      return fail("invalid host");
+  }
+
+  if (hasPort) {
+    if (portStr.empty() || portStr.size() > 5 || portStr[0] == '0')
+      return fail("invalid port");
+    uint32_t portVal = 0;
+    for (char ch : portStr) {
+      if (ch < '0' || ch > '9')
+        return fail("invalid port");
+      portVal = portVal * 10 + static_cast<uint32_t>(ch - '0');
+    }
+    if (portVal == 0 || portVal > 65535)
+      return fail("port out of range (1-65535)");
+    if (portVal == (scheme == "https" ? 443u : 80u))
+      hasPort = false;
+  }
+
+  out = scheme + "://" + host;
+  if (hasPort) out += ":" + portStr;
+  return true;
+}
+
 constexpr size_t RANDOMX_VMS_TO_KEEP = 256;
 
 // Spam filter (MINX count-min sketch, bucketed per /24 or /56). Servers run the
@@ -2497,6 +2640,8 @@ uint8_t CesServer::queryServerInfo(const minx::Hash& originKey,
   kv("rpcPort", std::to_string(rpcBoundPort_));
   if (!cfg_.serverName.empty())
     kv("serverName", cfg_.serverName);
+  if (!cfg_.webGateway.empty())
+    kv("webGateway", cfg_.webGateway);
   if (!cfg_.version.empty())
     kv("version", cfg_.version);
   // Always emit hello, even when empty — an inspector wants to see that the
@@ -7616,6 +7761,8 @@ std::string CesServer::_exportConfig(std::string* errReason) {
     o << "server_key = \"" << minx::hashToString(cfg_.serverPrivKey) << "\"\n";
     if (!cfg_.serverName.empty())
       o << "server_name = " << q(cfg_.serverName) << "\n";
+    if (!cfg_.webGateway.empty())
+      o << "web_gateway = " << q(cfg_.webGateway) << "\n";
     o << "min_difficulty = " << static_cast<int>(cfg_.minDiff) << "\n";
     o << "spend_slot_size = " << cfg_.spendSlotSize << "\n";
     o << "pow_delay = " << cfg_.powDelaySecs << "\n";
