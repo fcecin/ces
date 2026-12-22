@@ -61,9 +61,9 @@ The application picks the value of a ticket. A CES server picks it on the main p
 
 **Spam filter.** A count-min sketch counts packets for each address block, in two tables of one hour each. MINX counts each `INIT` and `GET_INFO` from an address that is not connected, and drops them above the threshold. CES sets the threshold to the highest value (65,535) and counts 1 of 512 other packets. CES drops each `MESSAGE` and each `PROVE_WORK` of a block above the threshold, but not from a connected address.
 
-**IP bans.** A strong abuse signal bans the address block of the source: a /24 for IPv4, a /56 for IPv6. A failed proof of work and the strong RUDP abuse signals (section 4) are such signals. Each port has its own `Minx` object and its own ban tables: a bad proof of work bans a block on the main port, and a peer that sends past its receive window bans its block on the rpc port. A trusted loopback address is never banned. A ban does not stop the packets of a connected address, but MINX drops the proofs of work of a banned block. The rpc port has no connected addresses, so a ban there also stops a verified peer.
+**IP bans.** A strong abuse signal bans the address block of the source: a /24 for IPv4, a /56 for IPv6. A failed proof of work and the strong RUDP abuse signals (section 4) are such signals. Each port has its own `Minx` object and its own ban tables: a bad proof of work bans a block on the main port, and a peer that sends past its receive window bans its block on the rpc port. A trusted loopback address is never banned. A ban does not stop the packets or the proofs of work of a connected address. The rpc port has no connected addresses, so a ban there also stops a verified peer.
 
-A ban stays for one hour or more. IPv4 and IPv6 each have a ban table. A table rotates only when a new ban arrives in it, and a ban ends at the second rotation after it. On a port that gets no other ban, a ban does not end. A table also rotates when it holds 1,000,000 blocks, so a flood of bans can end a ban early. The ticket table works the same way.
+A ban lasts between one and two hours. IPv4 and IPv6 each have a ban table with two buckets. The buckets turn each hour, and a ban ends at the second turn after it. A table also turns when it holds 1,000,000 blocks, so a flood of bans can end a ban early. The ticket table works the same way, with a turn each 60 s.
 
 **Proof of work.** A `PROVE_WORK` message carries a RandomX solution, and spends a ticket. The RandomX hasher is keyed by the server key (`SKEY`), so a solution is good at one server only. The puzzle holds the client key (`CKEY`), a hash of application data (`HDATA`), a time and a nonce, so a solution credits one key. The CES server credits the account whose key starts with the same 8 bytes as `CKEY`. It mints `2^(D-1) * POW_REWARD_BASE` raw credits (one credit is 10^8 raw), with the difficulty D at most 54. A new account pays the account fee from that amount. CES does not compare `HDATA` with the data of the message, so a party on the path can change that data (it carries the listen port of a peer, section 7).
 
@@ -279,10 +279,8 @@ These effects reach past one channel:
 
 - `SYS_RPC` speaks as the server, for each program on it. Which identity it should show is a design question.
 - A MINX ticket is not tied to an address in the reference implementation. A CES server ties its own tickets (section 3). Another MINX node does not.
-- A ban ends only when later bans rotate the table, so on a quiet port it does not end (section 3).
 - Forged first contacts can fill the spam budget of an address block (section 11).
 - The spent proofs of work are in memory, and the default `pow_delay` is 0, so a spent solution is good again after a restart.
-- MinxProxy takes an `INFO` from any source as the reply of its server, and caches its key before it checks the ticket.
 - The author field of a gossip has no signature (section 5).
 - After a restart, a copy of a signed hop that is less than one hour old debits its sender one more time (section 5).
 - Autoexec runs a stored signed request at each boot, with no nonce and no time check (section 5).
