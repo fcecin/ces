@@ -503,6 +503,11 @@ BOOST_AUTO_TEST_CASE(Scratch_IsTheOnlyLocalPlace) {
   BOOST_CHECK(out("think what is in /etc/hosts").empty());
   BOOST_CHECK(out("dial 3 --line /status").empty());
   BOOST_CHECK(!out("think --in file:/etc/hosts").empty());                      // a file is a file
+  // The text of --in is a file only with "file:" in front.
+  BOOST_CHECK(out("compute call 3 0 --in /help").empty());
+  BOOST_CHECK(out("compute call 3 0 --in=/help").empty());
+  BOOST_CHECK(!out("compute call 3 0 --in=file:/etc/hosts").empty());
+  BOOST_CHECK(!out("file put --log --in /etc/passwd /p/x").empty());   // a value of --log
   // A symlink in scratch that points out is outside (skip if OS disallows unprivileged symlinks).
   {
     std::error_code sec;

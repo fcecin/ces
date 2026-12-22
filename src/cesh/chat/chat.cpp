@@ -218,6 +218,12 @@ std::string outsideScratch(const std::vector<std::string>& args, const std::stri
     if (option && keysSave && args[i] == "-w") { ++i; continue; }
     if (option && args[i] == "--line") { ++i; continue; }
     if (option && args[i].rfind("--line=", 0) == 0) continue;
+    // The text of --in is a file only with "file:" in front.
+    if (option && args[i] == "--in" && i + 1 < args.size() && args[i + 1].rfind("file:", 0) != 0) {
+      ++i;
+      continue;
+    }
+    if (option && args[i].rfind("--in=", 0) == 0 && args[i].compare(5, 5, "file:") != 0) continue;
     // A word of the prompt. (The value of an option, as in `--in file:x`, is checked.)
     if (thinkWords && parts[i] == Part::Word) {
       if (pastCommand) continue;
