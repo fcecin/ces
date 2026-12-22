@@ -103,6 +103,12 @@ local function on_listed(req)
   return state.feed_has(path) and "yes" or "no"
 end
 
+-- "/by/Jos%C3%A9" -> "José". A key name can have any letter.
+local function author_of(path)
+  local s = path:match("^/by/([^/]+)$")
+  return s and (s:gsub("%%(%x%x)", function(h) return string.char(tonumber(h, 16)) end))
+end
+
 -- path + method + caller identity -> a rendered page or a command reply.
 local function route(req)
   local m, path = req.method, req.path or "/"
@@ -112,8 +118,8 @@ local function route(req)
       local feed, pruned = state.prune_dead(state.load_feed())
       if pruned then state.save_feed(state.load_feed()) end
       return web.html(pages.index(feed, host, name_of(req.pubkey)))
-    elseif path:match("^/by/[%w_%.%-]+$") then
-      local author = path:sub(5)
+    elseif author_of(path) then
+      local author = author_of(path)
       local live, pruned = state.prune_dead(state.load_author(author))
       if pruned then state.save_author(author, state.load_author(author)) end
       return web.html(pages.author(author, host, live))
@@ -476,8 +482,11 @@ function M.feed_has(path)
 end
 
 -- author shelf ------------------------------------------------------------
+-- An author is a key name (at most 32 bytes, any letter) or a key in hex (64).
 local function author_key(name)
-  if not name or not name:match("^[%w_%.%-]+$") then return nil end
+  if not name or name == "" or #name > 64 or name:find("[%c/|]") then
+    return nil
+  end
   return "by:" .. name
 end
 

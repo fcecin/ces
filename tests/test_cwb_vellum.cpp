@@ -310,4 +310,18 @@ BOOST_AUTO_TEST_CASE(AnEndedApplicationLeavesThePage) {
   stopExt(n);
 }
 
+// An author whose key name is not ASCII has a shelf.
+BOOST_AUTO_TEST_CASE(AnAuthorWithAnAccentHasAShelf) {
+  VellumNode v;
+  BOOST_REQUIRE(v.n.server->_registerKeyName(v.author.getPublicKeyAsHash(), "Jos\xC3\xA9"));
+  const std::string path = "/f/Jos\xC3\xA9/one";
+  v.makeStories({path});
+  BOOST_REQUIRE(v.publish(path, "First"));
+  for (const char* url : {"/by/Jos%C3%A9", "/by/Jos\xC3\xA9"}) {
+    const std::string page = v.get(url);
+    BOOST_CHECK_MESSAGE(page.rfind("HTTP/1.1 200", 0) == 0, url << ": " << page.substr(0, 40));
+    BOOST_CHECK(page.find(">First</a>") != std::string::npos);
+  }
+}
+
 BOOST_AUTO_TEST_SUITE_END()
