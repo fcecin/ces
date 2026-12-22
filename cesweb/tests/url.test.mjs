@@ -235,3 +235,21 @@ test('rejects traversal, encoded %2F/.., //, NUL, CRLF injection, backslashes, a
     assert.equal(parseUrl(u, 'ces.pubcom.org', CFG).kind, 'bad_request', `expected bad_request for ${u}`);
   }
 });
+
+test('a key name with an accent or a dot has a web address, as on the server', () => {
+  assert.deepEqual(parseUrl('/@Jos%C3%A9/blog/x', 'ces.pubcom.org', CFG), {
+    kind: 'user_service',
+    user: 'José',
+    app: 'blog',
+    subpath: '/x',
+    search: '',
+    mountPrefix: '/@Jos%C3%A9/blog',
+    subdomain: false,
+  });
+  assert.equal(parseUrl('/@Jos%C3%A9/blog', 'ces.pubcom.org', CFG).location, '/@Jos%C3%A9/blog/');
+  assert.equal(parseUrl('/f/ada.lovelace/a.txt', 'ces.pubcom.org', CFG).cesPath, '/f/ada.lovelace/a.txt');
+  assert.equal(parseUrl('/f/Jos%C3%A9/', 'ces.pubcom.org', CFG).cesPath, '/f/José/index.html');
+  for (const bad of ['/f/a%2Fb/x', '/f/%2e%2e/x', '/f/.x/y', '/@a%00b/files/x', `/f/${'a'.repeat(33)}/x`]) {
+    assert.equal(parseUrl(bad, 'ces.pubcom.org', CFG).kind, 'bad_request', bad);
+  }
+});

@@ -3,7 +3,7 @@
 // Zero <host>-<port> parsing. All routes target the configured CES server
 // exclusively.
 
-const USER_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}$/;
+const NAME_BAD = /[\x00-\x20\x7f/\\:*?"<>|#%&{}[\]^~;@=+,`'()$!]/;
 const APP_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
 const HEX64_RE = /^[0-9a-fA-F]{64}$/;
 const PID_RE = /^[1-9]\d{0,18}$/;
@@ -35,6 +35,14 @@ function decodeStrict(str) {
   } catch {
     return null;
   }
+}
+
+// A key name in one URL segment, or null. The rule is KeyNames::validName of the server.
+function parseName(rawSeg) {
+  const name = decodeStrict(rawSeg);
+  if (!name || Buffer.byteLength(name) > 32) return null;
+  if (/^[._-]/.test(name) || NAME_BAD.test(name)) return null;
+  return name;
 }
 
 // Validate a percent-encoded HTTP subpath forwarded to a Compute Service.
@@ -140,9 +148,10 @@ export function parseUrl(rawUrl, hostHeader = '', config = {}) {
   if (rawPath === '/@' || rawPath.startsWith('/@')) {
     const rest = rawPath.slice(2);
     const s1 = rest.indexOf('/');
-    const user = s1 < 0 ? rest : rest.slice(0, s1);
-    if (!user) return { kind: 'not_found', reason: 'user_usage' };
-    if (!USER_RE.test(user)) return { kind: 'bad_request', reason: 'invalid_user' };
+    const rawUser = s1 < 0 ? rest : rest.slice(0, s1);
+    if (!rawUser) return { kind: 'not_found', reason: 'user_usage' };
+    const user = parseName(rawUser);
+    if (user === null) return { kind: 'bad_request', reason: 'invalid_user' };
     if (s1 < 0) return { kind: 'not_found', reason: 'user_usage' };
 
     const afterUser = rest.slice(s1 + 1);
@@ -152,7 +161,7 @@ export function parseUrl(rawUrl, hostHeader = '', config = {}) {
 
     if (seg2 === 'files') {
       if (s2 < 0) {
-        return { kind: 'redirect', location: `/@${user}/files/${search}` };
+        return { kind: 'redirect', location: `/@${rawUser}/files/${search}` };
       }
       const rel = parseStaticRel(afterUser.slice(s2 + 1));
       if (rel === null) return { kind: 'bad_request', reason: 'invalid_path' };
@@ -161,7 +170,7 @@ export function parseUrl(rawUrl, hostHeader = '', config = {}) {
 
     if (!APP_RE.test(seg2)) return { kind: 'bad_request', reason: 'invalid_app' };
     if (s2 < 0) {
-      return { kind: 'redirect', location: `/@${user}/${seg2}/${search}` };
+      return { kind: 'redirect', location: `/@${rawUser}/${seg2}/${search}` };
     }
     const sub = validateSubpath('/' + afterUser.slice(s2 + 1));
     if (sub === null) return { kind: 'bad_request', reason: 'invalid_subpath' };
@@ -171,7 +180,7 @@ export function parseUrl(rawUrl, hostHeader = '', config = {}) {
       app: seg2,
       subpath: sub,
       search,
-      mountPrefix: `/@${user}/${seg2}`,
+      mountPrefix: `/@${rawUser}/${seg2}`,
       subdomain: false,
     };
   }
@@ -273,7 +282,8 @@ export function parseUrl(rawUrl, hostHeader = '', config = {}) {
     }
 
     // zone === 'f'
-    if (!USER_RE.test(ns)) return { kind: 'bad_request', reason: 'invalid_namespace' };
+    const name = parseName(ns);
+    if (name === null) return { kind: 'bad_request', reason: 'invalid_namespace' };
     if (secondSlash < 0) {
       return { kind: 'redirect', location: `/f/${ns}/${search}` };
     }
@@ -282,7 +292,7 @@ export function parseUrl(rawUrl, hostHeader = '', config = {}) {
     return {
       kind: 'static',
       zone: 'f',
-      cesPath: `/f/${ns}/${rel}`,
+      cesPath: `/f/${name}/${rel}`,
       trusted: false,
     };
   }
