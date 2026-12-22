@@ -153,7 +153,7 @@ struct FileExecReq {
   uint64_t size = 0;              // CREATE, RESIZE
   uint64_t pricePerKb = 0;        // CREATE, SET_PRICE
   uint64_t initialDeposit = 0;    // CREATE
-  uint64_t amount = 0;            // DEPOSIT, WITHDRAW, KV_DEPOSIT, KV_RANGE byte budget
+  uint64_t amount = 0;            // DEPOSIT, WITHDRAW, KV_DEPOSIT, byte budget of KV_RANGE and KV_ITER
   ces::Bytes body;      // WRITE, APPEND
   ces::Bytes key;       // KV_PUT, KV_GET, KV_ERASE, KV_DEPOSIT, KV_STAT
   ces::Bytes value;     // KV_PUT

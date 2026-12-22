@@ -3499,8 +3499,12 @@ KvEraseOutcome kvEraseCore(CesServer* server, const std::string& name,
   return { CES_OK, live };
 }
 
+// The keys, in order. With `maxBytes` above 0 the list stops at the first key
+// that is past this many bytes (2 and its length for each key). The caller
+// refuses such an answer, so the rest of a large store is not copied for it.
 KvIterOutcome kvIterCore(CesServer* server, const std::string& name,
-                         const minx::Hash& caller, const L2Billing& bill) {
+                         const minx::Hash& caller, const L2Billing& bill,
+                         uint64_t maxBytes) {
   (void)bill;  // iteration is free at the kv layer
   const auto& cfg = server->_config();
   Sidecar sc{};
@@ -3511,7 +3515,12 @@ KvIterOutcome kvIterCore(CesServer* server, const std::string& name,
   KvStore* st = kvStoreOpenLocked(server, cfg.cesFileStoreDir, name);
   if (!st) return { CES_ERROR_INTERNAL, {} };
   std::vector<ces::Bytes> keys;
-  for (auto& kv : st->getObjects()) keys.push_back(fromLogkvBytes(kv.first));
+  uint64_t bytes = 0;
+  for (auto& kv : st->getObjects()) {
+    keys.push_back(fromLogkvBytes(kv.first));
+    bytes += 2 + kv.first.size();
+    if (maxBytes > 0 && bytes > maxBytes) break;
+  }
   return { CES_OK, std::move(keys) };
 }
 
@@ -3870,7 +3879,9 @@ void execWithSource(CesServer* server, const FileExecReq& req,
     // The account pays and takes the refunds; there is no source to exhaust.
     minx::Hash payer = hashOf(req.payerAccount);
     FileExecResp r = run(accountBilling(payer), payer, true);
-    boost::asio::post(cbEx, [cb, r]() { cb(r); });
+    boost::asio::post(cbEx, [cb = std::move(cb), r = std::move(r)]() mutable {
+      cb(std::move(r));
+    });
     return;
   }
   minx::Hash srcProg{}; bool metered = false;
@@ -3889,7 +3900,9 @@ void execWithSource(CesServer* server, const FileExecReq& req,
   // INSUFFICIENT) - mirrors the old FileHandler::debitBalance exhaustion-delete.
   if (sourceInsufficient && metered)
     deleteExhaustedSource(server, req.sourceName);
-  boost::asio::post(cbEx, [cb, r]() { cb(r); });
+  boost::asio::post(cbEx, [cb = std::move(cb), r = std::move(r)]() mutable {
+    cb(std::move(r));
+  });
 }
 
 void execStat(CesServer* server, FileExecReq req,
@@ -4123,7 +4136,7 @@ void execKvIter(CesServer* server, FileExecReq req,
   execWithSource(server, req, cb, cbEx,
     [&](L2Billing bill, minx::Hash, bool) -> FileExecResp {
       KvIterOutcome out = kvIterCore(server, req.name,
-                                     hashOf(req.ownerPubkey), bill);
+                                     hashOf(req.ownerPubkey), bill, req.amount);
       FileExecResp r; r.status = out.status; r.keys = std::move(out.keys); return r;
     });
 }

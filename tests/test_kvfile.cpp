@@ -1035,4 +1035,23 @@ BOOST_AUTO_TEST_CASE(AStoreInThePrivateZoneIsPrivate) {
   }
 }
 
+// The list of the keys stops at the budget of the caller, so the server does not
+// copy a large store for an answer that does not fit.
+BOOST_AUTO_TEST_CASE(IterStopsAtTheBudget) {
+  const std::string name = home() + "iter.kv";
+  createStore(name);
+  for (int i = 0; i < 10; ++i)
+    CES_REQUIRE_OK(put(name, "key" + std::to_string(i), "v", 1'000'000'000ull));
+  auto count = [&](uint64_t budget) {
+    auto r = req(KV_ITER, name);
+    r.amount = budget;
+    auto rp = exec(r);
+    CES_REQUIRE_OK(rp.status);
+    return rp.keys.size();
+  };
+  BOOST_CHECK_EQUAL(count(0), 10u);    // no budget
+  BOOST_CHECK_EQUAL(count(60), 10u);   // 6 bytes for each key: all fit
+  BOOST_CHECK_EQUAL(count(30), 6u);    // the sixth key is past the budget
+}
+
 BOOST_AUTO_TEST_SUITE_END()

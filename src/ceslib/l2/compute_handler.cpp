@@ -2797,6 +2797,7 @@ void handleChildApiCall(std::shared_ptr<Instance> inst,
         sendApiReply(inst, corr_id, kApiStatusInternal); return;
       }
       req.verb = kFileVerbKvIter;
+      req.amount = kIpcMaxFrameLen - 64;   // what the reply can hold (kMaxReplyTail)
       break;
     }
     case kApiMethodKvRange: {
