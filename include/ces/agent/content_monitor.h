@@ -298,7 +298,6 @@ class ContentMonitor {
   std::chrono::steady_clock::time_point lastCacheFlush_{};
   mutable std::mutex queueMu_;
   std::condition_variable queueCv_;
-  std::deque<std::string> pendingReleases_;
   struct PendingScan {
     std::chrono::steady_clock::time_point firstSeen;
     std::chrono::steady_clock::time_point readyAt;

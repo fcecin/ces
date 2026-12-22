@@ -1664,6 +1664,116 @@ BOOST_AUTO_TEST_CASE(AVerdictDoesNotHideANewVersion) {
   fs::remove_all(dir);
 }
 
+// The operator releases the bytes that are in quarantine. Bytes that the owner
+// writes after that get no permission.
+BOOST_AUTO_TEST_CASE(AReleaseIsForTheReleasedBytesOnly) {
+  auto dir = makeUniqueTempDir("ces_agent_release_");
+  CesConfig cfg;
+  cfg.dataDir = dir;
+  cfg.serverPrivKey = KeyPair::generate().getPrivateKey();
+  cfg.taskThreads = 1;
+  cfg.minAcc = 1024;
+  cfg.maxAcc = 4096;
+  cfg.minAsset = 1024;
+  cfg.maxAsset = 4096;
+  cfg.feeDiscountEnabled = false;
+  cfg.rpcAutoPort = true;
+  cfg.cesFileStoreMaxBytes = 10 * 1024 * 1024;
+  cfg.cesFileStoreDir = (dir / "files").string();
+  cfg.cesplexMounts["/ces/file/1"] = "builtin:file";
+  cfg.agent.enabled = true;
+  cfg.agent.workDir = (dir / "agent").string();
+
+  struct GateBackend : ThinkBackend {
+    std::atomic<bool> inside{false};
+    std::atomic<bool> open{false};
+    ThinkOutcome run(const ThinkInput&, uint32_t, const std::atomic<bool>& stop,
+                     const std::function<bool(std::string_view)>& onText)
+        override {
+      inside = true;
+      while (!open && !stop)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      onText(R"({"score":10,"category":"clean","reason":"ok"})");
+      ThinkOutcome o;
+      o.status = CES_OK;
+      o.billing = ThinkOutcome::kUsage;
+      o.usage = ThinkUsage{10, 0, 5};
+      o.chat.finishReason = "stop";
+      return o;
+    }
+  };
+
+  CesServer srv(cfg);
+  BOOST_REQUIRE_GT(srv.start(0), 0);
+  auto gate = std::make_shared<GateBackend>();
+  ces::agent::ContentMonitor monitor(srv);
+  monitor._testSetTools(ces::agent::ToolCapabilities{});
+  monitor._testSetThinkBackend(gate);
+  srv.setContentMonitor(&monitor);
+  monitor.start();
+  boost::asio::io_context webIO;
+  WebAdmin web(webIO, srv);
+  BOOST_REQUIRE(web.listen("127.0.0.1", 0));
+  std::thread webThread([&] { webIO.run(); });
+
+  IoRunner cb;
+  KeyPair user = KeyPair::generate();
+  srv._brr(user.getPublicKeyAsHash(), 500'000'000'000LL);
+  auto held = [&](const std::string& path) {
+    for (const auto& f : srv.fileHandler()->listFiles({}, true))
+      if (f.name == path) return true;
+    return false;
+  };
+  auto until = [](auto&& cond) {
+    for (int i = 0; i < 200; ++i) {
+      if (cond()) return true;
+      std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    }
+    return cond();
+  };
+
+  const std::string eicar =
+      "X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*";
+  putUserFile(srv, cb.io, user, "/p/tool.txt", eicar + "A");
+  BOOST_CHECK(until([&] { return held("/p/tool.txt"); }));
+
+  // The worker waits in a call for another file.
+  putUserFile(srv, cb.io, user, "/p/slow.txt", "a text that takes long");
+  BOOST_CHECK(until([&] { return gate->inside.load(); }));
+
+  auto rel = localHttp(web.boundPort(), "POST", "/api/file_quarantine_action",
+                       "name=%2Fp%2Ftool.txt&action=release");
+  BOOST_CHECK_EQUAL(rel.status, 200);
+  BOOST_CHECK(!held("/p/tool.txt"));
+
+  const std::string swapped = eicar + "B";
+  std::array<uint8_t, 32> userArr{};
+  minx::Hash uh = user.getPublicKeyAsHash();
+  std::memcpy(userArr.data(), uh.data(), 32);
+  FileExecReq wr;
+  wr.ownerPubkey = userArr;
+  wr.payByAccount = true;
+  wr.payerAccount = userArr;
+  wr.verb = 0x02;  // WRITE
+  wr.name = "/p/tool.txt";
+  wr.offset = 0;
+  wr.body.assign(swapped.begin(), swapped.end());
+  CES_CHECK_OK(runFileExec(srv.fileHandler(), cb.io, wr).status);
+
+  // The new bytes are checked like any others, and hidden.
+  gate->open = true;
+  BOOST_CHECK(until([&] { return held("/p/tool.txt"); }));
+
+  web.stop();
+  webIO.stop();
+  webThread.join();
+  srv.setContentMonitor(nullptr);
+  monitor.stop();
+  cb.stop();
+  srv.stop();
+  fs::remove_all(dir);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 #endif  // CES_AGENT

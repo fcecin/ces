@@ -1493,8 +1493,13 @@ void WebAdminSession::route(const std::string& method, const std::string& path,
         if (!fh) return "{\"ok\":false,\"error\":\"file handler missing\"}";
         bool ok = false;
         if (action == "release") {
-          ok = fh->unquarantineFile(name);
-          if (ok) {
+          // Allow the bytes first, and open the file after that. Nobody can
+          // write to a file in quarantine, so these are the bytes that the
+          // operator released. A file that is open already gets no new rule.
+          bool held = false;
+          for (const auto& f : fh->listFiles({}, /*onlyQuarantined=*/true))
+            held = held || f.name == name;
+          if (held) {
 #ifdef CES_AGENT
             // Run ContentMonitor first so image pHash cleanup, rules.json
             // persistence, and activity log execute before AuditHandler clears
@@ -1503,6 +1508,7 @@ void WebAdminSession::route(const std::string& method, const std::string& path,
 #endif
             if (auto* ah = server.auditHandler()) ah->onOperatorRelease(name);
           }
+          ok = fh->unquarantineFile(name);
         } else {
           ok = fh->adminDeleteFile(name);
         }

@@ -597,18 +597,8 @@ void ContentMonitor::start() {
         if (ev.op == "write" || ev.op == "append" || ev.op == "resize" ||
             ev.op == "kv_put" || ev.op == "seal" || ev.op == "head_put") {
           enqueueFile(ev.name);
-        } else if (ev.op == "unquarantine") {
-          // Never run disk reads or ffmpeg synchronously on rpcTaskIO_; queue
-          // for the worker thread (processed ahead of pending scans).
-          if (detail::zoneAllowed(cfg_.zones, ev.name)) {
-            {
-              std::lock_guard<std::mutex> qlk(queueMu_);
-              pendingReleases_.push_back(ev.name);
-            }
-            queueCv_.notify_one();
-          }
-          notifyChanged();
-        } else if (ev.op == "quarantine" || ev.op == "delete") {
+        } else if (ev.op == "quarantine" || ev.op == "unquarantine" ||
+                   ev.op == "delete") {
           notifyChanged();
         }
       });
@@ -786,65 +776,54 @@ void ContentMonitor::requeueAfter(const std::string& path,
 
 void ContentMonitor::workerLoop() {
   while (!stop_.load()) {
-    std::string releasePath;
     std::string scanPath;
     {
       std::unique_lock<std::mutex> lk(queueMu_);
-      if (!stop_.load() && !pendingReleases_.empty()) {
-        releasePath = std::move(pendingReleases_.front());
-        pendingReleases_.pop_front();
-      } else {
-        auto nextWait = std::chrono::milliseconds(500);
-        auto isPaused = [&]() {
-          std::lock_guard<std::mutex> slk(mu_);
-          return paused_;
-        };
+      auto nextWait = std::chrono::milliseconds(500);
+      auto isPaused = [&]() {
+        std::lock_guard<std::mutex> slk(mu_);
+        return paused_;
+      };
 
-        if (!stop_.load() && !isPaused()) {
-          auto now = std::chrono::steady_clock::now();
-          std::chrono::steady_clock::time_point nextReady{};
-          scanPath = pickReadyPendingLocked(now, &nextReady);
-          if (scanPath.empty() &&
-              nextReady != std::chrono::steady_clock::time_point{}) {
-            auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(
-                nextReady - now);
-            if (rem < nextWait)
-              nextWait = std::max(rem, std::chrono::milliseconds(10));
+      if (!stop_.load() && !isPaused()) {
+        auto now = std::chrono::steady_clock::now();
+        std::chrono::steady_clock::time_point nextReady{};
+        scanPath = pickReadyPendingLocked(now, &nextReady);
+        if (scanPath.empty() &&
+            nextReady != std::chrono::steady_clock::time_point{}) {
+          auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(
+              nextReady - now);
+          if (rem < nextWait)
+            nextWait = std::max(rem, std::chrono::milliseconds(10));
+        }
+      }
+      if (scanPath.empty()) {
+        queueCv_.wait_for(lk, nextWait, [&]() {
+          if (stop_.load()) return true;
+          if (isPaused() || pendingScans_.empty()) return false;
+          auto t = std::chrono::steady_clock::now();
+          for (const auto& kv : pendingScans_) {
+            if (kv.second.readyAt <= t) return true;
           }
-        }
-        if (scanPath.empty()) {
-          queueCv_.wait_for(lk, nextWait, [&]() {
-            if (stop_.load()) return true;
-            if (!pendingReleases_.empty()) return true;
-            if (isPaused() || pendingScans_.empty()) return false;
-            auto t = std::chrono::steady_clock::now();
-            for (const auto& kv : pendingScans_) {
-              if (kv.second.readyAt <= t) return true;
-            }
-            return false;
-          });
-          continue;
-        }
+          return false;
+        });
+        continue;
       }
     }
-    if (!releasePath.empty()) {
-      onOperatorRelease(releasePath);
+    const ScanRecord rec = scanFileNow(scanPath);
+    const bool acted =
+        rec.actionTaken == "quarantine" || rec.actionTaken == "delete";
+    if (acted || retry_ == Retry::kNo) {
+      retries_.erase(scanPath);
+    } else if (retry_ == Retry::kNextDay) {
+      // The budget starts again at 00:00 UTC.
+      requeueAfter(scanPath, std::chrono::seconds(
+                                 86'400 - unixNowSec() % 86'400 + 5));
     } else {
-      const ScanRecord rec = scanFileNow(scanPath);
-      const bool acted =
-          rec.actionTaken == "quarantine" || rec.actionTaken == "delete";
-      if (acted || retry_ == Retry::kNo) {
-        retries_.erase(scanPath);
-      } else if (retry_ == Retry::kNextDay) {
-        // The budget starts again at 00:00 UTC.
-        requeueAfter(scanPath, std::chrono::seconds(
-                                   86'400 - unixNowSec() % 86'400 + 5));
-      } else {
-        // 10 minutes, and two times longer after each failure, up to 21 hours.
-        // A page that always runs into the time limit must not hold the worker.
-        const uint32_t n = std::min<uint32_t>(retries_[scanPath]++, 7);
-        requeueAfter(scanPath, std::chrono::minutes(10u << n));
-      }
+      // 10 minutes, and two times longer after each failure, up to 21 hours.
+      // A page that always runs into the time limit must not hold the worker.
+      const uint32_t n = std::min<uint32_t>(retries_[scanPath]++, 7);
+      requeueAfter(scanPath, std::chrono::minutes(10u << n));
     }
   }
 }
