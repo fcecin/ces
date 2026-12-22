@@ -151,6 +151,7 @@ private:
     std::numeric_limits<uint64_t>::max()};
 
   bool closed_ = false;
+  bool sweepArmed_ = false;   // a wait of sweepTimer_ is pending
 
   static constexpr int RETRY_MS = 3000;
   static constexpr int HANDSHAKE_RETRY_MS = 2000;

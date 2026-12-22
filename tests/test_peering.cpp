@@ -1491,6 +1491,35 @@ BOOST_AUTO_TEST_CASE(SettlementReHandshakesAfterTicketRefreshAge) {
   BOOST_CHECK_NE(peer.minx->getLastError(), minx::MINX_ERROR_NOT_CONNECTED);
 }
 
+// A settlement whose packet is lost is sent again, also while new settlements
+// keep coming.
+BOOST_AUTO_TEST_CASE(SettlementRetriesUnderSteadyTraffic) {
+  struct LossyPeer : TicketCheckingPeer {
+    std::atomic<int> lose{1};
+    void incomingMessage(const minx::SockAddr& addr,
+                         const minx::MinxMessage& msg) override {
+      if (lose.fetch_sub(1) > 0) return;
+      TicketCheckingPeer::incomingMessage(addr, msg);
+    }
+  } peer;
+  ces::KeyPair kpA;
+  ces::KeyPair bob;
+  std::atomic<int> confirmed{0};
+  SettlementSender a(peer.port, kpA, peer.kp.getPublicKeyAsHash());
+  const auto send = [&]() {
+    a.client->openTransfer(bob.getPublicKeyAsHash(), 1000,
+                           [&confirmed](uint8_t rc) {
+                             if (rc == CES_OK) ++confirmed;
+                           });
+  };
+  send();   // lost
+  for (int i = 0; i < 50 && confirmed.load() == 0; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    send();
+  }
+  BOOST_CHECK_GT(confirmed.load(), 0);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 // Resolver::fillHost — give an advertised peer address a routable host from the

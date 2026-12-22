@@ -354,9 +354,14 @@ void CesClientAsync::sweep() {
 }
 
 void CesClientAsync::startSweepTimer() {
+  // Each new op comes here. A wait that started again each time would never
+  // end under steady traffic.
+  if (sweepArmed_) return;
+  sweepArmed_ = true;
   sweepTimer_.expires_after(std::chrono::seconds(1));
   sweepTimer_.async_wait([this](const boost::system::error_code& ec) {
     if (ec || closed_) return;
+    sweepArmed_ = false;
     sweep();
   });
 }
