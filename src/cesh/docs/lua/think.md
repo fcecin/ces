@@ -62,9 +62,12 @@ ces.run()
 With `file`, the server puts the content of that file before the prompt,
 and after a complete reply it adds the prompt and the reply to the end of
 the file. So the model sees the talk so far. The program acts as its owner
-for the file, as with [Files](files.md), and the program's balance pays
-for the bytes that the file gets. The server adds the prompt and the reply
-with nothing between them, so put the marks of the talk in the prompt.
+for the file, as with [Files](files.md). The program's balance pays to
+read the file, and the file's own balance pays for the bytes that it gets
+and for its rent. When the file cannot pay, `append_error` is
+`ces.err.INSUFFICIENT_BALANCE` and the turn is not kept, so add credits
+with `ces.file_deposit`. The server adds the prompt and the reply with
+nothing between them, so put the marks of the talk in the prompt.
 
 ```lua
 local function hex(s)

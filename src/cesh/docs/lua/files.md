@@ -7,13 +7,14 @@ order: 5
 The `ces.file_*` calls work on files of the server that runs the program.
 The program acts as the owner of its source file: it makes, reads and
 writes files as that key, in the zones where that key can make files (see
-[Zones](../files/zones.md)). The program's balance pays every fee and
-every deposit.
+[Zones](../files/zones.md)). The program's balance pays the fee of each
+call, the reads and every deposit. The balance of the file that you write
+pays the write fee.
 
 - A path is a full path, such as `/h/<owner hex>/notes.txt`. A bare name
   fails with `CES_ERROR_BAD_NAME`.
 - A file has a size of 1 byte or more, and it has its own balance, which
-  pays its rent (see [Rent](../files/rent.md)).
+  pays its rent and the writes to it (see [Rent](../files/rent.md)).
 - One call reads or writes at most 1 MB (1048576 bytes).
 
 | Call | Returns |
@@ -69,8 +70,8 @@ The owner reads the same file with `cesh file get guestbook.txt -`.
 
 - A file made with a size of 1 and then appended starts with a zero byte.
   Make the file the size of its first data, and write that data.
-- Keep the file balance above the rent, with `ces.file_deposit`, or the
-  server deletes the file.
+- Keep credits in the balance of the file, with `ces.file_deposit`. With too
+  few, a write fails, and later the server deletes the file.
 - For many small records, the [key-value store](store.md) is simpler.
 - For files on another server, use `ces.file_client` (see
   [Other servers](servers.md)). It acts as the program's own key, not as
