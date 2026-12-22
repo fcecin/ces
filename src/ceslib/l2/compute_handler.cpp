@@ -4752,6 +4752,23 @@ void scheduleNextIdleCheck(ComputeHandler& H) {
   });
 }
 
+// The operator, the content monitor or an audit took a file away. Each
+// instance that runs it as its code ends, also an Activation of a service,
+// which has the path of the service as its name.
+void onFileBlocked(ComputeHandler& H, const std::string& name) {
+  CesServer* server = H.server_;
+  if (!server) return;
+  auto io = server->_rpcTaskIOExecutor();
+  if (!io) return;
+  ComputeHandler* Hp = &H;
+  boost::asio::post(io, [Hp, name]() {
+    std::vector<uint64_t> ids;
+    for (const auto& [pid, inst] : Hp->instances_)
+      if (inst->codePath == name) ids.push_back(pid);
+    for (uint64_t pid : ids) killByPid(*Hp, pid);
+  });
+}
+
 void supervisorTick(ComputeHandler& H, bool forceFlush = false) {
   CesServer* server = H.server_;
   if (!server) return;
@@ -5836,6 +5853,8 @@ uint8_t ComputeHandler::start() {
   if (FileHandler* fh = server->fileHandler()) {
     fh->registerDeletionCallback(
       [this](const std::string& name) { onFileDeleted(*this, name); });
+    fh->registerBlockCallback(
+      [this](const std::string& name) { onFileBlocked(*this, name); });
   }
 
   resolvedWorkerBinary_ = resolveWorkerBinaryPath(cfg);

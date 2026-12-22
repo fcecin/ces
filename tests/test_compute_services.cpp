@@ -2791,4 +2791,42 @@ ces.run()
   }
 }
 
+// The operator hides the code of a running service. The Activation ends, also
+// after an update that gave the service other code and did not restart it. The
+// service stays.
+BOOST_AUTO_TEST_CASE(AQuarantineOfTheRunningCodeEndsTheActivation) {
+  const std::string code = "function on_l2call() return 'up' end\nces.run()\n";
+  uploadFile(alice, "/p/bad.lua", code);
+  uploadFile(alice, "/p/clean.lua", code);
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", rpcPort, alice));
+  for (bool updated : {false, true}) {
+    BOOST_TEST_CONTEXT("updated=" << updated) {
+      CesComputeClient::ServiceCreateParams p;
+      p.path = updated ? "two@alice" : "one@alice";
+      p.codePath = "/p/bad.lua";
+      p.initialDeposit = 500'000'000;
+      p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::Manual);
+      p.autoStart = true;
+      CesComputeClient::ServiceCreateResult cr;
+      CES_REQUIRE_OK(cc.serviceCreate(p, cr));
+      BOOST_REQUIRE_GT(cr.pid, 0u);
+      if (updated) {
+        CesComputeClient::ServiceUpdateParams up;
+        up.target = p.path;
+        up.updateCode = true;
+        up.codePath = "/p/clean.lua";
+        CesComputeClient::ServiceUpdateResult ur;
+        CES_REQUIRE_OK(cc.serviceUpdate(up, ur));
+        BOOST_REQUIRE_EQUAL(ur.pid, cr.pid);   // no restart
+      }
+      BOOST_REQUIRE(server->fileHandler()->quarantineFile(
+          "/p/bad.lua", "test", "phishing"));
+      BOOST_CHECK(waitInstanceGone(*server, cr.pid));
+      BOOST_REQUIRE(server->fileHandler()->unquarantineFile("/p/bad.lua"));
+    }
+  }
+  cc.disconnect();
+}
+
 BOOST_AUTO_TEST_SUITE_END()

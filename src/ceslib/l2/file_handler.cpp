@@ -118,6 +118,22 @@ void notifyDeletion(CesServer* server, const std::string& name) {
   }
 }
 
+// notifyDeletion, and the callbacks for a file that the operator, the content
+// monitor or an audit hides or deletes. Its code must not run on.
+void notifyBlocked(CesServer* server, const std::string& name) {
+  notifyDeletion(server, name);
+  FileHandler* fh = server ? server->fileHandler() : nullptr;
+  if (!fh) return;
+  std::vector<std::function<void(const std::string&)>> cbs;
+  {
+    std::lock_guard lk(fh->deletionCallbacksMutex_);
+    cbs = fh->blockCallbacks_;
+  }
+  for (auto& cb : cbs) {
+    try { cb(name); } catch (...) {}
+  }
+}
+
 bool isMailZone(const std::string& name) {
   return name.size() >= 3 && name[0] == '/' && name[1] == 'm' && name[2] == '/';
 }
@@ -5358,6 +5374,13 @@ void FileHandler::registerDeletionCallback(
   deletionCallbacks_.push_back(std::move(cb));
 }
 
+void FileHandler::registerBlockCallback(
+    std::function<void(const std::string&)> cb) {
+  if (!cb) return;
+  std::lock_guard lk(deletionCallbacksMutex_);
+  blockCallbacks_.push_back(std::move(cb));
+}
+
 uint64_t FileHandler::registerFileEventCallback(
     std::function<void(const FileEvent&)> cb) {
   if (!cb) return 0;
@@ -5896,7 +5919,7 @@ bool FileHandler::quarantineFile(const std::string& name,
     }
     unindexFile(this, name);
     // Terminate any running compute (cesluajitd) instances sourced from this file.
-    notifyDeletion(server_, name);
+    notifyBlocked(server_, name);
     LOGWARNING << "file: quarantined" << SVAR(name) << SVAR(sc.quarantine_category)
                << SVAR(sc.quarantine_reason);
     notifyFileEvent(server_, "quarantine", name, sc.size,
@@ -6007,7 +6030,7 @@ bool FileHandler::quarantineFileIfMatch(const std::string& name,
           quarantinedFiles_[name] = sidecarToAdminInfo(sc);
         }
         unindexFile(this, name);
-        notifyDeletion(server_, name);
+        notifyBlocked(server_, name);
         LOGWARNING << "file: quarantined" << SVAR(name)
                    << SVAR(sc.quarantine_category)
                    << SVAR(sc.quarantine_reason);
@@ -6109,7 +6132,7 @@ bool FileHandler::adminDeleteFile(const std::string& name) {
       if (!std::filesystem::remove(p, rmec)) break;
       p = p.parent_path();
     }
-    notifyDeletion(server_, name);
+    notifyBlocked(server_, name);
     notifyFileEvent(server_, "delete", name, size, ownerHex);
     LOGWARNING << "file: admin deleted" << SVAR(name) << VAR(size);
     return true;
@@ -6229,7 +6252,7 @@ bool FileHandler::adminDeleteFileIfMatch(const std::string& name,
           if (!std::filesystem::remove(p, rmec)) break;
           p = p.parent_path();
         }
-        notifyDeletion(server_, name);
+        notifyBlocked(server_, name);
         notifyFileEvent(server_, "delete", name, size, expectedOwnerHex);
         LOGWARNING << "file: admin deleted" << SVAR(name) << VAR(size);
         return true;

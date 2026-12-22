@@ -318,6 +318,10 @@ public:
   // Register a callback invoked right after a file is deleted by any internal
   // path. Fires in registration order on the deleting thread. No deregister.
   void registerDeletionCallback(std::function<void(const std::string&)> cb);
+  // Register a callback invoked after the operator, the content monitor or an
+  // audit hides or deletes a file. The deletion callbacks run too. No
+  // deregister.
+  void registerBlockCallback(std::function<void(const std::string&)> cb);
 
   // -------------------------------------------------------------------------
   // Compute Service primitives (kFileTypeService = 2).
@@ -509,6 +513,7 @@ public:
   std::mutex storeMetaMutex_;
   std::mutex deletionCallbacksMutex_;
   std::vector<std::function<void(const std::string&)>> deletionCallbacks_;
+  std::vector<std::function<void(const std::string&)>> blockCallbacks_;
   std::atomic<bool> fileEventsEnabled_{false};
   std::mutex fileEventsMutex_;
   std::deque<FileEvent> fileEventsRing_;
