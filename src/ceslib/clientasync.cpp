@@ -4,6 +4,16 @@
 
 namespace ces {
 
+// MINX envelope preamble on the wire: code + version + gpassword + spassword.
+// `parseMinxEnvelope` advances the buffer past these fields. INFO additionally
+// carries a 32-byte server key and a 1-byte difficulty; MESSAGE carries at
+// least one CES opcode byte of payload after the envelope.
+static constexpr size_t MINX_ENVELOPE_BYTES =
+  sizeof(uint8_t)              // code
+  + sizeof(uint8_t)            // version
+  + sizeof(uint64_t)           // gpassword
+  + sizeof(uint64_t);          // spassword
+
 CesClientAsync::CesClientAsync(boost::asio::io_context& io,
                                const boost::asio::ip::udp::endpoint& serverEndpoint,
                                const KeyPair& keyPair,
@@ -160,7 +170,7 @@ void CesClientAsync::sendOp(Channel& ch) {
   ch.sentGPass = genPassword();
   ch.sentAt = std::chrono::steady_clock::now();
 
-  minx::ArrayBuffer<512> buf;
+  minx::ArrayBuffer<MINX_ENVELOPE_BYTES + minx::MAX_DATA_SIZE> buf;
   buf.put<uint8_t>(minx::MINX_MESSAGE);
   buf.put<uint8_t>(0);
   buf.put(ch.sentGPass);
@@ -203,16 +213,6 @@ void CesClientAsync::onReceive(const boost::system::error_code& ec, size_t bytes
   }
   startReceive();
 }
-
-// MINX envelope preamble on the wire: code + version + gpassword + spassword.
-// `parseMinxEnvelope` advances the buffer past these fields. INFO additionally
-// carries a 32-byte server key and a 1-byte difficulty; MESSAGE carries at
-// least one CES opcode byte of payload after the envelope.
-static constexpr size_t MINX_ENVELOPE_BYTES =
-  sizeof(uint8_t)              // code
-  + sizeof(uint8_t)            // version
-  + sizeof(uint64_t)           // gpassword
-  + sizeof(uint64_t);          // spassword
 
 static void parseMinxEnvelope(minx::ConstBuffer& buf,
                               uint64_t& gpass, uint64_t& spass) {

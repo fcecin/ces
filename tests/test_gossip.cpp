@@ -658,4 +658,41 @@ BOOST_AUTO_TEST_CASE(GossipFanoutDegreeLimit) {
   BOOST_CHECK_EQUAL(mk("d0", 0), kPeers * kCap);  // degree 0: every peer
 }
 
+// One hop carries the largest message that a gossip takes, 1024 bytes.
+BOOST_AUTO_TEST_CASE(GossipOfTheLargestSizeReachesThePeer) {
+  blog::init();
+  blog::set_level(blog::info);
+
+  std::vector<bfs::path> dirs;
+  std::vector<minx::Hash> pubkeys;
+  std::vector<std::unique_ptr<CesServer>> servers(2);
+  std::vector<uint16_t> ports(2);
+  for (int i = 0; i < 2; ++i) {
+    dirs.push_back(makeUniqueTempDir("ces_gossip_big_" + std::to_string(i)));
+    minx::Hash p;
+    p.fill(static_cast<uint8_t>(0x90 + i));
+    pubkeys.push_back(ces::KeyPair(p).getPublicKeyAsHash());
+    servers[i] = std::make_unique<CesServer>(makeGossipConfig(dirs[i], p));
+    ports[i] = servers[i]->start(0);
+    BOOST_REQUIRE(ports[i] > 0);
+  }
+  servers[0]->_markPeerReachable(pubkeys[1],
+                                 "localhost:" + std::to_string(ports[1]));
+  servers[1]->_brr(pubkeys[0], 1'000'000);   // server 0's reserve on server 1
+  servers[1]->_drainLogic();
+
+  BOOST_CHECK_EQUAL(servers[0]->originateGossip(ces::Bytes(1024, 'x'), 500'000,
+                                                Hash{}),
+                    500'000u);
+
+  bool got = false;
+  for (int t = 0; t < 200 && !got; ++t) {
+    got = servers[1]->gossipReceivedCount() >= 1;
+    if (!got) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+  BOOST_CHECK_MESSAGE(got, "a gossip of 1024 bytes did not reach the peer");
+
+  for (int i = 0; i < 2; ++i) servers[i]->stop();
+}
+
 BOOST_AUTO_TEST_SUITE_END()
