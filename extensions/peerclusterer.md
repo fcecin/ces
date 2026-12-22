@@ -32,7 +32,8 @@ became a real cluster member is a dud, and the clusterer reclaims it
 (`ces.remove_peer`). This is safe and destroys no value: a peering that never
 became live + economically committed never built a meaningful reserve. The
 clusterer never touches a peer it did not add (operator, config, discovery, or
-sticky peers are off-limits), and a reclaimed dud is never re-recruited.
+sticky peers are off-limits), and a reclaimed dud is not recruited again while
+some peer still lists it.
 
 A peer is a real cluster member ("fulfilled") only when it BOTH reciprocates over
 the mesh AND has reciprocated at least `peer_credit_target` lifetime inbound PoW
@@ -40,11 +41,12 @@ the mesh AND has reciprocated at least `peer_credit_target` lifetime inbound PoW
 which drains via transfers and gossip). A reciprocating peer with sub-target PoW
 after the settle window is "not excited about the peering" and is reclaimed.
 
-The server peer table is a fixed 100-persisted / 200-in-mem (compiled-in
-constants, not configurable). `max_peers` defaults to 80, a 20-slot buffer under
-the persisted 100, so the clusterer always leaves headroom for discovery's peers,
-operator peers, and inbound churn. In practice it stops well before the cap (it
-idles once its clique of `group_size` closes), so the cap is only a backstop.
+The server saves as many peers as its own setting `max_peers` says (default 100),
+and holds three times as many in memory. The `max_peers` of the clusterer defaults
+to 80, a 20-slot buffer under that default, which leaves headroom for discovery's
+peers, operator peers, and inbound churn. On a server with a smaller table, set it
+lower: the peers over the size of the table are gone after a restart. In practice
+the clusterer stops well before the cap (it idles once its clique closes).
 
 ## Speakers only
 
@@ -59,7 +61,7 @@ a speaker too.
 
 ```
 group_size = 20              # clique size the clusterer closes around the host
-max_peers = 80               # 20-slot buffer under the fixed server 100 limit
+max_peers = 80               # keep it under the server's own max_peers (100)
 tick_ms = 5000               # gossip one pheromone + make one move per tick
 gossip_cap = 64              # peers advertised per gossip frame
 peer_credit_target = 500000000  # 5 full credits lifetime inbound PoW to count

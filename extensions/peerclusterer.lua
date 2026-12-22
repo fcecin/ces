@@ -106,10 +106,9 @@ local cfg = conf.load("/s/peerclusterer.conf")
 local function build_opts(c)
   return {
     group_size = conf.num(c, "group_size", 20),   -- clique size to close
-    -- The server peer table is a fixed 100-persisted / 200-in-mem (server.h
-    -- constants; not configurable). Cap at 80 so the clusterer always leaves a
-    -- 20-slot buffer under the persisted 100 for discovery's peers, manual
-    -- peers, and inbound-PoW churn.
+    -- The server saves `max_peers` peers (its own setting, default 100). Cap at 80
+    -- so the clusterer leaves a 20-slot buffer under that default for discovery's
+    -- peers, manual peers, and inbound-PoW churn.
     max_peers  = conf.num(c, "max_peers", 80),
     tick_ms    = conf.num(c, "tick_ms", 5000),    -- gossip + one move per tick
     gossip_cap = conf.num(c, "gossip_cap", 64),   -- peers per gossip frame

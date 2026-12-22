@@ -36,8 +36,8 @@ dice = 1
 
 Equivalent CLI flag: `--extension dice` (repeatable).
 
-`cesluajitd` must be on the server's `PATH`, or set
-`compute_child_binary = "/abs/path/to/cesluajitd"`.
+The server takes the `cesluajitd` next to its own binary, else the one on its
+`PATH`. Another place needs `compute_child_binary = "/abs/path/to/cesluajitd"`.
 
 **Deploy dice.lua to /s/.** /s/ is operator-controlled at the disk
 level — copy or unpack the file directly into `<storeDir>/s/`:
@@ -54,9 +54,8 @@ path picks it up.
 Look for these lines in the log:
 
 ```
-builtin:file /s/ sidecar generated   /s/dice.lua  size=...
-builtin:compute launched             id=1 ...
-extension launched                 dice  /s/dice.lua
+extension launched ... dice ... /s/dice.lua
+launched ... /s/dice.lua ...
 ```
 
 If `/s/dice.lua` is missing, you'll see
@@ -122,10 +121,10 @@ Inside the dial, `help`, `balance`, `quit` work as expected.
   `dice2` takes the bet with a paid call and has no such limit.
 - **Deposit must postdate the dice instance.** Server restart
   resets the freshness floor; pre-restart deposits get
-  `your last payment predates this dice instance`.
+  `your deposit predates this dice instance`.
 - **Deposit must be recent.** The replay-protection bucket cache
   guarantees ~2 hours of memory; older deposits get
-  `your deposit is too old to verify`.
+  `your deposit is too old to play`.
 
 ---
 

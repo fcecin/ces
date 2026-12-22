@@ -89,7 +89,8 @@ hylesolo = 1
 
 Equivalent CLI flag: `--extension hylesolo` (repeatable).
 
-The `--hyle` `cesluajitd` must be on the server's `PATH`, or set
+The server takes the `cesluajitd` next to its own binary, else the one on its
+`PATH`. It must come from a `--hyle` build. Another place needs
 `compute_child_binary = "/abs/path/to/cesluajitd"`.
 
 No PoW and no peers are required, so a box that only runs hylesolo can set
@@ -106,8 +107,7 @@ At boot the file handler walks `s/`, generates a sidecar, and the autolaunch
 path picks it up:
 
 ```
-builtin:file /s/ sidecar generated   /s/hylesolo.lua  size=...
-extension launched                 hylesolo  /s/hylesolo.lua
+extension launched ... hylesolo ... /s/hylesolo.lua
 hylesolo: started 'hylesolo', one block every 1000ms
 ```
 

@@ -56,8 +56,8 @@ discovery = 1
 
 Equivalent CLI flag: `--extension discovery` (repeatable).
 
-`cesluajitd` must be on the server's `PATH`, or set
-`compute_child_binary = "/abs/path/to/cesluajitd"`.
+The server takes the `cesluajitd` next to its own binary, else the one on its
+`PATH`. Another place needs `compute_child_binary = "/abs/path/to/cesluajitd"`.
 
 **Reserves and PoW.** Crawling and promotion are free (peer-table reads
 and pings are ticketless). The *gossip pull* — reading a peer's
@@ -82,9 +82,8 @@ cp extensions/discovery.lua <data_dir>/cesfilestore/s/discovery.lua
 Look for these lines in the log:
 
 ```
-builtin:file /s/ sidecar generated   /s/discovery.lua  size=...
-builtin:compute launched             id=1 ...
-extension launched                 discovery  /s/discovery.lua
+extension launched ... discovery ... /s/discovery.lua
+launched ... /s/discovery.lua ...
 ```
 
 Then, from the program's own log line:
@@ -103,8 +102,8 @@ keeps running.
 
 Optional. Drop `/s/discovery.conf` (a `key = value` file) to override
 defaults; absent keys keep the built-in defaults shown here. Config is
-read at launch, and edits through the dashboard (the panel's config form
-or the raw Config editor) retune the running agent live, no restart.
+read at launch, and the config form of the dashboard panel retunes the
+running agent live, no restart.
 
 ```
 seeds = ces.pubcom.org:53830   # comma-separated rendezvous; "seeds =" disables
