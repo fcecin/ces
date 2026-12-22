@@ -70,6 +70,18 @@ class AgentBackend {
                               const std::string& reason,
                               const std::string& category) = 0;
   virtual bool fileDelete(const std::string& name) = 0;
+  // The same two, but only while the flat file still has the bytes with this
+  // hash. The default is for a backend whose files do not change.
+  virtual bool fileQuarantineIfSame(const std::string& name,
+                                    const std::string& /*sha256Hex*/,
+                                    const std::string& reason,
+                                    const std::string& category) {
+    return fileQuarantine(name, reason, category);
+  }
+  virtual bool fileDeleteIfSame(const std::string& name,
+                                const std::string& /*sha256Hex*/) {
+    return fileDelete(name);
+  }
 };
 
 struct ContentMonitorConfig {
@@ -199,6 +211,7 @@ class ContentMonitor {
     uint32_t maxScanBytes = 262144;
     bool visionEnabled = true;
     uint64_t totalSize = 0;
+    bool flat = false;   // a flat file: `sha` is the hash of all its bytes
   };
 
   // Per-format Data-Plane scanners (return true if handled; false falls back to text).

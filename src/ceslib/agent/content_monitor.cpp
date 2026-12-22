@@ -271,7 +271,33 @@ class CesServerAgentBackend final : public AgentBackend {
     return fh && fh->adminDeleteFile(name);
   }
 
+  bool fileQuarantineIfSame(const std::string& name,
+                            const std::string& sha256Hex,
+                            const std::string& reason,
+                            const std::string& category) override {
+    FileHandler* fh = server_.fileHandler();
+    const std::string owner = fh ? ownerHexOf(*fh, name) : std::string();
+    return !owner.empty() &&
+           fh->quarantineFileIfMatch(name, owner, sha256Hex, reason, category);
+  }
+
+  bool fileDeleteIfSame(const std::string& name,
+                        const std::string& sha256Hex) override {
+    FileHandler* fh = server_.fileHandler();
+    const std::string owner = fh ? ownerHexOf(*fh, name) : std::string();
+    return !owner.empty() && fh->adminDeleteFileIfMatch(name, owner, sha256Hex);
+  }
+
  private:
+  static std::string ownerHexOf(FileHandler& fh, const std::string& name) {
+    ServiceMeta m;
+    if (!fh.readServiceMeta(name, m, /*includeBalance=*/false,
+                            /*requireService=*/false))
+      return {};
+    return ces::bytesToHex(
+        std::span<const uint8_t>(m.ownerPubkey.data(), m.ownerPubkey.size()));
+  }
+
   CesServer& server_;
   std::string baseUrl_;
   std::string model_;
@@ -1000,8 +1026,14 @@ std::string ContentMonitor::applyAction(const ScanCtx& ctx, uint32_t score,
     std::lock_guard<std::mutex> lk(mu_);
     ++flaggedCount_;
   }
+  // A model call takes seconds. In that time the owner can replace the file, or
+  // another person can take the path. The verdict is about the bytes that the
+  // model saw. New bytes are in the bag, because each write puts them there.
+  // A file over 64 MiB has no hash, and a kv store changes all the time.
+  const bool ifSame = ctx.flat && !ctx.sha.empty();
   if (ctx.action == "delete") {
-    if (backend_->fileDelete(ctx.path)) {
+    if (ifSame ? backend_->fileDeleteIfSame(ctx.path, ctx.sha)
+               : backend_->fileDelete(ctx.path)) {
       {
         std::lock_guard<std::mutex> lk(mu_);
         ++deletedCount_;
@@ -1011,7 +1043,9 @@ std::string ContentMonitor::applyAction(const ScanCtx& ctx, uint32_t score,
       return "delete";
     }
   } else if (ctx.action == "quarantine") {
-    if (backend_->fileQuarantine(ctx.path, reason, category)) {
+    if (ifSame ? backend_->fileQuarantineIfSame(ctx.path, ctx.sha, reason,
+                                                category)
+               : backend_->fileQuarantine(ctx.path, reason, category)) {
       {
         std::lock_guard<std::mutex> lk(mu_);
         ++quarantinedCount_;
@@ -1576,6 +1610,7 @@ ScanRecord ContentMonitor::scanFileNow(const std::string& path) {
     return finishScan(std::move(rec));
   }
   rec.sha256 = ctx.sha;
+  ctx.flat = (fileType == kFileTypeFlat);
 
   // KV store: run Stage-0 on serialized key/value text, check cache, then Stage-2 text.
   if (fileType == 1) {

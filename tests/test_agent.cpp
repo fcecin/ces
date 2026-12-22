@@ -1473,6 +1473,95 @@ BOOST_AUTO_TEST_CASE(ASealedFileIsChecked) {
   fs::remove_all(dir);
 }
 
+// The owner replaces a file while the model reads the old bytes. The verdict on
+// the old bytes must not hide the new ones.
+BOOST_AUTO_TEST_CASE(AVerdictDoesNotHideANewVersion) {
+  auto dir = makeUniqueTempDir("ces_agent_replace_");
+  CesConfig cfg;
+  cfg.dataDir = dir;
+  cfg.serverPrivKey = KeyPair::generate().getPrivateKey();
+  cfg.taskThreads = 1;
+  cfg.minAcc = 1024;
+  cfg.maxAcc = 4096;
+  cfg.minAsset = 1024;
+  cfg.maxAsset = 4096;
+  cfg.feeDiscountEnabled = false;
+  cfg.rpcAutoPort = true;
+  cfg.cesFileStoreMaxBytes = 10 * 1024 * 1024;
+  cfg.cesFileStoreDir = (dir / "files").string();
+  cfg.cesplexMounts["/ces/file/1"] = "builtin:file";
+  cfg.agent.enabled = true;
+  cfg.agent.workDir = (dir / "agent").string();
+
+  struct ReplacingBackend : ThinkBackend {
+    std::function<void()> during;
+    ThinkOutcome run(const ThinkInput&, uint32_t, const std::atomic<bool>&,
+                     const std::function<bool(std::string_view)>& onText)
+        override {
+      if (during) during();
+      onText(R"({"score":910,"category":"phishing","reason":"bad"})");
+      ThinkOutcome o;
+      o.status = CES_OK;
+      o.billing = ThinkOutcome::kUsage;
+      o.usage = ThinkUsage{10, 0, 5};
+      o.chat.finishReason = "stop";
+      return o;
+    }
+  };
+
+  CesServer srv(cfg);
+  BOOST_REQUIRE_GT(srv.start(0), 0);
+  {
+    IoRunner cb;
+    KeyPair user = KeyPair::generate();
+    srv._brr(user.getPublicKeyAsHash(), 500'000'000'000LL);
+    std::array<uint8_t, 32> userArr{};
+    minx::Hash uh = user.getPublicKeyAsHash();
+    std::memcpy(userArr.data(), uh.data(), 32);
+
+    const std::string path = "/h/" + user.getPublicKeyHexStr() + "/page.txt";
+    const std::string v1 = "version 1, not ready";
+    const std::string v2 = "version 2, all good!";
+    BOOST_REQUIRE_EQUAL(v1.size(), v2.size());
+    putUserFile(srv, cb.io, user, path, v1);
+
+    // The monitor has no worker here. The test calls the scan.
+    auto backend = std::make_shared<ReplacingBackend>();
+    ces::agent::ContentMonitor monitor(srv);
+    monitor._testSetTools(ces::agent::ToolCapabilities{});
+    monitor._testSetThinkBackend(backend);
+
+    backend->during = [&] {
+      FileExecReq wr;
+      wr.ownerPubkey = userArr;
+      wr.payByAccount = true;
+      wr.payerAccount = userArr;
+      wr.verb = 0x02;  // WRITE
+      wr.name = path;
+      wr.offset = 0;
+      wr.body.assign(v2.begin(), v2.end());
+      CES_CHECK_OK(runFileExec(srv.fileHandler(), cb.io, wr).status);
+    };
+    auto rec = monitor.scanFileNow(path);
+    BOOST_CHECK_EQUAL(rec.score, 910u);
+    BOOST_CHECK_NE(rec.actionTaken, "quarantine");
+    auto rd = readUserFile(srv, cb.io, user, path,
+                           static_cast<uint32_t>(v2.size()));
+    CES_CHECK_OK(rd.status);
+    BOOST_CHECK_EQUAL(std::string(rd.data.begin(), rd.data.end()), v2);
+
+    // When the file does not change, the verdict counts.
+    backend->during = nullptr;
+    BOOST_CHECK_EQUAL(monitor.scanFileNow(path).actionTaken, "quarantine");
+    CES_CHECK_RC_EQ(readUserFile(srv, cb.io, user, path, 4).status,
+                    CES_ERROR_FILE_NOT_FOUND);
+
+    cb.stop();
+    srv.stop();
+  }
+  fs::remove_all(dir);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 #endif  // CES_AGENT
