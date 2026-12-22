@@ -356,11 +356,7 @@ int lua_ces_peer_listen(lua_State* L) {
 // in the main chunk or an event handler (those run on the host thread and
 // cannot yield); calling it there is a clean error, not a crash.
 int lua_ces_sleep(lua_State* L) {
-  if (lua_pushthread(L)) {                      // 1 == this IS the main thread
-    lua_pop(L, 1);
-    return luaL_error(L, "ces.sleep: only inside spawn()");
-  }
-  lua_pop(L, 1);
+  if (!io_yieldable(L)) return luaL_error(L, "ces.sleep: only inside spawn()");
   lua_Number ms = luaL_checknumber(L, 1);
   if (ms < 0) ms = 0;
   uint64_t iv = static_cast<uint64_t>(ms * 1000.0);

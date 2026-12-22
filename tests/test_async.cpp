@@ -343,6 +343,31 @@ BOOST_AUTO_TEST_CASE(MainChunkBlocksAndReturns) {
   BOOST_CHECK_EQUAL(runAndCollect("mainchunk", src), "main_ok");
 }
 
+// A host call works in each place where a program can make one: under a C
+// function that cannot yield (a string.gsub callback), and in a coroutine of
+// the program. It blocks there, and its reply does not land in a later call.
+BOOST_AUTO_TEST_CASE(HostCallsWhereATaskCannotYield) {
+  const std::string src = R"LUA(
+    local pfx = ces.client_recv()
+    ces.spawn(function()
+      local n = 0
+      local ok = pcall(function()
+        local _ = ("ab"):gsub(".", function() n = n + #ces.random_bytes(1) end)
+      end)
+      local a = ces.account_read(string.rep("\0", 32))
+      local gen = coroutine.wrap(function()
+        coroutine.yield(#ces.random_bytes(4))
+      end)
+      local g = gen()
+      local slept = pcall(coroutine.wrap(function() ces.sleep(1) end))
+      ces.client_send(pfx, tostring(ok) .. ":" .. n .. ":" .. type(a) ..
+                           ":" .. tostring(g) .. ":" .. tostring(slept))
+    end)
+    ces.run()
+  )LUA";
+  BOOST_CHECK_EQUAL(runAndCollect("noyield", src), "true:2:table:4:false");
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 // ===========================================================================

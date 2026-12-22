@@ -82,13 +82,12 @@ int push_ipc_fail(lua_State* L) {
   return 2;
 }
 
-// True if the current call can suspend. Only a coroutine yields; the main
-// thread (the main chunk, and any handler dispatched on it) cannot. Same guard
-// ces.sleep uses.
+// True if the current call can suspend. Only a task of the run loop can: the
+// collector can free a coroutine of the program while it waits, and a call under
+// a C function (a string.gsub callback) cannot yield. They block, as the main
+// thread does.
 bool io_yieldable(lua_State* L) {
-  int isMain = lua_pushthread(L);
-  lua_pop(L, 1);
-  return isMain == 0;
+  return g_coro_refs.count(L) != 0 && lua_isyieldable(L);
 }
 
 // The host round-trip shared by every ces.* verb below. From a coroutine it
