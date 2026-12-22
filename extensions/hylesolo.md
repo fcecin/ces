@@ -123,7 +123,7 @@ or any program over `ces.conn`. One command per line, one line back, always
 starting `ok` or `err`.
 
 ```
-info                      chain, height, cells, quorum, gov_seq, supply
+info                      chain, height, cells, quorum, sudo_pending, sudo_minted
 config                    the genesis economy
 self                      the validator/program pubkey
 height
@@ -131,13 +131,17 @@ account <hex32>           balance, sequence
 entry <name>              owner, balance, timestamps, payload
 txr <hex32>               did this tx apply, and at what height
 submit <hex>              admit signed ops; the bytes are opaque
-faucet <amount>           mint to YOUR key (the one that bound this channel)
+nodekey                   (owner only) the validator private key, to load into cesh
 ```
 
-`submit` is the service. `faucet` is the devnet's credit on-ramp: it
-sudo-mints to `conn.pubkey`, the key CES already authenticated at bind,
-which is *also* that caller's hyle account (see Identity). Per-caller cap,
-held in RAM, reset on restart -- a devnet faucet, not an economy.
+`submit` is the service. There are two ways to get credit:
+
+- Buy it. A paid call to the program (`cesh compute call <pid> <raw> --in
+  text:buy`) moves that much hyle from the validator to the caller's key, which
+  is *also* that caller's hyle account (see Identity).
+- Mint it, as the validator. `nodekey` gives the owner the validator key. With
+  it in the wallet: `cesh hyle <pid> mint <key> <amount> --wait`. CES does not
+  encrypt, so ask for `nodekey` on the server itself.
 
 ---
 
@@ -150,7 +154,7 @@ account are the same key.
 
 This generalizes. **Any CES ed25519 identity is already a hyle account at the
 same 32 bytes.** That is what lets a payment on one ledger authorize a mint on
-the other with no mapping table, and the reason `faucet` needs no argument.
+the other with no mapping table.
 
 The corollary is a constraint: **signers must be ed25519.** A secp256k1 CES key
 (decorator `01`) has no hyle identity. `HyleSoloTests/ACesIdentityIsAHyleIdentity`
@@ -171,7 +175,7 @@ so far, quorum needed).
 
 On a one-validator chain the program's own vote IS the quorum, so
 `propose(inner)` executes on the next block. `ces.hyle.sudo.submit` is an alias
-for `propose`, the name the faucet uses. Raise the validator count and a
+for `propose`. Raise the validator count and a
 proposal simply waits, collecting `approve`s from the other members until it
 reaches quorum.
 
@@ -180,18 +184,17 @@ most one at a time -- that bounds the space to the validator set, which is why
 these cells pay no rent. An abandoned proposal is overwritten by the proposer's
 next one, or expires after `sudo_ttl_secs`.
 
-Only one source creates credit: the **mint sentinel**, the all-zero key. A
-sudo transfer from it mints (that is what the faucet does, and it is counted
-in `sudo_minted`). Every other sudo still has to find the money it moves, so
-governance can seize but not create credit.
+Two sudo acts create credit, and `sudo_minted` counts both: a transfer from the
+**mint sentinel** (the all-zero key), and an entry put with a `fund`. Every
+other sudo has to find the money it moves.
 
 ---
 
 ## Configuration
 
 Optional. Drop `/s/hylesolo.conf` (a `key = value` file) to override defaults.
-The config is read on Start, so re-Start after a change; the panel's config
-form does both.
+The config is read on Start, so Stop and Start after a change. The panel's
+config form only saves.
 
 ```
 chain_id = hylesolo           # chain identity
@@ -204,7 +207,6 @@ fee_sudo = 1                  # per-op fee for a sudo propose/approve
 rent_rate = 1                 # per byte-second of entry footprint
 rip_bounty = 10               # paid to whoever reaps a starved entry
 sudo_ttl_secs = 0             # a pending proposal past this age is dead; 0 = never
-faucet_max = 1000000          # most one caller may mint, per instance
 ```
 
 One economic invariant the chain enforces at genesis, and refuses to boot
@@ -232,7 +234,7 @@ rows, the validator pubkey, Start/Stop, and the genesis form.
 - `entries` / `accounts` -- cells in the RAM state.
 - `txs` -- ops carried in blocks (applied or not; a rejected op is still in
   the block).
-- `sudo acts` -- `gov_seq`, the number of sudo acts that have applied.
+- `sudo pending` -- sudo proposals that wait for votes.
 - `minted by sudo` -- credit created out of the sentinel.
 - `validator balance` -- the program's own account. It is the genesis `alloc`
   and it does NOT climb per block: the services economy has no proposer block

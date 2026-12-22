@@ -892,8 +892,9 @@ int lua_ces_hyle_op_entry_rip(lua_State* L) {
 // ---------------------------------------------------------------------------
 // sudo: run one act with its own guards waived, on a supermajority's authority.
 //
-// The act is opaque `inner` bytes (an op batch of transfers/entries; only the mint sentinel
-// creates credit, every other act must find the money it moves). Approval is collected ON
+// The act is opaque `inner` bytes (an op batch of transfers/entries; a transfer from the mint
+// sentinel and an entry put with a fund create credit, every other act must find the money it
+// moves). Approval is collected ON
 // CHAIN: propose() opens the proposal carrying the program's own vote, approve() adds more,
 // and the vote that reaches quorum executes the act. A one-validator chain is its own
 // supermajority, so its propose() reaches quorum at once. propose/approve are ordinary signed

@@ -118,7 +118,14 @@ entry <name>              owner, balance, timestamps, payload
 txr <hex32>               did this tx apply, and at what height
 submit <hex>              admit signed ops; the bytes are opaque
 nodekey                   (owner only) the validator private key, to load into cesh
+vote_add <hex32>          (owner only) vote to add a validator, by its server pubkey
+vote_remove <hex32>       (owner only) vote to remove a validator
 ```
+
+The owner is the server: dial with the server's key in the wallet, for example
+`printf 'vote_add <hex32>\n' | cesh dial <pid>`. Each operator votes on its own
+server. The change applies when more than two thirds of the validators voted, and
+the new set works two blocks later.
 
 `submit` is the service. There is no `faucet`: on a real chain credit is not a
 per-caller devnet handout. Funding is per-block validator autofill (see
@@ -149,8 +156,9 @@ sandbox, so a program cannot exfiltrate the permanent server identity.
 There is no alloc and no faucet. `credit_autofill_ceiling` tops every validator's
 balance toward the ceiling once per block, through consensus itself -- so a node
 that runs the chain is self-funding, with no quorum dance. A funded validator can
-then transfer to any account. Governance sudo out of the mint sentinel remains
-for anything autofill does not cover.
+then transfer to any account, sell hyle for CES credits (a paid call), or propose a
+sudo mint. With the ceiling at 0 no validator has a credit, a sudo needs
+`fee_sudo`, and so nobody on the chain can ever have one: set it above 0.
 
 ```
 credit_autofill_ceiling = 0   # 0 = off: then no account has credits, not even for a sudo fee
@@ -169,8 +177,8 @@ set a proposal WAITS, collecting `approve`s from the other validators until it
 reaches 2f+1 -- so governance actually requires the other operators to agree,
 unlike the one-validator dev net where a proposal is its own quorum.
 
-Only the **mint sentinel** (the all-zero key) creates credit; every other sudo
-must find the money it moves.
+Autofill, a sudo transfer from the **mint sentinel** (the all-zero key), and a sudo
+entry put with a `fund` create credit. Every other act must find the money it moves.
 
 ---
 
@@ -178,7 +186,7 @@ must find the money it moves.
 
 Drop `/s/hylenet.conf` (a `key = value` file). Every validator must ship the SAME
 `chain_id`, `validators`, and economy -- a mismatch is a different genesis and the
-node forks off. The config is read on Start; the panel's config form re-Starts.
+node forks off. The config is read on Start; the panel's config form only saves.
 
 ```
 chain_id = hylenet
