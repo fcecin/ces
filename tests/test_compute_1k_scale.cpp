@@ -1429,4 +1429,31 @@ ces.run()
   cc.disconnect();
 }
 
+// A number that on_l2call returns is the reply, in the text that Lua gives it.
+BOOST_AUTO_TEST_CASE(ANumberReplyHasTheTextOfLua) {
+  ScaleServer env([](CesConfig& cfg) { cfg.computeWorkerCount = 1; });
+  env.uploadFile(env.alice, "/p/number.lua",
+                 "function on_l2call(memo) return tonumber(memo) end\nces.run()\n");
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", env.rpcPort, env.alice));
+  CesComputeClient::ServiceCreateParams p;
+  p.path = "number@alice";
+  p.codePath = "/p/number.lua";
+  p.initialDeposit = 20'000'000;
+  p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::Manual);
+  p.autoStart = true;
+  CesComputeClient::ServiceCreateResult r;
+  CES_REQUIRE_OK(cc.serviceCreate(p, r));
+  const std::pair<std::string, std::string> cases[] = {
+      {"42", "42"}, {"-7", "-7"}, {"1500000", "1500000"}, {"0.5", "0.5"},
+      {"0.0000001", "1e-07"}, {"1795000000000000", "1.795e+15"}, {"none", ""}};
+  for (const auto& [memo, want] : cases) {
+    ces::Bytes rep;
+    CES_REQUIRE_OK(cc.callByName("number@alice", 0,
+                                 ces::Bytes(memo.begin(), memo.end()), rep));
+    BOOST_CHECK_EQUAL(std::string(rep.begin(), rep.end()), want);
+  }
+  cc.disconnect();
+}
+
 BOOST_AUTO_TEST_SUITE_END()

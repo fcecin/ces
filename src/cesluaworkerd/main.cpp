@@ -637,10 +637,18 @@ void host_log(Isolate* iso, uint8_t level, const std::string& msg) {
   iso->worker->enqueue_frame(iso->inst_id, TAG_HOST_LOG, 0, body.data(), body.size());
 }
 
+// The text of a number, as tostring gives it. It takes no memory of the isolate.
+std::string number_text(lua_Number n) {
+  char buf[48];
+  std::snprintf(buf, sizeof buf, "%.14g", n);
+  return buf;
+}
+
 // Allocation-free error string reader: lua_tostring() allocates when the value
 // is a number, which can panic under a full AllocBudget outside lua_pcall.
 std::string lua_err_str(lua_State* s) {
   if (lua_gettop(s) <= 0) return "(no error)";
+  if (lua_type(s, -1) == LUA_TNUMBER) return number_text(lua_tonumber(s, -1));
   if (lua_type(s, -1) != LUA_TSTRING) return "(non-string error)";
   size_t n = 0;
   const char* m = lua_tolstring(s, -1, &n);
@@ -3277,7 +3285,7 @@ void resume_coro(Isolate* iso, lua_State* co, int nargs, uint64_t budget_ns) {
           rb.insert(rb.end(), rs, rs + rl);
         }
       } else if (t == LUA_TNUMBER) {
-        std::string ns = std::to_string(lua_tonumber(co, -1));
+        const std::string ns = number_text(lua_tonumber(co, -1));
         rb.insert(rb.end(), ns.begin(), ns.end());
       }
     }
