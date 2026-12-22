@@ -216,20 +216,6 @@ bool read_exact(void* out, size_t n) {
   return true;
 }
 
-bool write_exact(const void* in, size_t n) {
-  const uint8_t* p = static_cast<const uint8_t*>(in);
-  while (n > 0) {
-    ssize_t w = ::write(g_sock_fd, p, n);
-    if (w < 0) {
-      if (errno == EINTR) continue;
-      return false;
-    }
-    p += w;
-    n -= static_cast<size_t>(w);
-  }
-  return true;
-}
-
 // Read the next raw frame from the socket. Returns true on
 // success; `out` contains tag + corr_id + body.
 bool read_frame(Frame& out) {
@@ -244,6 +230,32 @@ bool read_frame(Frame& out) {
   out.tag = hdrbody[0];
   out.corr_id = (uint16_t(hdrbody[1]) << 8) | uint16_t(hdrbody[2]);
   out.body.assign(hdrbody.begin() + 3, hdrbody.end());
+  return true;
+}
+
+void route_to_queue(Frame f);
+
+// The server takes no frame while many replies wait for this child. So a write
+// that cannot go on takes the frames that came.
+bool write_exact(const void* in, size_t n) {
+  const uint8_t* p = static_cast<const uint8_t*>(in);
+  while (n > 0) {
+    ssize_t w = ::send(g_sock_fd, p, n, MSG_DONTWAIT);
+    if (w >= 0) {
+      p += w;
+      n -= static_cast<size_t>(w);
+      continue;
+    }
+    if (errno == EINTR) continue;
+    if (errno != EAGAIN && errno != EWOULDBLOCK) return false;
+    pollfd pfd{g_sock_fd, POLLIN | POLLOUT, 0};
+    if (::poll(&pfd, 1, -1) < 0 && errno != EINTR) return false;
+    if (pfd.revents & POLLIN) {
+      Frame f;
+      if (!read_frame(f)) return false;
+      route_to_queue(std::move(f));
+    }
+  }
   return true;
 }
 

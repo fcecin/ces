@@ -1124,4 +1124,55 @@ BOOST_AUTO_TEST_CASE(GossipFloodIsBounded) {
                       [&] { return h->instanceExists(instId); }));
 }
 
+// The replies that a program does not read stay below a bound in the server,
+// and the program gets all of them later, also when it writes much meanwhile.
+BOOST_AUTO_TEST_CASE(RepliesThatWaitAreBounded) {
+  const std::string path =
+    "/h/" + ownerKey.getPublicKeyHexStr() + "/greedy.lua";
+  uploadScript(path, R"LUA(
+local function hex(s)
+  return (s:gsub(".", function(c) return string.format("%02x", c:byte()) end))
+end
+local db = ces.store("/h/" .. hex(ces.owner_pubkey()) .. "/big.kv")
+db:create()
+db:put("k", string.rep("x", 1024 * 1024), 1000000)
+local got = 0
+for _ = 1, 100 do
+  ces.spawn(function() if #(db:get("k") or "") == 1048576 then got = got + 1 end end)
+end
+ces.spawn(function()
+  local t0 = ces.now()
+  while ces.now() - t0 < 3000000 do end
+  for _ = 1, 1000 do
+    ces.spawn(function() ces.client_send(string.rep("z", 8), "to nobody") end)
+  end
+end)
+function on_l2call() return tostring(got) end
+ces.run()
+)LUA");
+  const uint64_t pid = launchScript(path);
+  BOOST_REQUIRE(pid > 0);
+  BOOST_REQUIRE(waitInstanceConnected(*server, pid));
+
+  ComputeHandler* h = server->computeHandler();
+  size_t peak = 0;
+  const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(2500);
+  while (std::chrono::steady_clock::now() < end) {
+    peak = std::max(peak, h->testOutboxBytes(pid));
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  BOOST_CHECK_GT(peak, size_t{32} << 20);
+  BOOST_CHECK_LE(peak, size_t{70} << 20);
+
+  CesComputeClient cc;
+  cc.setServerPubkey(server->_serverKeyPair().getPublicKeyAsHash());
+  CES_REQUIRE_OK(cc.connect("localhost", rpcPort, ownerKey));
+  BOOST_CHECK(waitUntil([&] {
+    ces::Bytes rep;
+    return cc.call(pid, 0, {}, rep) == CES_OK &&
+           std::string(rep.begin(), rep.end()) == "100";
+  }));
+  cc.disconnect();
+}
+
 BOOST_AUTO_TEST_SUITE_END()

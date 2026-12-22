@@ -315,6 +315,8 @@ public:
   void testForceTick();
   void testForceIdleCheck();
   std::size_t testFloodDeliver(uint64_t pid, std::size_t count);
+  // Bytes that wait for the dedicated child of `pid`. Any thread.
+  std::size_t testOutboxBytes(uint64_t pid);
   uint16_t testInstanceClientPort(uint64_t pid);
   uint16_t testInstanceRpcPort(uint64_t pid);
   // True once the child of `pid` has connected its IPC socket. A deliver

@@ -353,9 +353,12 @@ constexpr uint8_t kWorkerTagStats     = 0xF5;
 // message is dropped silently — so shedding it when the child is behind
 // is correct, and it bounds server memory against a remote flood aimed at
 // a slow or non-reading program. Correctness-critical frames (API replies,
-// conn routing, bootstrap) ignore this cap; they are flow-controlled by
-// other means (request/response, RUDP windowing, one-shot).
+// conn routing, bootstrap) ignore this cap; kMaxOutboxBytes bounds the replies.
 constexpr size_t kMaxDeliverBacklog = 1024;
+
+// While more bytes than this wait for a child, the server takes no new frame
+// from it.
+constexpr size_t kMaxOutboxBytes = 64u * 1024u * 1024u;
 
 } // namespace
 namespace {
@@ -419,6 +422,8 @@ struct WorkerProc : std::enable_shared_from_this<WorkerProc> {
   bool dead = false;
   bool writing = false;
   std::deque<std::shared_ptr<ces::Bytes>> outbox;
+  size_t outboxBytes = 0;    // the sum of the outbox
+  bool readPaused = false;   // no read is armed (see kMaxOutboxBytes)
   std::array<uint8_t, 4> rxLenBuf{};
   ces::Bytes rxBodyBuf;
 
@@ -515,6 +520,8 @@ struct Instance : std::enable_shared_from_this<Instance> {
   // Lets bootstrap + deliver + api-reply interleave safely from
   // different call sites without torn frames.
   std::deque<std::shared_ptr<ces::Bytes>> outbox;
+  size_t outboxBytes = 0;    // the sum of the outbox
+  bool readPaused = false;   // no read is armed (see kMaxOutboxBytes)
   bool writing = false;
   // Inbound-frame read state.
   std::array<uint8_t, 4> rxLenBuf{};
@@ -1153,6 +1160,7 @@ void enqueueOutbound(std::shared_ptr<Instance> inst,
     return;
   }
   if (!inst->peer) return;
+  inst->outboxBytes += frame->size();
   inst->outbox.push_back(std::move(frame));
   kickOutboundIfIdle(inst);
 }
@@ -1167,12 +1175,19 @@ void kickOutboundIfIdle(std::shared_ptr<Instance> inst) {
     *inst->peer, boost::asio::buffer(*head),
     [inst, head](const boost::system::error_code& ec, std::size_t) {
       inst->writing = false;
-      if (!inst->outbox.empty()) inst->outbox.pop_front();
+      if (!inst->outbox.empty()) {
+        inst->outboxBytes -= inst->outbox.front()->size();
+        inst->outbox.pop_front();
+      }
       if (ec) {
         LOGDEBUG << "ipc write failed"
                  << VAR(inst->pid) << SVAR(ec.message());
         killByPid(*inst->owner, inst->pid);
         return;
+      }
+      if (inst->readPaused && inst->outboxBytes <= kMaxOutboxBytes) {
+        inst->readPaused = false;
+        startIpcReader(inst);
       }
       kickOutboundIfIdle(inst);
     });
@@ -1400,8 +1415,11 @@ void startIpcReader(std::shared_ptr<Instance> inst) {
           handleChildFrame(inst);
           // Re-arm only if the instance is still live AND still owns this socket
           // (teardown nulls inst->peer). startIpcReader re-checks inst->peer too.
-          if (inst->owner->instances_.count(inst->pid) && inst->peer == sock)
-            startIpcReader(inst);
+          // With a full outbox, the write that makes room arms the read.
+          if (inst->owner->instances_.count(inst->pid) && inst->peer == sock) {
+            if (inst->outboxBytes > kMaxOutboxBytes) inst->readPaused = true;
+            else startIpcReader(inst);
+          }
         });
     });
 }
@@ -3515,10 +3533,12 @@ std::shared_ptr<ces::Bytes> makeWorkerFrame(uint64_t instId, uint8_t tag,
 
 void handleWorkerDeath(std::shared_ptr<WorkerProc> w);
 void kickWorkerOutboundIfIdle(std::shared_ptr<WorkerProc> w);
+void startWorkerReader(std::shared_ptr<WorkerProc> w);
 
 void enqueueWorkerFrame(std::shared_ptr<WorkerProc> w,
                         std::shared_ptr<ces::Bytes> frame) {
   if (!w || w->dead || !w->sock || !w->connected) return;
+  w->outboxBytes += frame->size();
   w->outbox.push_back(std::move(frame));
   kickWorkerOutboundIfIdle(std::move(w));
 }
@@ -3533,12 +3553,19 @@ void kickWorkerOutboundIfIdle(std::shared_ptr<WorkerProc> w) {
       *sock, boost::asio::buffer(*head),
       [w, sock, head](const boost::system::error_code& ec, std::size_t) {
         w->writing = false;
-        if (!w->outbox.empty()) w->outbox.pop_front();
+        if (!w->outbox.empty()) {
+          w->outboxBytes -= w->outbox.front()->size();
+          w->outbox.pop_front();
+        }
         if (ec) {
           LOGWARNING << "worker ipc write failed"
                      << VAR(w->workerId) << SVAR(ec.message());
           handleWorkerDeath(w);
           return;
+        }
+        if (w->readPaused && w->outboxBytes <= kMaxOutboxBytes) {
+          w->readPaused = false;
+          startWorkerReader(w);
         }
         kickWorkerOutboundIfIdle(w);
       });
@@ -3782,7 +3809,11 @@ void startWorkerReader(std::shared_ptr<WorkerProc> w) {
                 return;
               }
               handleWorkerFrame(w);
-              if (!w->dead && w->sock == sock) startWorkerReader(w);
+              // With a full outbox, the write that makes room arms the read.
+              if (!w->dead && w->sock == sock) {
+                if (w->outboxBytes > kMaxOutboxBytes) w->readPaused = true;
+                else startWorkerReader(w);
+              }
             });
       });
 }
@@ -5889,6 +5920,17 @@ size_t ComputeHandler::testFloodDeliver(uint64_t pid, size_t count) {
     for (size_t i = 0; i < count; ++i)
       sendDeliverFrame(it->second, sender, payload.data(), payload.size());
     return it->second->outbox.size();
+  });
+}
+
+size_t ComputeHandler::testOutboxBytes(uint64_t pid) {
+  CesServer* server = server_;
+  if (!server) return 0;
+  auto ex = server->_rpcTaskIOExecutor();
+  if (!ex) return 0;
+  return runSync(ex, [&]() -> size_t {
+    auto it = instances_.find(pid);
+    return it == instances_.end() ? 0 : it->second->outboxBytes;
   });
 }
 
