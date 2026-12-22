@@ -190,7 +190,8 @@ struct FileExecResp {
 struct FileEvent {
   uint64_t seq = 0;
   uint64_t tsUs = 0;
-  std::string op;        // create | write | append | resize | kv_put | delete | quarantine | unquarantine
+  std::string op;        // create | write | append | resize | kv_put | seal | head_put |
+                         // delete | quarantine | unquarantine
   std::string name;      // CES path (/p/..., /f/..., /h/..., /s/...)
   uint64_t size = 0;
   std::string ownerHex;  // 64-hex owner pubkey (empty when unknown)

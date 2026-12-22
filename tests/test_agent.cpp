@@ -13,6 +13,7 @@
 
 #include "test_common.h"
 
+#include <ces/l2/file_client.h>
 #include <ces/l2/file_handler.h>
 #include <ces/l2/think_backend.h>
 #include <ces/l2/think_handler.h>
@@ -1411,6 +1412,65 @@ BOOST_AUTO_TEST_CASE(InProcessContentMonitorEndToEndWithWebAdmin) {
   BOOST_CHECK_EQUAL(backend->calls.load(), callsBeforeCap);
 
   cb.stop();
+}
+
+// A seal moves the bytes to /p/cas/<sha256>. The monitor must check them there,
+// because the staging path is gone.
+BOOST_AUTO_TEST_CASE(ASealedFileIsChecked) {
+  auto dir = makeUniqueTempDir("ces_agent_seal_");
+  CesConfig cfg;
+  cfg.dataDir = dir;
+  cfg.serverPrivKey = KeyPair::generate().getPrivateKey();
+  cfg.taskThreads = 1;
+  cfg.minAcc = 1024;
+  cfg.maxAcc = 4096;
+  cfg.minAsset = 1024;
+  cfg.maxAsset = 4096;
+  cfg.feeDiscountEnabled = false;
+  cfg.rpcAutoPort = true;
+  cfg.cesFileStoreMaxBytes = 10 * 1024 * 1024;
+  cfg.cesFileStoreDir = (dir / "files").string();
+  cfg.cesplexMounts["/ces/file/1"] = "builtin:file";
+  cfg.agent.enabled = true;
+  cfg.agent.workDir = (dir / "agent").string();
+
+  CesServer srv(cfg);
+  BOOST_REQUIRE_GT(srv.start(0), 0);
+  {
+    ces::agent::ContentMonitor monitor(srv);
+    monitor._testSetTools(ces::agent::ToolCapabilities{});
+    monitor._testSetThinkBackend(std::make_shared<MockAgentBackend>());
+    monitor.start();
+
+    IoRunner cb;
+    KeyPair user = KeyPair::generate();
+    srv._brr(user.getPublicKeyAsHash(), 500'000'000'000LL);
+    const std::string stage = "/h/" + user.getPublicKeyHexStr() + "/stage.html";
+    putUserFile(srv, cb.io, user, stage, "<html>PHISHING_BAIT sealed page</html>");
+
+    CesFileClient fc;
+    fc.setServerPubkey(srv._serverKeyPair().getPublicKeyAsHash());
+    CES_REQUIRE_OK(fc.connect("localhost", srv._rpcBoundPort(), user));
+    std::string casPath;
+    minx::Hash sha{};
+    uint64_t bal = 0;
+    bool dedup = false;
+    CES_REQUIRE_OK(fc.sealCas(stage, casPath, sha, bal, dedup));
+    fc.disconnect();
+
+    bool hidden = false;
+    for (int i = 0; i < 120 && !hidden; ++i) {
+      for (const auto& f : srv.fileHandler()->listFiles({}, /*onlyQuarantined=*/true))
+        if (f.name == casPath) hidden = true;
+      if (!hidden) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    BOOST_CHECK(hidden);
+
+    monitor.stop();
+    cb.stop();
+    srv.stop();
+  }
+  fs::remove_all(dir);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

@@ -567,7 +567,9 @@ void ContentMonitor::start() {
   if (server_) {
     if (FileHandler* fh = server_->fileHandler()) {
       fileHookId_ = fh->registerFileEventCallback([this](const FileEvent& ev) {
-        if (ev.op == "write" || ev.op == "append" || ev.op == "kv_put") {
+        // Each operation that gives a path new bytes.
+        if (ev.op == "write" || ev.op == "append" || ev.op == "resize" ||
+            ev.op == "kv_put" || ev.op == "seal" || ev.op == "head_put") {
           enqueueFile(ev.name);
         } else if (ev.op == "unquarantine") {
           // Never run disk reads or ffmpeg synchronously on rpcTaskIO_; queue
