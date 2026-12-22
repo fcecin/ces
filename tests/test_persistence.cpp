@@ -2066,4 +2066,44 @@ BOOST_AUTO_TEST_CASE(Asset_Buy_SurvivesCrash) {
   fs::remove_all(pDir, ec);
 }
 
+// A key name is on the disk when the server confirms it, also when flush_value
+// is above 0: after a crash another key could take a lost name.
+BOOST_AUTO_TEST_CASE(AKeyNameSurvivesACrashWithALargeFlushValue) {
+  fs::path pDir = makeUniqueTempDir("ces_keyname_crash");
+  minx::Hash sPriv;
+  sPriv.fill(0xEE);
+  KeyPair alice;
+  const minx::Hash key = alice.getPublicKeyAsHash();
+  const std::string word = "alice";
+  const ces::Bytes name(word.begin(), word.end());
+  {
+    CesServer srv(makeTestConfig(pDir, sPriv, /*flushVal=*/10000));
+    srv.start(0);
+    srv._brr(key, 1'000'000'000);
+    srv._drainLogic();
+    CES_REQUIRE_OK(srv.registerKeyName(key, name, 0));
+    srv._drainLogic();
+  }
+  {
+    CesServer srv(makeTestConfig(pDir, sPriv, /*flushVal=*/10000));
+    srv.start(0);
+    srv._drainLogic();
+    minx::Hash owner{};
+    BOOST_CHECK(srv.queryKeyNameByName(name, owner));
+    BOOST_CHECK(owner == key);
+    CES_CHECK_OK(srv.clearKeyName(key, 0));
+    srv._drainLogic();
+  }
+  {
+    CesServer srv(makeTestConfig(pDir, sPriv, /*flushVal=*/10000));
+    srv.start(0);
+    srv._drainLogic();
+    minx::Hash owner{};
+    BOOST_CHECK(!srv.queryKeyNameByName(name, owner));
+    srv.stop();
+  }
+  boost::system::error_code ec;
+  fs::remove_all(pDir, ec);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

@@ -3494,7 +3494,7 @@ uint8_t CesServer::registerKeyName(const minx::Hash& originKey,
 
   origin.debit(static_cast<uint64_t>(fee));
   accounts_.checkFlush();
-  keyNames_.checkFlush(1);
+  keyNames_.flushLog();   // another key can take a name that a crash loses
   checkAutoSnapshot();
   LOGTRACE << "registerKeyName ok";
   return CES_OK;
@@ -3520,7 +3520,7 @@ uint8_t CesServer::clearKeyName(const minx::Hash& originKey,
   }
   origin.debit(static_cast<uint64_t>(fee));
   accounts_.checkFlush();
-  keyNames_.checkFlush(1);
+  keyNames_.flushLog();   // another key can take a name that a crash loses
   checkAutoSnapshot();
   return CES_OK;
 }
