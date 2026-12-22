@@ -47,19 +47,18 @@ local START_S = math.floor(ces.start_time() / 1000000)
 
 -- Replay-protection bucket. Key = a deposit's identity (player pubkey +
 -- the ledger time of the transfer); presence means "already played." A
--- new transfer is a new key, so a new playable deposit. The bucket flips
--- on a BUCKET_TTL_S period and retains a marker for at least one period;
--- a deposit older than one period is rejected before we look, so a still-
--- playable deposit's marker is always still present.
+-- new transfer is a new key, so a new playable deposit. The bucket retains a
+-- marker for at least BUCKET_KEEP_S, which is longer than a deposit is playable.
 --
 -- Capacity is declared up front: max_entries x max_entry_bytes is the
 -- standing footprint the host bills against (feeBucketByteSec). About
 -- 64 bytes per entry, 100k entries -> ~6.4 MB. /s/ files are unmetered,
 -- so the bill is a no-op for the bottomless server account.
-local BUCKET_TTL_S = 7200      -- one bucket flip period == the play window
+local BUCKET_TTL_S = 7200      -- the play window of a deposit
+local BUCKET_KEEP_S = BUCKET_TTL_S + 60
 local BUCKET_MAX_E = 100000    -- recent deposits tracked at once
 local BUCKET_MAX_B = 64        -- bytes per entry (key + value)
-local consumed = ces.bucket_new(BUCKET_TTL_S, BUCKET_MAX_E, BUCKET_MAX_B)
+local consumed = ces.bucket_new(BUCKET_KEEP_S, BUCKET_MAX_E, BUCKET_MAX_B)
 if not consumed then
   error("/s/dice.lua: failed to allocate bucket cache")
 end
@@ -166,8 +165,8 @@ local function pending_bet(conn)
     return 0, "your deposit predates this dice instance; send a fresh transfer.", nil
   end
 
-  -- now - deposit_time must be within one bucket flip period. Past that, the
-  -- marker may have aged out, so we can no longer prove the deposit unplayed.
+  -- now - deposit_time must be within the play window. Past that, the marker
+  -- may have aged out, so we can no longer prove the deposit unplayed.
   local now_s = math.floor(ces.now() / 1000000)
   if now_s - t > BUCKET_TTL_S then
     return 0, "your deposit is too old to play (over " ..

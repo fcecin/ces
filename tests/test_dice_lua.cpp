@@ -140,10 +140,11 @@ struct ServerOps {
 // house pubkey out of the greeting, and bankroll the house so heads payouts
 // (2N) can clear. Returns the house key.
 minx::Hash diceSetup(LuaConnFixture& fx, PlexLuaPeer& peer,
-                     PlexLineReader& rd) {
+                     PlexLineReader& rd,
+                     const std::string& source = readDiceSource()) {
   const std::string path =
     "/h/" + fx.ownerKey.getPublicKeyHexStr() + "/dice.lua";
-  fx.uploadScript(path, readDiceSource());
+  fx.uploadScript(path, source);
   uint64_t instId = fx.launchScript(path);
   BOOST_REQUIRE(instId > 0);
   // Wait for (a) set_listener arming the accept gate and (b) the dice's
@@ -279,6 +280,48 @@ BOOST_AUTO_TEST_CASE(HeadsPaysTwoNFromHouse) {
   BOOST_CHECK_MESSAGE(
     sawHeads, "no heads in 16 fair flips — payout path likely broken");
 
+  peer.closeStream();
+}
+
+// The cache must know a played deposit for as long as the deposit is playable. The
+// window is 2 s here. The first lookup after a pause of two periods starts a new
+// period, so the test chooses where the period starts.
+BOOST_AUTO_TEST_CASE(APlayedDepositStaysPlayedForItsWholeWindow) {
+  std::string src = readDiceSource();
+  const std::string window = "BUCKET_TTL_S = 7200";
+  const size_t at = src.find(window);
+  BOOST_REQUIRE(at != std::string::npos);
+  src.replace(at, window.size(), "BUCKET_TTL_S = 2");
+
+  ServerOps ops(*server);
+  PlexLuaPeer peer;
+  PlexLineReader rd(peer);
+  const minx::Hash house = diceSetup(*this, peer, rd, src);
+  const minx::Hash userPub = userKey.getPublicKeyAsHash();
+  auto sleepTo = [](uint64_t us) {
+    BOOST_REQUIRE(waitUntil([&] { return getMicrosSinceEpoch() >= us; },
+                            kTestWaitLimit, std::chrono::milliseconds(1)));
+  };
+
+  // S is a whole second, more than two periods after the last lookup.
+  const uint64_t S = (getMicrosSinceEpoch() / 1'000'000 + 5) * 1'000'000;
+  sleepTo(S + 300'000);
+  CES_REQUIRE_OK(ops.deposit(userPub, house, 1));
+  sleepTo(S + 600'000);
+  BOOST_REQUIRE_EQUAL(readAvailable(peer, rd), 1);      // a period starts here
+
+  sleepTo(S + 2'100'000);                               // it ends at S + 2.6 s
+  CES_REQUIRE_OK(ops.deposit(userPub, house, kBet));
+  const std::string first = playOnce(peer, rd);
+  BOOST_REQUIRE_MESSAGE(first.find("heads") != std::string::npos ||
+                        first.find("tails") != std::string::npos, first);
+
+  // The mark goes at S + 4.6 s. The age of the deposit is 2 whole seconds until S + 5 s.
+  sleepTo(S + 4'750'000);
+  const std::string again = playOnce(peer, rd);
+  BOOST_CHECK_MESSAGE(again.find("heads") == std::string::npos &&
+                      again.find("tails") == std::string::npos,
+                      "a played deposit was played again: " + again);
   peer.closeStream();
 }
 
