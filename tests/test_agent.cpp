@@ -1579,6 +1579,14 @@ BOOST_AUTO_TEST_CASE(InProcessContentMonitorEndToEndWithWebAdmin) {
     }
   } guard{web, webIO, webThread, srv, monitor, dir};
 
+  // A push of the monitor does not replace a policy text that is not saved.
+  {
+    const std::string page = localHttp(webPort, "GET", "/").body;
+    BOOST_CHECK(page.find("document.activeElement!==polEl") == std::string::npos);
+    BOOST_CHECK(page.find("polEl.value===agPolShown") != std::string::npos);
+    BOOST_CHECK(page.find("t.value===helloShown") != std::string::npos);
+  }
+
   IoRunner cb;
   KeyPair user = KeyPair::generate();
   srv._brr(user.getPublicKeyAsHash(), 500'000'000'000LL);

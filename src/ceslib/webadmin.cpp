@@ -3302,15 +3302,18 @@ function renderLogs(){const flt=$('#logFilter').value.toLowerCase(),lvl=+$('#log
 function clearLogs(){logLines=[];renderLogs();}
 
 /* hello */
-let helloMax=160;
+let helloMax=160,helloShown;   // helloShown: the text that the server gave the editor
 async function loadHello(){try{const d=await api('/api/hello');helloMax=d.max||160;$('#helloMax').textContent=helloMax;
-  $('#helloText').value=d.hello||'';helloCount();
+  // A text that the operator typed and did not save stays.
+  const t=$('#helloText');
+  if(helloShown===undefined||t.value===helloShown){t.value=d.hello||'';helloShown=t.value;}
+  helloCount();
   $('#helloState').textContent=d.fileExists?'hello.txt exists on disk.':'No hello.txt yet — saving will create it.';}catch(e){}}
 function utf8len(s){return new TextEncoder().encode(s).length;}
 function helloCount(){const n=utf8len($('#helloText').value);const el=$('#helloBytes');el.textContent=n+' / '+helloMax+' bytes';
   el.style.color=n>helloMax?'var(--danger)':'var(--muted)';}
 async function helloSave(){const r=await post('/api/hello_save',{text:$('#helloText').value});
-  if(r.ok){$('#helloText').value=r.hello;helloCount();toast('hello saved ('+r.bytes+' bytes)','ok');$('#helloState').textContent='Saved to hello.txt.';}
+  if(r.ok){const t=$('#helloText');t.value=r.hello;helloShown=t.value;helloCount();toast('hello saved ('+r.bytes+' bytes)','ok');$('#helloState').textContent='Saved to hello.txt.';}
   else toast(r.error||'failed','err');}
 async function helloLoad(){const r=await post('/api/hello_load',{});
   if(r.ok){$('#helloText').value=r.hello;helloCount();toast(r.fileExists?'loaded from file':'no file on disk',r.fileExists?'ok':'');}
@@ -3681,7 +3684,7 @@ async function fileQuarAct(name,action,after){
 )DASH"
 #ifdef CES_AGENT
 R"DASH(/* agent (in-process content monitor) */
-let agLoaded=false;
+let agLoaded=false,agPolicy,agPolShown;   // the policy of the server, and the text that it gave the editor
 async function loadAgents(){
   if(wsOk&&agLoaded)return;
   let d;try{d=await api('/api/agent');}catch(e){return;}
@@ -3742,8 +3745,12 @@ function renderAgents(d){
     actEl.scrollTop=actEl.scrollHeight;
   }
   const polEl=$('#agPol');
-  if(polEl&&document.activeElement!==polEl&&d.policy!==undefined&&polEl.value!==d.policy){
-    polEl.value=d.policy;
+  // A new policy goes into the editor, but not over a text that is not saved: a
+  // push comes at each moment, also during the click on Save.
+  if(polEl&&d.policy!==undefined&&d.policy!==agPolicy){
+    agPolicy=d.policy;
+    if(agPolShown===undefined||polEl.value===agPolShown||polEl.value===d.policy){
+      polEl.value=d.policy;agPolShown=polEl.value;}
   }
   const pipeEl=$('#agPipe');
   if(pipeEl&&d.pipeline){
@@ -3775,6 +3782,7 @@ async function agSendChat(){
 async function agCmd(cmd,arg){
   try{
     const r=await post('/api/agent_cmd',{cmd,arg:arg||''},35000);
+    if(r.ok&&cmd==='reset_policy'){const ta=$('#agPol');if(ta){ta.value=r.policy;agPolShown=ta.value;}}
     toast(r.ok?(cmd+' ok'):(r.error||cmd+' failed'),r.ok?'ok':'err');
     if(!wsOk)loadAgents();
   }catch(e){toast('agent command failed','err');}
