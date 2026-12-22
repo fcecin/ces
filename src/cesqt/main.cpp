@@ -4256,11 +4256,17 @@ public:
 
 protected:
   void closeEvent(QCloseEvent* e) override {
-    if (trayIcon_ && trayIcon_->isVisible()) {
+    // Hide only when a tray is there to come back from. isVisible() is true
+    // also on a desktop with no tray.
+    if (trayIcon_ && trayIcon_->isVisible() &&
+        QSystemTrayIcon::isSystemTrayAvailable()) {
       hide();
       e->ignore();
     } else {
       e->accept();
+      // The program does not end with its last window (see main), and nobody
+      // could open this one again.
+      QTimer::singleShot(0, qApp, &QApplication::quit);
     }
   }
 
