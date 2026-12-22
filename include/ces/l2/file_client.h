@@ -111,6 +111,9 @@ public:
   // Deposit up to `amount` into a file's program account. When `targetBalance`
   // is set, the server rolls rent forward and deposits only the shortfall up
   // to `*targetBalance` (capped at `amount`), preventing concurrent over-fill.
+  // Note: older servers ignore trailing target bytes; callers using
+  // `targetBalance` should first verify `builtin_info("file")` advertises
+  // `depositTarget == "1"` (as `cesh` CLI and RPC do).
   uint8_t deposit(const std::string& name,
                   uint64_t amount, uint64_t& outFileBalance,
                   std::optional<uint64_t> targetBalance = std::nullopt);
@@ -128,9 +131,10 @@ public:
   // signer may submit and pay its rent; the server verifies the signature of
   // `<pubkey>` (65-byte native ces::Signature: 1-byte SigType + 64-byte raw)
   // and accepts strictly newer `(seqMs, sha256)` heads than any currently-stored
-  // head (or deposits up to `targetBalance` idempotently when equal). Note: once
-  // a head expires via rent GC, its sidecar is removed and a previously signed
-  // envelope may be resubmitted.
+  // head (or deposits up to `targetBalance` idempotently when equal).
+  // `targetBalance == 0` disables capping (the full `deposit` is applied). Note:
+  // once a head expires via rent GC, its sidecar is removed and a previously
+  // signed envelope may be resubmitted.
   uint8_t headPut(const std::string& name,
                   uint64_t seqMs,
                   uint64_t deposit,

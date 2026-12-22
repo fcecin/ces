@@ -1647,6 +1647,51 @@ BOOST_AUTO_TEST_CASE(CasSealHeadPutAndTargetDeposit) {
         {"sig", signHead(owner, "profile", newerMs + 5000, pl2)}, {"data", pl2}}),
         "QUARANTINED", true);
   }
+
+  // 12. Underfunded new head fails with INSUFFICIENT_BALANCE before creating
+  //     any /p/key/<pub>/ directory on disk and bills feeQuery.
+  {
+    KeyPair fresh;
+    const std::string freshPath = "/p/key/" + fresh.getPublicKeyHexStr() + "/spam";
+    server->fileHandler()->_testPinRentBp(10000);
+    server->_drainLogic();
+    const int64_t balBefore =
+        server->_l2ProgramAccountBalanceSync(owner.getPublicKeyAsHash());
+    rpc->err("file_head_put", p({
+        {"path", freshPath}, {"seq_ms", nowMs}, {"deposit", 0},
+        {"sig", signHead(fresh, "spam", nowMs, pl1)}, {"data", pl1}}),
+        "INSUFFICIENT_BALANCE", true);
+    server->fileHandler()->_testPinRentBp(0);
+    server->_drainLogic();
+    const int64_t balAfter =
+        server->_l2ProgramAccountBalanceSync(owner.getPublicKeyAsHash());
+    BOOST_CHECK_LT(balAfter, balBefore);
+    const fs::path pubDir = fs::path(cfg.cesFileStoreDir) / "p" / "key" / fresh.getPublicKeyHexStr();
+    BOOST_CHECK(!fs::exists(pubDir));
+  }
+
+  // 13. Target deposit that cannot cover overdue rent rejects with INSUFFICIENT_BALANCE
+  //     without debiting caller's deposit.
+  {
+    const std::string odBody(2 * 1024 * 1024, 'O');
+    const std::string odStage = home() + "overdue_short.bin";
+    rpc->ok("file_put", p({{"path", odStage}, {"data", odBody}, {"deposit", 50'000'000}}));
+    json::object sealed = rpc->ok("file_seal", p({{"path", odStage}}));
+    const std::string odCas = str(sealed, "remote");
+    std::array<uint8_t, 32> progPk{};
+    BOOST_REQUIRE(server->fileHandler()->readProgramPubkey(odCas, progPk));
+    server->_drainLogic();
+    const int64_t curBal = server->_l2ProgramAccountBalanceSync(progPk);
+    BOOST_REQUIRE_GT(curBal, 1);
+    BOOST_REQUIRE(server->_l2DebitProgramAccountSync(progPk, curBal - 1).ok);
+    server->fileHandler()->_testPinRentBp(65000);
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    rpc->err("file_deposit", p({
+        {"path", odCas}, {"amount", 10}, {"target_balance", 1000}}),
+        "INSUFFICIENT_BALANCE", true);
+    server->fileHandler()->_testPinRentBp(0);
+    BOOST_CHECK_EQUAL(server->_l2ProgramAccountBalanceSync(progPk), 1);
+  }
 }
 
 BOOST_AUTO_TEST_SUITE_END()
