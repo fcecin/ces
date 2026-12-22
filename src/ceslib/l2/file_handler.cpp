@@ -717,39 +717,26 @@ bool isReservedPublicPath(const std::string& name) {
          name == "/p/key" || name.rfind("/p/key/", 0) == 0;
 }
 
-// Per-path reader/writer guard: `shared=true` allows concurrent READ/STAT
-// without contending with each other while still excluding writers/seals;
-// `shared=false` acquires an exclusive lock blocking readers and other writers.
+// Exclusive per-path guard serializing mutations, GC, quarantine, and
+// reserved-zone (/p/cas/, /p/key/) READ/STAT rent-advance sidecar writes.
 struct SealPathGuard {
   FileHandler* fh = nullptr;
   std::string path;
-  bool shared = false;
   bool locked = false;
-  SealPathGuard(FileHandler* f, std::string p, bool acquire = true, bool isShared = false)
-      : fh(f), path(std::move(p)), shared(isShared) {
+  SealPathGuard(FileHandler* f, std::string p, bool acquire = true)
+      : fh(f), path(std::move(p)) {
     if (!fh || !acquire) return;
     tryLockOnce();
   }
   bool tryLockOnce() {
     if (locked || !fh) return locked;
     std::lock_guard<std::mutex> lk(fh->sealMutex_);
-    if (shared) {
-      if (fh->sealingPaths_.count(path) == 0) {
-        fh->pathReadCounts_[path] += 1;
-        locked = true;
-        return true;
-      }
-      return false;
-    } else {
-      auto rit = fh->pathReadCounts_.find(path);
-      const bool hasReaders = (rit != fh->pathReadCounts_.end() && rit->second > 0);
-      if (fh->sealingPaths_.count(path) == 0 && !hasReaders) {
-        fh->sealingPaths_.insert(path);
-        locked = true;
-        return true;
-      }
-      return false;
+    if (fh->sealingPaths_.count(path) == 0) {
+      fh->sealingPaths_.insert(path);
+      locked = true;
+      return true;
     }
+    return false;
   }
   bool tryAcquireWait(int attempts = 4, int sleepMs = 25) {
     if (locked || !fh) return locked;
@@ -763,15 +750,7 @@ struct SealPathGuard {
   ~SealPathGuard() {
     if (locked && fh) {
       std::lock_guard<std::mutex> lk(fh->sealMutex_);
-      if (shared) {
-        auto it = fh->pathReadCounts_.find(path);
-        if (it != fh->pathReadCounts_.end()) {
-          if (it->second <= 1) fh->pathReadCounts_.erase(it);
-          else it->second -= 1;
-        }
-      } else {
-        fh->sealingPaths_.erase(path);
-      }
+      fh->sealingPaths_.erase(path);
     }
   }
   SealPathGuard(const SealPathGuard&) = delete;
@@ -2230,7 +2209,7 @@ ReadOutcome readCore(CesServer* server, const std::string& name,
   if (name.size() > 1 && name[1] == 'm' && !(ownPrivate && ownMailPath(name, caller)))
     return { CES_ERROR_NOT_OWNER, {} };
   const bool reservedPath = isReservedPublicPath(name);
-  SealPathGuard pathGuard(server->fileHandler(), name, /*acquire=*/false, /*isShared=*/true);
+  SealPathGuard pathGuard(server->fileHandler(), name, /*acquire=*/false);
   if (reservedPath && !pathGuard.tryAcquireWait(4, 15)) return { CES_ERROR_BUSY, {} };
   const auto& cfg = server->_config();
   auto sPath = resolveSidecarPath(cfg.cesFileStoreDir, name);
@@ -2619,7 +2598,7 @@ StatOutcome statCore(CesServer* server, const std::string& name,
   if (name.size() > 1 && name[1] == 'm' && !(privateOwner && ownMailPath(name, *privateOwner)))
     return { CES_ERROR_NOT_OWNER, {}, 0, 0, 0, 0, 0 };
   const bool reservedPath = isReservedPublicPath(name);
-  SealPathGuard pathGuard(server->fileHandler(), name, /*acquire=*/false, /*isShared=*/true);
+  SealPathGuard pathGuard(server->fileHandler(), name, /*acquire=*/false);
   if (reservedPath && !pathGuard.tryAcquireWait(4, 15)) return { CES_ERROR_BUSY, {}, 0, 0, 0, 0, 0 };
   const auto& cfg = server->_config();
   auto sPath = resolveSidecarPath(cfg.cesFileStoreDir, name);
@@ -3539,9 +3518,9 @@ uint64_t gcReclaim(CesServer* server, const std::string& dir, int64_t feeRent,
       // an empty one).
       if (isServerZone(s.name)) return;
       if (s.type == kFileTypeKv) return;
-      // Skip paths currently locked by an active SEAL / HEAD_PUT / DEPOSIT / WRITE / READ
+      // Skip paths currently locked by an active mutation or reserved-zone READ/STAT
       // and re-read sidecar under lock so GC never races with an in-flight commit or rescue.
-      SealPathGuard gcGuard(server ? server->fileHandler() : nullptr, s.name, /*acquire=*/true, /*isShared=*/false);
+      SealPathGuard gcGuard(server ? server->fileHandler() : nullptr, s.name, /*acquire=*/true);
       if (server && server->fileHandler() && !gcGuard.locked) return;
       if (!readSidecar(sp, s)) return;
       // The same price as the rent charge (owedRentOf), and the credits
@@ -4185,6 +4164,8 @@ SealOutcome sealCasCore(CesServer* server, const std::string& sourceName,
 
   Sidecar dstSc{};
   bool dstExists = readSidecar(dstSPath, dstSc);
+  bool hasSalvagedProg = false;
+  minx::Hash salvagedProg{};
   if (dstExists) {
     if (dstSc.quarantined) return { CES_ERROR_QUARANTINED, false, {}, 0 };
     if (!chargeRentOrDelete(server, dstCPath, dstSPath, dstSc, cfg.feeFileRent, cfg.cesFileStoreDir)) {
@@ -4200,7 +4181,12 @@ SealOutcome sealCasCore(CesServer* server, const std::string& sourceName,
                             dstSc.type == kFileTypeFlat &&
                             dstSc.size == sc.size;
       if (!validCas) {
-        refundProgramAccountToOwner(server, dstSc);
+        if (!isNonZero32(dstSc.owner_pubkey) && sidecarHasProgramAccount(dstSc)) {
+          std::memcpy(salvagedProg.data(), dstSc.program_pubkey.data(), 32);
+          hasSalvagedProg = true;
+        } else {
+          refundProgramAccountToOwner(server, dstSc);
+        }
         removeMeteredFile(server, cfg.cesFileStoreDir, dstCPath, dstSPath, dstSc);
         dstExists = false;
       }
@@ -4232,8 +4218,9 @@ SealOutcome sealCasCore(CesServer* server, const std::string& sourceName,
   if (conflictRc != CES_OK) { refundHashCost(); return { conflictRc, false, {}, 0 }; }
 
   // Create fresh ownerless CAS entry with a brand-new program account (never
-  // share program_pubkey with the staging file!). Transfer balance BEFORE
-  // publishing the sidecar so GC can never observe a 0-balance newly sealed file.
+  // share program_pubkey with the staging file!). Persist and fsync the sidecar
+  // BEFORE transferring balance so a crash never strands funds in an unpersisted
+  // key; `dstGuard` keeps gcReclaim away from the path until return.
   ces::KeyPair kp = ces::KeyPair::generate();
   minx::Hash dstProg = kp.getPublicKeyAsHash();
   minx::Hash dstPriv = kp.getPrivateKey();
@@ -4241,37 +4228,8 @@ SealOutcome sealCasCore(CesServer* server, const std::string& sourceName,
   std::filesystem::create_directories(dstCPath.parent_path(), ec);
   if (ec) { refundHashCost(); return { CES_ERROR_INTERNAL, false, {}, 0 }; }
 
-  uint64_t movedBal = 0;
-  uint64_t newBal = 0;
-  bool txnRan = false;
-  server->_l2Transact([&](ces::LedgerTxn& t) {
-    int64_t sbal = t.balance(srcProg);
-    if (sbal > 0) {
-      t.debitAccount(srcProg, static_cast<uint64_t>(sbal));
-      t.credit(dstProg, sbal);
-      movedBal = static_cast<uint64_t>(sbal);
-    }
-    newBal = static_cast<uint64_t>(std::max<int64_t>(t.balance(dstProg), 0));
-    txnRan = true;
-  });
-  if (!txnRan) { refundHashCost(); return { CES_ERROR_INTERNAL, false, {}, 0 }; }
-
-  auto rollbackMoved = [&]() {
-    if (movedBal > 0) {
-      server->_l2Transact([&](ces::LedgerTxn& t) {
-        int64_t dbal = t.balance(dstProg);
-        uint64_t rev = std::min<uint64_t>(static_cast<uint64_t>(std::max<int64_t>(dbal, 0)), movedBal);
-        if (rev > 0) {
-          t.debitAccount(dstProg, rev);
-          t.credit(srcProg, static_cast<int64_t>(rev));
-        }
-      });
-    }
-    refundHashCost();
-  };
-
   std::filesystem::rename(tmpC, dstCPath, ec);
-  if (ec) { rollbackMoved(); return { CES_ERROR_INTERNAL, false, {}, 0 }; }
+  if (ec) { refundHashCost(); return { CES_ERROR_INTERNAL, false, {}, 0 }; }
   tmpGuard.armed = false;
   fsyncParentDirBestEffort(dstCPath);
 
@@ -4293,11 +4251,36 @@ SealOutcome sealCasCore(CesServer* server, const std::string& sourceName,
 
   if (!writeSidecar(dstSPath, nsc)) {
     std::filesystem::remove(dstCPath, ec);
-    rollbackMoved();
+    refundHashCost();
     return { CES_ERROR_INTERNAL, false, {}, 0 };
   }
   fsyncPathBestEffort(dstSPath);
   fsyncParentDirBestEffort(dstSPath);
+
+  uint64_t newBal = 0;
+  bool txnRan = false;
+  server->_l2Transact([&](ces::LedgerTxn& t) {
+    int64_t sbal = t.balance(srcProg);
+    if (sbal > 0) {
+      t.debitAccount(srcProg, static_cast<uint64_t>(sbal));
+      t.credit(dstProg, sbal);
+    }
+    if (hasSalvagedProg) {
+      int64_t oldBal = t.balance(salvagedProg);
+      if (oldBal > 0) {
+        t.debitAccount(salvagedProg, static_cast<uint64_t>(oldBal));
+        t.credit(dstProg, oldBal);
+      }
+    }
+    newBal = static_cast<uint64_t>(std::max<int64_t>(t.balance(dstProg), 0));
+    txnRan = true;
+  });
+  if (!txnRan) {
+    std::filesystem::remove(dstSPath, ec);
+    std::filesystem::remove(dstCPath, ec);
+    refundHashCost();
+    return { CES_ERROR_INTERNAL, false, {}, 0 };
+  }
 
   indexSidecar(fh, nsc);
   {
@@ -4512,7 +4495,8 @@ HeadPutOutcome headPutCore(CesServer* server, const std::string& name,
         estSpend = (targetBalance > curBal) ? std::min<uint64_t>(deposit, targetBalance - curBal) : 0;
       }
       const uint64_t estTotal = addAmounts(addAmounts(cfg.feeQuery, writeCost), estSpend);
-      canAffordFull = t.balance(caller) >= static_cast<int64_t>(estTotal);
+      const int64_t cbal = t.balance(caller);
+      canAffordFull = (cbal >= 0 && static_cast<uint64_t>(cbal) >= estTotal);
     });
     if (!canAffordFull) {
       billQueryOnly();
@@ -5893,12 +5877,16 @@ bool FileHandler::unquarantineFile(const std::string& name) {
     }
     auto cPath = resolveContentPath(dir, name);
     std::error_code qec;
+    auto cst = std::filesystem::status(cPath, qec);
+    const bool contentMissing =
+        (cst.type() == std::filesystem::file_type::not_found &&
+         (!qec || qec == std::errc::no_such_file_or_directory));
     // If GC already stripped content bytes from a rent-expired quarantined reserved stub
-    // (size == 0 or content missing), remove the stub instead of restoring an unreadable 0-byte file!
-    if (isReservedPublicPath(name) &&
-        (sc.size == 0 || !std::filesystem::is_regular_file(cPath, qec))) {
-      std::filesystem::remove(cPath, qec);
-      std::filesystem::remove(sPath, qec);
+    // (size == 0 or content confirmed missing — never on transient EIO!), remove the stub
+    // cleanly via removeMeteredFile so store-meta totals stay exact.
+    if (isReservedPublicPath(name) && (sc.size == 0 || contentMissing)) {
+      refundProgramAccountToOwner(server_, sc);
+      removeMeteredFile(server_, dir, cPath, sPath, sc);
       {
         std::lock_guard lk(quarantineIndexMutex_);
         quarantinedFiles_.erase(name);
@@ -6377,25 +6365,6 @@ void FileHandler::startupReconcile() {
   std::unordered_map<std::string, std::string> pathToProg;
   std::unordered_map<std::string, std::string> pathToOwner;
   std::unordered_map<std::string, std::map<std::string, ServiceMeta>> svcByOwner;
-  // Sweep leftover crash temp/backup files from interrupted SEAL / HEAD_PUT commits.
-  for (const char* sub : {"p/cas", "p/key"}) {
-    std::error_code swec;
-    std::filesystem::path root = std::filesystem::path(dir) / sub;
-    if (!std::filesystem::is_directory(root, swec)) continue;
-    for (auto it = std::filesystem::recursive_directory_iterator(
-             root, std::filesystem::directory_options::skip_permission_denied, swec);
-         !swec && it != std::filesystem::recursive_directory_iterator();
-         it.increment(swec)) {
-      if (!it->is_regular_file(swec)) continue;
-      const std::string fn = it->path().filename().string();
-      if (fn.rfind(".cas.tmp.", 0) == 0 ||
-          fn.find(".head.tmp.") != std::string::npos ||
-          fn.find(".head.bak.") != std::string::npos) {
-        std::error_code rmec;
-        std::filesystem::remove(it->path(), rmec);
-      }
-    }
-  }
   walkFileStore(dir, [&](const std::filesystem::path& sp,
                          const std::filesystem::path& cp, Sidecar& s) {
     // Evict any pre-upgrade squatted/unsealed files under /p/cas/ or /p/key/
@@ -6413,10 +6382,33 @@ void FileHandler::startupReconcile() {
         std::filesystem::remove(sp, rmec);
         return;
       }
-      // Crash-recovery self-heal for /p/key/ heads: if a crash occurred between
-      // content rename and writeSidecar, rebuild the sidecar from the verified
-      // signed envelope on disk so seq/sha/size never drift out of sync.
+      // Crash-recovery self-heal for /p/key/ heads:
+      // 1) If content is missing (crash mid-rollback), restore matching `.head.bak.*` BEFORE sweeping!
+      // 2) If content differs from sidecar (crash between rename and writeSidecar), rebuild sidecar
+      //    from the verified signed envelope on disk.
       if (!isCas) {
+        std::error_code existEc;
+        if (!std::filesystem::is_regular_file(cp, existEc)) {
+          const std::string bakPrefix = cp.filename().string() + ".head.bak.";
+          std::error_code itEc;
+          for (auto it = std::filesystem::directory_iterator(cp.parent_path(), itEc);
+               !itEc && it != std::filesystem::directory_iterator();
+               it.increment(itEc)) {
+            const std::string fn = it->path().filename().string();
+            if (fn.rfind(bakPrefix, 0) != 0) continue;
+            std::ifstream bf(it->path(), std::ios::binary);
+            if (!bf) continue;
+            std::string bbytes((std::istreambuf_iterator<char>(bf)),
+                               std::istreambuf_iterator<char>());
+            minx::Hash bHash = ces::sha256(
+                reinterpret_cast<const uint8_t*>(bbytes.data()), bbytes.size());
+            if (bbytes.size() == s.size && bHash == s.program_hash) {
+              std::error_code rnec;
+              std::filesystem::rename(it->path(), cp, rnec);
+              if (!rnec) break;
+            }
+          }
+        }
         std::ifstream cf(cp, std::ios::binary);
         if (cf) {
           std::string bytes((std::istreambuf_iterator<char>(cf)),
@@ -6502,6 +6494,26 @@ void FileHandler::startupReconcile() {
     if (s.quarantined && !isMailZone(s.name))
       qIndex[s.name] = sidecarToAdminInfo(s);
   });
+  // Sweep leftover crash temp/backup files from interrupted SEAL / HEAD_PUT commits
+  // AFTER walkFileStore has restored any needed `.head.bak.*` recovery backups.
+  for (const char* sub : {"p/cas", "p/key"}) {
+    std::error_code swec;
+    std::filesystem::path root = std::filesystem::path(dir) / sub;
+    if (!std::filesystem::is_directory(root, swec)) continue;
+    for (auto it = std::filesystem::recursive_directory_iterator(
+             root, std::filesystem::directory_options::skip_permission_denied, swec);
+         !swec && it != std::filesystem::recursive_directory_iterator();
+         it.increment(swec)) {
+      if (!it->is_regular_file(swec)) continue;
+      const std::string fn = it->path().filename().string();
+      if (fn.rfind(".cas.tmp.", 0) == 0 ||
+          fn.find(".head.tmp.") != std::string::npos ||
+          fn.find(".head.bak.") != std::string::npos) {
+        std::error_code rmec;
+        std::filesystem::remove(it->path(), rmec);
+      }
+    }
+  }
   {
     std::lock_guard qlk(quarantineIndexMutex_);
     quarantinedFiles_ = std::move(qIndex);

@@ -510,11 +510,11 @@ public:
   std::unordered_map<std::string, std::string> pathToProgramPubkeyHex_;
   std::unordered_map<std::string, std::string> pathToOwnerHex_;
   std::unordered_map<std::string, std::map<std::string, ServiceMeta>> servicesByOwner_;
-  // Reader/writer per-path lock serializing exclusive mutations (SEAL, HEAD_PUT,
-  // WRITE, DEPOSIT, GC, quarantine) while allowing concurrent shared READ/STAT.
+  // Exclusive per-path lock serializing mutations (SEAL, HEAD_PUT, WRITE,
+  // DEPOSIT, WITHDRAW, SET_PRICE, DELETE, APPEND, RESIZE, GC, quarantine)
+  // and reserved-zone (/p/cas/, /p/key/) READ/STAT rent-advance writes.
   std::mutex sealMutex_;
   std::unordered_set<std::string> sealingPaths_;
-  std::unordered_map<std::string, uint32_t> pathReadCounts_;
   std::unique_ptr<FileKvCache> kv_;
 
 private:
