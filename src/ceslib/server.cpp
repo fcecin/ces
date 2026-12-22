@@ -1381,13 +1381,14 @@ CesServer::CesServer(const CesConfig& config)
   //                   network bandwidth, not SSD work). The remainder
   //                   covers the SSD's read-bandwidth-share — a small
   //                   floor since reads have no wear cost.
-  // Zero values derive the default; minimum clamp of 1 prevents
-  // free ops when feeAsset is tuned unusually low in tests.
-  if (cfg_.feeFileRent == 0) {
+  // A negative value (-1 in the config) derives the default. Its clamp of 1
+  // prevents free ops when feeAsset is tuned unusually low in tests. An explicit
+  // 0 is a price, as in _setConfigKnob: free.
+  if (cfg_.feeFileRent < 0) {
     cfg_.feeFileRent = static_cast<int64_t>(cfg_.feeAsset) / 100 / 256;
     if (cfg_.feeFileRent == 0) cfg_.feeFileRent = 1;
   }
-  if (cfg_.feeFileWrite == 0) {
+  if (cfg_.feeFileWrite < 0) {
     // The network share is billed separately via feeNetKiBReceived
     // against the body bytes. Wear stays heavy: WRITE pays ~9x
     // per-byte-day rent per KB, vs READ's ~0.125x, preserving NAND's
@@ -1395,7 +1396,7 @@ CesServer::CesServer(const CesConfig& config)
     cfg_.feeFileWrite = cfg_.feeFileRent * 9;
     if (cfg_.feeFileWrite == 0) cfg_.feeFileWrite = 1;
   }
-  if (cfg_.feeFileRead == 0) {
+  if (cfg_.feeFileRead < 0) {
     // The network share is billed separately via feeNetKiBSent. What
     // remains here is the SSD read-bandwidth share — a small floor (no
     // wear, no replacement cost, just bus time and power).
@@ -1440,22 +1441,23 @@ CesServer::CesServer(const CesConfig& config)
   // feeQuery default lives in the BASE_FEE_QUERY constant (see the
   // comment on its declaration).
   // --- Compute fees (see comments on CesConfig). Derive from the
-  //     ledger anchors; explicit non-zero values are honored as-is. ---
-  if (cfg_.feeComputeSlotSec == 0) {
-    cfg_.feeComputeSlotSec = static_cast<int64_t>(cfg_.feeAsset) / 86400;
-    if (cfg_.feeComputeSlotSec == 0) cfg_.feeComputeSlotSec = 1;
+  //     ledger anchors; explicit values are honored as-is. A slot is never
+  //     free, so its 0 derives too. ---
+  if (cfg_.feeComputeSlotSec <= 0) {
+    cfg_.feeComputeSlotSec =
+      std::max<int64_t>(1, static_cast<int64_t>(cfg_.feeAsset) / 86400);
   }
-  if (cfg_.feeComputeRssByteDay == 0) {
+  if (cfg_.feeComputeRssByteDay < 0) {
     cfg_.feeComputeRssByteDay = static_cast<int64_t>(cfg_.feeAsset) / 256;
     if (cfg_.feeComputeRssByteDay == 0) cfg_.feeComputeRssByteDay = 1;
   }
-  if (cfg_.feeComputeCpuSec == 0) {
+  if (cfg_.feeComputeCpuSec < 0) {
     cfg_.feeComputeCpuSec = 5'000'000;
   }
   // Bucket cache capacity rent: same byte-day basis as RSS, but
   // charged per-second since buckets are a standing committed
   // footprint rather than a sampled measurement.
-  if (cfg_.feeBucketByteSec == 0) {
+  if (cfg_.feeBucketByteSec < 0) {
     int64_t v = cfg_.feeComputeRssByteDay / 86400;
     if (v == 0) v = 1;
     cfg_.feeBucketByteSec = v;
@@ -7824,7 +7826,12 @@ bool CesServer::_setConfigKnob(const std::string& key, uint64_t value) {
     else if (key == "fee_file_read")  { cfg_.feeFileRead  = static_cast<int64_t>(value); ok = true; }
     // L2 compute fees, live on the supervisor tick. Keys are the TOML keys
     // verbatim (no token-dropping drift): the switch IS the config name.
-    else if (key == "fee_compute_slot_sec")     { cfg_.feeComputeSlotSec    = static_cast<int64_t>(value); ok = true; }
+    // A slot is never free: 0 gives the price of the constructor.
+    else if (key == "fee_compute_slot_sec") {
+      cfg_.feeComputeSlotSec = value ? static_cast<int64_t>(value)
+        : std::max<int64_t>(1, static_cast<int64_t>(cfg_.feeAsset) / 86400);
+      ok = true;
+    }
     else if (key == "fee_compute_cpu_sec")      { cfg_.feeComputeCpuSec     = static_cast<int64_t>(value); ok = true; }
     else if (key == "fee_compute_rss_byte_day") { cfg_.feeComputeRssByteDay = static_cast<int64_t>(value); ok = true; }
     else if (key == "fee_compute_net_byte")     { cfg_.feeComputeNetByte    = static_cast<int64_t>(value); ok = true; }

@@ -397,4 +397,25 @@ BOOST_AUTO_TEST_CASE(ASidecarIsForItsOwnerOnly) {
                        std::filesystem::perms::owner_write));
 }
 
+// A rent of 0 is free storage, also after a restart. The config has the 0 that the
+// live setter took, as an exported config does. The files that were stored with no
+// deposit stay.
+BOOST_AUTO_TEST_CASE(FreeRent_StaysFreeAfterARestart) {
+  const std::string a = "/h/" + ownerKey.getPublicKeyHexStr() + "/a";
+  BOOST_REQUIRE(server->_setConfigKnob("fee_file_rent", 0));
+  CES_REQUIRE_OK(create(a, kMiB, 0));
+  ageFile(a, 24 * kHourUs, 625);
+
+  cfg.feeFileRent = server->_config().feeFileRent;
+  server->stop();
+  server.reset();
+  server = std::make_unique<CesServer>(cfg);
+  server->start(0);
+  rpcPort = server->_rpcBoundPort();
+  BOOST_CHECK_EQUAL(server->_config().feeFileRent, 0);
+
+  CesFileClient::StatInfo info;
+  CES_REQUIRE_OK(stat(a, info));
+}
+
 BOOST_AUTO_TEST_SUITE_END()

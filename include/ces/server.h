@@ -408,25 +408,23 @@ struct CesConfig {
   //   feeFileWrite = networking + SSD write (per-KB, one-shot)
   //   feeFileRead  = networking + SSD read  (per-KB, one-shot)
   //
-  // Defaults (resolved in CesServer ctor, zero means "derive"):
+  // Defaults (resolved in CesServer ctor; a negative value means "derive", and
+  // 0 is a price: free):
   //   feeFileRent  = feeAsset / 100 / 256 (disk 100x cheaper than
   //                   asset-cell RAM; the asset pays for its full
   //                   256 B cell, so per-byte-day of RAM is
   //                   feeAsset/256 and disk is /100 of that)
-  //   feeFileWrite = 10 * feeFileRent   (writing a KB ~= 10 days
-  //                                        of rent on 1 byte of that
-  //                                        KB — real I/O)
-  //   feeFileRead  = feeFileRent        (reading is ~rent-equivalent;
-  //                                        cheaper than write, no wear)
+  //   feeFileWrite = 9 * feeFileRent    (the wear of the disk)
+  //   feeFileRead  = feeFileRent / 8    (no wear)
   //
   // Write/read charges are ceil(bytes/1024) × fee. At defaults
-  // feeAsset=25.6M → feeFileRent=1000, feeFileWrite=10000; a 1 MB
-  // WRITE = 1024 × 10000 ≈ 10.2 M credits. CREATE has no per-byte
+  // feeAsset=2.56M → feeFileRent=100, feeFileWrite=900; a 1 MB
+  // WRITE = 1024 × 900 = 921600 raw units. CREATE has no per-byte
   // cost — sparse allocation. Rent starts accruing, covered by the
   // signer's initial_deposit landing in file_balance.
-  int64_t feeFileRent   = 0;   // credits per (byte × day) — retention
-  int64_t feeFileWrite  = 0;   // credits per KB — WRITE I/O
-  int64_t feeFileRead   = 0;   // credits per KB — READ I/O
+  int64_t feeFileRent   = -1;  // credits per (byte × day) — retention
+  int64_t feeFileWrite  = -1;  // credits per KB — WRITE I/O
+  int64_t feeFileRead   = -1;  // credits per KB — READ I/O
 
   // --- RUDP-tier pricing. The server's own price per resource dimension
   //     the CesPlex bus measures, applied live each ChannelMeter tick in
@@ -495,7 +493,8 @@ struct CesConfig {
   uint32_t computeClientPoolSize  = DEFAULT_COMPUTE_CLIENT_POOL_SIZE;
   // Fee knobs for compute — credits per unit time / per byte.
   // Every non-zero on a tick is accumulated against the source file's
-  // file_balance. 0 = "derive default" at bind time. The four knobs:
+  // file_balance. A negative value means "derive" (CesServer ctor), and 0 is a
+  // price: free. A slot is never free: 0 derives it too. The four knobs:
   //
   //   feeComputeSlotSec    — flat "slot is occupied" overhead, per
   //                          wall-clock second (pays for supervisor
@@ -532,21 +531,21 @@ struct CesConfig {
   // Orientation: a 1 MB idle service at stock fees pays roughly
   // ~72M (RAM) + ~18K (slot) per 60 s tick ≈ 104.9B/day
   // (≈ 4100 assets/day), dominated by RAM residency.
-  int64_t feeComputeCpuSec     = 0;
-  int64_t feeComputeRssByteDay = 0;
+  int64_t feeComputeCpuSec     = -1;
+  int64_t feeComputeRssByteDay = -1;
   int64_t feeComputeNetByte    = 0;
-  int64_t feeComputeSlotSec    = 0;   // 0 = derive at bind
+  int64_t feeComputeSlotSec    = -1;
   // Per-byte-second rate billed for ces.bucket_new() committed
   // capacity (max_entries × max_entry_bytes per bucket, summed across
   // all of an instance's buckets). Charged on the same supervisor
   // tick that bills slot/cpu/rss, against the source file's
   // file_balance. /s/ files are exempt (the file handler's debitBalance is a
-  // no-op there). 0 = derive at bind from feeComputeRssByteDay /
+  // no-op there). Negative = derive from feeComputeRssByteDay /
   // 86400 — same per-byte basis as RSS, but on a per-second cadence
   // because the buckets are an explicit standing capacity rather
   // than a sampled measurement. Use a small positive value if
   // feeComputeRssByteDay is too tuned-down to derive a non-zero rate.
-  int64_t feeBucketByteSec     = 0;
+  int64_t feeBucketByteSec     = -1;
   // compute_payout_factor, in basis points (10000 = 1x). A channel that
   // ATTACHes to a compute instance over /ces/lua/1 costs its caller the
   // network price times this factor. (A direct /ces/luarpc/1 dial pays the

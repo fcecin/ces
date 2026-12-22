@@ -337,6 +337,9 @@ BOOST_AUTO_TEST_CASE(BuiltinInfoGivesThePricesOfNow) {
   server->_testSetFeeMult(FeeKind::Net, 5000);
   server->_testSetFeeMult(FeeKind::ComputeCpu, 2500);
   BOOST_REQUIRE(server->_setConfigKnob("fee_compute_slot_sec", 0));
+  // The price is the one that a start gives, and not another one.
+  BOOST_CHECK_EQUAL(server->_config().feeComputeSlotSec,
+                    std::max<int64_t>(1, static_cast<int64_t>(server->_config().feeAsset) / 86400));
   std::vector<ServerInfoEntry> es;
   CES_REQUIRE_OK(client->queryBuiltinInfo("compute", es));
   BOOST_CHECK_EQUAL(get(es, "feeNetKiBSent"), std::to_string(c.feeNetKiBSent / 2));

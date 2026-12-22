@@ -280,7 +280,7 @@ ext_funding_per_day = )" << DEFAULT_EXT_FUNDING_PER_DAY << R"(
 # up to (per extension) on boot and at daily maintenance. 0 = off.
 ext_local_budget = )" << DEFAULT_EXT_LOCAL_BUDGET << R"(
 
-# File fees. -1 = derive at startup (the math is shown inline per knob).
+# File fees. -1 = derive at startup (the math is shown inline per knob). 0 = free.
 # CREATE has no per-byte cost; rent accrues from the file's file_balance.
 fee_file_rent  = -1   # when -1: fee_asset / 100 / 256  (retention, per byte-day)
 fee_file_write = -1   # when -1: fee_file_rent * 9       (write, per KB)
