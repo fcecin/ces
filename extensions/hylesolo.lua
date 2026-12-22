@@ -486,17 +486,53 @@ ces.spawn(function()
 end)
 
 -- Paid purchase over the compute CALL verb: sell the caller `value` hyle from the
--- validator balance with a max transfer (never fails on a shortfall), 1:1. The
--- payer key is its hyle account (one key, two ledgers). Reply: the caller's hyle
--- balance after settlement.
+-- validator balance, 1:1. The payer key is its hyle account (one key, two ledgers).
+-- Reply: "ok <tx id>" when the sale is in a block, or "err <reason>".
+-- The call pays this program in each case, so what is not sold goes back. One sale
+-- at a time: before its block, a second transfer has the same sequence.
+local selling = false
+
+-- Returns the reply, and the raw credits to give back.
+local function sell(payer, value)
+  if value == 0 then return "err no_payment", 0 end
+  if not (has_binding() and running) then return "err no_chain", value end
+  local me = ces.hyle.self()
+  local acct = ces.hyle.account(me)
+  local amount = math.min(value, acct.balance - ces.hyle.config().fee_transfer)
+  if amount <= 0 then return "err sold_out", value end
+  local ids, err = ces.hyle.submit(ces.hyle.op.transfer{ to = payer, amount = amount })
+  if not ids then return "err " .. tostring(err), value end
+  -- Wait for the block, at least 10 s and at least 4 blocks.
+  local settled = false
+  for _ = 1, math.max(500, num("block_pace_ms", 1000) / 5) do
+    ces.sleep(20)
+    if not running then return "err no_chain", value end
+    settled = ces.hyle.account(me).sequence > acct.sequence
+    if settled then break end
+  end
+  local r = ces.hyle.tx_result(ids[1])
+  if (settled or r) and not (r and r.applied) then return "err rejected", value end
+  return "ok " .. hex(ids[1]), value - amount
+end
+
+local function refund(payer, raw)
+  for _ = 1, 25 do
+    if ces.transfer(payer, raw) then return end
+    ces.sleep(200)
+  end
+  ces.log(4, "hyle sale: could not give back " .. raw .. " raw to " .. hex(payer))
+end
+
 function on_l2call(memo, ctx)
-  if not (has_binding() and running) then return "err no_chain" end
   if not ctx.payer or #ctx.payer ~= 32 then return "err bad_payer" end
-  -- Submit the sale into the mempool and return the tx id. We do not wait on consensus:
-  -- the buyer polls `account <yourkey>` (or `txr <id>`) to see when the credit lands.
-  local ids, err = ces.hyle.submit(ces.hyle.op.transfer{ to = ctx.payer, amount = ctx.value, max = true })
-  if not ids then return "err " .. tostring(err) end
-  return "ok " .. hex(ids[1])
+  while selling do ces.sleep(20) end
+  selling = true
+  local ok, reply, back = pcall(sell, ctx.payer, ctx.value)
+  selling = false
+  if not ok then reply, back = "err " .. tostring(reply), ctx.value end
+  -- The payment comes after the reply, so the refund is a task of its own.
+  if back > 0 then ces.spawn(function() refund(ctx.payer, back) end) end
+  return reply
 end
 
 serve()

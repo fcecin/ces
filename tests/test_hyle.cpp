@@ -119,10 +119,10 @@ std::string encTransfer(const hyle::services::TransferOp& op) {
   return hexOf(hyle::services::encode_ops(d));
 }
 
-std::string confFor(uint64_t rentRate) {
+std::string confFor(uint64_t rentRate, int paceMs) {
   std::ostringstream s;
   s << "chain_id = " << kChain << "\n"
-    << "block_pace_ms = 40\n"
+    << "block_pace_ms = " << paceMs << "\n"
     << "autostart = 1\n"
     << "alloc = 1000000000\n"
     << "fee_transfer = 10\n"
@@ -141,9 +141,10 @@ struct HyleFixture {
   std::unique_ptr<PlexLuaPeer> peer;
   std::unique_ptr<PlexLineReader> lines;
 
-  explicit HyleFixture(uint64_t rentRate = 0) : user(hyleKeyOf(userKey)) {
+  explicit HyleFixture(uint64_t rentRate = 0, int paceMs = 40)
+      : user(hyleKeyOf(userKey)) {
     const std::string bin = ces::e2e::findBinary("cesluajitd");
-    startExtNode(node, 0, bin, "hylesolo", confFor(rentRate));
+    startExtNode(node, 0, bin, "hylesolo", confFor(rentRate, paceMs));
     node.server->_brr(userKey.getPublicKeyAsHash(), 10'000'000'000);
     node.server->_drainLogic();
 
@@ -326,7 +327,7 @@ BOOST_AUTO_TEST_CASE(PaidCallBuysHyleFromTheExtension) {
   const uint8_t rc = cc.call(f.pid, buy, memo, reply);
   cc.disconnect();
 
-  // The sale is submitted, not confirmed: the call returns a tx id at once.
+  // The call returns the tx id of the sale.
   CES_REQUIRE_RC_EQ(rc, CES_OK);
   BOOST_TEST(std::string(reply.begin(), reply.end()).rfind("ok ", 0) == 0u);
 
@@ -334,6 +335,47 @@ BOOST_AUTO_TEST_CASE(PaidCallBuysHyleFromTheExtension) {
   const bool credited = waitUntil([&] { return f.balOf(f.user.pub) == buy; },
                                   kTestWaitLimit, std::chrono::milliseconds(50));
   BOOST_TEST(credited);
+}
+
+// Each buyer pays, so each one gets the hyle, also when a sale waits for its block.
+BOOST_AUTO_TEST_CASE(EachSaleInOneBlockTimeIsDelivered) {
+  HyleFixture f(/*rentRate=*/0, /*paceMs=*/500);
+  CesComputeClient cc;
+  cc.setServerPubkey(f.node.server->_serverKeyPair().getPublicKeyAsHash());
+  CES_REQUIRE_OK(cc.connect("localhost", f.node.rpcPort, f.userKey));
+  for (int i = 0; i < 3; i++) {
+    ces::Bytes reply;
+    CES_REQUIRE_RC_EQ(cc.call(f.pid, 1000, ces::Bytes{'b', 'u', 'y'}, reply), CES_OK);
+    const std::string text(reply.begin(), reply.end());
+    BOOST_TEST(text.rfind("ok ", 0) == 0u, text);
+  }
+  cc.disconnect();
+  BOOST_TEST(waitUntil([&] { return f.balOf(f.user.pub) == 3000u; }, kTestWaitLimit,
+                       std::chrono::milliseconds(50)));
+}
+
+// The validator has 1000000000. A buyer of more gets what is there, and the rest comes back.
+BOOST_AUTO_TEST_CASE(ASaleOverTheStockGivesTheRestBack) {
+  HyleFixture f;
+  const minx::Hash key = f.userKey.getPublicKeyAsHash();
+  auto call = [&](uint64_t raw) {
+    CesComputeClient cc;
+    cc.setServerPubkey(f.node.server->_serverKeyPair().getPublicKeyAsHash());
+    CES_REQUIRE_OK(cc.connect("localhost", f.node.rpcPort, f.userKey));
+    ces::Bytes reply;
+    CES_REQUIRE_RC_EQ(cc.call(f.pid, raw, ces::Bytes{'b', 'u', 'y'}, reply), CES_OK);
+    cc.disconnect();
+    return std::string(reply.begin(), reply.end());
+  };
+  BOOST_TEST(call(3'000'000'000).rfind("ok ", 0) == 0u);
+  BOOST_TEST(waitUntil([&] { return f.balOf(f.user.pub) == 999'999'990u; }));
+  // The user had 10000000000. 2000000010 of the 3000000000 come back.
+  BOOST_TEST(waitUntil([&] {
+    return ces::exttest::balanceOnLedger(f.node.server.get(), key) > 8'900'000'000; }));
+
+  BOOST_TEST(call(1'000'000'000) == "err sold_out");
+  BOOST_TEST(waitUntil([&] {
+    return ces::exttest::balanceOnLedger(f.node.server.get(), key) > 8'800'000'000; }));
 }
 
 // The service: an outside signer publishes K,V. The program relays bytes it cannot read

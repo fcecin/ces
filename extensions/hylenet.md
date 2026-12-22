@@ -153,7 +153,7 @@ then transfer to any account. Governance sudo out of the mint sentinel remains
 for anything autofill does not cover.
 
 ```
-credit_autofill_ceiling = 0   # 0 = off; set > 0 to fund validators per block
+credit_autofill_ceiling = 0   # 0 = off: then no account has credits, not even for a sudo fee
 refill_rate             = 0   # extra per-block top-up beyond the lift to the ceiling
 ```
 
