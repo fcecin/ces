@@ -262,13 +262,15 @@ QJsonObject RpcServer::dispatch(const QJsonObject& request, int keyIndex) {
 
       minx::Hash aid = parseAssetKey(assetKey);
 
-      ces::HashPrefix owner;
-      ces::AssetData content;
+      ces::HashPrefix owner{};
+      ces::AssetData content{};
       uint16_t balance = 0;
       uint32_t price = 0;
-      client.queryAsset(aid, owner, content, balance, price);
+      const uint8_t rc = client.queryAsset(aid, owner, content, balance, price);
       client.disconnect();
       client.stop();
+      if (rc != ces::CES_OK)
+        return errorResult(-32000, ces::errorString(rc));
 
       // Format content as text if printable, else hex
       QString contentStr = QString::fromStdString(
@@ -484,7 +486,9 @@ QJsonObject RpcServer::dispatch(const QJsonObject& request, int keyIndex) {
         bridge_.keyPair(keyIndex).getPublicKeyAsHash());
       int64_t balance = 0;
       uint32_t nonce = 0;
-      client.queryAccount(myId, balance, nonce);
+      const uint8_t rc = client.queryAccount(myId, balance, nonce);
+      if (rc != ces::CES_OK)
+        return errorResult(-32000, ces::errorString(rc));
       return QJsonObject{{"result", QJsonObject{
         {"balance", QString::number(balance)},
         {"nonce", static_cast<int>(nonce)}

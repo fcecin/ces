@@ -385,4 +385,69 @@ BOOST_FIXTURE_TEST_CASE(PageGoesAwayDuringTheQuestion, AskingCesqtFixture) {
                         log.find("AddressSanitizer") == std::string::npos, log);
 }
 
+// A server that says hello and then answers nothing, as in a network gap.
+struct HelloOnlyServer : minx::MinxListener {
+  KeyPair kp;
+  boost::asio::io_context netIO, taskIO;
+  boost::asio::executor_work_guard<boost::asio::io_context::executor_type>
+    netWork{netIO.get_executor()}, taskWork{taskIO.get_executor()};
+  std::unique_ptr<minx::Minx> minx;
+  std::thread netTh, taskTh;
+  uint16_t port = 0;
+
+  HelloOnlyServer() {
+    minx = std::make_unique<minx::Minx>(
+      this, minx::MinxConfig{.instanceName = "hello",
+                             .spamThreshold = minx::MinxConfig::MAX_SPAM_THRESHOLD,
+                             .trustLoopback = true});
+    port = minx->openSocket(minx::SockAddr(boost::asio::ip::address_v6::any(), 0),
+                            netIO, taskIO);
+    netTh = std::thread([this] { netIO.run(); });
+    taskTh = std::thread([this] { taskIO.run(); });
+  }
+  ~HelloOnlyServer() {
+    minx->closeSocket();
+    netWork.reset();
+    taskWork.reset();
+    netIO.stop();
+    taskIO.stop();
+    netTh.join();
+    taskTh.join();
+  }
+  void incomingGetInfo(const minx::SockAddr& addr, const minx::MinxGetInfo& msg) override {
+    minx::Bytes data(8);  // a client wants 7 bytes or more
+    minx->sendInfo(addr, minx::MinxInfo{msg.version, minx->generatePassword(), msg.gpassword, 1,
+                                        kp.getPublicKeyAsHash(), std::move(data)});
+  }
+};
+
+// A question with no answer is an error for the page. It is not an asset made of
+// the memory of the wallet.
+BOOST_AUTO_TEST_CASE(AQueryWithNoAnswerIsAnError) {
+  HelloOnlyServer silent;
+  const fs::path dir = tempDir / "silent";
+  fs::create_directories(dir);
+  {
+    std::ofstream w((dir / "wallet").string());
+    w << "00" << originKey.getPrivateKeyHexStr() << " " << testOrigin << "\n";
+    std::ofstream cfg((dir / "config.json").string());
+    cfg << "{\"currentServer\":\"localhost:" << silent.port << "\"}";
+  }
+  const uint16_t port = static_cast<uint16_t>(rpcPort + 2000);
+  auto r = run("QT_QPA_PLATFORM=offscreen " + cesqtBin + " --datadir " + dir.string() +
+               " --rpcport " + std::to_string(port) + " --autoapprove --no-daemon > " +
+               (tempDir / "silent.log").string() + " 2>&1 & echo $!");
+  const pid_t pid = std::stoi(r.out);
+  bool ready = false;
+  for (int i = 0; i < 100 && !ready; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    ready = rpcCall(port, testOrigin, "ping").find("pong") != std::string::npos;
+  }
+  BOOST_CHECK(ready);
+  const std::string resp = rpcCall(port, testOrigin, "queryAsset", "{\"key\":\"x\"}");
+  kill(pid, SIGKILL);
+  BOOST_CHECK_MESSAGE(resp.find("\"error\"") != std::string::npos, resp);
+  BOOST_CHECK_MESSAGE(resp.find("\"content\"") == std::string::npos, resp);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
