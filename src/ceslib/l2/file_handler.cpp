@@ -3326,6 +3326,8 @@ KvPutOutcome kvPutCore(CesServer* server, const std::string& name,
   if (value.empty() || value.size() > kMaxWriteLen) return { CES_ERROR_BAD_INPUT, 0, 0 };
   uint8_t rc = validateCesFileName(name);
   if (rc != CES_OK) return { rc, 0, 0 };
+  rc = FileHandler::checkPrivateZone(name, caller);
+  if (rc != CES_OK) return { rc, 0, 0 };
   const auto& cfg = server->_config();
   auto sPath = resolveSidecarPath(cfg.cesFileStoreDir, name);
   Sidecar sc{};
@@ -3523,6 +3525,8 @@ KvEraseOutcome kvEraseCore(CesServer* server, const std::string& name,
   (void)bill;  // erase is free at the kv layer
   if (key.empty() || key.size() > kMaxKvKeyLen) return { CES_ERROR_BAD_INPUT, 0 };
   uint8_t rc = validateCesFileName(name);
+  if (rc != CES_OK) return { rc, 0 };
+  rc = FileHandler::checkPrivateZone(name, caller);
   if (rc != CES_OK) return { rc, 0 };
   const auto& cfg = server->_config();
   auto sPath = resolveSidecarPath(cfg.cesFileStoreDir, name);

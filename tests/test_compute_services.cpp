@@ -2829,4 +2829,17 @@ BOOST_AUTO_TEST_CASE(AQuarantineOfTheRunningCodeEndsTheActivation) {
   cc.disconnect();
 }
 
+// LAUNCH gives a stranger one answer for each path in the private zone of a
+// person. The key needs no account to ask.
+BOOST_AUTO_TEST_CASE(ALaunchDoesNotShowAPrivateFile) {
+  const std::string box = "/m/" + hex32(alice.getPublicKeyAsHash()) + "/";
+  uploadFile(alice, box + "there.txt", "private");
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", rpcPort, KeyPair()));
+  uint64_t pid = 0, at = 0;
+  CES_CHECK_RC_EQ(cc.launch(box + "there.txt", pid, at), CES_ERROR_NOT_OWNER);
+  CES_CHECK_RC_EQ(cc.launch(box + "not-there.txt", pid, at), CES_ERROR_NOT_OWNER);
+  cc.disconnect();
+}
+
 BOOST_AUTO_TEST_SUITE_END()

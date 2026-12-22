@@ -4237,6 +4237,10 @@ void dispatchLaunch(std::shared_ptr<ReqCtx> ctx, ces::Bytes pre) {
   if (uint8_t rc = FileHandler::checkName(name); rc != CES_OK) {
     sendErrorAndLoop(ctx, rc); return;
   }
+  if (uint8_t rc = FileHandler::checkPrivateZone(
+          name, ctx->bound.boundPubkey.getHash()); rc != CES_OK) {
+    sendErrorAndLoop(ctx, rc); return;
+  }
 
   const auto& cfg = reqServer(ctx)->_config();
 

@@ -1023,11 +1023,12 @@ BOOST_AUTO_TEST_CASE(AStoreInThePrivateZoneIsPrivate) {
   BOOST_CHECK_EQUAL(s_(exec(mine).value), "secret");   // a program of the owner
 
   KeyPair other;
-  for (uint8_t verb : {KV_GET, KV_ITER, KV_RANGE, KV_STAT}) {
+  for (uint8_t verb : {KV_GET, KV_ITER, KV_RANGE, KV_STAT, KV_PUT, KV_ERASE}) {
     BOOST_TEST_CONTEXT(int(verb)) {
       auto r = req(verb, name);
       r.ownerPubkey = toArr(other.getPublicKeyAsHash());
       r.key = b_("k");
+      r.value = b_("v");
       CES_CHECK_RC_EQ(exec(r).status, CES_ERROR_NOT_OWNER);
       r.name = name + ".none";
       CES_CHECK_RC_EQ(exec(r).status, CES_ERROR_NOT_OWNER);
