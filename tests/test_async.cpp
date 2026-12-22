@@ -368,6 +368,21 @@ BOOST_AUTO_TEST_CASE(HostCallsWhereATaskCannotYield) {
   BOOST_CHECK_EQUAL(runAndCollect("noyield", src), "true:2:table:4:false");
 }
 
+// A call that blocks in one task (ces.load) reads the reply of another task.
+// The loop gives it to that task and does not sleep on it.
+BOOST_AUTO_TEST_CASE(AReplyThatABlockingCallReadWakesItsTask) {
+  const std::string src = R"LUA(
+    local pfx = ces.client_recv()
+    ces.spawn(function()
+      local info = ces.server_info()
+      ces.client_send(pfx, "info:" .. type(info))
+    end)
+    ces.spawn(function() pcall(ces.load, "t/none.lua") end)
+    ces.run()
+  )LUA";
+  BOOST_CHECK_EQUAL(runAndCollect("stashed", src), "info:table");
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 // ===========================================================================

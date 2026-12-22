@@ -682,8 +682,13 @@ int lua_ces_run(lua_State* L) {
       pfds[1].revents = 0;
       nfds = 2;
     }
+    // A call that blocked in this turn (ces.load, a panel view) can have put
+    // the frames of others into these queues.
     bool workPending = !g_ready.empty() || !g_conn_advance.empty() ||
-                       !g_luarpc_advance.empty();
+                       !g_luarpc_advance.empty() || !g_io_ready.empty() ||
+                       !g_conn_q.empty() || !g_think_q.empty() ||
+                       !g_gossip_q.empty() || !g_peer_q.empty() ||
+                       !g_l2call_q.empty() || !g_l2call_go_q.empty();
     int pollMs = workPending ? 0 : next_timer_timeout_ms();
     if (!workPending && g_ext_ui_watch && g_ext_panel_ref != LUA_NOREF) {
       // The change-detect tick needs the loop to wake at its cadence even when
