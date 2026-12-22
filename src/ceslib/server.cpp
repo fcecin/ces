@@ -3781,9 +3781,15 @@ void CesServer::incomingInit(const SockAddr& addr, const MinxInit& msg) {
     MinxMessage{msg.version, named(minx_->generatePassword(), addr), msg.gpassword, {}});
 }
 
+// True when the address block of `addr` is over its spam budget. A connected
+// address passes, as it does in MINX.
+bool CesServer::overSpamBudget(const SockAddr& addr) {
+  return minx_->checkSpam(addr.address()) && !isConnected(addr);
+}
+
 void CesServer::incomingMessage(const SockAddr& addr, const MinxMessage& msg) {
   checkPause();
-  if (minx_->checkSpam(addr.address()))
+  if (overSpamBudget(addr))
     return;
 
   LOGTRACE << "got MinxMessage" << VAR(addr) << SVAR(msg);
@@ -5353,7 +5359,7 @@ bool CesServer::delegateProveWork(const SockAddr& addr,
   // could never be verified and would sit in pending_pows forever.
   if (!minx_->getPoWEngine(serverKeyPair_.getPublicKeyAsHash()))
     return false;
-  if (minx_->checkSpam(addr.address()))
+  if (overSpamBudget(addr))
     return false;
   if (minx_->getVerifyPoWQueueSize() >= POW_QUEUE_DELEGATE_LIMIT)
     return false;

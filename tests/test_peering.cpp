@@ -1456,6 +1456,34 @@ BOOST_FIXTURE_TEST_CASE(AnUnsignedAnswerGoesWhereItsTicketWent, CesFixture) {
   BOOST_CHECK_EQUAL(answers(peer, mine), 0u);
 }
 
+// A verified peer passes the spam filter, also when its block has no budget left.
+BOOST_FIXTURE_TEST_CASE(AVerifiedPeerPassesTheSpamFilter, CesFixture) {
+  blog::set_level(blog::fatal);
+  // The system refuses a send to port 0, so no answer leaves the machine.
+  const auto at = [](const char* ip) {
+    return minx::SockAddr(boost::asio::ip::make_address(ip), 0);
+  };
+  CesQueryAccount query{};
+  query.originId = clientKey.getPublicKeyAsHash();
+  query.serverId = Account::getMapKey(server->_serverKeyPair().getPublicKeyAsHash());
+  query.queryId = getMyId();
+  const minx::Bytes question = query.toBytes(clientKey);
+  const auto served = [&](const minx::SockAddr& from) {
+    const uint64_t n = server->getTxCount();
+    server->incomingMessage(from, minx::MinxMessage{0, 1, 0, question});
+    server->_drainLogic();
+    return server->getTxCount() - n == 1;
+  };
+
+  // A block with no budget left gets nothing, and its verified peer still does.
+  minx::Hash k; k.fill(0x47);
+  server->_testAddPeerWithRpc(k, "10.20.30.50:7000", at("10.20.30.50").address(), 0);
+  BOOST_REQUIRE(server->_setPeerVerifiedForTest(k, true));
+  while (!server->_testCountSpam(at("10.20.30.50").address())) {}
+  BOOST_CHECK(!served(at("10.20.30.51")));
+  BOOST_CHECK(served(at("10.20.30.50")));
+}
+
 // A settlement counts only when the known peer key signed it. A server that
 // answers on the peer's address with another key is not the peer.
 BOOST_AUTO_TEST_CASE(SettlementIgnoresAnswerFromAnotherKey) {

@@ -1388,6 +1388,11 @@ public:
       if (p.ckey == ckey) { p.verified = v; return true; }
     return false;
   }
+  // Test hook: count one packet of `addr` in the spam filter of the main port, as
+  // MINX does. True when the block of `addr` has no budget left.
+  bool _testCountSpam(const boost::asio::ip::address& addr) {
+    return minx_->checkSpam(addr, /*alsoUpdate=*/true);
+  }
 
   // Runtime peer-credit target. Reading/writing goes through an atomic the
   // miner consults each cycle; setting it >0 starts the miner if it wasn't
@@ -2073,6 +2078,7 @@ private:
   // So the number that a server picks shows the address that it went to, as the
   // first sequence number of a TCP connection does (RFC 6528).
   uint64_t named(uint64_t ticket, const SockAddr& addr) const;
+  bool overSpamBudget(const SockAddr& addr);
   siphash::Key ticketKey_{0, 0};   // random at boot
   IOContext netIO_, taskIO_;
   std::thread netIOThread_;
