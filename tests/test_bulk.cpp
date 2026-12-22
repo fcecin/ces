@@ -116,3 +116,50 @@ BOOST_AUTO_TEST_CASE(Test_BulkTransfer_StopAndCommit) {
 }
 
 BOOST_AUTO_TEST_SUITE_END()
+
+BOOST_AUTO_TEST_SUITE(BulkTransferFullTableTests)
+
+// The table of accounts is full in the middle of a bulk transfer. The client gives
+// the number of the payments that the server made before that.
+BOOST_AUTO_TEST_CASE(TheCountComesWithEachError) {
+  blog::init();
+  blog::set_level(blog::fatal);
+  const fs::path dir = makeUniqueTempDir("bulk_full");
+  minx::Hash priv;
+  priv.fill(0xE1);
+  CesConfig cfg = makeTestConfig(dir, priv, std::numeric_limits<uint64_t>::max());
+  cfg.minAcc = 1;
+  cfg.maxAcc = 6;
+  auto server = std::make_unique<CesServer>(cfg);
+  const uint16_t port = server->start(0);
+  BOOST_REQUIRE_GT(port, 0);
+  const KeyPair payer;
+  server->_brr(payer.getPublicKeyAsHash(), 10'000'000'000);
+  server->_drainLogic();
+
+  CesClient c(testServerEp(port), /*useDataset=*/false);
+  BOOST_REQUIRE(c.start(0));
+  c.setKey(payer);
+  BOOST_REQUIRE(c.connect());
+  std::vector<KeyPair> people(10);
+  std::vector<BulkTransferItem> items;
+  for (const auto& k : people) items.push_back({k.getPublicKeyAsHash(), 1000});
+  int64_t left = 0;
+  uint8_t made = 0;
+  CES_CHECK_RC_EQ(c.bulkTransfer(items, left, made), CES_ERROR_INTERNAL);
+
+  int paid = 0;
+  for (const auto& k : people)
+    if (server->_l2ProgramAccountBalanceSync(k.getPublicKeyAsHash()) == 1000) ++paid;
+  BOOST_CHECK_GT(paid, 0);
+  BOOST_CHECK_LT(paid, 10);
+  BOOST_CHECK_EQUAL(int(made), paid);
+
+  c.stop();
+  server->stop();
+  server.reset();
+  boost::system::error_code ec;
+  fs::remove_all(dir, ec);
+}
+
+BOOST_AUTO_TEST_SUITE_END()

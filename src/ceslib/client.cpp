@@ -557,25 +557,25 @@ uint8_t CesClient::bulkTransfer(const std::vector<BulkTransferItem>& transfers,
   req.transfers = transfers;
 
   const HashPrefix myId = Account::getMapKey(myFullKey);
-  uint8_t rc = sendSigned(req, bulkTransferGen_, bulkTransferResultCode_, [&] {
+  const uint64_t answers = bulkTransferGen_;
+  auto answered = [&] {
     return bulkTransferResultNonce_ == reqNonce &&
            bulkTransferResultOriginId_ == myId;
-  });
+  };
+  uint8_t rc = sendSigned(req, bulkTransferGen_, bulkTransferResultCode_, answered);
 
-  if (rc != CES_ERROR_INTERNAL && rc != CES_ERROR_TIMEOUT) {
+  if (rc != CES_ERROR_TIMEOUT && bulkTransferGen_ > answers && answered()) {
     newOriginBal = bulkTransferNewOriginBal_;
     successfulCount = bulkTransferSuccessfulCount_;
     return rc;
   }
-  if (rc == CES_ERROR_INTERNAL)
-    return rc;
 
-  // Reply lost: the outcome is unknown (a partial bulk advances the nonce too,
-  // so a nonce check can't distinguish full from partial). Report TIMEOUT with
-  // the explicit unknown sentinel rather than guessing a count; callers needing
-  // the result re-query the destinations.
+  // No reply: the outcome is unknown (a partial bulk advances the nonce too, so a
+  // nonce check can't distinguish full from partial). Report the explicit unknown
+  // sentinel rather than guessing a count; callers needing the result re-query
+  // the destinations.
   successfulCount = BULK_COUNT_UNKNOWN;
-  return CES_ERROR_TIMEOUT;
+  return rc;
 }
 
 bool CesClient::preparePoWEngine(const std::function<bool()>& goOn) {
