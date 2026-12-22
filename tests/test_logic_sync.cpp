@@ -117,4 +117,45 @@ BOOST_AUTO_TEST_CASE(L2Transact_StrandServesAfterAThrow) {
   BOOST_CHECK_EQUAL(s->_l2ProgramAccountBalanceSync(pk), 1234);
 }
 
+// A stop ends also when the handlers of the rpc port keep asking the ledger.
+BOOST_AUTO_TEST_CASE(AStopEndsWhileRpcHandlersWaitForTheLedger) {
+  const fs::path rpcDir = makeUniqueTempDir("logicsync_rpc");
+  minx::Hash priv;
+  priv.fill(0xA8);
+  CesConfig cfg = makeTestConfig(rpcDir, priv,
+                                 std::numeric_limits<uint64_t>::max());
+  cfg.rpcAutoPort = true;
+  auto owned = std::make_unique<CesServer>(cfg);
+  BOOST_REQUIRE(owned->start(0) > 0);
+  CesServer* s = owned.get();
+
+  struct Verb {
+    CesServer* s;
+    boost::asio::any_io_executor ex;
+    std::shared_ptr<std::atomic<int>> done;
+    void operator()() const {
+      s->_l2ProgramAccountBalanceSync(minx::Hash{});
+      ++*done;
+      boost::asio::post(ex, *this);   // the next one is already here
+    }
+  };
+  auto done = std::make_shared<std::atomic<int>>(0);
+  auto ex = s->_rpcTaskIOExecutor();
+  boost::asio::post(ex, Verb{s, ex, done});
+  while (done->load() < 10)
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+
+  auto out = std::make_shared<Outcome>();
+  const int st =
+    runWithLimit([s]() { s->stop(); }, out, std::chrono::seconds(20));
+  BOOST_CHECK_EQUAL(st, 2);
+  if (st == 0) {
+    (void)owned.release();   // stop() never returns, so leave the server alone
+    return;
+  }
+  owned.reset();
+  boost::system::error_code ec;
+  fs::remove_all(rpcDir, ec);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

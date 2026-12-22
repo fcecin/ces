@@ -1870,6 +1870,21 @@ void CesServer::stop(bool flushEvents) {
     LOGDEBUG << "stop peer miner stopped";
   }
 
+  // The rpc threads end first, while logicStrand_ still runs, because their
+  // handlers wait for that strand (logicSync).
+  if (rpcMinx_) {
+    LOGDEBUG << "rpc: closing dedicated MINX socket";
+    if (rpcTickTimer_) rpcTickTimer_->cancel();
+    rpcMinx_->closeSocket(false);
+    rpcNetIO_.stop();
+    rpcTaskIO_.stop();
+    if (rpcNetIOThread_.joinable())
+      rpcNetIOThread_.join();
+    if (rpcTaskIOThread_.joinable())
+      rpcTaskIOThread_.join();
+    rpcTickTimer_.reset();
+  }
+
   LOGDEBUG << "stop closing socket";
   minx_->closeSocket(false);
   LOGDEBUG << "stop stopping task timers";
@@ -1919,28 +1934,9 @@ void CesServer::stop(bool flushEvents) {
     client->close();
   settlementClients_.clear();
 
-  // SYS_RPC bridge teardown: cancel the Rudp tick timer, close the
-  // socket, stop io contexts, join threads, destroy Rudp and Minx.
-  // running_ was already cleared above so any in-flight tick
-  // scheduling short-circuits. The Rudp instance outlives the
-  // extension handler's ability to reach it (rpcMinx_ stops
-  // accepting new packets after closeSocket) but we destroy it only
-  // after both threads have joined — no more onPacket calls can
-  // race with the destructor.
+  // SYS_RPC bridge teardown: destroy Rudp and Minx. Both rpc threads joined
+  // above, so no onPacket call can race with the destructors.
   if (rpcMinx_) {
-    LOGDEBUG << "rpc: closing dedicated MINX socket";
-    if (rpcTickTimer_) {
-      boost::system::error_code ec;
-      rpcTickTimer_->cancel();
-    }
-    rpcMinx_->closeSocket(false);
-    rpcNetIO_.stop();
-    rpcTaskIO_.stop();
-    if (rpcNetIOThread_.joinable())
-      rpcNetIOThread_.join();
-    if (rpcTaskIOThread_.joinable())
-      rpcTaskIOThread_.join();
-    rpcTickTimer_.reset();
     // Outbound SYS_RPC calls in flight: make each one inert while its Rudp
     // and the meter still exist (see RpcSession::retire). A retired call
     // never reaches completeRpc, so take it off the pending count here.
