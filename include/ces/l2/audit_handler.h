@@ -149,6 +149,8 @@ class AuditHandler : public CesPlexHandler {
   bool lookupCache(const std::string& key, AuditVerdict& out);
   void storeCache(const std::string& key, const AuditVerdict& v);
   bool isLocallyReleasedSha256(const std::string& sha256Hex) const;
+  // True when a path_prefix_allow rule of the operator covers `path`.
+  bool isOperatorAllowedPath(const std::string& path) const;
   bool hasExplicitSha256Block(const std::string& sha256Hex,
                               uint32_t scoreThreshold) const;
   bool addAutoStage0RuleIfUnallowed(AuditStage0Rule rule);

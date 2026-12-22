@@ -881,6 +881,22 @@ bool AuditHandler::isLocallyReleasedSha256(const std::string& sha256Hex) const {
   return releasedSha256Allow_.count(shaLow) > 0;
 }
 
+bool AuditHandler::isOperatorAllowedPath(const std::string& path) const {
+#ifdef CES_AGENT
+  if (auto* mon = server_ ? server_->contentMonitor() : nullptr) {
+    for (const auto& r : mon->stage0().rules()) {
+      if (r.kind == "path_prefix_allow" && !r.pattern.empty() &&
+          path.rfind(r.pattern, 0) == 0) {
+        return true;
+      }
+    }
+  }
+#else
+  (void)path;
+#endif
+  return false;
+}
+
 bool AuditHandler::hasExplicitSha256Block(const std::string& sha256Hex,
                                           uint32_t scoreThreshold) const {
   if (sha256Hex.empty()) return false;
@@ -1456,6 +1472,8 @@ uint32_t AuditHandler::applyFlagAction(
         continue;
       }
 #endif
+      // evaluateSubmission had the answer for a single source.
+      if (sub.sources.size() > 1 && isOperatorAllowedPath(s.path)) continue;
     }
     if (!culpritFilter.empty()) {
       bool match = (culpritIndices.count(i) > 0) ||
@@ -1761,7 +1779,8 @@ AuditDslRunResult AuditHandler::runScript(const minx::Hash& payer,
       const bool explicitArtifactShaBlock =
           s0Flagged && s0MatchKind == "sha256_block" && !s0AutoAddedRule;
       if (!s0Allowed && !explicitArtifactShaBlock && !sub.sources.empty()) {
-        auto sourceReleased = [&](const std::string& sha) -> bool {
+        auto sourceReleased = [&](const AuditSourceRef& src) -> bool {
+          const std::string& sha = src.sha256Hex;
           if (h_.hasExplicitSha256Block(sha, acfg.scoreThreshold)) return false;
           if (h_.isLocallyReleasedSha256(sha)) return true;
 #ifdef CES_AGENT
@@ -1770,11 +1789,13 @@ AuditDslRunResult AuditHandler::runScript(const minx::Hash& payer,
             return true;
           }
 #endif
-          return false;
+          // EICAR wins over an allowed path, as in Stage0Filter::evaluate.
+          return s0MatchKind != "builtin:eicar" &&
+                 h_.isOperatorAllowedPath(src.path);
         };
         bool allAllowed = true;
         for (const auto& src : sub.sources) {
-          if (!sourceReleased(src.sha256Hex)) {
+          if (!sourceReleased(src)) {
             allAllowed = false;
             break;
           }

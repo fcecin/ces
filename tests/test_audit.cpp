@@ -4815,4 +4815,45 @@ BOOST_AUTO_TEST_CASE(TheStoreOfAServiceIsPrivateToItsOwner) {
   BOOST_CHECK_MESSAGE(own.ok, own.error);
 }
 
+#ifdef CES_AGENT
+// The moderator does not flag a path that the operator allows, and an audit
+// does not act on it either. EICAR wins over an allowed path in both.
+BOOST_AUTO_TEST_CASE(AnAuditLeavesThePathsThatTheOperatorAllows) {
+  AuditFixture fx([](CesConfig& cfg) { cfg.audit.enableLlm = false; });
+  auto mon = std::make_unique<agent::ContentMonitor>(*fx.server);
+  mon->stage0().setFlagPublicExecutables(true);
+  agent::Stage0Rule allow;
+  allow.kind = "path_prefix_allow";
+  allow.pattern = "/p/trusted/";
+  mon->stage0().addRule(allow);
+  fx.server->setContentMonitor(mon.get());
+
+  const std::string elf = std::string("\x7f""ELF", 4) + std::string(64, '\0');
+  fx.putFile(fx.aliceKey, "/p/trusted/ces", elf);
+  fx.putFile(fx.aliceKey, "/p/other/ces", elf);
+  fx.putFile(
+      fx.aliceKey, "/p/trusted/eicar.txt",
+      "X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*");
+
+  auto audit = [&](const std::string& path) {
+    return fx.runViaWire(fx.bobKey, "audit.submit(audit.read('" + path + "'))");
+  };
+  auto trusted = audit("/p/trusted/ces");
+  BOOST_CHECK_MESSAGE(trusted.ok, trusted.error);
+  BOOST_CHECK_EQUAL(trusted.verdict, "clean");
+  BOOST_CHECK_EQUAL(trusted.filesActed, 0u);
+  BOOST_CHECK(!fx.isQuarantined("/p/trusted/ces"));
+
+  auto other = audit("/p/other/ces");
+  BOOST_CHECK_EQUAL(other.verdict, "flagged");
+  BOOST_CHECK(fx.isQuarantined("/p/other/ces"));
+
+  auto eicar = audit("/p/trusted/eicar.txt");
+  BOOST_CHECK_EQUAL(eicar.verdict, "flagged");
+  BOOST_CHECK(fx.isQuarantined("/p/trusted/eicar.txt"));
+
+  fx.server->setContentMonitor(nullptr);
+}
+#endif
+
 BOOST_AUTO_TEST_SUITE_END()
