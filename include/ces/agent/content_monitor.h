@@ -244,6 +244,14 @@ class ContentMonitor {
   std::string applyAction(const ScanCtx& ctx, uint32_t score,
                           const std::string& category,
                           const std::string& reason);
+  // What to do with a file after a model call failed with `err`.
+  enum class Retry : uint8_t {
+    kNo,       // the same file fails again, there is no model, or a stop
+    kNextDay,  // the budget of the day is used
+    kLater     // the model does not answer
+  };
+  Retry retryFor(const std::string& err) const;
+  void requeueAfter(const std::string& path, std::chrono::seconds wait);
   ScanRecord finishScan(ScanRecord rec);
 
   void loadPersistentState();
@@ -299,6 +307,10 @@ class ContentMonitor {
   // random so an upload burst cannot bury malicious content at the tail.
   std::map<std::string, PendingScan> pendingScans_;
   std::mt19937_64 rng_;
+  // Used by the thread that scans: the failure of the scan that runs now, and
+  // how many times each waiting file failed.
+  Retry retry_ = Retry::kNo;
+  std::map<std::string, uint32_t> retries_;
   std::thread workerThread_;
 
   // Pick and erase one ready path uniformly at random (queueMu_ held).

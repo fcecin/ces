@@ -1280,6 +1280,79 @@ BOOST_AUTO_TEST_CASE(APlainPictureIsNoPerceptualMatch) {
   BOOST_CHECK(!f.lookupFlaggedPHash(hPlain, out));
 }
 
+// The model is down when the file comes. The file must stay in the bag, and get
+// its verdict when the model is back.
+BOOST_AUTO_TEST_CASE(AFileThatTheModelDidNotSeeStaysInTheBag) {
+  using namespace ces::agent;
+  struct Fake : AgentBackend {
+    std::atomic<bool> up{false};
+    std::atomic<int> calls{0};
+    std::atomic<int> hidden{0};
+    const std::string body = "<html>a bad page</html>";
+    ThinkCallResult think(const std::string&, uint32_t) override {
+      ++calls;
+      ThinkCallResult r;
+      if (!up) {
+        r.error = "llm_error_14: Connection refused";
+        return r;
+      }
+      r.ok = true;
+      r.content = R"({"score":910,"category":"phishing","reason":"bad"})";
+      return r;
+    }
+    bool hasBackend() const override { return true; }
+    std::string serverName() const override { return "unit.test"; }
+    std::string modelName() const override { return "mock"; }
+    std::string baseUrl() const override { return ""; }
+    bool fileList(const std::vector<std::string>&, bool onlyQuarantined,
+                  std::vector<AdminFileInfo>& out) override {
+      out.clear();
+      if (onlyQuarantined) return true;
+      AdminFileInfo f;
+      f.name = "/p/bad.html";
+      f.size = body.size();
+      out.push_back(f);
+      return true;
+    }
+    bool fileRead(const std::string&, uint64_t, ces::Bytes& out,
+                  uint64_t& total, std::string& sha, uint8_t& type) override {
+      out.assign(body.begin(), body.end());
+      total = body.size();
+      sha = "sha_bad";
+      type = 0;
+      return true;
+    }
+    bool fileQuarantine(const std::string&, const std::string&,
+                        const std::string&) override {
+      ++hidden;
+      return true;
+    }
+    bool fileDelete(const std::string&) override { return true; }
+  };
+  auto until = [](auto&& cond) {
+    for (int i = 0; i < 100; ++i) {
+      if (cond()) return true;
+      std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    }
+    return cond();
+  };
+
+  Fake bk;
+  ContentMonitor mon(ContentMonitorConfig{}, bk);
+  mon._testSetTools(ToolCapabilities{});
+  mon.enqueueFile("/p/bad.html", /*debounceMs=*/0);
+  mon.start();
+  BOOST_REQUIRE(until([&] { return bk.calls.load() == 1; }));
+  BOOST_CHECK(until([&] { return mon.pendingCount() == 1; }));
+  BOOST_CHECK_EQUAL(bk.hidden.load(), 0);
+
+  // The model is back, and "Scan now" does not wait for the 10 minutes.
+  bk.up = true;
+  mon.enqueueBacklog();
+  BOOST_CHECK(until([&] { return bk.hidden.load() == 1; }));
+  mon.stop();
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 #ifdef CES_AGENT

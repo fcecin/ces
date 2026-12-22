@@ -670,9 +670,12 @@ size_t ContentMonitor::enqueueBacklog() {
     std::lock_guard<std::mutex> lk(queueMu_);
     for (const auto& f : files) {
       if (f.quarantined || !detail::zoneAllowed(cfg_.zones, f.name)) continue;
-      if (pendingScans_.find(f.name) == pendingScans_.end()) {
-        pendingScans_.emplace(f.name, PendingScan{now, now});
+      auto [it, fresh] =
+          pendingScans_.try_emplace(f.name, PendingScan{now, now});
+      if (fresh) {
         ++added;
+      } else {
+        it->second.readyAt = std::min(it->second.readyAt, now);
       }
     }
   }
@@ -761,6 +764,26 @@ void ContentMonitor::allowOperatorReleasedSha256(const std::string& sha256Hex,
   }
 }
 
+ContentMonitor::Retry ContentMonitor::retryFor(const std::string& err) const {
+  if (err == "budget_exceeded") {
+    // A limit of 0 turns the model off.
+    return budget_->snapshot().limit > 0 ? Retry::kNextDay : Retry::kNo;
+  }
+  if (err.rfind("llm_error_", 0) != 0) return Retry::kNo;
+  for (const char* refused : {"http 400", "http 413", "http 422"}) {
+    if (err.find(refused) != std::string::npos) return Retry::kNo;
+  }
+  return Retry::kLater;
+}
+
+void ContentMonitor::requeueAfter(const std::string& path,
+                                  std::chrono::seconds wait) {
+  const auto now = std::chrono::steady_clock::now();
+  std::lock_guard<std::mutex> lk(queueMu_);
+  // A write that came during the scan keeps its own, earlier time.
+  pendingScans_.try_emplace(path, PendingScan{now, now + wait});
+}
+
 void ContentMonitor::workerLoop() {
   while (!stop_.load()) {
     std::string releasePath;
@@ -807,7 +830,21 @@ void ContentMonitor::workerLoop() {
     if (!releasePath.empty()) {
       onOperatorRelease(releasePath);
     } else {
-      scanFileNow(scanPath);
+      const ScanRecord rec = scanFileNow(scanPath);
+      const bool acted =
+          rec.actionTaken == "quarantine" || rec.actionTaken == "delete";
+      if (acted || retry_ == Retry::kNo) {
+        retries_.erase(scanPath);
+      } else if (retry_ == Retry::kNextDay) {
+        // The budget starts again at 00:00 UTC.
+        requeueAfter(scanPath, std::chrono::seconds(
+                                   86'400 - unixNowSec() % 86'400 + 5));
+      } else {
+        // 10 minutes, and two times longer after each failure, up to 21 hours.
+        // A page that always runs into the time limit must not hold the worker.
+        const uint32_t n = std::min<uint32_t>(retries_[scanPath]++, 7);
+        requeueAfter(scanPath, std::chrono::minutes(10u << n));
+      }
     }
   }
 }
@@ -877,6 +914,7 @@ bool ContentMonitor::classifyTextPages(const std::string& labelPath,
     if (!tr.ok) {
       outComplete = false;
       outError = tr.error;
+      retry_ = std::max(retry_, retryFor(tr.error));
       return false;
     }
     ClassifierVerdict cv = parseClassifierVerdict(tr.content);
@@ -999,6 +1037,7 @@ bool ContentMonitor::classifyVisionImage(
   }
   if (!tr.ok) {
     outError = tr.error;
+    retry_ = std::max(retry_, retryFor(tr.error));
     return false;
   }
   ClassifierVerdict cv = parseClassifierVerdict(tr.content);
@@ -1577,6 +1616,7 @@ ScanRecord ContentMonitor::scanFileNow(const std::string& path) {
   ScanRecord rec;
   rec.tsSec = unixNowSec();
   rec.path = path;
+  retry_ = Retry::kNo;
 
   if (!detail::zoneAllowed(cfg_.zones, path)) {
     rec.stage = "skip";
