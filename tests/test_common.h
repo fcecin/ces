@@ -64,6 +64,24 @@ inline bool udpPortFree(uint16_t port) {
   return ok;
 }
 
+// Takes the 64 ports from `first` on for this process, by a TCP socket on `first`
+// that stays open. So test processes that run at the same time share no port.
+inline bool holdPortBlock(uint16_t first) {
+  static std::set<uint16_t> held;
+  if (held.count(first)) return true;
+  int fd = ::socket(AF_INET6, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (fd < 0) return false;
+  sockaddr_in6 a{};
+  a.sin6_family = AF_INET6;
+  a.sin6_port = htons(first);
+  if (::bind(fd, reinterpret_cast<sockaddr*>(&a), sizeof(a)) != 0) {
+    ::close(fd);
+    return false;
+  }
+  held.insert(first);
+  return true;
+}
+
 // Base of `count` contiguous free UDP ports for a feature needing a fixed RANGE
 // (compute_port_base): bind(0) yields one port, not a contiguous block. Scans
 // below the Linux ephemeral floor (16384..32768) so the OS won't hand the range
@@ -75,12 +93,14 @@ inline bool udpPortFree(uint16_t port) {
 inline uint16_t findFreeUdpPortRange(uint16_t count, uint16_t regionLo = 16384,
                                      uint16_t regionHi = 32768) {
   if (count == 0) return 0;
+  bool all = false;
   for (uint32_t base = regionLo; base + count <= regionHi;) {
-    bool all = true;
-    for (uint32_t p = base; p < base + count; ++p) {
-      if (!udpPortFree(static_cast<uint16_t>(p))) { all = false; base = p + 1; break; }
-    }
+    uint32_t p = base;
+    for (all = true; all && p < base + count; ++p)
+      all = holdPortBlock(static_cast<uint16_t>(p & ~63u)) &&
+            udpPortFree(static_cast<uint16_t>(p));
     if (all) return static_cast<uint16_t>(base);
+    base = p;
   }
   throw std::runtime_error("findFreeUdpPortRange: no free " +
                            std::to_string(count) + "-port range");
