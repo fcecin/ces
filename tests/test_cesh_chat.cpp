@@ -1446,6 +1446,23 @@ BOOST_AUTO_TEST_CASE(Socket_ATextWithTwoLinesIsOneMessage) {
   BOOST_CHECK_EQUAL(second, "quit");
 }
 
+// An option with no value goes to each command too, one time.
+BOOST_AUTO_TEST_CASE(Turn_FlagsGoToEachCommand) {
+  for (const char* line : {"mine", "-c mine", "--cache-only mine"}) {
+    Script s;
+    s.replies = {Say("", {line})};
+    s.answers = {true};
+    Options o = testOptions();
+    o.globalFlags = {{"-c", "--cache-only"}};
+    Chat chat(o, s.hooks(), Memory());
+    chat.turn("mine");
+    BOOST_REQUIRE_EQUAL(s.ran.size(), 1u);
+    const auto& a = s.ran[0];
+    BOOST_CHECK_MESSAGE(std::count(a.begin(), a.end(), "-c") +
+                            std::count(a.begin(), a.end(), "--cache-only") == 1, line);
+  }
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 #ifndef CES_CLIENT_ONLY

@@ -133,6 +133,9 @@ int runChat(const ChatArgs& args, ChatGlobals g) {
   addGlobal({"-r", "--wallet"}, g.wallet);
   addGlobal({"-a", "--actor"}, g.actor);
   addGlobal({"--tries"}, std::to_string(g.tries));
+  if (g.port != 0) addGlobal({"--port"}, std::to_string(g.port));
+  if (g.cacheOnly) opt.globalFlags.push_back({"-c", "--cache-only"});
+  if (g.secp) opt.globalFlags.push_back({"--secp"});
   auto prefix = [&] {
     std::vector<std::string> p;
     for (auto& [names, v] : opt.globals) { p.push_back(names.back()); p.push_back(v); }

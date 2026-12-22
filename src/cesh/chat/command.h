@@ -29,6 +29,9 @@ struct ChatGlobals {
   std::string actor;
   uint16_t rpcPort = 0;
   int tries = 3;
+  uint16_t port = 0;        // --port: the local UDP port
+  bool cacheOnly = false;   // -c: the light PoW engine
+  bool secp = false;        // --secp: new and added keys are secp256k1
 };
 
 CLI::App* addChatCommand(CLI::App& app, ChatArgs& args);

@@ -1078,7 +1078,7 @@ int ceshRun(int argc, char* argv[]) {
   if (cmd_chat->parsed())
     return runChat(chat_args, ChatGlobals{server_arg, proxy_arg, server_key_arg,
                                           wallet_read_arg, actor_arg, rpcPort_arg,
-                                          tries_arg});
+                                          tries_arg, clientPort, cacheOnly, opt_secp});
 
   bool useProxy = !proxy_arg.empty();
   boost::asio::ip::udp::endpoint server_endpoint;

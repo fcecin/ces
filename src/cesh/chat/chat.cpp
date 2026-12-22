@@ -776,6 +776,11 @@ std::vector<std::string> Chat::withGlobals(const std::vector<std::string>& args)
       out.push_back(value);
     }
   }
+  for (auto& names : opt_.globalFlags) {
+    bool named = false;
+    for (auto& a : args) named = named || std::find(names.begin(), names.end(), a) != names.end();
+    if (!named) out.push_back(names.back());
+  }
   out.insert(out.end(), args.begin(), args.end());
   return out;
 }

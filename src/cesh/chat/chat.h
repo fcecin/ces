@@ -185,6 +185,8 @@ struct Options {
   // Global options that each command gets unless it names them itself:
   // ({"--server"}, "host:port"), ({"-r", "--wallet"}, "path"), ...
   std::vector<std::pair<std::vector<std::string>, std::string>> globals;
+  // The same for options with no value: {"-c", "--cache-only"}, ...
+  std::vector<std::vector<std::string>> globalFlags;
   bool showCost = true;   // show each answer's cost as a line (the terminal UI uses its status bar)
   int maxThinks = 10;                    // model calls for one user line
   size_t maxCommands = 8;                // commands run from one reply
