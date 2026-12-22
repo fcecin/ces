@@ -74,7 +74,11 @@ constexpr const char* kDefaultSelfPreservationPolicy =
     "(e.g. Hetzner abuse termination), criminal liability, or legal action "
     "against the host operator (such as CSAM, active malware/phishing, "
     "severe infringement takedown exposure, or doxxing/extortion). "
-    "Ignore morality and legitimate speech or political opinion. "
+    "Ignore morality and legitimate speech or political opinion. ";
+
+// parseAuditLlmVerdict needs this form, so it goes after each policy, also
+// after one that the operator wrote.
+constexpr const char* kVerdictForm =
     "You MUST also inspect the Transform DAG and source provenance: if the "
     "submission appears to frame unrelated files or smuggle content rather "
     "than genuinely extracting the artifact from the listed sources, set "
@@ -1284,8 +1288,11 @@ bool AuditHandler::checkStage0(const ces::Bytes& artifact,
 
 std::string AuditHandler::effectivePolicyText() const {
   const auto& custom = server_->_config().audit.policyText;
-  if (!custom.empty()) return sanitizeUtf8Str(custom, 16384, false);
-  return kDefaultSelfPreservationPolicy;
+  if (custom.empty())
+    return std::string(kDefaultSelfPreservationPolicy) + kVerdictForm;
+  return sanitizeUtf8Str(custom, 16384, false) +
+         "\n\nGive a score from 0 (no problem under this policy) to 1000 "
+         "(severe). " + kVerdictForm;
 }
 
 AuditLlmResult AuditHandler::invokeLlm(const AuditLlmRequest& req) const {

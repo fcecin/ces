@@ -4991,4 +4991,28 @@ BOOST_AUTO_TEST_CASE(AStopRefundsTheAuditThatItEnds) {
   BOOST_CHECK_EQUAL(fx.server->auditBalanceSync(payer), before);
 }
 
+// The server reads the answer of the model as JSON. So it asks for that form
+// also when the operator wrote the policy.
+BOOST_AUTO_TEST_CASE(AnOwnPolicyKeepsTheAnswerFormat) {
+  const std::string own = "Flag malware and stolen data. Ignore copyright.";
+  AuditFixture fx([&](CesConfig& cfg) { cfg.audit.policyText = own; });
+  std::string seen;
+  fx.server->auditHandler()->_testSetLlmFn(
+      [&](const AuditLlmRequest& req) -> AuditLlmResult {
+        seen = req.policyText;
+        AuditLlmResult r;
+        r.ok = true;
+        r.score = 10;
+        return r;
+      });
+  fx.putFile(fx.aliceKey, "/p/own_policy.txt", "a harmless text");
+  auto rep = fx.runViaWire(
+      fx.bobKey, "audit.submit(audit.read('/p/own_policy.txt'))");
+  BOOST_CHECK_MESSAGE(rep.ok, rep.error);
+  BOOST_CHECK_EQUAL(rep.verdict, "clean");
+  BOOST_CHECK(seen.find(own) != std::string::npos);
+  BOOST_CHECK(seen.find("\"score\"") != std::string::npos);
+  BOOST_CHECK(seen.find("\"genuine_extraction\"") != std::string::npos);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

@@ -545,7 +545,8 @@ channel_idle_secs = )" << DEFAULT_RPC_RUDP_CHANNEL_IDLE_SECS << R"(
 # enable_think_fallback = true
 # vision_enabled = true
 # block_sha256_on_flag = true
-# policy = ""                     # empty = default host self-preservation prompt
+# policy = ""                     # your rules for the model (the server adds the
+#                                 # answer format); empty = the default rules
 #
 # [[peers]]
 # key = "public_key_hex_of_peer_server"
