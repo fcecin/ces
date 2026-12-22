@@ -4610,7 +4610,8 @@ void hibernateInstance(ComputeHandler& H, std::shared_ptr<Instance> inst) {
                         : boost::asio::any_io_executor();
     if (io) {
       inst->hibernateTimer = std::make_shared<boost::asio::steady_timer>(io);
-      inst->hibernateTimer->expires_after(std::chrono::milliseconds(250));
+      // Some more than kGracefulSleepUs of the worker, which ends it first.
+      inst->hibernateTimer->expires_after(std::chrono::milliseconds(5500));
       ComputeHandler* Hp = &H;
       inst->hibernateTimer->async_wait(
           [Hp, pid](const boost::system::error_code& ec) {
@@ -4669,12 +4670,18 @@ void idleCheckTick(ComputeHandler& H) {
               });
     uint64_t target = (budget * 75ULL) / 100ULL;
     uint64_t projected = used;
+    auto less = [&](const Instance& inst) {
+      const uint64_t est = std::max<uint64_t>(inst.rssBytes, 64ULL * 1024);
+      projected = (projected > est) ? (projected - est) : 0;
+    };
+    // The ones that run on_sleep() now free their memory soon.
+    for (const auto& [pid, inst] : H.instances_)
+      if (inst->hibernating) less(*inst);
     size_t shed = 0;
     for (auto& inst : lruCandidates) {
       if (projected <= target || shed >= 64) break;
       toHibernate.push_back(inst);
-      uint64_t est = std::max<uint64_t>(inst->rssBytes, 64ULL * 1024);
-      projected = (projected > est) ? (projected - est) : 0;
+      less(*inst);
       ++shed;
     }
   }

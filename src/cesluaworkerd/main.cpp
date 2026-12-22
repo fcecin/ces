@@ -188,7 +188,9 @@ constexpr uint32_t kWorkerFrameHdrLen  = 8 + 1 + 2;  // inst_id + tag + corr
 constexpr uint32_t kWorkerMaxFrameLen  = kIpcMaxFrameLen + 8;
 constexpr size_t   kThinkPromptMax     = kIpcMaxFrameLen - 3 - 2 - 4 - 2 - 1024;
 constexpr uint64_t kStatsIntervalNs       = 500'000'000ULL;  // 500 ms
-constexpr uint64_t kGracefulSleepUs       = 150'000ULL;      // 150 ms for on_sleep()
+// The time of on_sleep(). It writes the state of the program, and each put waits
+// for the disk, behind the puts of the others that fall asleep now.
+constexpr uint64_t kGracefulSleepUs       = 5'000'000ULL;
 constexpr int      kHookInstructionStep   = 10000;
 constexpr suseconds_t kSliceCheckUs       = 10'000;  // CPU time between two SIGPROF
 constexpr size_t   kMaxEveryTimersPerIsolate = 64;
@@ -3949,7 +3951,7 @@ void handle_kill(Worker& w, const uint8_t* body, size_t len) {
     lua_xmove(L, sleep_co, 1);
   });
   if (ok && sleep_co && !iso->dead) {
-    resume_coro(iso, sleep_co, 0, std::min<uint64_t>(iso->quantum_ns, 25'000'000ULL));
+    resume_coro(iso, sleep_co, 0);
   }
 }
 

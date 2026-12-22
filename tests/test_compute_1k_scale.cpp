@@ -2003,4 +2003,43 @@ ces.run()
   cc.disconnect();
 }
 
+// on_sleep() has the time to write all that the program has in memory.
+BOOST_AUTO_TEST_CASE(ALongSaveInOnSleepIsNotCut) {
+  ScaleServer env([](CesConfig& cfg) {
+    cfg.computeMaxInstances = 4;
+    cfg.computeWorkerCount = 1;
+  });
+  env.uploadFile(env.alice, "/p/saver.lua", R"lua(
+local dirty = false
+function on_l2call(memo)
+  if memo == "set" then dirty = true return "staged" end
+  return tostring(ces.kv:get("a") or "none") .. ":" .. tostring(ces.kv:get("b") or "none")
+end
+function on_sleep()
+  if not dirty then return end
+  ces.kv:put("a", "first", 100000)
+  ces.sleep(800)
+  ces.kv:put("b", "last", 100000)
+end
+ces.run()
+)lua");
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", env.rpcPort, env.alice));
+  CesComputeClient::ServiceCreateParams p;
+  p.path = "saver@alice";
+  p.codePath = "/p/saver.lua";
+  p.initialDeposit = 20'000'000;
+  p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::WakeOnCall);
+  p.idleSleepS = 1;
+  p.autoStart = true;
+  CesComputeClient::ServiceCreateResult cr;
+  CES_REQUIRE_OK(cc.serviceCreate(p, cr));
+  ces::Bytes rep;
+  CES_REQUIRE_OK(cc.callByName("saver@alice", 0, {'s', 'e', 't'}, rep));
+  BOOST_REQUIRE(waitInstanceGone(*env.server, cr.pid));   // the hook is done or cut
+  CES_REQUIRE_OK(cc.callByName("saver@alice", 0, {'g', 'e', 't'}, rep));
+  BOOST_CHECK_EQUAL(std::string(rep.begin(), rep.end()), "first:last");
+  cc.disconnect();
+}
+
 BOOST_AUTO_TEST_SUITE_END()
