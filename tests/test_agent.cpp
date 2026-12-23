@@ -2454,6 +2454,8 @@ BOOST_AUTO_TEST_CASE(TheMarksOfTheModeratorFollowTheContent) {
   fs::remove_all(dir);
 }
 
+#ifdef CES_AGENT
+
 // A rules.json with a typing mistake stays as it is. It has the only copy of what the
 // operator decided.
 BOOST_AUTO_TEST_CASE(ARulesFileThatDoesNotParseIsNotReplaced) {
@@ -2638,6 +2640,8 @@ BOOST_AUTO_TEST_CASE(AModelThatReasonsHasRoomForItsVerdict) {
     BOOST_CHECK_EQUAL(bk.seen, reasoning ? 8192u : 256u);
   }
 }
+
+#endif  // CES_AGENT
 
 BOOST_AUTO_TEST_SUITE_END()
 

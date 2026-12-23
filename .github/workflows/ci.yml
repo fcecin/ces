@@ -27,6 +27,20 @@ jobs:
           ./build.sh debug --hyle --mail --think --agent --test
           '!*E2E*:!CesqtApi:!SigtermPersistence'
 
+  # The build with no optional feature, which is what ./build.sh debug gives.
+  linux-default:
+    name: linux default features + tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: System deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libboost-all-dev libicu-dev \
+            libluajit-5.1-dev
+      - name: Build (debug) + unit + integration tests
+        run: ./build.sh debug --test '!*E2E*:!CesqtApi:!SigtermPersistence'
+
   # The portable contract: CES_CLIENT_ONLY builds ceslib, ceshcore, the cesh
   # CLI executable, and the portable ceshtests unit suite with no LuaJIT, Qt,
   # server code, or Linux-only deps. Checked across Linux (Clang + musl),

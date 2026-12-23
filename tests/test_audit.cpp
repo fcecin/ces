@@ -5705,6 +5705,7 @@ BOOST_AUTO_TEST_CASE(APictureOfCutsDoesNotHideAFile) {
   BOOST_CHECK(fx.isQuarantined("/p/picture.gif"));
 }
 
+#ifdef CES_THINK
 // An audit that asks the model of builtin:think pays at least what THINK takes.
 BOOST_AUTO_TEST_CASE(AnAuditPaysForTheModelOfThink) {
   AuditFixture fx([](CesConfig& cfg) {
@@ -5730,6 +5731,7 @@ BOOST_AUTO_TEST_CASE(AnAuditPaysForTheModelOfThink) {
   const uint64_t model = 10'064u * 3 + 512u * 10;
   BOOST_CHECK_EQUAL(rep.charged, 1000u + 2u * text.size() + model);
 }
+#endif  // CES_THINK
 
 // The facts of the manual page about a script that fails.
 BOOST_AUTO_TEST_CASE(TheManualNamesWhatTheSandboxDoesNotHave) {
