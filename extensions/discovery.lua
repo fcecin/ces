@@ -211,11 +211,11 @@ M.SELF      = "self"       -- our own server: never probe, promote, or gossip it
 -- Where the registry persists. A /s/ extension acts under the server owner; if
 -- this path/zone is not writable for it, load/save no-op and we run in-memory.
 local REG_PATH = "/s/discovery.reg"
-local READ_MAX = 1048576   -- ces.file_read caps a single read at 1 MiB
+local IO_MAX = 1048576   -- one ces.file_read or ces.file_write moves at most 1 MiB
 
 -- Hard cap on how many servers we remember. Enforced at save time (intake is
 -- free between flushes); when over, prune() keeps the healthiest. 10k addresses
--- is a few hundred KB of /s/ file and a trivial RAM table, yet far more than any
+-- is 1 or 2 MB of /s/ file and a trivial RAM table, yet far more than any
 -- real network needs in flight.
 local MAX_RECORDS = 10000
 
@@ -524,9 +524,13 @@ function Registry:_load_unsafe()
   -- READ rejects a range past EOF, so size the read to the file (stat first).
   local st = ces.file_stat(REG_PATH)
   if not st or not st.size or st.size == 0 then return end
-  local n = st.size < READ_MAX and st.size or READ_MAX
-  local data = ces.file_read(REG_PATH, 0, n)
-  if not data or data == "" then return end
+  local parts = {}
+  for at = 0, st.size - 1, IO_MAX do
+    local part = ces.file_read(REG_PATH, at, math.min(IO_MAX, st.size - at))
+    if not part then return end
+    parts[#parts + 1] = part
+  end
+  local data = table.concat(parts)
   for line in (data .. "\n"):gmatch("(.-)\n") do
     if line ~= "" then
       local f = {}
@@ -569,7 +573,9 @@ end
 local function write_exact(path, data)
   if ces.file_create then ces.file_create(path, #data, 0, 0) end
   if ces.file_resize then ces.file_resize(path, #data) end
-  ces.file_write(path, 0, data)
+  for at = 0, #data - 1, IO_MAX do
+    ces.file_write(path, at, data:sub(at + 1, at + IO_MAX))
+  end
 end
 
 -- Forget the hosts we gave up on. Called at save time, so a given-up host lingers at

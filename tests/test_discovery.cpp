@@ -12,6 +12,8 @@
 
 #include <ces/l2/file_handler.h>
 
+#include <iterator>
+
 using namespace ces;
 using namespace ces::exttest;
 
@@ -266,6 +268,44 @@ BOOST_AUTO_TEST_CASE(ReadsTheListOfAnIpv6Server) {
   stopExt(a);
   stopExt(b);
   stopExt(c);
+}
+
+// A list of more than 1 MB survives a load and a save.
+BOOST_AUTO_TEST_CASE(KeepsAListOverOneMegabyte) {
+  blog::init();
+  blog::set_level(blog::fatal);
+  // The file of an earlier run. A save drops its last line, the dead server.
+  const std::string earlierRun = R"lua(
+do
+  local lines = {}
+  for i = 1, 9000 do
+    lines[i] = string.format("host-%04d.example:53830\t%064x\talive\t1700000000" ..
+                             "\t1700000000\t0\tpeer\t53831\t1\t0", i, i)
+  end
+  lines[9001] = "dead.example:53830\t\tdead\t0\t0\t0\tpeer\t0\t0\t0"
+  local data, mb = table.concat(lines, "\n"), 1048576
+  assert(#data > mb)
+  assert(ces.file_create("/s/discovery.reg", #data, 0, 0))
+  for at = 0, #data - 1, mb do
+    assert(ces.file_write("/s/discovery.reg", at, data:sub(at + 1, at + mb)))
+  end
+end
+)lua";
+  ExtNode a;
+  startExtNode(a, 0, ces::e2e::findBinary("cesluajitd"), "discovery",
+               "seeds =\nmin_peer_target = 0\npeer_min_credit = 0\ncrawl_ms = 600000"
+               "\nmaint_ms = 600000\nsave_ms = 20\n",
+               0, 0, earlierRun);
+  const fs::path file = a.dir / "cesfilestore" / "s" / "discovery.reg";
+  std::string saved;
+  auto has = [&](const char* text) { return saved.find(text) != std::string::npos; };
+  BOOST_CHECK_MESSAGE(waitUntil([&] {
+    std::ifstream f(file.string(), std::ios::binary);
+    saved.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+    return has("host-0001.") && has("host-9000.") && !has("dead.") &&
+           saved.find('\0') == std::string::npos;
+  }), "the list has " << saved.size() << " bytes");
+  stopExt(a);
 }
 
 // The walk through the list goes on at its place when the list is cut.
