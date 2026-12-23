@@ -370,9 +370,10 @@ public:
     return out;
   }
 
-  // The channel ends, and gives no byte before that.
+  // The channel ends, and gives no byte before that. The idle time, 60 s, ends each
+  // channel, so this waits less.
   bool ends() {
-    if (!read(1, 1, kTestWaitLimit).empty()) return false;
+    if (!read(1, 1, std::chrono::seconds(20)).empty()) return false;
     std::lock_guard<std::mutex> lk(inMu_);
     return ended_;
   }
