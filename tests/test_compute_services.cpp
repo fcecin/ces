@@ -3975,8 +3975,8 @@ BOOST_FIXTURE_TEST_CASE(ATickThatThrowsDoesNotEndTheBilling, FastTickFixture) {
     call.pid = poor.pid;
     call.deadline = std::chrono::steady_clock::time_point::max();
     call.report = [](auto&&...) { throw std::runtime_error("no memory"); };
+    lowerWallet(poor.programPubkey, reserve());   // here, so no tick bills in the middle
   });
-  lowerWallet(poor.programPubkey, reserve());
   BOOST_CHECK(waitInstanceGone(*server, poor.pid));
   runSync(server->_rpcTaskIOExecutor(), [&] { compute->pendingL2_.erase(~0ull); });
   const uint64_t then = wallet(rich.programPubkey);
