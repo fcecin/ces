@@ -2395,6 +2395,12 @@ void CesServer::notePresence(const HashPrefix& key, const SockAddr& addr) {
       presenceReverse_.erase(it);
   }
   presenceReverse_[addr] = key;
+  // presence_ keeps at most two times its size. Forget the keys that it forgot.
+  if (cfg_.presenceCacheSize > 0 &&
+      presenceReverse_.size() > 2 * cfg_.presenceCacheSize)
+    std::erase_if(presenceReverse_, [this](const auto& e) {
+      return presence_.get(e.second) != e.first;
+    });
 }
 
 CesServer::NoncelessResult CesServer::resolveNonceless(
@@ -5744,9 +5750,8 @@ void CesServer::incomingApplication(const SockAddr& addr, const uint8_t code,
       auto it = presenceReverse_.find(addr);
       if (it != presenceReverse_.end()) senderPfx = it->second;
     }
-    // presenceReverse_ entries never evict, so a stale (or spoofed-source)
-    // addr could stamp another client's prefix. Only trust it when the
-    // forward presence cache still maps that prefix back to this exact addr.
+    // An entry of presenceReverse_ can be old. Trust it only when presence_
+    // still has this address for that key.
     {
       auto fwd = presence_.get(senderPfx);
       if (!fwd || *fwd != addr)

@@ -854,6 +854,30 @@ BOOST_AUTO_TEST_CASE(OnlyANewRequestSetsThePresence) {
   BOOST_CHECK_EQUAL(server->_presenceReverseSize(), one);
 }
 
+// The presence cache forgets old keys. The server forgets their addresses too.
+BOOST_AUTO_TEST_CASE(AForgottenKeyLeavesNoAddress) {
+  const fs::path dir = makeUniqueTempDir("ces_presence");
+  {
+    minx::Hash priv;
+    priv.fill(0xAB);
+    CesConfig cfg = makeTestConfig(dir, priv, std::numeric_limits<uint64_t>::max());
+    cfg.presenceCacheSize = 8;
+    CesServer small(cfg);
+    const auto at = [](uint16_t port) {
+      return minx::SockAddr(boost::asio::ip::address_v6::loopback(), port);
+    };
+    HashPrefix key{};
+    for (uint16_t i = 0; i < 1000; ++i) {
+      key[0] = static_cast<uint8_t>(i >> 8);
+      key[1] = static_cast<uint8_t>(i);
+      small._primePresence(key, at(20000 + i));
+      BOOST_REQUIRE(small._presenceOf(key) == at(20000 + i));
+      BOOST_REQUIRE_LE(small._presenceReverseSize(), 16u);
+    }
+  }
+  fs::remove_all(dir);
+}
+
 // A transfer can name any 32 bytes, so an account can have the first 8 bytes of
 // a key and belong to nobody. The work of the miner does not go to it.
 BOOST_AUTO_TEST_CASE(AMadeUpKeyGetsNoMinedCredits) {

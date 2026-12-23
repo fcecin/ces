@@ -2485,10 +2485,9 @@ private:
   // presence_.put and used by CES_APP_COMPUTE_MSG dispatch to stamp
   // a real sender_pfx on inbound program-bound messages. Guarded
   // by its own mutex since incomingApplication fires on taskIO_
-  // while the compute handler reads on rpcTaskIO_. Entries may
-  // outlive the presence cache's rotations (stale addresses never
-  // evict); lookups that matter are validated by checking
-  // presence_.get(prefix) == addr before trusting the result.
+  // while the compute handler reads on rpcTaskIO_. An entry can be
+  // older than what presence_ keeps, so a lookup also checks that
+  // presence_.get(prefix) == addr.
   std::mutex presenceReverseMutex_;
   std::map<SockAddr, HashPrefix> presenceReverse_;
   // The server applied a signed request of `key` that came from `addr`.
