@@ -3593,6 +3593,29 @@ BOOST_FIXTURE_TEST_CASE(ScheduleRollsBackOnAbort, CesFixture) {
   }
 }
 
+// The client refuses an input that the server would drop with no answer.
+BOOST_FIXTURE_TEST_CASE(ARunWithTooMuchInputIsRefused, CesFixture) {
+  VmProgram p;
+  p.setOutput(Ref(CESVM_IO_INPUT_LEN), 8);
+  p.term();
+  minx::Hash prog; prog.fill(0x75);
+  CES_REQUIRE_OK(client->createAsset(prog, p.buildBootBlock(), 5));
+
+  const ces::Bytes most(1024, 1), tooMuch(1025, 1);
+  uint64_t vmError = 0, budgetUsed = 0;
+  ces::Bytes output;
+  CES_CHECK_RC_EQ(client->runAsset(prog, 10'000'000, tooMuch, vmError, budgetUsed, output),
+                  CES_ERROR_BAD_INPUT);
+  CES_CHECK_RC_EQ(client->runAlias(1, 10'000'000, tooMuch, vmError, budgetUsed, output),
+                  CES_ERROR_BAD_INPUT);
+  CES_CHECK_RC_EQ(client->gossip(tooMuch, 1'000'000, minx::Hash{}), CES_ERROR_BAD_INPUT);
+
+  CES_REQUIRE_OK(client->runAsset(prog, 10'000'000, most, vmError, budgetUsed, output));
+  BOOST_REQUIRE_EQUAL(output.size(), 8u);
+  BOOST_CHECK_EQUAL(ces::Buffer::peekLE<uint64_t>(output.data()), 1024u);
+  CES_CHECK_OK(client->gossip(most, 1'000'000, minx::Hash{}));
+}
+
 // F1: SYS_FUND_ASSET must bill for days actually GRANTED (clamped at 0x0FFF),
 // not the full request. Give the run a budget covering the granted-days rent
 // but NOT the full-request rent: with the fix it commits, without it (billing

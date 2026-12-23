@@ -27,6 +27,10 @@ static constexpr uint64_t SECS_PER_MIN = 60;
 // initializing before `mine()` can call `proveWork()`.
 static constexpr int POW_INIT_POLL_MS = 100;
 
+// The most bytes in the input of a run and in the message of a gossip. The server
+// drops a longer request with no answer (readPayload in protocol.h).
+static constexpr size_t MAX_INPUT_BYTES = 1024;
+
 // Normalize to v4-mapped IPv6, the form inbound sender addresses take on the
 // dual-stack v6 socket, so the fence can compare addresses directly.
 static minx::SockAddr normalizeV6(const boost::asio::ip::udp::endpoint& ep) {
@@ -1054,6 +1058,8 @@ uint8_t CesClient::runAsset(const Hash& assetId, uint64_t budget,
                             bool nonceless,
                             uint64_t allowance) {
   LOGTRACE << "runAsset";
+  if (input.size() > MAX_INPUT_BYTES)
+    return CES_ERROR_BAD_INPUT;
   if (!ensureServerTicket())
     return CES_ERROR_INTERNAL;
 
@@ -1104,6 +1110,8 @@ uint8_t CesClient::runAlias(uint32_t aliasId, uint64_t budget,
                             bool nonceless,
                             uint64_t allowance) {
   LOGTRACE << "runAlias";
+  if (input.size() > MAX_INPUT_BYTES)
+    return CES_ERROR_BAD_INPUT;
   if (!ensureServerTicket())
     return CES_ERROR_INTERNAL;
 
@@ -1146,6 +1154,8 @@ uint8_t CesClient::runAlias(uint32_t aliasId, uint64_t budget,
 uint8_t CesClient::gossip(const ces::Bytes& msg, uint64_t budget,
                           const Hash& dest) {
   LOGTRACE << "gossip";
+  if (msg.size() > MAX_INPUT_BYTES)
+    return CES_ERROR_BAD_INPUT;
   if (!ensureServerTicket())
     return CES_ERROR_INTERNAL;
 

@@ -451,7 +451,8 @@ int ceshRun(int argc, char* argv[]) {
   uint64_t gossip_budget_arg = 0;
   auto* cmd_gossip = app.add_subcommand(
     "gossip", "Flood a message across the server mesh (paid per hop)");
-  cmd_gossip->add_option("msg", gossip_msg_arg, "Message text")->required();
+  cmd_gossip->add_option("msg", gossip_msg_arg,
+                         "Message text (at most 1024 bytes)")->required();
   cmd_gossip->add_option("budget", gossip_budget_arg,
     "Propagation budget in raw units (1 credit = 100000000 raw). Each hop takes "
     "its fee from it")->required();
@@ -580,7 +581,8 @@ int ceshRun(int argc, char* argv[]) {
                     "yours, and 0 for one of another account). Programs read this as their "
                     "spend budget via io[CESVM_IO_ALLOWANCE]; e.g. "
                     "/b/dice uses it as the bet amount.");
-  cmd_ar->add_option("--input", asset_run_input_arg, "Input data (hex string)");
+  cmd_ar->add_option("--input", asset_run_input_arg,
+                     "Input data (hex string, at most 1024 bytes)");
   cmd_ar->add_flag("--nonceless", asset_run_nonceless, "Use auto-nonce (no sequential nonce)");
 
   std::string bundle_dir_arg;
@@ -646,7 +648,7 @@ int ceshRun(int argc, char* argv[]) {
                             "in raw units, besides the budget (default: no limit for "
                             "an alias of yours, and 0 for one of another account)");
   cmd_alias_run->add_option("--input", alias_run_input_arg,
-                            "Input data (hex string)");
+                            "Input data (hex string, at most 1024 bytes)");
   cmd_alias_run->add_flag("--nonceless", alias_run_nonceless,
                           "Use auto-nonce (no sequential nonce)");
 
