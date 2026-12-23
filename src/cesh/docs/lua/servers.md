@@ -41,7 +41,8 @@ Each returns `nil, error` when it cannot open the service. Give the
 `server_key` (from `ces.ping`) so that the program checks that it talks to
 that server. A handle does one call at a time: a second call while one
 waits fails. A handle that rests opens its connection again at the next
-call. End it with `h:close()`, which tells the server.
+call. End it with `h:close()`, which tells the server. A program can have
+64 handles open at one server at a time, and a server can allow fewer.
 
 The bytes of a handle cost on both ends. The program's key pays the other
 server, and the program's balance pays its own server.

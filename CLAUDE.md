@@ -189,7 +189,7 @@ Each per-op envelope is verb + preamble + a 65-byte sig over `sha256(verb || pre
 
 CesServer mounts each `[cesplex_mounts]` entry as a per-server handler object: `resolveBuiltin` (server.cpp) maps `builtin:<name>` to a concrete class, constructs it once, and calls `CesPlex::mount(proto, obj)`. There is no global registry; an unknown `builtin:<name>` is logged and skipped. Errors close the channel (clients reopen). Most handlers loop on the channel; the exception is `builtin:lua` ATTACH, a one-shot verb that converts the channel into a raw byte stream into the target compute instance.
 
-CES sets `rpcRudpMaxChannelsPerPeer = 8` so a long-lived `cesh dial` can coexist with side ops.
+CES sets `rpcRudpMaxChannelsPerPeer = 64`: a Lua program opens a channel for each visitor that it serves at one time, all from its one port. The endpoint of a program has the same limit.
 
 Handlers shipped (registered in CES core):
 - `/ces/file/1` to `builtin:file`: disk-backed file storage. `l2/file_{handler,client}.{h,cpp}`

@@ -142,8 +142,8 @@ think_subsidy_floor_bp = 1
 "/ces/peer/1"    = "builtin:peer"
 
 [rpc_rudp]
-# 4 channels/peer so cesh can hold a long-lived dial while issuing side ops.
-max_channels_per_peer = 4
+# A program of another server opens a channel for each visitor, all from one port.
+max_channels_per_peer = 64
 max_reorder_bytes_per_channel = -1
 max_reorder_msgs_per_channel = -1
 # Long idle window for interactive dial terminals (humans pause between commands).

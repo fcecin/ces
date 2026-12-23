@@ -1115,6 +1115,37 @@ BOOST_FIXTURE_TEST_CASE(FileClientVerbsFromCoroutineYield, LuaRpcFixture) {
   BOOST_CHECK_EQUAL(bal, 34);
 }
 
+// A program holds a handle for each visitor that it serves at one time, all to one
+// server.
+BOOST_FIXTURE_TEST_CASE(ManyHandlesToOneServer, LuaRpcFixture) {
+  KeyPair beacon;
+  const auto beaconPk = beacon.getPublicKeyAsHash();
+  server->_brr(beaconPk, 1);
+  const auto serverPk = server->_serverKeyPair().getPublicKeyAsHash();
+  const std::string path = "/h/" + ownerKey.getPublicKeyHexStr() + "/many.lua";
+  const std::string src =
+    "local B = '" + luaBytes(beaconPk.data(), 32) + "'\n"
+    "ces.spawn(function()\n"
+    "  local open = {}\n"
+    "  for i = 1, 20 do\n"
+    "    local fc = ces.file_client('127.0.0.1:" + std::to_string(rpcPort) + "', '"
+      + luaBytes(serverPk.data(), 32) + "')\n"
+    "    if not fc then break end\n"
+    "    open[#open + 1] = fc\n"
+    "  end\n"
+    "  for _, fc in ipairs(open) do fc:close() end\n"
+    "  ces.transfer(B, 100 + #open)\n"
+    "end)\n"
+    "ces.run()\n";
+  const auto progPk = deploy(path, src);
+  server->_brr(progPk, 100'000'000'000ull);
+  launch(path);
+
+  int64_t bal = 1;
+  waitUntil([&] { bal = balanceOf(beaconPk); return bal != 1; });
+  BOOST_CHECK_EQUAL(bal, 1 + 100 + 20);
+}
+
 // A program that dials with a client stays inside a 64 MB address-space cap.
 // When the runtime reserved server-sized buffers, 8 MB thread stacks and
 // 64 MB malloc arenas, one dial took 170 MB of the 256 MB default cap, and on

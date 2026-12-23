@@ -877,7 +877,9 @@ private:
         if (closeBefore && *closeBefore) (*closeBefore)->close();
         auto stream = std::make_shared<minx::RudpStream>(exec);
         if (!rudp->registerChannel(peer, ch, stream)) {
-          run->set_value({CES_ERROR_INTERNAL, BindError::Unreachable, nullptr, {}, {}});
+          // This side has all the channels that it can have to that address
+          // (maxChannelsPerPeer). The end of one of them gives a place.
+          run->set_value({CES_ERROR_QUEUE_FULL, BindError::Unreachable, nullptr, {}, {}});
           return;
         }
         *attempt = stream;

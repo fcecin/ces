@@ -533,11 +533,10 @@ void luarpc_ensure_endpoint() {
     rudpCfg.baseTickInterval = std::chrono::milliseconds(1);
     rudpCfg.clock = ces::getMonotonicMicros;
     // The endpoint is a full server+client: it serves /ces/luarpc/1 AND dials
-    // out (luarpc + file + compute), so one program may hold several channels
-    // to the SAME peer at once (e.g. a file client then a compute client to
-    // one server). The Rudp default of 1 channel/peer is far too low; match
-    // CesPlexClient's headroom.
-    rudpCfg.maxChannelsPerPeer = 8;
+    // out (luarpc + file + compute). A program opens a handle for each visitor
+    // that it serves at one time, and all of them can go to one server. This is
+    // the default of a server too (DEFAULT_RPC_RUDP_MAX_CHANNELS_PER_PEER).
+    rudpCfg.maxChannelsPerPeer = 64;
 
     g_luarpc_endpoint = std::make_unique<ces::CesPlexEndpoint>(
         g_rpc_port, g_luarpc_host.get(),

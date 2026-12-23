@@ -94,7 +94,7 @@ Nobody pays for a channel before its bind. So a channel that does not bind in 30
 
 **Limits.**
 - Each side states its byte rate and burst at the handshake. A per-channel token bucket applies the lower of the two values. The CES default is no limit.
-- The CES rpc port allows 8 channels for each address and port (`max_channels_per_peer` in the `[rpc_rudp]` table).
+- The CES rpc port allows 64 channels for each address and port (`max_channels_per_peer` in the `[rpc_rudp]` table).
 - A channel with no traffic for 60 s closes (`DEFAULT_RPC_RUDP_CHANNEL_IDLE_SECS`). A persistent channel is exempt.
 
 **Abuse signals.** A peer that holds the token and sends past the receive window is a strong signal: MINX bans the address block of the source. A wrong token, a CRC failure, a stray packet and a truncated packet are soft signals: they feed the spam filter. `CesPlexClient`, `cesh dial` and the fc bridge build their `Rudp` with no `Minx`, so they do not ban. A server and a program endpoint build it with a `Minx`. A program endpoint also dials out on that `Rudp`, so it can ban the block of a server that it dials.

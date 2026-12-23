@@ -475,9 +475,9 @@ fee_file_read  = -1   # when -1: fee_file_rent / 8       (read, per KB)
 
 # Transport caps on the rpc_port's RUDP (a TOML sub-table). max_channels_per_peer
 # is the most channels that one peer (one IP and port) keeps open at one time.
-# cesh and cesqt often keep a stream open while they send other operations,
-# so a peer needs more than one channel. The two reorder caps bound per-channel
-# reassembly; -1 = leave the library default (minx::RudpConfig).
+# A Lua program of another server opens a channel for each visitor that it
+# serves at one time, all from its one port. The two reorder caps bound
+# per-channel reassembly; -1 = leave the library default (minx::RudpConfig).
 # channel_idle_secs: a channel idle this long is GC'd; raise it for long-lived
 # interactive dial terminals where a human pauses between commands.
 [rpc_rudp]
@@ -857,8 +857,8 @@ int main(int argc, char* argv[]) {
       ->default_val(std::to_string(DEFAULT_RPC_RUDP_BURST_BYTES));
     app.add_option("--rpcrudpmaxchannels",
       optRpcRudpMaxChannelsPerPeer,
-      "rpc_port RUDP: max RUDP channels per peer (a long-lived dial needs "
-      "more than one, for the operations beside it)")
+      "rpc_port RUDP: max RUDP channels per peer (a program of another "
+      "server needs one for each visitor that it serves at one time)")
       ->default_val(std::to_string(DEFAULT_RPC_RUDP_MAX_CHANNELS_PER_PEER));
     app.add_option("--rpcrudpmaxreorderbytes",
       optRpcRudpMaxReorderBytesPerChannel,

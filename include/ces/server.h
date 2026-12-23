@@ -174,9 +174,9 @@ constexpr size_t   DEFAULT_RPC_MAX_RESPONSE_BYTES    = 64 * 1024;
 constexpr uint32_t DEFAULT_RPC_RESPONSE_TIMEOUT_MS   = 30000;
 constexpr uint32_t DEFAULT_RPC_RUDP_BYTES_PER_SECOND = 0xFFFFFFFFu;
 constexpr uint32_t DEFAULT_RPC_RUDP_BURST_BYTES      = 0xFFFFFFFFu;
-// builtin:peer keeps two channels per peer link (control + bulk); a reconnect
-// briefly overlaps old and new channels, so allow headroom above 2.
-constexpr size_t   DEFAULT_RPC_RUDP_MAX_CHANNELS_PER_PEER = 8;
+// A Lua program of another server opens a channel for each visitor that it
+// serves at one time, all from its one port. builtin:peer keeps two for each link.
+constexpr size_t   DEFAULT_RPC_RUDP_MAX_CHANNELS_PER_PEER = 64;
 constexpr int64_t  DEFAULT_RPC_RUDP_MAX_REORDER_BYTES = -1;   // -1 = library default
 constexpr int64_t  DEFAULT_RPC_RUDP_MAX_REORDER_MSGS  = -1;   // -1 = library default
 constexpr uint32_t DEFAULT_RPC_RUDP_CHANNEL_IDLE_SECS = 60;
@@ -368,8 +368,7 @@ struct CesConfig {
   uint32_t rpcRudpBurstBytes     = DEFAULT_RPC_RUDP_BURST_BYTES;
 
   // RUDP transport caps on the rpc_port. CES ships an opinion on
-  // channels (DEFAULT_RPC_RUDP_MAX_CHANNELS_PER_PEER — lets cesh hold a
-  // long-lived stream while doing other ops in parallel) and stays
+  // channels (DEFAULT_RPC_RUDP_MAX_CHANNELS_PER_PEER) and stays
   // passthrough on the two reorder buffers (-1 = keep the
   // minx::RudpConfig library default).
   size_t  rpcRudpMaxChannelsPerPeer         = DEFAULT_RPC_RUDP_MAX_CHANNELS_PER_PEER;
