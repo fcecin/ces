@@ -66,7 +66,9 @@ struct LuaRpcFixture {
 
   // memMax: the address-space cap of each program (compute_process_mem_max),
   // 0 for the default. taskThreads: the threads of taskIO_, 0 for the default.
-  explicit LuaRpcFixture(uint16_t portCount = 16, uint64_t memMax = 0, int taskThreads = 0) {
+  // clientPool: compute_client_pool_size, 0 for the default.
+  explicit LuaRpcFixture(uint16_t portCount = 16, uint64_t memMax = 0, int taskThreads = 0,
+                         uint32_t clientPool = 0) {
     blog::init();
     blog::set_level(blog::fatal);
     dir = makeUniqueTempDir("luarpc");
@@ -90,6 +92,7 @@ struct LuaRpcFixture {
     cfg.cesComputeWorkDir = (dir / "cescompute").string();
     if (memMax != 0) cfg.computeProcessMemMax = memMax;
     if (taskThreads != 0) cfg.taskThreads = taskThreads;
+    if (clientPool != 0) cfg.computeClientPoolSize = clientPool;
 
     server = std::make_unique<CesServer>(cfg);
     mainPort = server->start(0);
@@ -188,6 +191,11 @@ struct BusyUdpPort {
 // reserves (threads, buffers, malloc arenas), and that must leave room for Lua.
 struct LuaSmallCapFixture : LuaRpcFixture {
   LuaSmallCapFixture() : LuaRpcFixture(16, 64ull * 1024 * 1024) {}
+};
+
+// The same cap, and a pool whose 64 stacks of 2 MB do not fit into it.
+struct LuaLargePoolFixture : LuaRpcFixture {
+  LuaLargePoolFixture() : LuaRpcFixture(16, 64ull * 1024 * 1024, 0, 64) {}
 };
 
 // One task thread, as `threads = 1` gives: the logic strand and the handlers
@@ -1179,6 +1187,24 @@ BOOST_FIXTURE_TEST_CASE(FileClientFitsASmallCap, LuaSmallCapFixture) {
   int64_t bal = 1;
   waitUntil([&] { bal = balanceOf(beaconPk); return bal != 1; });
   BOOST_CHECK_EQUAL(bal, 34);
+}
+
+// A worker starts when a call needs one, so a large pool takes no memory that the
+// program does not use. Calls one after the other share one worker.
+BOOST_FIXTURE_TEST_CASE(AWorkerStartsWhenACallNeedsIt, LuaLargePoolFixture) {
+  const auto serverPk = server->_serverKeyPair().getPublicKeyAsHash();
+  const std::string path = "/h/" + ownerKey.getPublicKeyHexStr() + "/row.lua";
+  deploy(path,
+    "function on_l2call()\n"
+    "  local fc, err = ces.file_client('127.0.0.1:" + std::to_string(rpcPort) + "', '"
+      + luaBytes(serverPk.data(), 32) + "')\n"
+    "  if not fc then return 'no client: ' .. tostring(err) end\n"
+    "  for i = 1, 40 do fc:stat('/p/none') end\n"
+    "  fc:close()\n"
+    "  return 'done'\n"
+    "end\n"
+    "ces.run()\n");
+  BOOST_CHECK_EQUAL(callText(launch(path), ""), "done");
 }
 
 // Regression: a program must not be able to corrupt the host by SHARING a

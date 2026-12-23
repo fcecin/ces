@@ -7,7 +7,8 @@
 // worker instead of a reply frame. Two pools (see the verb sites):
 //   g_pool_main   — 1 worker, the main-port CesClient (reused + re-pointed,
 //                   sharing the single leased outbound port).
-//   g_pool_client — N workers, the endpoint verb-clients (independent channels).
+//   g_pool_client — up to N workers, the endpoint verb-clients (independent
+//                   channels).
 // A saturated pool does NOT block the loop: the coroutine just stays parked
 // until a worker frees. Main-chunk callers (cannot yield) still block inline.
 // ---------------------------------------------------------------------------
@@ -40,11 +41,21 @@ struct WorkerPool {
   std::deque<std::pair<lua_State*, OffloadJob>> q;
   std::mutex mx;
   std::condition_variable cv;
+  size_t busy = 0;   // workers that run a job
   bool stop = false;
 
+  // Call it before each submit. It starts a worker when none is free, up to `n`.
+  // Each takes its stack out of the memory of the program, so with no room for one
+  // more, the job waits for those that run.
   void ensure(int n) {
-    if (!threads.empty()) return;   // lazy: started on first use
-    for (int i = 0; i < n; i++) threads.emplace_back([this]() { run(); });
+    std::lock_guard<std::mutex> lk(mx);
+    if (q.size() + busy < threads.size() || threads.size() >= static_cast<size_t>(n))
+      return;
+    try {
+      threads.emplace_back([this]() { run(); });
+    } catch (const std::exception&) {
+      if (threads.empty()) throw;
+    }
   }
   void run() {
     for (;;) {
@@ -55,6 +66,7 @@ struct WorkerPool {
         if (stop && q.empty()) return;
         item = std::move(q.front());
         q.pop_front();
+        ++busy;
       }
       OffloadDeliver deliver;
       // A thrown job surfaces its reason to the program via the deliver (which
@@ -72,6 +84,8 @@ struct WorkerPool {
           lua_pushnil(L); lua_pushstring(L, "internal"); return 2;
         };
       }
+      // Free before the task goes on, so that its next call finds this worker.
+      { std::lock_guard<std::mutex> lk(mx); --busy; }
       offload_complete(item.first, std::move(deliver));
     }
   }

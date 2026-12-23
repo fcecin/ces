@@ -187,9 +187,9 @@ int client_call(lua_State* L, Map& reg, OffloadJob job) {
     return 2;
   }
   if (io_yieldable(L)) {
+    g_pool_client.ensure(g_client_pool_size);   // can throw, so before the marks
     it->second.inflight = true;
     g_parked.insert(L);
-    g_pool_client.ensure(g_client_pool_size);
     g_pool_client.submit(L, [job = std::move(job), &reg, id]() -> OffloadDeliver {
       // worker: the blocking verb. A throw goes through the deliver below too,
       // which ends the call of the handle.
@@ -487,8 +487,8 @@ int client_dial(lua_State* L, const std::string& addr, const uint8_t* pk,
 
   if (io_yieldable(L)) {
     lua_State* co = L;
-    g_parked.insert(co);
     g_pool_client.ensure(g_client_pool_size);
+    g_parked.insert(co);
     g_pool_client.submit(co, [addr, pkbuf, hasPk, protoStr, makeHandle]()
                                 -> OffloadDeliver {
       std::string err;
