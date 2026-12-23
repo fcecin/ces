@@ -901,6 +901,12 @@ void writeBeforeRename(const std::filesystem::path& p) {
 #endif
 }
 
+// The credits that left the account of a file go to the disk before the sidecar goes,
+// which has the only key of that account. A power loss can save the deletion only.
+void writeRefundBeforeDelete(CesServer* server) {
+  writeBeforeRename(server->accountLogPath());
+}
+
 bool copyAndSha256File(const std::filesystem::path& srcPath,
                        const std::filesystem::path& tmpDstPath,
                        minx::Hash& outHash,
@@ -1814,13 +1820,16 @@ void refundProgramAccountToOwner(CesServer* server, const Sidecar& sc) {
   std::memcpy(prog.data(), sc.program_pubkey.data(), 32);
   const bool hasOwner = isNonZero32(sc.owner_pubkey);
   if (hasOwner) std::memcpy(owner.data(), sc.owner_pubkey.data(), 32);
+  bool paid = false;
   server->_l2Transact([&](ces::LedgerTxn& t) {
     int64_t bal = t.balance(prog);
     if (bal > 0) {
       t.debitAccount(prog, static_cast<uint64_t>(bal));
       if (hasOwner) t.credit(owner, bal);
+      paid = hasOwner;
     }
   });
+  if (paid) writeRefundBeforeDelete(server);
 }
 
 // /f/<name>/ belongs to the key that holds the name. True when that is another key
@@ -3054,6 +3063,7 @@ DeleteOutcome deleteCore(CesServer* server, const std::string& name,
   });
   if (status != CES_OK) return { status, 0 };
   if (mutated) {
+    if (refund > 0) writeRefundBeforeDelete(server);
     uint64_t size = sc.size;
     if (isKvBacked(sc.type) && server->fileHandler() && server->fileHandler()->kv_) {
       std::lock_guard<std::mutex> klk(server->fileHandler()->kv_->mutex);
@@ -4719,6 +4729,7 @@ SealOutcome sealCasCore(CesServer* server, const std::string& sourceName,
     if (!txnRan) { refundHashCost(); return { CES_ERROR_INTERNAL, false, {}, 0 }; }
     dstSc.modified_us = std::max(dstSc.modified_us, getMicrosSinceEpoch());
     writeSidecar(dstSPath, dstSc);
+    writeRefundBeforeDelete(server);
     removeMeteredFile(server, cfg.cesFileStoreDir, srcCPath, srcSPath, sc);
     return { CES_OK, true, sha, newBal };
   }
@@ -4796,6 +4807,7 @@ SealOutcome sealCasCore(CesServer* server, const std::string& sourceName,
     std::lock_guard lk(fh->storeMetaMutex_);
     adjustStoreMeta(fh, cfg.cesFileStoreDir, +1, static_cast<int64_t>(storeBytesOf(nsc)));
   }
+  writeRefundBeforeDelete(server);
   removeMeteredFile(server, cfg.cesFileStoreDir, srcCPath, srcSPath, sc);
   notifyFileEvent(server, "seal", casPath, nsc.size,
                   hexOf(nsc.owner_pubkey.data(), nsc.owner_pubkey.size()));

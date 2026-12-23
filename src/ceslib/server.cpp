@@ -6531,6 +6531,10 @@ void CesServer::_l2Transact(const std::function<void(LedgerTxn&)>& fn) {
   });
 }
 
+std::string CesServer::accountLogPath() {
+  return logicSync([this] { return accounts_.logPath(); });
+}
+
 void CesServer::_l2DebitProgramAccount(
     const minx::Hash& pubkey,
     int64_t amount,

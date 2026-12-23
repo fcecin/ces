@@ -66,6 +66,8 @@ public:
   // Each change of a balance counts toward flush_value on its own.
   void checkFlush();
   void flushLog(bool sync = false);
+  // The file that takes the changes now.
+  std::string logPath() const;
 
   int64_t getTotalCredits() const { return totalCredits_; }
   void adjustTotalCredits(int64_t delta) { totalCredits_ += delta; }

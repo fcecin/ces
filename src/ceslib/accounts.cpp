@@ -51,6 +51,12 @@ void Accounts::checkFlush() { log_.check(store_); }
 
 void Accounts::flushLog(bool sync) { log_.write(store_, sync); }
 
+std::string Accounts::logPath() const {
+  const std::string time = std::to_string(store_.getTime());   // as logkv names it
+  return store_.getDirectory() + "/" + std::string(20 - time.size(), '0') + time +
+         ".events";
+}
+
 bool Accounts::checkAddOverflow(uint64_t a, uint64_t b, uint64_t& res) {
 #if defined(__GNUC__) || defined(__clang__)
   return __builtin_add_overflow(a, b, &res);

@@ -37,6 +37,8 @@ std::mutex g_writtenMu;
 std::set<ino_t> g_written;
 // Runs on the thread of the server while the first bytes of a sidecar go to the disk.
 std::function<void()> g_atSidecar;
+// The same for the log of the accounts.
+std::function<void()> g_atAccountLog;
 
 }  // namespace
 
@@ -53,6 +55,7 @@ extern "C" int sync_file_range(int fd, off64_t at, off64_t bytes, unsigned int f
     std::lock_guard lk(g_writtenMu);
     g_written.insert(st.st_ino);
   }
+  if (g_atAccountLog && file.find("/accounts/") != std::string_view::npos) g_atAccountLog();
   return static_cast<int>(::syscall(SYS_sync_file_range, fd, at, bytes, flags));
 }
 
@@ -789,6 +792,35 @@ BOOST_AUTO_TEST_CASE(ADepositPaysForItsWrite) {
   CES_REQUIRE_OK(theirs.kvDeposit(kv, {'k'}, 1, cell));
   BOOST_CHECK_EQUAL(cell, 1001u);
   BOOST_CHECK_EQUAL(before - server->_l2ProgramAccountBalanceSync(pk), 1 + 10 * 1000);
+}
+
+// The sidecar of a file has the only key of its credits. So the credits are on the
+// disk in their new place before it goes, in a DELETE and in a SEAL.
+BOOST_AUTO_TEST_CASE(TheRefundIsWrittenBeforeTheKeyGoes) {
+  const std::string gone = home + "gone.txt", stage = home + "stage.txt";
+  make(gone);
+  make(stage);
+  auto keyOf = [&](const std::string& name) {
+    return fs::exists(dir / "cesfilestore" / (name.substr(1) + ".sidecar.toml"));
+  };
+  std::string file = gone;
+  std::vector<bool> keyThere;
+  g_atAccountLog = [&] { keyThere.push_back(keyOf(file)); };
+  uint64_t n = 0;
+  const uint8_t deleted = mine.deleteFile(gone, n);
+  file = stage;
+  std::string cas;
+  minx::Hash sha{};
+  bool dedup = false;
+  const uint8_t sealed = mine.sealCas(stage, cas, sha, n, dedup);
+  g_atAccountLog = nullptr;
+  CES_REQUIRE_OK(deleted);
+  CES_REQUIRE_OK(sealed);
+  BOOST_REQUIRE_EQUAL(keyThere.size(), 2u);
+  BOOST_CHECK(keyThere[0]);
+  BOOST_CHECK(keyThere[1]);
+  BOOST_CHECK(!keyOf(gone));
+  BOOST_CHECK(!keyOf(stage));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

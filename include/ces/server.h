@@ -1696,6 +1696,9 @@ public:
   // must not be on logicStrand_ (would deadlock); a verb makes at most one of
   // these per request.
   void _l2Transact(const std::function<void(LedgerTxn&)>& fn);
+  // The log file of the accounts, with each change that _l2Transact made. The caller
+  // must not be on logicStrand_.
+  std::string accountLogPath();
 
   // Program-initiated transfer. Origin is the program's owner pubkey
   // (the program acts as its owner — same model as FileHandler::exec).
