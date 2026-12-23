@@ -2871,6 +2871,47 @@ BOOST_FIXTURE_TEST_CASE(ManagedAssetWriteByOwningProgram, CesFixture) {
   BOOST_CHECK_EQUAL(content[0], 0x37);
 }
 
+// The seal of an immutable asset covers its content. Its owner can price it and
+// give it away from a program too, and the content stays sealed.
+BOOST_FIXTURE_TEST_CASE(ProgramGivesAnImmutableAsset, CesFixture) {
+  minx::Hash art; art.fill(0x64);
+  CES_REQUIRE_OK(client->createAsset(art, AssetData{}, 30, /*private_=*/false,
+                                     /*immutable=*/true));
+  // Input: asset key (cells 0..3), new owner (4..7). The program tries to write
+  // the content, reports the status, prices the asset and gives it away.
+  VmProgram p;
+  Region content = p.allocContent();
+  p.hostv(SYS_UPDATE_ASSET, {Imm(CESVM_IO_INPUT), content});
+  p.setOutput(Ref(CESVM_CELL_S), 8);
+  p.sysUpdateAssetMeta({.keyPtr = Imm(CESVM_IO_INPUT),
+                        .newOwnerPtr = Imm(CESVM_IO_CALLER_KEY),
+                        .newPrice = Imm(7)});
+  p.sysGiveAsset({.keyPtr = Imm(CESVM_IO_INPUT),
+                  .newOwnerPtr = Imm(CESVM_IO_INPUT + 4)});
+  p.term();
+  minx::Hash progId; progId.fill(0x65);
+  CES_REQUIRE_OK(client->createAsset(progId, p.buildBootBlock(), 30));
+
+  KeyPair buyer;
+  const minx::Hash buyerKey = buyer.getPublicKeyAsHash();
+  ces::Bytes input(art.begin(), art.end());
+  input.insert(input.end(), buyerKey.begin(), buyerKey.end());
+  uint64_t vmError = 0, budgetUsed = 0;
+  ces::Bytes output;
+  CES_REQUIRE_OK(client->runAsset(progId, 1'000'000'000, input, vmError,
+                                  budgetUsed, output));
+  BOOST_CHECK_EQUAL(vmError, static_cast<uint64_t>(CESVM_OK));
+  BOOST_REQUIRE_EQUAL(output.size(), 8u);
+  BOOST_CHECK_EQUAL(output[0], CES_ERROR_IMMUTABLE);
+
+  HashPrefix owner;
+  AssetData got;
+  uint16_t balance = 0;
+  uint32_t price = 0;
+  CES_REQUIRE_OK(client->queryAsset(art, owner, got, balance, price));
+  BOOST_CHECK(owner == Account::getMapKey(buyerKey));
+}
+
 BOOST_FIXTURE_TEST_CASE(ManagedAssetRejectDirectProtocolWrite, CesFixture) {
   // A managed asset created by program A should NOT be writable via
   // the direct CES_UPDATE_ASSET protocol by the runner (account owner).

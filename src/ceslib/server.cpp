@@ -278,8 +278,7 @@ static void rangeSetLength(AssetData& content, uint32_t count) {
   std::memcpy(content.data(), &count, sizeof(count));
 }
 
-// Shared write-auth check for VM host callbacks.
-// - Immutable assets: nobody may write.
+// Who owns the asset, for VM host callbacks that change its owner or price.
 // - Asset-owned assets: only the executing boot asset itself can write.
 // - Account-owned assets: runner or program owner can write.
 // The `owner == programOwner` branch is a capability: it lets the run
@@ -288,14 +287,11 @@ static void rangeSetLength(AssetData& content, uint32_t count) {
 // field doc in cesvm.h). A run executing code its programOwner did not
 // consent to must pass programOwner empty, so only this branch's
 // caller-owned assets remain writable.
-// Returns CES_OK, CES_ERROR_IMMUTABLE, or CES_ERROR_NOT_OWNER.
-static inline uint8_t checkAssetWriteAuth(const Asset& asset,
+// Returns CES_OK or CES_ERROR_NOT_OWNER.
+static inline uint8_t checkAssetOwnerAuth(const Asset& asset,
                                            const HashPrefix& caller,
                                            const HashPrefix& programOwner,
                                            const minx::Hash& selfAssetKey) {
-  // IMMUTABLE seals content; no caller (not even owner) may rewrite.
-  if (isAssetImmutable(asset.getBalance()))
-    return CES_ERROR_IMMUTABLE;
   const auto& owner = asset.getOwnerId();
   if (isAssetOwned(asset.getBalance())) {
     if (owner != Account::getMapKey(selfAssetKey))
@@ -306,6 +302,17 @@ static inline uint8_t checkAssetWriteAuth(const Asset& asset,
       return CES_ERROR_NOT_OWNER;
   }
   return CES_OK;
+}
+
+// The same, for a change of the content. IMMUTABLE seals the content only: no
+// caller (not even the owner) may rewrite it.
+static inline uint8_t checkAssetWriteAuth(const Asset& asset,
+                                           const HashPrefix& caller,
+                                           const HashPrefix& programOwner,
+                                           const minx::Hash& selfAssetKey) {
+  if (isAssetImmutable(asset.getBalance()))
+    return CES_ERROR_IMMUTABLE;
+  return checkAssetOwnerAuth(asset, caller, programOwner, selfAssetKey);
 }
 
 // Saturating credit: add `amount` to a balance, clamping at BALANCE_MAX (the
@@ -852,10 +859,10 @@ public:
                           uint32_t price) override {
     auto it = server_.assets_->find(key);
     if (it == server_.assets_->end()) return CES_ERROR_ASSET_NOT_FOUND;
-    // Use the same write-auth path as updateAsset/giveAsset — the VM
-    // permits programOwner and asset-owned chains, not just strict caller
-    // ownership the way the wire CES_UPDATE_ASSET_META does.
-    uint8_t authRc = checkAssetWriteAuth(
+    // The same path as giveAsset: the VM permits programOwner and asset-owned
+    // chains, not just strict caller ownership the way the wire
+    // CES_UPDATE_ASSET_META does.
+    uint8_t authRc = checkAssetOwnerAuth(
       it->second, assetWriter_, programOwnerPrefix_, this->selfAssetKey);
     if (authRc != CES_OK) return authRc;
     maybeSaveAsset(key);
@@ -906,7 +913,7 @@ public:
   uint8_t giveAsset(const minx::Hash& key, const HashPrefix& newOwner) override {
     auto it = server_.assets_->find(key);
     if (it == server_.assets_->end()) return CES_ERROR_ASSET_NOT_FOUND;
-    uint8_t authRc = checkAssetWriteAuth(
+    uint8_t authRc = checkAssetOwnerAuth(
       it->second, assetWriter_, programOwnerPrefix_, this->selfAssetKey);
     if (authRc != CES_OK) return authRc;
     maybeSaveAsset(key);
