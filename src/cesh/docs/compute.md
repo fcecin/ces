@@ -12,8 +12,9 @@ as an instance, a sandboxed process with its own pid.
 A program runs from the file store, not from your disk. `compute launch`
 takes a path on the server.
 
-1. Upload it with a deposit: `cesh file put hello.lua hello.lua --deposit 100000000`
-   (1 credit). The bare name `hello.lua` is `/h/<your key>/hello.lua`.
+1. Upload it with a deposit: `cesh file put hello.lua hello.lua --deposit 5000000000`
+   (50 credits). The bare name `hello.lua` is `/h/<your key>/hello.lua`. On a
+   server with high prices a small deposit is gone after some seconds.
 2. Start it: `cesh compute launch hello.lua`. It prints the pid.
 3. Keep it alive: the file balance pays each second. Read the balance with
    `cesh file stat hello.lua` now and again later to see how fast it goes
@@ -72,6 +73,10 @@ cesh compute call tips@olga 5000 --in "text:tip"
   `CES_ERROR_COMPUTE_FUND_TOO_LOW`. Use `cesh file deposit <path> <raw>`.
 - The memory costs far more than the slot, and `launch` does not look at it.
   Deposit more than `launch` needs, and look at the balance after a minute.
+  `cesh compute ps` shows the memory of a program as `RssBytes`, and
+  `cesh builtin-info compute` shows the price of now as `feeComputeRssByteDay`.
+  `RssBytes` x `feeComputeRssByteDay` / 86400 is what the memory costs in one
+  second, in raw units.
 - The source can have at most 2 MiB less 4 KiB.
 - When the balance cannot pay the running cost, the server stops the program
   and deletes its file. Keep a copy on your disk. When the source file is

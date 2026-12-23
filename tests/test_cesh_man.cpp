@@ -363,4 +363,13 @@ BOOST_AUTO_TEST_CASE(TheRpcPageNamesEachMethod) {
                         "rpc.md has no " << m.name);
 }
 
+// Two pages start the same program. A deposit of 1 credit is gone after some seconds on
+// a server with a high memory price, and the page tells how to calculate that price.
+BOOST_AUTO_TEST_CASE(TheComputePageGivesADepositThatLasts) {
+  const Page* compute = Manual::builtin().find("compute");
+  BOOST_REQUIRE(compute);
+  BOOST_CHECK(!contains(compute->body, "--deposit 100000000`"));
+  BOOST_CHECK(contains(compute->body, "feeComputeRssByteDay"));
+}
+
 BOOST_AUTO_TEST_SUITE_END()
