@@ -15,13 +15,14 @@ if [ $# -lt 1 ]; then
   echo "usage: $0 <example.casm|.cesl> [cesh asset run args...]" >&2
   exit 1
 fi
-SRC="$1"
+EXAMPLE="$1"
 shift
+SRC="${EXAMPLE}"
 if [ ! -f "${SRC}" ]; then
   SRC="${LANG_DIR}/examples/${SRC}"
 fi
 if [ ! -f "${SRC}" ]; then
-  echo "error: no such source file or example: $1" >&2
+  echo "error: no such source file or example: ${EXAMPLE}" >&2
   exit 1
 fi
 if ! server_alive; then
