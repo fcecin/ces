@@ -122,7 +122,7 @@ vote_remove <hex32>       (owner only) vote to remove a validator
 ```
 
 The owner is the server: dial with the server's key in the wallet, for example
-`printf 'vote_add <hex32>\n' | cesh dial <pid>`. Each operator votes on its own
+`cesh dial <pid> --line "vote_add <hex32>"`. Each operator votes on its own
 server. The change applies when more than two thirds of the validators voted, and
 the new set works two blocks later.
 

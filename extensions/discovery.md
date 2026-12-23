@@ -150,9 +150,10 @@ You can also dial the instance directly for a console:
 # find the pid
 cesh --server $SRV --rpc-port $RPC compute instances /s/discovery.lua
 # → 1
-# one-line status, or a full registry dump
-printf 'status\n' | cesh -r $(... server wallet ...) --server $SRV --rpc-port $RPC dial 1
-printf 'dump\n'   | cesh -r ... dial 1
+# one-line status
+cesh -r $(... server wallet ...) --server $SRV --rpc-port $RPC dial 1 --line status
+# a full registry dump: type `dump`. It ends with END. Ctrl+C ends the dial
+cesh -r ... dial 1
 ```
 
 `status` reports `registry=/alive=/verified=/dark=/sample=/outbound=`;

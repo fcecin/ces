@@ -185,6 +185,18 @@ bool resolvePeer(const std::string& host, uint16_t port,
   return true;
 }
 
+// The exit code for the end of the channel. eof is a close of the other side.
+// After any other end, the output can be a part of the answer.
+int exitCodeForEnd(const boost::system::error_code& ec,
+                   const minx::RudpStream& stream) {
+  if (ec == boost::asio::error::eof) return 0;
+  std::cerr << "Error: the program did not close the connection. "
+            << (stream.getCloseReason() == minx::Rudp::CloseReason::IDLE
+                  ? "Nothing came from the server for a minute.\n"
+                  : "The server lost it, for example in a restart.\n");
+  return 1;
+}
+
 // Synchronous dial driver. Owns minx, rudp, two io_contexts, two
 // threads. Lifetime bounded by runDial(). Not thread-safe — only the
 // runDial() main thread touches public methods; everything inside
@@ -484,8 +496,8 @@ public:
     return err;
   }
 
-  // Drive the data pump until the channel closes (EOF) or a signal
-  // arrives. Returns the exit code (0 / 129 / 130 / 143). All operations
+  // Drive the data pump until the channel ends or a signal
+  // arrives. Returns the exit code (0 / 1 / 129 / 130 / 143). All operations
   // run on taskIO_; the calling thread blocks on a promise.
   int runDataPump(std::chrono::milliseconds keepAlive) {
     auto exitCode = std::make_shared<std::promise<int>>();
@@ -537,7 +549,7 @@ public:
             boost::system::error_code cec;
             signals->cancel(cec);
             signalStopStdin();
-            setExit(0);
+            setExit(exitCodeForEnd(ec, *strm));
             return;
           }
           if (n > 0) {
@@ -729,7 +741,7 @@ public:
             boost::system::error_code cec;
             stdinFd->cancel(cec);
             signals->cancel(cec);
-            setExit(0);
+            setExit(exitCodeForEnd(ec, *strm));
             return;
           }
           if (n > 0) {

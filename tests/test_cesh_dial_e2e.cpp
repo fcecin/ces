@@ -5,13 +5,8 @@
 // In-process server with /ces/file/1, /ces/compute/1, /ces/lua/1 mounted.
 // Uploads a one-shot echo Lua program, launches an instance, then forks a
 // `cesh dial <instId>` subprocess wired to fresh stdin/stdout/stderr pipes.
-// Verifies the byte round-trip and the SIGTERM/error-path exit codes per the
-// dial spec (0 / 2 / 143).
-//
-// We don't try to assert "stdin EOF → drain → 0" here — the existing
-// echo program never closes its conn, so half-close cleanly is something
-// the program owns. The program-driven close path is exercised in
-// test_lua_conn.cpp at the wire level.
+// Verifies the byte round-trip and the exit codes per the dial spec
+// (0 / 1 / 2 / 143).
 
 #define BOOST_TEST_DYN_LINK
 #include "test_common.h"
@@ -461,6 +456,49 @@ BOOST_AUTO_TEST_CASE(AQuietDialStaysWhileItsInputIsOpen) {
   int status = 0;
   BOOST_REQUIRE(waitForExit(ch.pid, status, std::chrono::seconds(5)));
   ch.pid = -1;
+}
+
+// A dial ends with 0 when the program closes the connection. When the server loses
+// it, the dial says so and ends with 1, because the output can be half an answer.
+BOOST_AUTO_TEST_CASE(ALostDialIsNoCleanEnd) {
+  const std::string path = "/h/" + ownerKey.getPublicKeyHexStr() + "/half.lua";
+  uploadScript(path, "ces.conn.set_listener({ on_data = function(conn, data)\n"
+                     "  conn:write('half\\n')\n"
+                     "  if data == 'end\\n' then conn:close() end\n"
+                     "end })\n"
+                     "ces.conn.run()\n");
+  const uint64_t pid = launchScript(path);
+  BOOST_REQUIRE(ces::waitInstanceListening(*server, pid));
+
+  for (const bool lost : {false, true}) {
+    DialChild ch = spawnCeshDial(ces::e2e::findCeshBinary(), ownerWalletInline(ownerKey),
+                                 rpcPort, pid, /*verbose=*/false, /*keepAliveMs=*/10);
+    BOOST_REQUIRE(writeAll(ch.stdinW, lost ? "ask\n" : "end\n", 4));
+    BOOST_REQUIRE_EQUAL(readLine(ch.stdoutR, ces::kTestWaitLimit), "half");
+    // The server forgets the connection and sends nothing, as in a restart. The
+    // next probe of the dial finds it out.
+    if (lost) {
+      const size_t dropped = ces::runSync(server->_rpcTaskIOExecutor(), [&] {
+        return server->_rpcRudp()->gc(std::chrono::microseconds(0));
+      });
+      BOOST_REQUIRE_GT(dropped, 0u);
+    }
+    if (!lost) {   // the input of a script is at its end
+      ::close(ch.stdinW);
+      ch.stdinW = -1;
+    }
+
+    int status = 0;
+    BOOST_REQUIRE(waitForExit(ch.pid, status, ces::kTestWaitLimit));
+    ch.pid = -1;
+    BOOST_CHECK(WIFEXITED(status));
+    BOOST_CHECK_EQUAL(WEXITSTATUS(status), lost ? 1 : 0);
+    const std::string said = readUntil(ch.stderrR, "");
+    BOOST_CHECK_MESSAGE(
+      (said.find("the program did not close the connection") != std::string::npos) == lost,
+      "stderr: " << said);
+  }
+  killScript(pid);
 }
 
 // Parse the HELLO line of `cesh dial --extsign`: "HELLO <keyHex> <challenge>".

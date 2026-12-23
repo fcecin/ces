@@ -95,7 +95,7 @@ cesh -r $WALLET --server $SRV --rpc-port $RPC compute stat 1
 
 # 5. Bet N: transfer N to house, then dial and play
 cesh -r $WALLET --server $SRV transfer <house-pub> 100 --open
-echo "play" | cesh -r $WALLET --server $SRV --rpc-port $RPC dial 1
+printf 'play\nquit\n' | cesh -r $WALLET --server $SRV --rpc-port $RPC dial 1
 # → "heads. you won 200 (+100)"   or   "tails. house keeps 100"
 ```
 

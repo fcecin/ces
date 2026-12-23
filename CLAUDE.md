@@ -296,7 +296,7 @@ Two verbs, THINK and CHAT. With THINK the signer sends one UTF-8 prompt as a has
 
 A user binds `/ces/lua/1` and sends one ATTACH naming a `pid` (a running instance, discovered via compute STAT/INSTANCES, not a source path). If that instance has its accept gate open (`ces.conn.set_listener` called), the handler allocates a `conn_id`, sends TAG_CONN_OPENED to the child carrying the ATTACHing user's authenticated pubkey, and the RudpStream becomes a raw byte pipe: user-to-program wraps as TAG_CONN_DATA_IN; `conn:write` from Lua routes back as TAG_CONN_DATA_OUT. Either side closing tears down both directions; instance death tears down all routes. Gate closed returns `NOT_LISTENING`; instance missing returns `COMPUTE_INSTANCE_NOT_FOUND`.
 
-`cesh dial <pid>` is the user-side primitive (stdin/channel/stdout, half-close on EOF).
+`cesh dial <pid>` is the user-side primitive (stdin/channel/stdout, half-close on EOF). It exits with 0 when the other side closes the channel, and with 1 and the reason on stderr when the channel ends in another way: the server is gone, or nothing comes for 60 s after the end of stdin. The server closes the channel too when the program ends or the payer has no credits, and RUDP has one close packet for all of these, so they are exit 0. Tests: `CeshDialE2E/ALostDialIsNoCleanEnd`.
 
 ## L2 luarpc: `/ces/luarpc/1` (per-instance byte stream)
 

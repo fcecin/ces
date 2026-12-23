@@ -165,8 +165,9 @@ registered for API consumers. The instance can also be dialed directly:
 
 ```bash
 cesh --server $SRV --rpc-port $RPC compute instances /s/coalition.lua   # -> pid
-printf 'status\n'  | cesh -r <wallet> --server $SRV --rpc-port $RPC dial <pid>
-printf 'members\n' | cesh -r ... dial <pid>
+cesh -r <wallet> --server $SRV --rpc-port $RPC dial <pid> --line status
+# the member list: type `members`. It ends with END. Ctrl+C ends the dial
+cesh -r ... dial <pid>
 ```
 
 ## Files

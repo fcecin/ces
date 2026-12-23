@@ -1033,9 +1033,11 @@ int ceshRun(int argc, char* argv[]) {
     "dial", "Byte stream to a program (L2, via --rpc-port)");
   cmd_dial->footer("Opens a byte stream to the instance over /ces/lua/1: stdin to the program, "
                    "its output to stdout. The end of stdin closes the send side and drains the "
-                   "channel. SIGINT and SIGTERM end it with exit 130 and 143. With --line, one "
-                   "line goes out and one reply line comes back. On a terminal, a line goes out "
-                   "at Enter, and with --raw each key goes out at once.");
+                   "channel. The dial exits with 0 when the other side closes the connection. "
+                   "When the server is gone, or when nothing comes for a minute after the end of "
+                   "stdin, it says so and exits with 1. SIGINT and SIGTERM end it with exit 130 "
+                   "and 143. With --line, one line goes out and one reply line comes back. On a "
+                   "terminal, a line goes out at Enter, and with --raw each key goes out at once.");
   std::string dial_target_arg;
   bool dial_verbose_arg = false;
   cmd_dial->add_option("target", dial_target_arg,
