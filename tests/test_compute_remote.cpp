@@ -64,8 +64,8 @@ struct CaptureListener : public minx::MinxListener {
   }
 };
 
-// A UDP relay in front of a server. Before each answer it sends the last answers again,
-// so a repeat comes between each question and its answer.
+// A UDP relay in front of a server. Before and after each answer it sends the last
+// answers again, so a repeat comes before the answer, and another one covers it.
 struct RepeatingRelay {
   using Endpoint = boost::asio::ip::udp::endpoint;
   boost::asio::io_context io;
@@ -100,11 +100,15 @@ struct RepeatingRelay {
       send(packet, server);
       return;
     }
-    for (const auto& old : answers) send(old, client);
-    repeats += answers.size();
+    sendOldAnswers();
     send(packet, client);
+    sendOldAnswers();
     answers.push_back(packet);
     if (answers.size() > 8) answers.pop_front();
+  }
+  void sendOldAnswers() {
+    for (const auto& old : answers) send(old, client);
+    repeats += answers.size();
   }
   void send(const std::string& packet, const Endpoint& to) {
     boost::system::error_code ec;
@@ -678,6 +682,8 @@ BOOST_AUTO_TEST_CASE(RemoteTransfersInARowAllWork) {
     "    for i = 1, 10 do\n"
     "      local ok, e = ces.remote_transfer(addr, dest, 10)\n"
     "      if ok then made = made + 1 else err = tostring(e) end\n"
+    "      local bal = ces.remote_account_read(addr, dest)\n"
+    "      if bal ~= 1 + 10 * i then err = 'balance ' .. tostring(bal) end\n"
     "    end\n"
     "    ces.client_send(pfx, made .. ' last error ' .. err)\n"
     "  end\n"
@@ -701,6 +707,8 @@ BOOST_AUTO_TEST_CASE(RemoteTransfersInARowAllWork) {
   c.insert(c.end(), addr.begin(), addr.end());
   BOOST_CHECK_EQUAL(cmd(prog, c), "10 last error none");
   BOOST_CHECK_GT(relay.repeats.load(), 0u);
+  // An old answer can also say that a payment is done which the server never got.
+  BOOST_CHECK_EQUAL(serverB->_balanceOf(ypk), 1 + 10 * 10);
 }
 
 BOOST_AUTO_TEST_SUITE_END()
