@@ -503,8 +503,8 @@ BOOST_AUTO_TEST_CASE(EndToEnd_RubeGoldbergMultiLayerDecrypt_WithMockAutoLawyer) 
   BOOST_CHECK(rep.ok);
   BOOST_CHECK_EQUAL(rep.verdict, "flagged");
   BOOST_CHECK_EQUAL(rep.stage, "llm");
-  BOOST_CHECK_EQUAL(rep.action, "quarantine");
-  BOOST_CHECK_EQUAL(rep.filesActed, 2u);
+  BOOST_CHECK_EQUAL(rep.action, "report");
+  BOOST_CHECK_EQUAL(rep.filesActed, 0u);
   BOOST_CHECK(!rep.cached);
   BOOST_CHECK_EQUAL(llmCalls.load(), 1);
   BOOST_CHECK_EQUAL(seenArtifact, plain);
@@ -517,8 +517,9 @@ BOOST_AUTO_TEST_CASE(EndToEnd_RubeGoldbergMultiLayerDecrypt_WithMockAutoLawyer) 
       fx.server->auditBalanceSync(fx.hetznerKey.getPublicKeyAsHash());
   // Includes the exact audit charge plus ChannelMeter transport bill on close.
   BOOST_CHECK_GE(balBefore - balAfter, static_cast<int64_t>(expectedCost));
-  BOOST_CHECK(fx.isQuarantined("/p/rg_part1.dat"));
-  BOOST_CHECK(fx.isQuarantined("/p/rg_part2.dat"));
+  // Two files give a report, and the operator decides.
+  BOOST_CHECK(!fx.isQuarantined("/p/rg_part1.dat"));
+  BOOST_CHECK(!fx.isQuarantined("/p/rg_part2.dat"));
 }
 
 BOOST_AUTO_TEST_CASE(AllTransformsAndAeadTamperRejection) {
@@ -2361,7 +2362,8 @@ BOOST_AUTO_TEST_CASE(Hardening_R5_C1_MultiShardCannotPoisonSha256Block) {
       "audit.submit(h)\n");
   BOOST_CHECK(rMallory.ok);
   BOOST_CHECK_EQUAL(rMallory.verdict, "flagged");
-  BOOST_CHECK_EQUAL(rMallory.filesActed, 2u);
+  BOOST_CHECK_EQUAL(rMallory.action, "report");
+  BOOST_CHECK_EQUAL(rMallory.filesActed, 0u);
 
   // Alice's identical file MUST NOT have been added to sha256_block.
   auto rAlice = fx.runViaWire(
@@ -2847,7 +2849,7 @@ BOOST_AUTO_TEST_CASE(Hardening_R6_M4_M5_L1_ZlibCinfoOpaqueSubsetAndOffsetSpan) {
   BOOST_CHECK(!fx.isQuarantined("/p/r6_innocent.txt"));
   BOOST_CHECK(!fx.isQuarantined("/p/r6_bad.txt"));
 
-  // With explicit culprit_files naming only /p/r6_bad.txt, ONLY bad is evicted.
+  // The same when the model names one of the files.
   fx.server->auditHandler()->_testSetLlmFn(
       [](const AuditLlmRequest&) -> AuditLlmResult {
         AuditLlmResult r;
@@ -2861,9 +2863,9 @@ BOOST_AUTO_TEST_CASE(Hardening_R6_M4_M5_L1_ZlibCinfoOpaqueSubsetAndOffsetSpan) {
   auto rWithCulprit = fx.runViaWire(fx.hetznerKey, opaqueScript);
   BOOST_CHECK(rWithCulprit.ok);
   BOOST_CHECK_EQUAL(rWithCulprit.verdict, "flagged");
-  BOOST_CHECK_EQUAL(rWithCulprit.action, "quarantine");
-  BOOST_CHECK_EQUAL(rWithCulprit.filesActed, 1u);
-  BOOST_CHECK(fx.isQuarantined("/p/r6_bad.txt"));
+  BOOST_CHECK_EQUAL(rWithCulprit.action, "report");
+  BOOST_CHECK_EQUAL(rWithCulprit.filesActed, 0u);
+  BOOST_CHECK(!fx.isQuarantined("/p/r6_bad.txt"));
   BOOST_CHECK(!fx.isQuarantined("/p/r6_innocent.txt"));
 }
 
@@ -4758,6 +4760,53 @@ BOOST_AUTO_TEST_CASE(OwnerlessFilesDoNotCountAsOneOwner) {
   BOOST_CHECK_EQUAL(one.verdict, "flagged");
   BOOST_CHECK_EQUAL(one.filesActed, 1u);
   BOOST_CHECK(fx.isQuarantined(bad));
+}
+
+// A visitor writes the last line of a guest book. The file is Alice's, and the
+// line is not. An audit that joins it with another file of Alice only reports.
+BOOST_AUTO_TEST_CASE(AVisitorCannotFrameTheFilesOfAProgramOwner) {
+  AuditFixture fx([](CesConfig& cfg) { cfg.audit.enableLlm = false; });
+  AuditStage0Rule kw;
+  kw.id = "kw_evil";
+  kw.kind = "keyword_flag";
+  kw.pattern = "EVIL_MULTI_SIG";
+  kw.category = "malware";
+  kw.score = 950;
+  fx.server->auditHandler()->addStage0Rule(kw);
+
+  const std::string program = "-- the program of alice\nces.run()\n";
+  const std::string names = "ann\nben\n";
+  const std::string before = program + names;
+  const std::string nonce(12, 'N');
+  std::string key, line;
+  for (uint32_t i = 0; line.empty(); ++i) {
+    BOOST_REQUIRE_LT(i, 100'000u);
+    key = std::string(32, 'K');
+    std::memcpy(key.data(), &i, sizeof(i));
+    const std::string stream =
+        chacha20PolyEnc(std::string(before.size(), '\0'), key, nonce)
+            .substr(0, before.size());
+    std::string plain = xorBytes(before, stream);
+    if (plain.find('\0') != std::string::npos) continue;
+    plain += " EVIL_MULTI_SIG ";
+    while (plain.size() < 2048) plain += "filler text ";
+    const std::string ct = chacha20PolyEnc(plain, key, nonce);
+    if (ct.back() == '\n') line = ct.substr(before.size());
+  }
+  fx.putFile(fx.aliceKey, "/p/guestbook.lua", program);
+  fx.putFile(fx.aliceKey, "/p/guestbook.txt", names + line);
+
+  auto rep = fx.runViaWire(
+      fx.bobKey,
+      "local a = audit.read('/p/guestbook.lua')\n"
+      "local b = audit.read('/p/guestbook.txt')\n"
+      "audit.submit(audit.chacha20_poly1305(audit.concat(a, b)," +
+          luaBinLit(key) + "," + luaBinLit(nonce) + "), {mode = 'stage0'})\n");
+  BOOST_CHECK_MESSAGE(rep.ok, rep.error);
+  BOOST_CHECK_EQUAL(rep.verdict, "flagged");
+  BOOST_CHECK_EQUAL(rep.action, "report");
+  BOOST_CHECK_EQUAL(rep.filesActed, 0u);
+  BOOST_CHECK(!fx.isQuarantined("/p/guestbook.lua"));
 }
 
 // The KV state of a service is private to its owner. An audit of another

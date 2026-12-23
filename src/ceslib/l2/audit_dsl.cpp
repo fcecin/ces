@@ -216,7 +216,7 @@ struct BufEntry {
   bool hasOpaqueMultiSourceSubset = false;
   // True on a raw full-file multi-source concat until a unifying container or
   // strict AEAD transform (gunzip/inflate/strict aes_gcm/chacha20_poly1305)
-  // binds the shards together; otherwise requires explicit LLM culprit_files.
+  // binds the shards together.
   bool needsUnifyingMultiSourceTransform = false;
   bool hasPartialRead = false;
   bool hasSmallSource = false;

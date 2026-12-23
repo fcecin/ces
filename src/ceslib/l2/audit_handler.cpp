@@ -1868,9 +1868,12 @@ AuditDslRunResult AuditHandler::runScript(const minx::Hash& payer,
           isTextArtifactKind(fileKind) ||
           (caps.vision && isImage && sub.artifact.size() <= kMaxInlineImageBytes);
 
+      // Several files get a report, also when one owner has them all. A tag or a
+      // checksum over them does not show who wrote them: the author of the last
+      // one can compute it over any other files.
+      const bool severalFiles = sub.sources.size() > 1;
       const bool stage0NeedsLlm =
-          s0Flagged && (sub.hasMultiOwner || sub.hasOpaqueMultiSourceSubset ||
-                        !allowDirectStage0);
+          s0Flagged && (severalFiles || !allowDirectStage0);
 
       const bool wantLlm = !s0Allowed && (!s0Flagged || stage0NeedsLlm) &&
                            sub.mode != "stage0" && caps.llm && llmCanInspect;
@@ -1908,8 +1911,8 @@ AuditDslRunResult AuditHandler::runScript(const minx::Hash& payer,
           v.filesActed = 0;
           v.detail = sub.hasMultiOwner
                          ? "stage0_multi_owner_report_only"
-                         : (sub.hasOpaqueMultiSourceSubset
-                                ? "stage0_ambiguous_subset_report_only"
+                         : (severalFiles
+                                ? "stage0_several_files_report_only"
                                 : "stage0_unauth_transform_report_only");
         } else {
           v.action = acfg.action;
@@ -1978,18 +1981,12 @@ AuditDslRunResult AuditHandler::runScript(const minx::Hash& payer,
         v.cesStatus = CES_OK;
         v.verdict = "flagged";
         v.stage = "llm";
-        if (sub.hasMultiOwner) {
+        if (severalFiles) {
           v.action = "report";
           v.filesActed = 0;
-          v.detail = "llm_flagged_multi_owner_report_only";
-        } else if (sub.hasOpaqueMultiSourceSubset &&
-                   lres.culpritFiles.empty()) {
-          // Opaque subsetting on multi-source handles cannot prune uninvolved
-          // sources automatically; require explicit LLM culprit_files before
-          // executing destructive action.
-          v.action = "report";
-          v.filesActed = 0;
-          v.detail = "llm_flagged_ambiguous_subset_report_only";
+          v.detail = sub.hasMultiOwner
+                         ? "llm_flagged_multi_owner_report_only"
+                         : "llm_flagged_several_files_report_only";
         } else {
           v.action = acfg.action;
           v.filesActed = h_.applyFlagAction(

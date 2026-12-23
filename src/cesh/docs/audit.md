@@ -21,7 +21,8 @@ cesh audit run --in 'text:...'
 - `cesh audit run` submits a text-only Lua DSL script (file path, `--in`, or
   stdin) and prints the verdict (`clean`, `flagged`, `rejected`, `error`),
   action (`none`, `report`, `quarantine`, `delete`), stage, cache status,
-  credits charged, and files acted on.
+  credits charged, and files acted on. An audit of more than one file gives a
+  `report`, and the operator decides what to do with the files.
 
 ## Opaque-handle DSL
 

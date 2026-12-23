@@ -87,7 +87,7 @@ struct AuditSubmission {
   bool hasXorOrSubsetting = false;
   // True when an opaque subsetting op (slice on non-exact segments,
   // deinterleave, or zip_entry) ran on a multi-source handle without pruning
-  // sources, so automated eviction requires explicit LLM culprit_files.
+  // sources. The model reads it, to name the culprit_files.
   bool hasOpaqueMultiSourceSubset = false;
 };
 
