@@ -129,14 +129,10 @@ public:
 protected:
   void keyPressEvent(QKeyEvent* e) override {
     if (e->matches(QKeySequence::Copy)) {
-      // Extract pubkey hex: last space-separated token in "@N algo PUBKEY"
-      QString text = currentText();
-      int lastSpace = text.lastIndexOf(' ');
-      if (lastSpace >= 0) {
-        QApplication::clipboard()->setText(text.mid(lastSpace + 1));
-      } else {
-        QApplication::clipboard()->setText(text);
-      }
+      // The public key in "@N [algo] PUBKEY label". The label can be any text.
+      static const QRegularExpression pubKey("\\b[0-9a-f]{64}\\b");
+      const auto m = pubKey.match(currentText());
+      QApplication::clipboard()->setText(m.hasMatch() ? m.captured(0) : currentText());
       e->accept();
       return;
     }
@@ -144,8 +140,8 @@ protected:
   }
 };
 
-// Build a display string for a wallet key: "@N [algo] label pubkey..."
-// If label is non-empty, it replaces the pubkey in the display.
+// Build a display string for a wallet key: "@N [algo] PUBKEY label", or
+// "@N [algo] PUBKEY" for a key with no label.
 static QString formatKeyLabel(int index, const ces::KeyPair& kp,
                               const std::string& label) {
   QString s = QString("@%1 %2 %3")
