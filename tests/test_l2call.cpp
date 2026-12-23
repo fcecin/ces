@@ -311,6 +311,51 @@ BOOST_AUTO_TEST_CASE(ARestartDoesNotRepeatTheNumberOfACall) {
   BOOST_CHECK_GT(numberOfACall(), second);
 }
 
+// The followups of a run share what the run left of its allowance. So the run and
+// its followups together take no more than the caller signed.
+BOOST_AUTO_TEST_CASE(ARunAndItsFollowupsShareOneAllowance) {
+  mock.mode = MockL2Handler::Mode::Deliver;
+  mock.payee = payee();
+  const minx::Hash to = payee();
+  const auto disc = discOf(handlerName);
+
+  // The followup takes V when it can.
+  VmProgram f;
+  f.writeBytesToIo(32, to.data(), to.size());
+  f.hostv(SYS_TRANSFER, {Imm(32), Imm(V)});
+  f.term();
+  minx::Hash followup{};
+  followup[0] = 0xB3;
+  CES_REQUIRE_OK(client->createAsset(followup, f.buildBootBlock(), 5));
+
+  // Two calls that pay 0, and then the run itself takes V.
+  VmProgram r;
+  r.writeBytesToIo(32, disc.data(), disc.size());
+  r.writeBytesToIo(48, followup.data(), followup.size());
+  r.writeBytesToIo(56, to.data(), to.size());
+  for (int i = 0; i < 2; ++i)
+    r.hostxv(SYS_L2_CALL, {Imm(32), Imm(0), Imm(40), Imm(0), Imm(48),
+                           Imm(10'000'000), Imm(0)});
+  r.hostxv(SYS_TRANSFER, {Imm(56), Imm(V)});
+  r.term();
+  minx::Hash program{};
+  program[0] = 0xB4;
+  CES_REQUIRE_OK(client->createAsset(program, r.buildBootBlock(), 5));
+
+  // The allowance is good for two of the three payments.
+  const int64_t before = bal(to);
+  uint64_t vmError = 0, budgetUsed = 0;
+  ces::Bytes output;
+  CES_REQUIRE_OK(client->runAsset(program, 10'000'000, {}, vmError, budgetUsed,
+                                  output, /*nonceless=*/false,
+                                  /*allowance=*/2 * V));
+  BOOST_REQUIRE_EQUAL(vmError, CESVM_OK);
+  settleCalls();
+  while (server->_testCronTick(getMicrosSinceEpoch()) > 0) {}
+  BOOST_CHECK_EQUAL(mock.calls.load(), 2);
+  BOOST_CHECK_EQUAL(bal(to), before + static_cast<int64_t>(2 * V));
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 // Backpressure: with the pending cap at zero, every call is rejected

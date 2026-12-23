@@ -880,12 +880,14 @@ public:
   // `aliasId` nonzero schedules an alias's inline program instead (assetId
   // ignored; the fired run boots the cell's code area with self = 0 and
   // programOwner = the cell's owner).
+  // `allowanceLeft` takes the place of `allowance` (see VmRunRequest).
   uint8_t scheduleRun(const HashPrefix& callerPrefix, const minx::Hash& assetId,
                       uint64_t budget, uint64_t allowance,
                       const ces::Bytes& input,
                       uint64_t time_us, bool prepaid = false,
                       uint32_t aliasId = 0,
-                      uint64_t invokeKind = INVOKE_SCHEDULED);
+                      uint64_t invokeKind = INVOKE_SCHEDULED,
+                      std::shared_ptr<uint64_t> allowanceLeft = nullptr);
 
   // Fee-free credit move used to escrow an L2 call: the payer's `value` burn
   // into the bottomless self-account (Sync, returns success, blocks on the
@@ -1926,8 +1928,7 @@ private:
     // run; a client CALL verb resolves by responding on its held request.
     minx::Hash followupProgramKey;       // resolution run (0 = fire-and-forget)
     uint64_t followupBudget = 0;
-    uint64_t followupAllowance =
-      std::numeric_limits<uint64_t>::max();
+    std::shared_ptr<uint64_t> allowanceLeft;   // see VmRunRequest
     uint32_t followupTag = 0;
     std::shared_ptr<CesPlexRequest> replyCtx;   // client CALL sink (null = VM)
     // The connection that the caller waits on, with the sink. The call ends with it.
@@ -1940,6 +1941,7 @@ private:
     bool resolved = false;               // logic-strand-guarded idempotency
     bool fromVm = false;                 // counted in l2PendingVm_
   };
+  struct PendingRpc;   // a SYS_RPC in flight, below
 
   // How executeVmRun wires the host of one run, on the wire or scheduled: the undo
   // log, and the side effects that wait for the commit.
@@ -1977,6 +1979,10 @@ private:
     // commit, so an aborted VM rolls the burn back and never dispatches.
     // Empty = syscall disabled.
     std::function<void(PendingL2Call)> l2CallFn;
+
+    // Invoked by VmHost::rpc after queueRpc took the call. executeVmRun sends it
+    // on commit, so an aborted VM sends nothing. Empty = syscall disabled.
+    std::function<void(std::shared_ptr<PendingRpc>)> rpcFn;
 
     // Invoked by SYS_SCHEDULE. Enqueues a future VM run paid by `callerPrefix`
     // and returns the schedule rc (CES_OK / QUEUE_FULL). executeVmRun records
@@ -2093,6 +2099,10 @@ private:
     ces::Bytes input;
     uint64_t   budget = 0;         // already debited from the caller
     uint64_t   allowance = std::numeric_limits<uint64_t>::max();
+    // What a run leaves of its allowance is for the followups of its SYS_RPC and
+    // SYS_L2_CALL. They share it, so that all of them together take no more than the
+    // caller signed. Set for such a followup, in place of `allowance`.
+    std::shared_ptr<uint64_t> allowanceLeft;
     uint64_t   gasMult = 0;        // discounted (wire) or raw (cron)
     bool       enableVerifySig = false;
     // Free gas that was NOT debited from anyone (the account-hook grant).
@@ -2253,9 +2263,10 @@ private:
            std::shared_ptr<RpcSession>> rpcSessions_; // rpcTaskIO_ only
 
   // Host-callback entry point. Runs on the logic strand. Validates
-  // the destination, the request file's auth + size, materializes
-  // the request bytes, and posts to rpcTaskIO_. Returns CES_OK on
-  // successful queue, error code otherwise.
+  // the destination, the request file's auth + size, and materializes
+  // the request bytes. The run counts the call, and posts it to rpcTaskIO_
+  // when it commits. Returns CES_OK when the call can go out, error code
+  // otherwise.
   struct PendingRpc {
     std::string host;                  // destination host / IP (ASCII)
     uint16_t port = 0;
@@ -2266,18 +2277,17 @@ private:
     HashPrefix callerPrefix;           // account paying for the followup
     HashPrefix programOwnerPrefix{};   // owner of the boot asset
     uint64_t followupBudget = 0;
-    uint64_t followupAllowance =
-      std::numeric_limits<uint64_t>::max();
+    std::shared_ptr<uint64_t> allowanceLeft;   // see VmRunRequest
     uint32_t followupInputTag = 0;
 
-    // Filled in by queueRpc before the call is posted to rpcTaskIO_.
+    // Filled in by queueRpc.
     // Just the raw request body: the signed bind handshake happens once
     // on the channel, so the body itself is unwrapped (the bound channel
     // authenticates the sender — no per-rpc envelope).
     ces::Bytes requestBody;
   };
 
-  uint8_t queueRpc(PendingRpc pending);
+  uint8_t queueRpc(PendingRpc& pending);
   void    executeRpc(std::shared_ptr<PendingRpc> pending);
   void    completeRpc(std::shared_ptr<PendingRpc> pending,
                        uint8_t errorCode,
@@ -2404,6 +2414,7 @@ private:
     // Invoke kind the fired run self-describes as (INVOKE_SCHEDULED for cron;
     // INVOKE_L2_RETURN and INVOKE_RPC_RETURN for the followup of a call).
     uint64_t invokeKind = INVOKE_SCHEDULED;
+    std::shared_ptr<uint64_t> allowanceLeft;   // see VmRunRequest
   };
   // Map key: (timeUs, seq) tuple. `timeUs` sorts entries by their firing
   // deadline; `seq` is a monotonic tiebreaker so two runs scheduled for
@@ -2425,7 +2436,8 @@ private:
                               uint64_t allowance, const ces::Bytes& input,
                               uint64_t time_us, bool prepaid,
                               ScheduleKey& outKey, uint32_t aliasId = 0,
-                              uint64_t invokeKind = INVOKE_SCHEDULED);
+                              uint64_t invokeKind = INVOKE_SCHEDULED,
+                              std::shared_ptr<uint64_t> allowanceLeft = nullptr);
 
   // Presence cache: tracks last known address of authenticated clients
   // for unsolicited push (send()). Updated by each signed op that applies.

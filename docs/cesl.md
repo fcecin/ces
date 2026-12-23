@@ -316,6 +316,11 @@ Spending syscalls (`transfer`, `deposit`, `buy_asset`,
 run's allowance; `withdraw` and `owner_transfer` draw from the program
 owner's account, who consented by deploying the code.
 
+The followups of `rpc` and `l2_call` spend what the run left of its allowance.
+They all share it, so a run and its followups together take no more than the
+caller signed. Both calls go out when the run ends, and a run that aborts makes
+none.
+
 ## 10. Predeclared names
 
 | name | kind | meaning |

@@ -616,6 +616,7 @@ public:
         udpSink_(setup.sendUdpFn),
         crossSink_(setup.crossTransferFn),
         l2Sink_(setup.l2CallFn),
+        rpcSink_(setup.rpcFn),
         scheduleSink_(setup.scheduleFn),
         scheduleAliasSink_(setup.scheduleAliasFn),
         creditHookSink_(setup.creditHookFn),
@@ -1059,21 +1060,22 @@ public:
               const minx::Hash& followupProgramKey,
               uint64_t followupBudget,
               uint32_t followupInputTag) override {
-    if (!mayRunLater()) return CES_ERROR_DISABLED;
+    if (!rpcSink_ || !mayRunLater()) return CES_ERROR_DISABLED;
     LOGTRACE << "sys_rpc host callback fired" << SVAR(host) << VAR(port)
              << VAR(followupBudget) << VAR(followupInputTag);
-    PendingRpc pending;
-    pending.host               = host;
-    pending.port               = port;
-    pending.fileHeadKey        = fileHeadKey;
-    pending.followupProgramKey = followupProgramKey;
-    pending.selfAssetKey       = this->selfAssetKey;
-    pending.callerPrefix       = Account::getMapKey(this->callerKey);
-    pending.programOwnerPrefix = this->programOwner;
-    pending.followupBudget     = followupBudget;
-    pending.followupAllowance  = this->allowance;
-    pending.followupInputTag   = followupInputTag;
-    return server_.queueRpc(std::move(pending));
+    auto pending = std::make_shared<PendingRpc>();
+    pending->host               = host;
+    pending->port               = port;
+    pending->fileHeadKey        = fileHeadKey;
+    pending->followupProgramKey = followupProgramKey;
+    pending->selfAssetKey       = this->selfAssetKey;
+    pending->callerPrefix       = Account::getMapKey(this->callerKey);
+    pending->programOwnerPrefix = this->programOwner;
+    pending->followupBudget     = followupBudget;
+    pending->followupInputTag   = followupInputTag;
+    if (uint8_t rc = server_.queueRpc(*pending); rc != CES_OK) return rc;
+    rpcSink_(std::move(pending));
+    return CES_OK;
   }
 
   uint8_t l2call(const uint8_t* disc, uint64_t value,
@@ -1102,7 +1104,6 @@ public:
     p.blob.assign(blob, blob + blobLen);
     p.followupProgramKey = followupKey;
     p.followupBudget     = followupBudget;
-    p.followupAllowance  = this->allowance;   // remaining, like rpc
     p.followupTag        = followupTag;
     l2Sink_(std::move(p));
     return CES_OK;
@@ -1138,6 +1139,7 @@ private:
                      const std::string&,
                      const minx::Hash&)>                 crossSink_;
   std::function<void(PendingL2Call)>                    l2Sink_;
+  std::function<void(std::shared_ptr<PendingRpc>)>      rpcSink_;
   std::function<uint8_t(const minx::Hash&, uint64_t, uint64_t,
                         const ces::Bytes&, uint64_t)>    scheduleSink_;
   std::function<uint8_t(uint32_t, uint64_t, uint64_t,
@@ -4716,6 +4718,13 @@ CesServer::VmRunResult CesServer::executeVmRun(const VmRunRequest& req) {
   std::vector<DeferredCrossXfer> deferredCrossXfers;
   std::vector<DeferredHook> deferredHooks;
   std::vector<std::shared_ptr<PendingL2Call>> newL2Calls;
+  std::vector<std::shared_ptr<PendingRpc>> newRpcs;
+
+  // A followup goes on with what the runs before it left of the allowance.
+  const std::shared_ptr<uint64_t> allowanceLeft =
+    req.allowanceLeft ? req.allowanceLeft
+                      : std::make_shared<uint64_t>(req.allowance);
+  const uint64_t allowanceAtStart = *allowanceLeft;
 
   // A program can change one cell any number of times. The undo log needs its first
   // value only.
@@ -4827,8 +4836,16 @@ CesServer::VmRunResult CesServer::executeVmRun(const VmRunRequest& req) {
   // aborted run rolls the burn back and never dispatches. The call takes its place
   // now, so that the limit holds inside one run too.
   setup.l2CallFn = [&](PendingL2Call p) {
+    p.allowanceLeft = allowanceLeft;
     newL2Calls.push_back(std::make_shared<PendingL2Call>(std::move(p)));
     l2PendingVm_.fetch_add(1);
+  };
+  // SYS_RPC: the call goes out on commit too. It takes its place in the queue
+  // now, and an aborted run gives the place back.
+  setup.rpcFn = [&](std::shared_ptr<PendingRpc> p) {
+    p->allowanceLeft = allowanceLeft;
+    newRpcs.push_back(std::move(p));
+    rpcPendingCount_.fetch_add(1);
   };
   // A program's transfer to a hooked account: record it to fire the dest's WATCH
   // after this run commits (XFER_VM). The counterparty is the account that paid.
@@ -4884,7 +4901,7 @@ CesServer::VmRunResult CesServer::executeVmRun(const VmRunRequest& req) {
     return rc;
   };
   setup.enableVerifySig = req.enableVerifySig;
-  setup.allowance = req.allowance;
+  setup.allowance = allowanceAtStart;
 
   VmHost vmHost(*this, setup);
   vmHost.callerKey    = req.callerKey;
@@ -4913,9 +4930,9 @@ CesServer::VmRunResult CesServer::executeVmRun(const VmRunRequest& req) {
   // sentinel skips decrement entirely (see debitCaller), so it reports 0.
   // So does a failed run: the revert below gives the caller all of it back.
   if (vmResult.error == CESVM_OK &&
-      req.allowance != std::numeric_limits<uint64_t>::max() &&
-      vmHost.allowance <= req.allowance) {
-    out.allowanceUsed = req.allowance - vmHost.allowance;
+      allowanceAtStart != std::numeric_limits<uint64_t>::max() &&
+      vmHost.allowance <= allowanceAtStart) {
+    out.allowanceUsed = allowanceAtStart - vmHost.allowance;
   } else {
     out.allowanceUsed = 0;
   }
@@ -4924,6 +4941,7 @@ CesServer::VmRunResult CesServer::executeVmRun(const VmRunRequest& req) {
     // Commit: fire deferred effects, output available.
     out.rcode = CES_OK;
     out.output = std::move(vmResult.output);
+    *allowanceLeft = vmHost.allowance;
     for (auto& udp : deferredUdp) {
       try {
         if (minx_) {
@@ -4973,6 +4991,9 @@ CesServer::VmRunResult CesServer::executeVmRun(const VmRunRequest& req) {
       sp->callId = l2NextCallId_++;
       boost::asio::post(rpcTaskIO_, [this, sp]() { drainL2Call(sp); });
     }
+    // rpcRudp_ access must happen on the thread of rpcTaskIO_.
+    for (auto& rpc : newRpcs)
+      boost::asio::post(rpcTaskIO_, [this, rpc]() { executeRpc(rpc); });
     // Durably journal the VM's committed ledger mutations. VM syscalls mutate
     // the in-memory store directly through the undo log (for atomic rollback),
     // which bypasses the WAL — so without this the run's effects survive only
@@ -5006,6 +5027,7 @@ CesServer::VmRunResult CesServer::executeVmRun(const VmRunRequest& req) {
     // Revert all atomic mutations, and give the places of its L2 calls back.
     revert();
     l2PendingVm_.fetch_sub(newL2Calls.size());
+    rpcPendingCount_.fetch_sub(newRpcs.size());
     out.rcode = CES_ERROR_VM_FAILED;
   }
 
@@ -9372,6 +9394,7 @@ bool CesServer::executeScheduledRun(ScheduledRun& run) {
   vreq.input              = run.input;
   vreq.budget             = run.budget;
   vreq.allowance          = run.allowance;
+  vreq.allowanceLeft      = run.allowanceLeft;
   vreq.gasMult            = cfg_.feeVmMult;
   vreq.enableVerifySig    = true;
   executeVmRun(vreq);
@@ -9388,10 +9411,12 @@ uint8_t CesServer::scheduleRun(const HashPrefix& callerPrefix,
                                 const ces::Bytes& input,
                                 uint64_t time_us, bool prepaid,
                                 uint32_t aliasId,
-                                uint64_t invokeKind) {
+                                uint64_t invokeKind,
+                                std::shared_ptr<uint64_t> allowanceLeft) {
   ScheduleKey key;
   return scheduleRunUndoable(callerPrefix, assetId, budget, allowance, input,
-                             time_us, prepaid, key, aliasId, invokeKind);
+                             time_us, prepaid, key, aliasId, invokeKind,
+                             std::move(allowanceLeft));
 }
 
 uint8_t CesServer::scheduleRunUndoable(const HashPrefix& callerPrefix,
@@ -9401,7 +9426,8 @@ uint8_t CesServer::scheduleRunUndoable(const HashPrefix& callerPrefix,
                                         uint64_t time_us, bool prepaid,
                                         ScheduleKey& outKey,
                                         uint32_t aliasId,
-                                        uint64_t invokeKind) {
+                                        uint64_t invokeKind,
+                                        std::shared_ptr<uint64_t> allowanceLeft) {
   if (scheduledRuns_.size() >= cfg_.maxScheduledEntries)
     return CES_ERROR_QUEUE_FULL;
   if (time_us == 0) time_us = 1; // "next tick"
@@ -9411,7 +9437,7 @@ uint8_t CesServer::scheduleRunUndoable(const HashPrefix& callerPrefix,
   scheduledRuns_.emplace(
     outKey,
     ScheduledRun{callerPrefix, assetId, budget, allowance, input, prepaid,
-                 aliasId, invokeKind});
+                 aliasId, invokeKind, std::move(allowanceLeft)});
   return CES_OK;
 }
 
@@ -9423,9 +9449,10 @@ uint8_t CesServer::scheduleRunUndoable(const HashPrefix& callerPrefix,
 //
 //   1. queueRpc — LOGIC STRAND
 //      Validate destination + file auth, walk the chain to materialize
-//      the raw request bytes, post to rpcTaskIO_. No per-op envelope —
-//      the signed bind contract authenticates the channel once at open,
-//      and the body flows raw on it.
+//      the raw request bytes. executeVmRun posts the call to rpcTaskIO_
+//      when the run commits. No per-op envelope — the signed bind
+//      contract authenticates the channel once at open, and the body
+//      flows raw on it.
 //
 //   2. executeRpc — rpcTaskIO_ THREAD
 //      Resolve (host, port) to a SockAddr (numeric IPs only for MVP),
@@ -9445,7 +9472,7 @@ uint8_t CesServer::scheduleRunUndoable(const HashPrefix& callerPrefix,
 // queueRpc (logic strand)
 // ---------------------------------------------------------------------------
 
-uint8_t CesServer::queueRpc(PendingRpc pending) {
+uint8_t CesServer::queueRpc(PendingRpc& pending) {
   LOGTRACE << "queueRpc enter" << SVAR(pending.host) << VAR(pending.port);
 
   if (!rpcRudp_ || !rpcMinx_ ||
@@ -9461,8 +9488,8 @@ uint8_t CesServer::queueRpc(PendingRpc pending) {
   }
 
   // Backpressure: bounce before touching the asset store or allocating
-  // any request bytes. rpcPendingCount_ is incremented after we pass
-  // this check and decremented in completeRpc.
+  // any request bytes. The run increments rpcPendingCount_ after we pass
+  // this check (executeVmRun), and completeRpc decrements it.
   if (rpcPendingCount_.load() >= cfg_.rpcMaxPending) {
     LOGDEBUG << "queueRpc: queue full"
              << VAR(rpcPendingCount_.load()) << VAR(cfg_.rpcMaxPending);
@@ -9485,17 +9512,8 @@ uint8_t CesServer::queueRpc(PendingRpc pending) {
   // allocation. No per-rpc envelope — the body flows raw on the bound
   // channel; the signed bind contract authenticates the sender (this
   // server) once at channel open.
-  uint8_t readRc = readFileChunkBytes(*assets_, pending.fileHeadKey,
-                                       pending.requestBody,
-                                       cfg_.rpcMaxRequestBytes);
-  if (readRc != CES_OK) return readRc;
-
-  // Post to rpcTaskIO_. rpcRudp_ access must happen on that thread.
-  rpcPendingCount_.fetch_add(1);
-  auto shared = std::make_shared<PendingRpc>(std::move(pending));
-  boost::asio::post(rpcTaskIO_,
-    [this, shared]() { executeRpc(shared); });
-  return CES_OK;
+  return readFileChunkBytes(*assets_, pending.fileHeadKey,
+                            pending.requestBody, cfg_.rpcMaxRequestBytes);
 }
 
 // ---------------------------------------------------------------------------
@@ -9656,9 +9674,9 @@ void CesServer::completeRpc(std::shared_ptr<PendingRpc> pending,
   std::memcpy(input.data() + 16, pending->fileHeadKey.data(), 32);
 
   if (scheduleRun(pending->callerPrefix, pending->followupProgramKey,
-                   pending->followupBudget, pending->followupAllowance,
-                   input, 0, /*prepaid=*/false, /*aliasId=*/0,
-                   INVOKE_RPC_RETURN) != CES_OK) {
+                   pending->followupBudget, /*allowance=*/0, input, 0,
+                   /*prepaid=*/false, /*aliasId=*/0, INVOKE_RPC_RETURN,
+                   pending->allowanceLeft) != CES_OK) {
     LOGDEBUG << "completeRpc: failed to schedule followup (queue full)"
              << SVAR(pending->followupProgramKey);
   }
@@ -9801,8 +9819,8 @@ void CesServer::completeL2Call(std::shared_ptr<PendingL2Call> pending,
     }
     if (scheduleRun(Account::getMapKey(pending->payerKey),
                     pending->followupProgramKey, pending->followupBudget,
-                    pending->followupAllowance, fin, 0, false, 0,
-                    INVOKE_L2_RETURN) != CES_OK) {
+                    /*allowance=*/0, fin, 0, false, 0, INVOKE_L2_RETURN,
+                    pending->allowanceLeft) != CES_OK) {
       LOGDEBUG << "completeL2Call: followup schedule failed";
     }
   }

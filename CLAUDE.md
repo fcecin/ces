@@ -163,7 +163,7 @@ Harvard architecture; runs on `logicStrand_`; mutations atomic with an undo log.
 
 `io[]` (1024 cells x 8 bytes) is the data plane only: registers, program scratch, context, preloaded caller/self keys, and fixed input/output windows. Bytecode lives in a separate `code_` buffer indexed by PC. `vmprogram.h`'s bump allocator (`pgm.allocContent()`) hands out typed scratch `Region`s so build code never types raw cell numbers.
 
-Syscalls (`cesvm.h`) cover account/asset read and mutate, transfers (local and cross), hashing, sig-verify, code load, scheduling, deposit/withdraw, send-to-client, and outbound `SYS_RPC`. `SYS_SEND_UDP` is tombstoned (returns DISABLED).
+Syscalls (`cesvm.h`) cover account/asset read and mutate, transfers (local and cross), hashing, sig-verify, code load, scheduling, deposit/withdraw, send-to-client, and outbound `SYS_RPC`. `SYS_SEND_UDP` is tombstoned (returns DISABLED). The calls of `SYS_RPC` and `SYS_L2_CALL` go out when the run commits. Their followups share what the run left of its allowance (`VmRunRequest::allowanceLeft`). A run of `SYS_SCHEDULE` gets its own part of the allowance.
 
 VmProgram (`vmprogram.h`): C++ fluent API, one method per opcode, label support; emits an asset cell or a byte vector.
 

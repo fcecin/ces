@@ -56,6 +56,7 @@
 #include <ces/cesplex/wire.h>
 #include <ces/cesplex/session.h>
 #include <ces/server.h>
+#include <ces/util/sync_call.h>
 #include <ces/util/vmprogram.h>
 
 #include <minx/minx.h>
@@ -968,6 +969,11 @@ struct OneChannelFixture : SysRpcFixture {
     [](CesConfig& c) { c.rpcRudpMaxChannelsPerPeer = 1; }) {}
 };
 
+struct OnePlaceFixture : SysRpcFixture {
+  OnePlaceFixture() : SysRpcFixture(
+    [](CesConfig& c) { c.rpcMaxPending = 1; }) {}
+};
+
 BOOST_AUTO_TEST_SUITE(SysRpcFlowControlTests)
 
 // Deploys the observable gateway + noop followup, sends the input,
@@ -1173,6 +1179,54 @@ BOOST_FIXTURE_TEST_CASE(ACallOverTheChannelCapIsQueueFull, OneChannelFixture) {
   hold.set_value();
   CES_CHECK_RC_EQ(ended(second), CES_OK);
   server->_drainLogic();
+  server->_rpcCompletionObserver = nullptr;
+}
+
+// A run that aborts after its SYS_RPC sends no call, and gives the place in the
+// queue back.
+BOOST_FIXTURE_TEST_CASE(AnAbortedRunSendsNoCallAndKeepsNoPlace, OnePlaceFixture) {
+  std::atomic<int> ended{0};
+  server->_rpcCompletionObserver = [&ended](uint8_t) { ended.fetch_add(1); };
+
+  minx::Hash followupKey{}; followupKey[0] = 0xD1;
+  CES_REQUIRE_OK(client->createAsset(followupKey, buildNoopFollowup(), 1));
+  minx::Hash fileKey{}; fileKey[0] = 0xD2;
+  const ces::Bytes request(50, 'a');
+  CES_REQUIRE_OK(ramfilePut(*client, fileKey, request.data(), request.size(), 1));
+
+  // The host is no IP address, so a call that goes out ends at once.
+  const auto run = [&](uint8_t key, bool aborts) {
+    VmProgram pgm;
+    pgm.copy(20, CESVM_IO_INPUT + 1, 4);
+    pgm.copy(24, CESVM_IO_INPUT + 5, 4);
+    pgm.writeBytesToIo(32, "nowhere");
+    pgm.sysRpc({.hostCell = Imm(32),
+                .hostLen  = Imm(7),
+                .port     = Imm(1),
+                .fileHead = Imm(20),
+                .followup = Imm(24),
+                .budget   = Imm(1'000'000),
+                .tag      = Imm(0)});
+    if (aborts) pgm.abort();
+    pgm.term();
+    minx::Hash programKey{}; programKey[0] = key;
+    CES_REQUIRE_OK(client->createAsset(programKey, pgm.buildBootBlock(), 1));
+    uint64_t vmError = 0, budgetUsed = 0;
+    ces::Bytes output;
+    client->runAsset(programKey, 10'000'000,
+                     buildGatewayInput(1, fileKey, followupKey),
+                     vmError, budgetUsed, output);
+    // A call that went out has its end after these two.
+    ces::runSync(server->_rpcTaskIOExecutor(), [] {});
+    server->_drainLogic();
+    return vmError;
+  };
+
+  BOOST_CHECK_EQUAL(run(0xD3, /*aborts=*/true), CESVM_ABORT);
+  BOOST_CHECK_EQUAL(ended.load(), 0);
+  // The one place is free, and a call of a good run goes out.
+  BOOST_CHECK_EQUAL(run(0xD4, /*aborts=*/false), CESVM_OK);
+  BOOST_CHECK_EQUAL(ended.load(), 1);
   server->_rpcCompletionObserver = nullptr;
 }
 

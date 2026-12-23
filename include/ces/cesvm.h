@@ -274,6 +274,10 @@ enum CesVMSyscall : uint64_t {
   //   io[9]  = followup budget   (u64)
   //   io[10] = followup tag      (u32)
   //
+  // The call goes out when the run commits, and an aborted run sends nothing.
+  // The followup shares the allowance that the run left with the other
+  // followups of the run.
+  //
   // Returns CES_OK in S() on successful queue; CES_ERROR_DISABLED if
   // the server was started with rpcPort == 0; error codes from the
   // file auth / materialization checks otherwise.
@@ -385,7 +389,8 @@ enum CesVMSyscall : uint64_t {
   // [outcome 8][key of the account that was paid 32][reply, up to 512 bytes].
   // The key is zero and the reply empty on a refund. Anyone can call another
   // service with your program as the followup, so compare the key with the
-  // account of your service before you trust the reply.
+  // account of your service before you trust the reply. The followup shares the
+  // allowance of the run, as the one of SYS_RPC does.
   SYS_L2_CALL         = 29,
 };
 
