@@ -1082,8 +1082,7 @@ int ceshRun(int argc, char* argv[]) {
                      "External-signing tunnel mode: take bind + ATTACH "
                      "signatures over a stdio control handshake instead of "
                      "signing with a wallet (no private key in this process). "
-                     "Requires --pubkey. Used by cesweb so the key stays in the "
-                     "browser/gateway.");
+                     "Requires --pubkey.");
   cmd_dial->add_option("--pubkey", dial_pubkey_arg,
                        "Client public key (64 hex) that signed the bind "
                        "(required with --extsign).");
@@ -2861,7 +2860,7 @@ int ceshRun(int argc, char* argv[]) {
                       << info.size / 1024 + (info.size % 1024 != 0) << " KB.\n";
         }
 
-        // To stdout (the data-pipe / cesweb form), write chunks as they arrive:
+        // To stdout (the data-pipe form), write chunks as they arrive:
         // the file grows, so a watcher can stat it for live progress. On failure
         // exit nonzero so the caller discards its own partial.
         const bool toStdout = df_local_arg.empty() || df_local_arg == "-";

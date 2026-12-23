@@ -1078,8 +1078,8 @@ int runDial(const DialArgs& args) {
   const minx::Hash* expected =
     args.expectedServerPk.has_value() ? &*args.expectedServerPk : nullptr;
 
-  // --extsign: the signatures come from a tunneler (cesweb) over a stdio
-  // control handshake; no private key here. Read the server hello, hand its
+  // --extsign: the signatures come from a tunneler over a stdio control
+  // handshake; no private key here. Read the server hello, hand its
   // key and challenge to the far side so it can sign the bind and the
   // ATTACH, then bind, ATTACH and fall into the same raw byte pipe. Control
   // I/O is on fd 0/1 and strictly precedes the pump.

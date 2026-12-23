@@ -1384,10 +1384,9 @@ BOOST_AUTO_TEST_CASE(APerOpSigNamesTheServerKey) {
                                 ces::signPerOp(signer, 0x04, sp, digestFor(helloB))));
 }
 
-// CES signs a bind digest to the same bytes as cesweb's cessign.js: the same
-// constants are in "signatures: the known answers of the C++ suite" in
-// cesweb/tests/cessign.test.mjs. Both algorithms are deterministic.
-BOOST_AUTO_TEST_CASE(SignaturesMatchCessign) {
+// The signature of a known bind digest, for each algorithm. Both are
+// deterministic, so a signer in another language can check itself with these.
+BOOST_AUTO_TEST_CASE(SignaturesKnownAnswer) {
   const std::string name = "/ces/lua/1";
   ces::ServerHello hello;
   hello.serverPubkey.fill(0x22);
@@ -1422,9 +1421,8 @@ BOOST_AUTO_TEST_CASE(SignaturesMatchCessign) {
   }
 }
 
-// One known digest. cesweb's tests/cessign.test.mjs and
-// tests/webcrypto.test.mjs check the same bytes; the challenge is above 2^53,
-// where a JavaScript Number loses bits.
+// One known digest. The challenge is above 2^53, where a JavaScript Number
+// loses bits.
 BOOST_AUTO_TEST_CASE(BindDigestKnownAnswer) {
   const std::string name = "/ces/lua/1";
   std::array<uint8_t, 32> clientPub;
@@ -1444,7 +1442,7 @@ BOOST_AUTO_TEST_CASE(BindDigestKnownAnswer) {
 }
 
 // One known per-op digest: the ATTACH of pid 7 on the bind of
-// BindDigestKnownAnswer. cesweb's tests check the same bytes.
+// BindDigestKnownAnswer.
 BOOST_AUTO_TEST_CASE(PerOpDigestKnownAnswer) {
   ces::BindDigest bind{};
   minx::Hash b;

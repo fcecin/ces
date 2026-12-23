@@ -637,9 +637,8 @@ uint64_t launchEchoExt(DialFixture& fx, const std::string& ownerHex) {
 
 // External-signing dial: the bind + ATTACH signatures are produced HERE (no key
 // in cesh) and fed over the stdio control handshake; the server cryptographically
-// verifies them. Exercises `cesh dial --extsign` / bindExt / attachExt /
-// buildBindRequestSigned end to end — the path cesweb uses so the key never
-// reaches the tunnel.
+// verifies them. Exercises `cesh dial --extsign` / bindExt / attachSigned /
+// buildBindRequestSigned end to end: the key never reaches the tunnel.
 BOOST_AUTO_TEST_CASE(ExtSignEchoRoundtrip) {
   const std::string ownerHex = ownerKey.getPublicKeyHexStr();
   uint64_t instId = launchEchoExt(*this, ownerHex);

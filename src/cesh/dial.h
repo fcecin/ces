@@ -57,8 +57,8 @@ struct DialArgs {
 
   // External-signing mode (--extsign): no wallet/private key in this process.
   // The bind + ATTACH signatures are supplied over a tiny stdio control
-  // handshake, so a tunneler (cesweb) keeps the key in the browser/gateway and
-  // never hands it to cesh. When set, signerKey is unused; clientPubkeyHex names
+  // handshake by the program that runs cesh (the tunneler), so nobody hands the
+  // key to cesh. When set, signerKey is unused; clientPubkeyHex names
   // the 32-byte client pubkey (64 hex) that signed. Control protocol:
   //   stdout -> "HELLO <serverKeyHex> <challenge>\n"   (or "ERR <msg>\n", exit)
   //   stdin  <- "BIND <timeUs> <bindSigHex>\n"

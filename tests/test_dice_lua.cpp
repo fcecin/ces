@@ -3,7 +3,7 @@
 // ===========================================================================
 //
 // Locks down the dice's MONEY MODEL end-to-end against a real cesluajitd,
-// over the real /ces/lua/1 channel — the same path the web terminal drives.
+// over the real /ces/lua/1 channel, the same path that `cesh dial` drives.
 // The program is the deposit-and-verify kind: the bet is the player's OWN
 // signed transfer to the house (the file's dedicated program account,
 // ces.program_pubkey()); the program only READS the player's account to
