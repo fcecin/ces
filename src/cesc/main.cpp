@@ -195,9 +195,7 @@ int main(int argc, char** argv) {
   }
 
   if (outPath.empty()) {
-    const size_t dot = inPath.rfind('.');
-    outPath = (dot == std::string::npos ? inPath : inPath.substr(0, dot)) +
-              ".bin";
+    outPath = std::filesystem::path(inPath).replace_extension(".bin").string();
   }
   std::ofstream out(outPath, std::ios::binary | std::ios::trunc);
   out.write(reinterpret_cast<const char*>(code.data()),

@@ -240,4 +240,21 @@ BOOST_AUTO_TEST_CASE(CescFailsOnAFullDisk) {
   }
 }
 
+// The output goes next to the source, also when the source has no extension and a
+// directory has a dot in its name.
+BOOST_AUTO_TEST_CASE(CescNamesItsOutputAfterTheSource) {
+  fs::create_directories(tempDir / "v1.2");
+  const std::pair<std::string, std::string> names[] = {
+    {"./prog", "prog.bin"},
+    {"v1.2/prog", "v1.2/prog.bin"},
+    {"v1.2/a.b.cesl", "v1.2/a.b.bin"},
+  };
+  for (const auto& [source, output] : names) {
+    { std::ofstream(tempDir / source) << kSmallSource; }
+    auto r = runShell(inTempDir(cescBin + " --lang cesl " + source));
+    BOOST_CHECK_EQUAL(r.exitCode, 0);
+    BOOST_CHECK_MESSAGE(fs::exists(tempDir / output), r.out);
+  }
+}
+
 BOOST_AUTO_TEST_SUITE_END()
