@@ -21,4 +21,5 @@ Each file path starts with a zone. A path in no zone fails with
   `/p/` or `/s/` can read it. Only `/s/` has a list, but a path is not a
   secret: for example, the server shows everyone the path of a program that
   runs. Only `/m/` is private.
-- The owner is set when the file is made, and does not change.
+- The owner is set when the file is made, and does not change. The files in
+  `/f/<name>/` end when another key takes the name.

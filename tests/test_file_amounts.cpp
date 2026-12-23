@@ -466,6 +466,50 @@ BOOST_AUTO_TEST_CASE(AShrinkOnAFullDiskChangesNothing) {
   BOOST_CHECK(out == ces::Bytes(100, 0));
 }
 
+// /f/<name>/ belongs to the key that holds the name. When another key takes the
+// name, the files of the last holder end, and their credits go back.
+BOOST_AUTO_TEST_CASE(ANameTakesItsZoneAlong) {
+  const minx::Hash first = owner.getPublicKeyAsHash(), second = other.getPublicKeyAsHash();
+  const auto moveName = [&](const std::string& name) {
+    BOOST_REQUIRE(server->_registerKeyName(first, "moved on"));
+    CesFileClient::StatInfo st{};
+    CES_CHECK_OK(theirs.stat("/f/" + name + "/keep", st));   // nobody has the name
+    BOOST_REQUIRE(server->_registerKeyName(second, name));
+  };
+  uint64_t a = 0, b = 0;
+
+  // The page of the last holder, and a directory at the place of the page.
+  for (const std::string old : {"/f/shop/index.html", "/f/bank/index.html/x"}) {
+    BOOST_TEST_CONTEXT(old) {
+      const std::string name = old.substr(3, 4), page = "/f/" + name + "/index.html";
+      BOOST_REQUIRE(server->_registerKeyName(first, name));
+      make("/f/" + name + "/keep");
+      make(old);
+      moveName(name);
+      const int64_t before = server->_l2ProgramAccountBalanceSync(first);
+      CES_CHECK_OK(theirs.create(page, 1, 0, 1'000'000, a, b));
+      BOOST_CHECK_GT(server->_l2ProgramAccountBalanceSync(first), before + 90'000'000);
+      CES_CHECK_RC_EQ(mine.write(page, 0, {'x'}, a), CES_ERROR_NOT_OWNER);
+      // A page that the new holder does not know ends when somebody opens it.
+      ces::Bytes out;
+      minx::Hash hash;
+      CES_CHECK_RC_EQ(theirs.read("/f/" + name + "/keep", 0, 1, out, hash),
+                      CES_ERROR_FILE_NOT_FOUND);
+      // The files of the holder stay.
+      CES_CHECK_OK(theirs.create("/f/" + name + "/b", 1, 0, 1'000'000, a, b));
+      CES_CHECK_RC_EQ(theirs.create(page + "/x", 1, 0, 1'000'000, a, b),
+                      CES_ERROR_PATH_CONFLICT);
+    }
+  }
+
+  // One file at /f/park closes the zone.
+  BOOST_REQUIRE(server->_registerKeyName(first, "park"));
+  make("/f/park");
+  BOOST_REQUIRE(server->_registerKeyName(first, "moved on"));
+  BOOST_REQUIRE(server->_registerKeyName(second, "park"));
+  CES_CHECK_OK(theirs.create("/f/park/index.html", 1, 0, 1'000'000, a, b));
+}
+
 // A program that deletes its own file has no account after it. The owner gets the
 // credits, as with a DELETE on the wire.
 BOOST_AUTO_TEST_CASE(AProgramThatDeletesItsFilePaysItsOwner) {

@@ -1667,12 +1667,12 @@ void removeMeteredFile(CesServer* server, const std::string& dir,
                   hexOf(sc.owner_pubkey.data(), sc.owner_pubkey.size()));
 }
 
-bool chargeRentOrDelete(CesServer* server,
-                        const std::filesystem::path& cPath,
-                        const std::filesystem::path& sPath,
-                        Sidecar& sc,
-                        int64_t feeRent,
-                        const std::string& dir) {
+bool payRentOrDelete(CesServer* server,
+                     const std::filesystem::path& cPath,
+                     const std::filesystem::path& sPath,
+                     Sidecar& sc,
+                     int64_t feeRent,
+                     const std::string& dir) {
   // /s/ files are unmetered. Never accrue rent, never die of
   // exhaustion.
   if (isServerZone(sc.name)) return true;
@@ -1740,6 +1740,31 @@ void refundProgramAccountToOwner(CesServer* server, const Sidecar& sc) {
       if (hasOwner) t.credit(owner, bal);
     }
   });
+}
+
+// /f/<name>/ belongs to the key that holds the name. True when that is another key
+// than the owner of the file. While nobody holds the name, its files stay.
+bool zoneWentToAnother(CesServer* server, const Sidecar& sc) {
+  if (!server || sc.name.compare(0, 3, "/f/") != 0) return false;
+  minx::Hash holder{};
+  return server->_l2QueryKeyNameByNameSync(
+             sc.name.substr(3, sc.name.find('/', 3) - 3), holder) &&
+         std::memcmp(holder.data(), sc.owner_pubkey.data(), holder.size()) != 0;
+}
+
+// Each verb on a file calls this. False when the file is gone: it could not pay its
+// rent, or its zone went to another key, and then its credits went to its owner.
+bool chargeRentOrDelete(CesServer* server,
+                        const std::filesystem::path& cPath,
+                        const std::filesystem::path& sPath,
+                        Sidecar& sc,
+                        int64_t feeRent,
+                        const std::string& dir) {
+  if (!payRentOrDelete(server, cPath, sPath, sc, feeRent, dir)) return false;
+  if (!zoneWentToAnother(server, sc)) return true;
+  refundProgramAccountToOwner(server, sc);
+  removeMeteredFile(server, dir, cPath, sPath, sc);
+  return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -2041,6 +2066,10 @@ struct ServiceSidecarInit {
   uint64_t memMax = 0;
 };
 
+// Touch the files that keep `name` from being made, so the ones that are over go:
+// the file at it, at each parent, and below it until the first one that stays.
+void touchFilesInTheWay(CesServer* server, const std::string& name);
+
 // CREATE core, shared by both adapters and createService; runs after the async
 // zone gate. Off-strand: path/cap/GC/upfront checks, keypair gen, file + sidecar
 // write. One transaction: dedup, charge (feeQuery + initialDeposit), account mint.
@@ -2056,15 +2085,7 @@ CreateOutcome createCore(CesServer* server, const std::string& name,
   // rent, no GC and no owner reaches the file.
   if (!thinkValidUtf8(name)) return { CES_ERROR_BAD_NAME, 0, 0 };
   const auto& cfg = server->_config();
-  // A file that cannot pay its rent goes at the next touch. A CREATE at its path
-  // is one, so an expired file does not keep its name.
-  {
-    const auto oldPath = resolveSidecarPath(cfg.cesFileStoreDir, name);
-    Sidecar old{};
-    if (readSidecar(oldPath, old) && !old.quarantined)
-      chargeRentOrDelete(server, resolveContentPath(cfg.cesFileStoreDir, name),
-                         oldPath, old, cfg.feeFileRent, cfg.cesFileStoreDir);
-  }
+  touchFilesInTheWay(server, name);
   uint8_t rc = checkPathConflict(cfg.cesFileStoreDir, name, /*createMode=*/true);
   if (rc != CES_OK) return { rc, 0, 0 };
   const bool serverZone = isServerZone(name);
@@ -3836,6 +3857,33 @@ void walkFileStore(const std::filesystem::path& root,
   std::error_code ec;
   if (!std::filesystem::exists(root, ec)) return;
   StoreWalk(root).step(std::chrono::steady_clock::time_point::max(), visitor);
+}
+
+void touchFilesInTheWay(CesServer* server, const std::string& name) {
+  const auto& cfg = server->_config();
+  const std::string& dir = cfg.cesFileStoreDir;
+  bool stays = false;
+  const auto touch = [&](const std::filesystem::path& sPath,
+                         const std::filesystem::path& cPath, Sidecar& sc) {
+    stays = sc.quarantined ||
+            chargeRentOrDelete(server, cPath, sPath, sc, cfg.feeFileRent, dir);
+  };
+  for (size_t end = 0; end != std::string::npos;) {
+    end = name.find('/', end + 1);
+    const std::string path = name.substr(0, end);
+    const auto sPath = resolveSidecarPath(dir, path);
+    Sidecar sc{};
+    if (readSidecar(sPath, sc)) touch(sPath, resolveContentPath(dir, path), sc);
+  }
+  if (stays) return;
+  std::error_code ec;
+  const auto root = resolveContentPath(dir, name);
+  if (!std::filesystem::is_directory(root, ec)) return;
+  const auto until =
+      std::chrono::steady_clock::now() + server->fileHandler()->gcFirstTurn_;
+  StoreWalk walk(root);
+  while (!walk.done() && !stays && std::chrono::steady_clock::now() < until)
+    walk.step({}, touch);
 }
 
 // One turn of the GC pass that runs (FileHandler::gcWalk_). Removes each file that
