@@ -17,7 +17,7 @@ stops.
 | `db:get(key)` | The value, or a single `nil` for a key that is not there. `nil, code` is an error |
 | `db:stat(key)` | `{exists, size, balance, ttl_s, owner}` with no value bytes, or `{exists = false}` for a key that is not there. `nil, code` is an error |
 | `db:erase(key)` | `true`, also for a key that is not there. The balance of the key is lost |
-| `db:deposit(key, raw)` | The key's new balance, or `nil, code`. Anyone can pay for any key |
+| `db:deposit(key, raw)` | The key's new balance, or `nil, code`. Anyone can pay for any key, but not in `/s/`, where keys pay no rent |
 | `db:keys()` | An array of all the keys, up to 2 MB of names (about 30000 names of 64 bytes). For a larger store use `range` |
 | `db:range(lo, hi [, max_bytes])` | `entries, next`. The keys from `lo` up to `hi`, in order, as `{key=, value=}`. `""` is the start or the end |
 

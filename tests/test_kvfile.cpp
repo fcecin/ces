@@ -799,6 +799,31 @@ BOOST_AUTO_TEST_CASE(DepositMissingKeyFails) {
   CES_CHECK_RC_EQ(exec(r).status, CES_ERROR_FILE_NOT_FOUND);
 }
 
+// A key in /s/ pays no rent. A deposit there would pay for nothing, and would make the
+// server write the value for 1 raw.
+BOOST_AUTO_TEST_CASE(AKeyOfTheServerZoneTakesNoDeposit) {
+  const std::string store = "/s/shelf.kv";
+  const auto server32 = toArr(serverKey.getPublicKeyAsHash());
+  auto r = req(KV_CREATE, store);
+  r.ownerPubkey = server32;
+  CES_REQUIRE_OK(exec(r).status);
+  r = req(KV_PUT, store);
+  r.ownerPubkey = server32;
+  r.key = b_("feed");
+  r.value = b_("a story");
+  CES_REQUIRE_OK(exec(r).status);
+
+  const minx::Hash payer = ownerKey.getPublicKeyAsHash();
+  const int64_t before = server->_l2ProgramAccountBalanceSync(payer);
+  r = req(KV_DEPOSIT, store);
+  r.key = b_("feed");
+  r.amount = 1000;
+  r.payByAccount = true;
+  r.payerAccount = toArr(payer);
+  CES_CHECK_RC_EQ(exec(r).status, CES_ERROR_BAD_INPUT);
+  BOOST_CHECK_EQUAL(server->_l2ProgramAccountBalanceSync(payer), before);
+}
+
 // Only the owner may PUT/ERASE; GET is open to any signer.
 BOOST_AUTO_TEST_CASE(NonOwnerCannotMutate) {
   const std::string name = home() + "owned.kv";

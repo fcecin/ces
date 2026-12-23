@@ -3707,7 +3707,8 @@ KvDepositOutcome kvDepositCore(CesServer* server, const std::string& name,
                                const ces::Bytes& key, const minx::Hash& caller,
                                uint64_t amount, const L2Billing& bill) {
   if (key.empty() || key.size() > kMaxKvKeyLen) return { CES_ERROR_BAD_INPUT, 0 };
-  if (amount == 0) return { CES_ERROR_BAD_INPUT, 0 };
+  // No key in /s/ pays rent, so credits there would pay for nothing.
+  if (amount == 0 || isServerZone(name)) return { CES_ERROR_BAD_INPUT, 0 };
   const auto& cfg = server->_config();
   Sidecar sc{};
   uint8_t rc = kvReadGate(server, name, caller, sc);
@@ -3727,13 +3728,11 @@ KvDepositOutcome kvDepositCore(CesServer* server, const std::string& name,
   // The next sweep erases a key that cannot pay what it owes, so a deposit that does
   // not cover it takes nothing, as in depositCore.
   const uint64_t now = getMicrosSinceEpoch();
-  const uint64_t owed = isServerZone(name) ? 0
-    : kvOwedRent(key.size() + it->second.size(), cfg.feeFileRent, c, now,
-                 server->fileHandler()->kvRentRate(now));
+  const uint64_t owed = kvOwedRent(key.size() + it->second.size(), cfg.feeFileRent,
+                                   c, now, server->fileHandler()->kvRentRate(now));
   if (owed > 0 && funded <= owed) return { CES_ERROR_INSUFFICIENT_BALANCE, 0 };
   // The log gets the full value again, as for a put.
-  const uint64_t writeCost =
-    isServerZone(name) ? 0 : kbCeil(c.userLen) * uint64_t(cfg.feeFileWrite);
+  const uint64_t writeCost = kbCeil(c.userLen) * uint64_t(cfg.feeFileWrite);
   logkv::Bytes nv = kvCellBuild(funded, c.lastChargedUs, c.user, c.userLen);
 
   uint8_t status = CES_ERROR_INTERNAL;
