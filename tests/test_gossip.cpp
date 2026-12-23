@@ -362,10 +362,11 @@ BOOST_AUTO_TEST_CASE(GossipSinkConserved) {
   ces::Bytes payload{'p', 'a', 'y'};
   servers[0]->originateGossip(payload, kBudget, D);
 
-  // Wait until server 1 has sunk at least once and D is funded.
+  // Wait until server 1 has sunk at least once and D is funded, and the relay has its copy.
   BOOST_REQUIRE_MESSAGE(waitUntil([&] {
     return servers[1]->gossipSinkCount() >= 1 &&
-           servers[1]->_adminQueryAccount(D).balance > 0;
+           servers[1]->_adminQueryAccount(D).balance > 0 &&
+           servers[2]->gossipReceivedCount() >= 1;
   }), "server 1 did not sink the gossip into D");
 
   // Total credit is EXACTLY conserved once the async legs settle.
