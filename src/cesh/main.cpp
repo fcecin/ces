@@ -209,6 +209,18 @@ static uint64_t defaultAllowance(bool known, const HashPrefix& owner,
   return 0;
 }
 
+// The same for the program at the asset `program`.
+static uint64_t defaultAssetAllowance(CesClient& cc, const Hash& program,
+                                      const KeyPair& user) {
+  HashPrefix owner{};
+  AssetData code{};
+  uint16_t days = 0;
+  uint32_t price = 0;
+  const bool known = cc.queryAsset(program, owner, code, days, price) == CES_OK &&
+                     owner != HashPrefix{};
+  return defaultAllowance(known, owner, user);
+}
+
 static void setup_logger(const std::string& logLevel) {
   try { ces::setupLogger(logLevel); } catch (...) { /* tolerate */ }
 }
@@ -1147,6 +1159,7 @@ int ceshRun(int argc, char* argv[]) {
 
   std::string autoexec_program_arg;
   uint64_t autoexec_budget_arg = 10000000;
+  uint64_t autoexec_allowance_arg = 0;
   std::string autoexec_input_arg;
 
   uint16_t autoexec_days_arg = 30;
@@ -1155,6 +1168,10 @@ int ceshRun(int argc, char* argv[]) {
   cmd_axi->add_option("--budget", autoexec_budget_arg,
                       "Gas budget per boot execution, in raw units"
                       " (1 credit = 100000000 raw)");
+  cmd_axi->add_option("--allowance", autoexec_allowance_arg,
+                      "The most that the program can take from your account at each boot, "
+                      "in raw units, besides the budget (default: no limit for a program "
+                      "of yours, and 0 for one of another account)");
   cmd_axi->add_option("--input", autoexec_input_arg,
     "Input data (hex string; <= ~40 bytes - must fit in the autoexec asset cell)");
   cmd_axi->add_option("--days", autoexec_days_arg, "Days to fund autoexec asset (default 30)");
@@ -2195,13 +2212,7 @@ int ceshRun(int argc, char* argv[]) {
       ces::Bytes output;
       uint64_t allowance = asset_run_allowance_arg;
       if (cmd_ar->count("--allowance") == 0) {
-        HashPrefix owner{};
-        AssetData code{};
-        uint16_t days = 0;
-        uint32_t price = 0;
-        const bool known = cc.queryAsset(aid, owner, code, days, price) == CES_OK &&
-                           owner != HashPrefix{};
-        allowance = defaultAllowance(known, owner, actorKey);
+        allowance = defaultAssetAllowance(cc, aid, actorKey);
       }
       uint8_t rc = cc.runAsset(aid, asset_run_budget_arg, input,
                                 vmError, budgetUsed, output,
@@ -3785,10 +3796,14 @@ int ceshRun(int argc, char* argv[]) {
       if (!autoexec_input_arg.empty())
         input = ces::parseHex(autoexec_input_arg);
 
+      const uint64_t allowance = cmd_axi->count("--allowance") > 0
+        ? autoexec_allowance_arg
+        : defaultAssetAllowance(cc, programId, actorKey);
       HashPrefix myPrefix = Account::getMapKey(actorKey.getPublicKeyAsHash());
       auto autoKey = buildAutoexecKey(myPrefix);
       auto autoContent = buildAutoexecContent(
-        programId, autoexec_budget_arg, input, actorKey, cc.getServerId());
+        programId, autoexec_budget_arg, input, actorKey, cc.getServerId(),
+        allowance);
       if (!autoContent) {
         std::cerr << "Install Failed: input too large for autoexec asset "
                      "(max ~40 bytes of --input)\n";

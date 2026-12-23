@@ -1584,6 +1584,33 @@ BOOST_AUTO_TEST_CASE(ALocalPortInUseIsNamed) {
   assertNotContains(r.out, "no reply from");
 }
 
+// An autoexec runs at each start, when nobody looks. A program of another account
+// takes nothing there either, unless the user says how much.
+BOOST_AUTO_TEST_CASE(AnAutoexecOfAnotherAccountTakesNothingByDefault) {
+  const auto thief = makeFunded(10'000'000'000);
+  const std::string code = ces::bytesToHex(ces::ceslCompile("deposit(500000000);"));
+  BOOST_REQUIRE_EQUAL(run(cmdW(thief.walletHex, "asset create clock --hexcontent " + code +
+                                                  " --days 10")).exitCode, 0);
+  // What one start of the server takes from the user.
+  auto start = [&] {
+    server->_drainLogic();
+    const int64_t before = server->_balanceOf(fundedKey.getPublicKeyAsHash());
+    server->_runAutoexecSync();
+    server->_drainLogic();
+    return before - server->_balanceOf(fundedKey.getPublicKeyAsHash());
+  };
+
+  auto plain = run(cmd("autoexec install clock --budget 10000000"));
+  BOOST_REQUIRE_EQUAL(plain.exitCode, 0);
+  BOOST_CHECK_LE(start(), 10'000'000);   // the gas only
+  assertContains(plain.out, "belongs to another account");
+
+  auto open = run(cmd("autoexec install clock --budget 10000000 --allowance 1000000000"));
+  BOOST_REQUIRE_EQUAL(open.exitCode, 0);
+  assertNotContains(open.out, "belongs to another account");
+  BOOST_CHECK_GE(start(), 500'000'000);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 // ============================================================================

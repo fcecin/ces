@@ -17,6 +17,7 @@
 #include <ces/types.h>
 
 #include <cstring>
+#include <limits>
 #include <optional>
 #include <random>
 
@@ -36,16 +37,19 @@ inline minx::Hash buildAutoexecKey(const HashPrefix& accountPrefix) {
 
 /// Build autoexec asset content from a program asset key and budget.
 /// Signs a nonceless CesRunAsset packet with the given key pair. Returns
-/// nullopt when the signed packet does not fit the asset content slot.
+/// nullopt when the signed packet does not fit the asset content slot. `allowance`
+/// is the most that the program can take from the signer at each start.
 inline std::optional<AssetData> buildAutoexecContent(
     const minx::Hash& programAssetId, uint64_t budget, const ces::Bytes& input,
-    KeyPair& keyPair, const HashPrefix& serverId) {
+    KeyPair& keyPair, const HashPrefix& serverId,
+    uint64_t allowance = std::numeric_limits<uint64_t>::max()) {
   CesRunAsset req;
   req.originId = keyPair.getPublicKeyAsHash();
   req.serverId = serverId;
   req.reqNonce = CES_NONCELESS;
   req.assetId = programAssetId;
   req.budget = budget;
+  req.allowance = allowance;
   // The asset is public, so the packet must be good at a start of the server only. A
   // start looks at no time, and the main port refuses a time of the day before.
   req.time = getMicrosSinceEpoch() - 24 * CES_NONCELESS_DEDUP_WINDOW_US;
