@@ -474,6 +474,7 @@ private:
 
 struct CesPlexFixture {
   fs::path tempDir;
+  CesConfig config;
   std::unique_ptr<CesServer> server;
   uint16_t rpcPort = 0;
 
@@ -518,6 +519,18 @@ struct CesPlexFixture {
     // no global registry, so the host mounts what it serves.
     for (const auto& [proto, h] : objMounts)
       server->_mountCesPlexHandler(proto, h);
+    config = cfg;
+  }
+
+  // A new server on the same data and the same rpc port.
+  void restart() {
+    server->stop(false);
+    server.reset();
+    config.rpcPort = rpcPort;
+    config.rpcAutoPort = false;
+    server = std::make_unique<CesServer>(config);
+    server->start(0);
+    BOOST_REQUIRE_EQUAL(server->_rpcBoundPort(), rpcPort);
   }
 
   ~CesPlexFixture() {
@@ -2963,6 +2976,24 @@ BOOST_AUTO_TEST_CASE(VerbWithNoServerLeftIsUnreachable) {
   fx.server.reset();
   peer.hurry(100);
   CES_CHECK_RC_EQ(statMissing(ch), CES_ERROR_UNREACHABLE);
+}
+
+// A server that restarted does not know the channels of before, and says so. A verb on
+// one ends at once, and the next verb opens a new channel.
+BOOST_AUTO_TEST_CASE(AVerbLearnsOfARestartAtOnce) {
+  CesPlexFixture fx({ {"/ces/file/1", "builtin:file"} });
+  ces::KeyPair signer;
+  fx.server->_brr(signer.getPublicKeyAsHash(), 10'000'000'000);
+  fx.server->_drainLogic();
+  ces::CesPlexClient c;
+  CES_REQUIRE_OK(c.connect("::1", fx.rpcPort, "/ces/file/1", signer));
+  const uint8_t answer = statMissing(*c.channel());
+  CES_REQUIRE_RC_EQ(answer, CES_ERROR_FILE_NOT_FOUND);
+  fx.restart();
+  const auto start = std::chrono::steady_clock::now();
+  CES_CHECK_RC_EQ(statMissing(*c.channel()), CES_ERROR_CONNECTION_LOST);
+  BOOST_CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(20));   // a verb has 60 s
+  CES_CHECK_RC_EQ(statMissing(*c.channel()), answer);
 }
 
 // An envelope is good only on the channel that it was signed for. When the open

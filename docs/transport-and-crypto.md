@@ -101,6 +101,8 @@ Nobody pays for a channel before its bind. So a channel that does not bind in 30
 
 **Closing.** `HS_CLOSE` carries the token. A graceful close waits until the send buffer drains. A `RudpStream::shutdown` before the channel is ESTABLISHED waits for ESTABLISHED when bytes went to RUDP before it, so that they go out first. With no bytes, it closes at once.
 
+**Reset.** A side can lose a channel that the other side still has, for example in a restart. The other side then sends its data again, and a probe with it. A side that gets a probe for a channel that it does not know answers `HS_RESET` with the token of the probe. The receiver ends its channel when the token is right. This is no clean end: a stream reports an error, not the end of the data. `HS_RESET` is smaller than the probe, and nothing answers it.
+
 ## 5. The main port
 
 Accounts, transfers, assets and queries use MINX `MESSAGE` datagrams on the main port.
