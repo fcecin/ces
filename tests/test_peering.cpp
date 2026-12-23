@@ -12,6 +12,7 @@
 #include <ces/buffer.h>
 #include <ces/client.h>
 #include <ces/clientasync.h>
+#include <ces/ramfilestore.h>
 #include <ces/util/ctrlc.h>
 #include <ces/util/resolver.h>
 #include <ces/util/vmprogram.h>
@@ -64,6 +65,17 @@ static void waitForBalance(const std::unique_ptr<CesServer>& srv,
 }
 
 // Wait until the peer miner ends its first round.
+// A solution of `key` that brings `appData`, as MINX gives it after the check.
+static minx::MinxProveWork provenWork(const minx::Hash& key,
+                                      const std::map<std::string, std::string>& appData) {
+  using Map = logkv::serializer<std::map<std::string, std::string>>;
+  std::vector<char> data(Map::get_size(appData));
+  Map::write(data.data(), data.size(), appData);
+  const minx::Hash hdata =
+    ces::sha256(reinterpret_cast<const uint8_t*>(data.data()), data.size());
+  return {0, 0, 0, key, hdata, 0, 0, {}, data};
+}
+
 static bool minerRan(const std::unique_ptr<CesServer>& srv) {
   return waitUntil([&] { return srv->_peerMinerCycles() > 0; });
 }
@@ -173,12 +185,9 @@ BOOST_AUTO_TEST_CASE(AutomatedBilateralPeering) {
     return [&at, key = minerKey.getPublicKeyAsHash()](
              const std::string&, int difficulty,
              const std::map<std::string, std::string>& appData) {
-      using Map = logkv::serializer<std::map<std::string, std::string>>;
-      std::vector<char> data(Map::get_size(appData));
-      Map::write(data.data(), data.size(), appData);
       at.incomingProveWork(
         minx::SockAddr(boost::asio::ip::address_v6::loopback(), 40000),
-        minx::MinxProveWork{0, 0, 0, key, {}, 0, 0, {}, data}, difficulty);
+        provenWork(key, appData), difficulty);
       at._drainLogic();
       return MineResult{true, 1000ull << (difficulty - 1), minx::MINX_SOLUTION_SPENT,
                         difficulty};
@@ -2274,12 +2283,9 @@ BOOST_AUTO_TEST_CASE(APaybackIsNotPaidBack) {
           const std::string&, int difficulty,
           const std::map<std::string, std::string>& appData) {
         ++works;
-        using Map = logkv::serializer<std::map<std::string, std::string>>;
-        std::vector<char> data(Map::get_size(appData));
-        Map::write(data.data(), data.size(), appData);
         to.server->incomingProveWork(
           minx::SockAddr(boost::asio::ip::address_v6::loopback(), 40000),
-          minx::MinxProveWork{0, 0, 0, key, {}, 0, 0, {}, data}, difficulty);
+          provenWork(key, appData), difficulty);
         to.server->_drainLogic();
         return MineResult{true, 1000ull << (difficulty - 1), minx::MINX_SOLUTION_SPENT,
                           difficulty};
@@ -2383,13 +2389,10 @@ BOOST_AUTO_TEST_CASE(ASolutionThatPaysOnlyTheFeeMovesNoPeer) {
 
   // MINX gives the server each solution after the check.
   const std::map<std::string, std::string> claim{{"server", "127.0.0.1:10"}};
-  using Map = logkv::serializer<std::map<std::string, std::string>>;
-  std::vector<char> data(Map::get_size(claim));
-  Map::write(data.data(), data.size(), claim);
   for (const minx::Hash& key : {verified, pinned}) {
     srv->incomingProveWork(
       minx::SockAddr(boost::asio::ip::address_v6::loopback(), 40000),
-      minx::MinxProveWork{0, 0, 0, key, {}, 0, 0, {}, data}, 10);
+      provenWork(key, claim), 10);
     srv->_drainLogic();
     BOOST_REQUIRE(srv->_accountExists(key));
     BOOST_REQUIRE_EQUAL(srv->_balanceOf(key), 0);
@@ -2402,6 +2405,36 @@ BOOST_AUTO_TEST_CASE(ASolutionThatPaysOnlyTheFeeMovesNoPeer) {
     BOOST_CHECK_EQUAL(p.verified, p.ckey == verified);
     BOOST_CHECK(p.inbound);   // the solution counts as work of the peer
   }
+  srv->stop();
+  srv.reset();
+  boost::system::error_code ec;
+  bfs::remove_all(dir, ec);
+}
+
+// Somebody on the way can change the address that a peer gives with its work. The work
+// counts, and that address does not.
+BOOST_AUTO_TEST_CASE(AChangedAddressInAProofOfWorkIsIgnored) {
+  bfs::path dir = makeUniqueTempDir("ces_pow_data");
+  minx::Hash priv; priv.fill(0xDF);
+  CesConfig cfg = makePeeringConfig(dir, priv);
+  cfg.peerTarget = 0;
+  auto srv = std::make_unique<CesServer>(cfg);
+  BOOST_REQUIRE(srv->start(0) > 0);
+
+  minx::Hash honest; honest.fill(0x75);
+  minx::Hash victim; victim.fill(0x76);
+  minx::MinxProveWork changed = provenWork(victim, {{"server", "127.0.0.1:10"}});
+  changed.data = provenWork(victim, {{"server", "127.0.0.1:66"}}).data;
+  for (const minx::MinxProveWork& pow :
+       {provenWork(honest, {{"server", "127.0.0.1:10"}}), changed})
+    srv->incomingProveWork(
+      minx::SockAddr(boost::asio::ip::address_v6::loopback(), 40000), pow, 20);
+  srv->_drainLogic();
+
+  BOOST_CHECK_GT(srv->_balanceOf(victim), 0);
+  const auto peers = srv->_peerSnapshot();
+  BOOST_REQUIRE_EQUAL(peers.size(), 1u);
+  BOOST_CHECK(peers[0].ckey == honest);
   srv->stop();
   srv.reset();
   boost::system::error_code ec;

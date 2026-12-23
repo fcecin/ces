@@ -5673,8 +5673,11 @@ void CesServer::incomingProveWork(const SockAddr& addr,
 
     tpsInc();
 
-    // Collect inbound peer info from appData (if present)
-    if (!msg.data.empty()) {
+    // Collect inbound peer info from appData (if present). The solution holds the
+    // hash of it, so nobody on the way can change it.
+    if (!msg.data.empty() &&
+        ces::sha256(reinterpret_cast<const uint8_t*>(msg.data.data()), msg.data.size()) ==
+          msg.hdata) {
       try {
         std::map<std::string, std::string> appData;
         logkv::serializer<std::map<std::string, std::string>>::read(

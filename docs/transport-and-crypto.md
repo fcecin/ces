@@ -65,7 +65,7 @@ The application picks the value of a ticket. A CES server picks it on the main p
 
 A ban lasts between one and two hours. IPv4 and IPv6 each have a ban table with two buckets. The buckets turn each hour, and a ban ends at the second turn after it. A table also turns when it holds 1,000,000 blocks, so a flood of bans can end a ban early. The ticket table works the same way, with a turn each 60 s.
 
-**Proof of work.** A `PROVE_WORK` message carries a RandomX solution, and spends a ticket. The RandomX hasher is keyed by the server key (`SKEY`), so a solution is good at one server only. The puzzle holds the client key (`CKEY`), a hash of application data (`HDATA`), a time and a nonce, so a solution credits one key. The CES server credits the account whose key starts with the same 8 bytes as `CKEY`. It mints `2^(D-1) * POW_REWARD_BASE` raw credits (one credit is 10^8 raw), with the difficulty D at most 54. A new account pays the account fee from that amount. CES does not compare `HDATA` with the data of the message, so a party on the path can change that data (it carries the listen port of a peer, section 7).
+**Proof of work.** A `PROVE_WORK` message carries a RandomX solution, and spends a ticket. The RandomX hasher is keyed by the server key (`SKEY`), so a solution is good at one server only. The puzzle holds the client key (`CKEY`), a hash of application data (`HDATA`), a time and a nonce, so a solution credits one key. The CES server credits the account whose key starts with the same 8 bytes as `CKEY`. It mints `2^(D-1) * POW_REWARD_BASE` raw credits (one credit is 10^8 raw), with the difficulty D at most 54. A new account pays the account fee from that amount. The data of the message carries the listen port of a peer (section 7). CES uses it only when its SHA-256 is `HDATA`, so a party on the path cannot change it.
 
 The server keeps the solutions that it accepted, in memory. After a restart, `pow_delay` must refuse the solutions that the server accepted before. The default `pow_delay` is 0, which refuses none.
 
@@ -290,7 +290,6 @@ These effects reach past one channel:
 - The author field of a gossip has no signature. The servers pass it on, and nothing uses it (section 5).
 - After a restart, a copy of a signed hop that is less than one hour old debits its sender one more time (section 5).
 - Autoexec runs a stored signed request at each boot, with no nonce and no time check (section 5).
-- `HDATA` is not compared with the data of a `PROVE_WORK`, so a party on the path can change a peer advertisement (section 3).
 - A copy of a `CES_NONCELESS` read of `/ces/compute/1` runs again with no fee, for 65 to 130 minutes (section 6).
 - The table from address to key of the presence has no size limit (section 5).
 - The fc bridge does not check the signature of the `ATTACH` response (section 6).
