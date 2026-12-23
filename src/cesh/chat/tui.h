@@ -18,6 +18,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -149,6 +150,7 @@ private:
   size_t climb() const;   // rows from the caret up to the footer's top
   size_t columns() const;
   void spin();
+  void endSpinner();
   [[noreturn]] void quitNow();   // Ctrl+C: footer away, terminal back, exit 130
 
   std::mutex mu_;
@@ -166,6 +168,7 @@ private:
   std::chrono::steady_clock::time_point lastByte_{};   // when readKey got its last byte
   std::thread spinner_;
   std::atomic<bool> spinning_{false};
+  std::condition_variable spinEnd_;   // with mu_: spinning_ is false now
   std::string busyLabel_;
   std::chrono::steady_clock::time_point busySince_;
   int spinFrame_ = 0;

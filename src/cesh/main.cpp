@@ -3075,10 +3075,11 @@ int ceshRun(int argc, char* argv[]) {
         ces::Bytes reply;
         // A call has no time limit, so Ctrl+C hangs up on it.
         std::atomic<bool> ended{false};
+        ces::WaitPoint callEnd;
         std::thread hangUp([&] {
           while (!ended.load()) {
             if (interrupted()) return cc2.cancel();
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            callEnd.waitFor(1000, [&] { return ended.load(); });
           }
         });
         uint64_t numPid = 0;
@@ -3090,6 +3091,7 @@ int ceshRun(int argc, char* argv[]) {
                                compute_memo_data, reply);
         }
         ended = true;
+        callEnd.notify();
         hangUp.join();
         if (crc != CES_OK) {
           std::cerr << "CALL Failed: " << errorString(crc) << "\n";

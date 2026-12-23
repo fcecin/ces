@@ -467,11 +467,17 @@ bool Tui::start() {
 #endif
 }
 
-void Tui::stop() {
-  if (spinner_.joinable()) {
+void Tui::endSpinner() {
+  {
+    std::lock_guard<std::mutex> lk(mu_);
     spinning_ = false;
-    spinner_.join();
   }
+  spinEnd_.notify_all();
+  spinner_.join();
+}
+
+void Tui::stop() {
+  if (spinner_.joinable()) endSpinner();
   if (!started_) return;
   {
     std::lock_guard<std::mutex> lk(mu_);
@@ -593,22 +599,19 @@ void Tui::spin() {
       if (keepKeys_) typed_ += static_cast<char>(c);
     }
 #endif
-    {
-      std::lock_guard<std::mutex> lk(mu_);
-      auto secs = std::chrono::duration_cast<std::chrono::seconds>(
-                    std::chrono::steady_clock::now() - busySince_).count();
-      st_.status.activity = std::string(kQuestion) + kSpin[spinFrame_++ % 10] + kOff + " " + busyLabel_ +
-                            " " + std::to_string(secs) + "s";
-      if (started_) draw();
-    }
-    std::this_thread::sleep_for(std::chrono::milliseconds(120));
+    std::unique_lock<std::mutex> lk(mu_);
+    auto secs = std::chrono::duration_cast<std::chrono::seconds>(
+                  std::chrono::steady_clock::now() - busySince_).count();
+    st_.status.activity = std::string(kQuestion) + kSpin[spinFrame_++ % 10] + kOff + " " + busyLabel_ +
+                          " " + std::to_string(secs) + "s";
+    if (started_) draw();
+    spinEnd_.wait_for(lk, std::chrono::milliseconds(120), [this] { return !spinning_; });
   }
 }
 
 void Tui::busy(const std::string& label, bool keepKeys) {
   if (spinner_.joinable()) {
-    spinning_ = false;
-    spinner_.join();
+    endSpinner();
     pushback_ += typed_;
     typed_.clear();
   }
