@@ -9606,6 +9606,8 @@ void CesServer::completeRpc(std::shared_ptr<PendingRpc> pending,
             std::memcpy(&newChunk[RAMFILE_NEXT_OFFSET],
                         chunkNext.data(), RAMFILE_NEXT_SIZE);
             chunkIt->second.setContent(newChunk);
+            // An outside service wrote it, so a program in it acts for nobody.
+            chunkIt->second.setForeign(true);
 
             bytesWritten += static_cast<uint32_t>(take);
             nextKey = chunkNext;

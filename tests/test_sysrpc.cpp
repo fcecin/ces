@@ -890,6 +890,52 @@ BOOST_AUTO_TEST_CASE(AFollowupKnowsTheEndOfItsCall) {
   BOOST_CHECK_EQUAL(paid(), int64_t(INVOKE_SCHEDULED + INVOKE_RPC_RETURN));
 }
 
+// The answer of an outside service lands in assets of the caller. When it is a
+// program, a run of it does not act for the caller.
+BOOST_AUTO_TEST_CASE(AnAnswerDoesNotSpendTheCreditsOfItsOwner) {
+  VmProgram take;
+  take.sysWithdraw({Imm(1'000'000)});
+  take.term();
+  const AssetData code = take.buildBootBlock();
+  const ces::Bytes answer(code.begin(), code.begin() + RAMFILE_CHUNK_DATA_SIZE);
+  restartMockWith([answer](const ces::Bytes&) { return answer; });
+
+  minx::Hash gatewayKey{}; gatewayKey[0] = 0xC7;
+  CES_REQUIRE_OK(client->createAsset(gatewayKey, buildGatewayProgram(), 1));
+  minx::Hash followupKey{}; followupKey[0] = 0xC8;
+  CES_REQUIRE_OK(client->createAsset(followupKey, buildNoopFollowup(), 1));
+  minx::Hash fileKey{}; fileKey[0] = 0xC9;
+  const ces::Bytes requestBody(RAMFILE_CHUNK_DATA_SIZE, 'a');
+  CES_REQUIRE_OK(ramfilePut(*client, fileKey, requestBody.data(), requestBody.size(), 1));
+  std::vector<minx::Hash> keys;
+  CES_REQUIRE_OK(ramfileScan(*client, fileKey, keys));
+  BOOST_REQUIRE_EQUAL(keys.size(), 2u);   // the head and one chunk
+
+  uint64_t vmError = 0, budgetUsed = 0;
+  ces::Bytes output;
+  CES_REQUIRE_OK(client->runAsset(gatewayKey, 10'000'000,
+                                  buildGatewayInput(mockPort, fileKey, followupKey),
+                                  vmError, budgetUsed, output));
+  BOOST_REQUIRE_EQUAL(vmError, CESVM_OK);
+  BOOST_REQUIRE(waitUntil([&] {
+    const AssetData chunk = server->_adminQueryAsset(keys[1]).content;
+    return std::equal(answer.begin(), answer.end(), chunk.begin());
+  }));
+  // The followup is queued with the answer. It ends here, or it ran before.
+  server->_testCronTick(getMicrosSinceEpoch());
+  BOOST_REQUIRE_EQUAL(server->_scheduledRunCount(), 0u);
+
+  KeyPair stranger;
+  server->_brr(stranger.getPublicKeyAsHash(), 1'000'000'000);
+  server->_drainLogic();
+  const int64_t before = server->_balanceOf(clientKey.getPublicKeyAsHash());
+  client->setKey(stranger);
+  CES_CHECK_RC_EQ(client->runAsset(keys[1], 10'000'000, {}, vmError, budgetUsed, output),
+                  CES_ERROR_VM_FAILED);
+  BOOST_CHECK_EQUAL(vmError, static_cast<uint64_t>(CESVM_ABORT));
+  BOOST_CHECK_EQUAL(server->_balanceOf(clientKey.getPublicKeyAsHash()), before);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 // ---------------------------------------------------------------------------
