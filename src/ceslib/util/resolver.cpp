@@ -180,7 +180,8 @@ bool Resolver::Probe::connect(CesClient& client) const {
 }
 
 Resolver::Probe Resolver::probe(const std::string& hostPort,
-                                 std::function<void(const std::string&)> log) {
+                                 std::function<void(const std::string&)> log,
+                                 int proxyAnswerMs) {
   {
     std::lock_guard lock(cacheMutex);
     auto it = cache.find(hostPort);
@@ -230,17 +231,21 @@ Resolver::Probe Resolver::probe(const std::string& hostPort,
       boost::system::error_code ec;
       sock.shutdown(boost::asio::ip::tcp::socket::shutdown_both, ec);
       sock.close(ec);
-      result.isTcp = true;
-      result.tcpEp = tcpEp;
-      if (log) log("Probe result: TCP (proxy detected)");
-      {
-        std::lock_guard lock(cacheMutex);
-        cache[hostPort] = result;
+      CesClient proxy(tcpEp, false);
+      proxy.setTries(1);
+      proxy.setRetryIntervalMs(proxyAnswerMs);
+      if (proxy.start() && proxy.connect()) {
+        result.isTcp = true;
+        result.tcpEp = tcpEp;
+        if (log) log("Probe result: TCP (proxy detected)");
+        {
+          std::lock_guard lock(cacheMutex);
+          cache[hostPort] = result;
+        }
+        return result;
       }
-      return result;
-    }
-
-    if (log) {
+      if (log) log("TCP probe: no proxy answers there");
+    } else if (log) {
       if (timed_out) log("TCP probe: timed out");
       else log("TCP probe: failed (" + connectEc.message() + ")");
     }

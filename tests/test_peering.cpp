@@ -1217,7 +1217,7 @@ struct TicketCheckingPeer : minx::MinxListener {
     ++handshakes;
     minx->sendInfo(addr, minx::MinxInfo{msg.version, minx->generatePassword(),
                                         msg.gpassword, 1,
-                                        kp.getPublicKeyAsHash(), {}});
+                                        kp.getPublicKeyAsHash(), minx::Bytes(8)});
   }
 
   void incomingMessage(const minx::SockAddr& addr,
@@ -3322,12 +3322,40 @@ BOOST_AUTO_TEST_CASE(AProbeThatDoesNotConnectIsForgotten) {
   client->setTries(1);
   client->setRetryIntervalMs(20);
   BOOST_REQUIRE(client->start(0));
+  bool looked = false;
+  const auto log = [&](const std::string& line) {
+    if (line.rfind("Probing ", 0) == 0) looked = true;
+  };
+  ces::Resolver::probe(addr, log);
+  BOOST_CHECK(!looked);
   BOOST_CHECK(!first.connect(*client));
   client->stop();
+  ces::Resolver::probe(addr, log);
+  BOOST_CHECK(looked);
+}
 
-  // Now the proxy listens.
-  proxy.listen();
-  BOOST_CHECK(ces::Resolver::probe(addr).isTcp);
+// Another program can have the TCP port with the number of the server. It took all
+// commands, and each one ended with "no reply".
+BOOST_AUTO_TEST_CASE(ATcpPortThatIsNoProxyIsNotTaken) {
+  namespace ip = boost::asio::ip;
+  boost::asio::io_context io;
+  ip::tcp::acceptor other(io);
+  std::unique_ptr<PeeringTests::TicketCheckingPeer> server;
+  boost::system::error_code ec;
+  do {
+    server = std::make_unique<PeeringTests::TicketCheckingPeer>();
+    other = ip::tcp::acceptor(io, ip::tcp::v4());
+    other.bind(ip::tcp::endpoint(ip::address_v4::loopback(), server->port), ec);
+  } while (ec);
+  other.listen();   // it takes a connection and says nothing
+
+  const auto probe = ces::Resolver::probe(
+    "127.0.0.1:" + std::to_string(server->port), nullptr, /*proxyAnswerMs=*/20);
+  BOOST_CHECK(!probe.isTcp);
+  auto client = probe.makeClient(false);
+  BOOST_REQUIRE(client->start(0));
+  BOOST_CHECK(probe.connect(*client));
+  client->stop();
 }
 
 BOOST_AUTO_TEST_SUITE_END()

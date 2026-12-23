@@ -97,10 +97,13 @@ public:
   };
 
   // Try TCP connect first with a short timeout; fall back to UDP on
-  // refusal / timeout. Results are cached per input string until
-  // Probe::connect finds nobody there. Optional log callback for diagnostics.
+  // refusal / timeout, and when no proxy answers there in `proxyAnswerMs`: another
+  // program can have the TCP port with that number. Results are cached per input
+  // string until Probe::connect finds nobody there. Optional log callback for
+  // diagnostics.
   static Probe probe(const std::string& hostPort,
-                     std::function<void(const std::string&)> log = nullptr);
+                     std::function<void(const std::string&)> log = nullptr,
+                     int proxyAnswerMs = 3000);
 };
 
 } // namespace ces
