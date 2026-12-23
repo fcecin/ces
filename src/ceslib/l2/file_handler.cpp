@@ -6103,8 +6103,10 @@ bool FileHandler::auditReadPublicFile(
         if (sc.quarantined) return false;
         std::string ownerHex =
             hexOf(sc.owner_pubkey.data(), sc.owner_pubkey.size());
-        // Non-owners cannot use builtin:audit to read paywalled files for free.
-        if (sc.price_per_kb > 0 && callerHex != ownerHex) return false;
+        // Non-owners cannot use builtin:audit to read paywalled files for free. No
+        // reader pays the price of a kv store (kvReadGate), so it hides nothing.
+        if (sc.price_per_kb > 0 && !isKvBacked(sc.type) && callerHex != ownerHex)
+          return false;
         // The KV state of a service is private to its owner (see kvReadGate).
         if (sc.type == kFileTypeService && callerHex != ownerHex) return false;
         snap->ownerPubkey = sc.owner_pubkey;

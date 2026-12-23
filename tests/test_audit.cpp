@@ -4998,6 +4998,43 @@ BOOST_AUTO_TEST_CASE(TheStoreOfAServiceIsPrivateToItsOwner) {
   BOOST_CHECK_MESSAGE(own.ok, own.error);
 }
 
+// No reader pays the price of a key-value store. So a price does not keep an audit
+// of another signer away, as it does for a flat file.
+BOOST_AUTO_TEST_CASE(APriceDoesNotHideAStoreFromAnAudit) {
+  AuditFixture fx([](CesConfig& cfg) { cfg.audit.enableLlm = false; });
+  const std::string source = "/h/" + fx.aliceKey.getPublicKeyHexStr() + "/src.lua";
+  const std::string store = "/p/forum.kv";
+  fx.putFile(fx.aliceKey, source, "return 1");
+  FileExecReq r;
+  const minx::Hash alice = fx.aliceKey.getPublicKeyAsHash();
+  std::memcpy(r.ownerPubkey.data(), alice.data(), alice.size());
+  r.sourceName = source;
+  r.name = store;
+  const auto exec = [&] {
+    auto done = std::make_shared<std::promise<uint8_t>>();
+    auto fut = done->get_future();
+    boost::asio::post(fx.server->_rpcTaskIOExecutor(), [&, done] {
+      fx.server->fileHandler()->exec(r, [done](FileExecResp out) { done->set_value(out.status); },
+                                     fx.server->_rpcTaskIOExecutor());
+    });
+    return fut.get();
+  };
+  r.verb = 0x0b;  // KV_CREATE
+  CES_REQUIRE_OK(exec());
+  r.verb = 0x0c;  // KV_PUT
+  r.key = {'p', '1'};
+  r.value = {'h', 'i'};
+  CES_REQUIRE_OK(exec());
+  CesFileClient fc;
+  fc.setServerPubkey(fx.server->_serverKeyPair().getPublicKeyAsHash());
+  CES_REQUIRE_OK(fc.connect("localhost", fx.server->_rpcBoundPort(), fx.aliceKey));
+  uint64_t price = 0;
+  CES_REQUIRE_OK(fc.setPrice(store, 1, price));
+
+  auto rep = fx.runViaWire(fx.bobKey, "assert(audit.stat('" + store + "').size > 0)");
+  BOOST_CHECK_MESSAGE(rep.ok, rep.error);
+}
+
 #ifdef CES_AGENT
 // The moderator does not flag a path that the operator allows, and an audit
 // does not act on it either. EICAR wins over an allowed path in both.
