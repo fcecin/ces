@@ -37,7 +37,7 @@ __mods["main"] = function()
 --   height
 --   account <hex32>           balance, sequence
 --   entry <name>              owner, balance, timestamps, payload
---   txr <hex32>               did this tx apply, and at what height
+--   txr <hex32>               did this tx apply, at what height, and why not
 --   pending <hex32>           the open sudo proposal of a validator: its votes and its act
 --   submit <hex>              admit signed ops; the bytes are opaque, sign them yourself
 --
@@ -238,7 +238,8 @@ function cmds.txr(conn, rest)
   if not id or #id ~= 32 then return "err bad_txid" end
   local r = ces.hyle.tx_result(id)
   if not r then return "err not_found" end
-  return string.format("ok height=%d applied=%d", r.height, r.applied and 1 or 0)
+  if r.applied then return string.format("ok height=%d applied=1", r.height) end
+  return string.format("ok height=%d applied=0 reason=%s", r.height, r.reason)
 end
 
 -- An approval signs the hash of `inner`, so the other validators need these bytes.
@@ -626,7 +627,8 @@ local function sell(payer, value)
     if settled then break end
   end
   local r = ces.hyle.tx_result(ids[1])
-  if (settled or r) and not (r and r.applied) then return "err rejected", value end
+  if r and not r.applied then return "err " .. r.reason, value end
+  if settled and not r then return "err rejected", value end
   return "ok " .. hex(ids[1]), value - amount
 end
 

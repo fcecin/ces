@@ -712,6 +712,10 @@ int lua_ces_hyle_tx_result(lua_State* L) {
   hyle_set_u64(L, "height", r.height);
   lua_pushboolean(L, r.applied ? 1 : 0);
   lua_setfield(L, -2, "applied");
+  if (!r.applied) {
+    lua_pushstring(L, hyle::services::admit_reason(r.why));
+    lua_setfield(L, -2, "reason");
+  }
   return 1;
 }
 

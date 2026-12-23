@@ -244,7 +244,11 @@ int hySubmit(ces::DialLineSession& sess, const std::string& hexOps, const HyleCl
       const bool applied = hyField(t, "applied") == "1";
       std::cout << (c.quiet ? (applied ? "1" : "0")
                             : ("tx " + txid + (applied ? " applied" : " rejected") + where)) << "\n";
-      return applied ? 0 : 1;
+      if (applied) return 0;
+      // The reason has spaces, and the line ends with it.
+      const std::string head = " reason=";
+      const auto why = t.find(head);
+      return why == std::string::npos ? 1 : hyErr(hyRenderBlob(t.substr(why + head.size())));
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(pause));
     pause = pause < 25 ? pause * 2 : 50;

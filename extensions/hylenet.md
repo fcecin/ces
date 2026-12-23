@@ -119,7 +119,7 @@ self                      this node's validator (server) pubkey
 height
 account <hex32>           balance, sequence
 entry <name>              owner, balance, timestamps, payload
-txr <hex32>               did this tx apply, and at what height
+txr <hex32>               did this tx apply, at what height, and why not
 pending <hex32>           the open sudo proposal of a validator: its votes and its act
 submit <hex>              admit signed ops; the bytes are opaque
 vote_add <hex32>          (owner only) vote to add a validator, by its server pubkey

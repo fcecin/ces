@@ -133,7 +133,7 @@ self                      the validator/program pubkey
 height
 account <hex32>           balance, sequence
 entry <name>              owner, balance, timestamps, payload
-txr <hex32>               did this tx apply, and at what height
+txr <hex32>               did this tx apply, at what height, and why not
 submit <hex>              admit signed ops; the bytes are opaque
 nodekey                   (owner only) the validator private key, to load into cesh
 ```

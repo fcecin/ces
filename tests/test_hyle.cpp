@@ -1043,8 +1043,9 @@ BOOST_FIXTURE_TEST_CASE(CeshClientDrivesTheChain, HyleFixture) {
   e2e::assertContains(e2e::runShell(conn(secpWallet) + std::to_string(pid) + " put k v").out,
                       "ed25519", "a secp256k1 key cannot act as a hyle identity");
   // Minting is validator-only: a funded non-validator's sudo is admitted but rejected at apply.
-  e2e::assertContains(e2e::runShell(ph + "mint " + userHex + " 100 --wait").out, "rejected",
-                      "a non-validator mint is refused by the chain");
+  const std::string refused = e2e::runShell(ph + "mint " + userHex + " 100 --wait").out;
+  e2e::assertContains(refused, "rejected", "a non-validator mint is refused by the chain");
+  e2e::assertContains(refused, "Error: not a validator", "the chain says why");
 }
 
 // The permissionless cull, driven by the shell's `rip` verb: a rent-starved entry is reaped by a
@@ -1277,7 +1278,11 @@ BOOST_AUTO_TEST_CASE(TheSamePutWorksWhenTheNameIsFree) {
 
   const std::string put = encEntry(hyle::services::make_entry_put(
       other, sv("site"), f.seqOf(other.pub), 0, sv("b"), sv(f.chain)));
-  BOOST_TEST(!f.submitApplied(put));
+  const std::string sent = f.cmd("submit " + put);
+  BOOST_REQUIRE_EQUAL(sent.rfind("ok ", 0), 0u);
+  BOOST_TEST(f.verdict(sent.substr(3)) == "0");
+  const std::string why = f.cmd("txr " + sent.substr(3));
+  BOOST_TEST(why.ends_with(" applied=0 reason=not the owner"), why);
   BOOST_REQUIRE(f.submitApplied(encEntry(hyle::services::make_entry_del(
       f.user, sv("site"), f.seqOf(f.user.pub), sv(f.chain)))));
   BOOST_TEST(f.submitApplied(put));
