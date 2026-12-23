@@ -251,7 +251,7 @@ Master switch: `cesFileStoreMaxBytes = 0` disables the feature; `> 0` enables it
 
 ## L2 compute: `builtin:compute`
 
-Hosts user programs. LAUNCH spawns a child process (default `cesluajitd`) with Unix-domain-socket IPC. The supervisor tick (default 60s) samples /proc CPU+RSS and debits the source file's `file_balance` for slot-seconds, cpu-seconds, and rss-byte-days. A bill of 5 credits does not wait for the tick (`endUnpaidPrograms`). The end of an instance bills the time since its last tick (`accrueFees` in `killByPid`). Out of funds means SIGKILL; a deleted source file SIGKILLs all its instances.
+Hosts user programs. LAUNCH spawns a child process (default `cesluajitd`) with Unix-domain-socket IPC. The supervisor tick (default 60s) samples /proc CPU+RSS and debits the source file's `file_balance` for slot-seconds, cpu-seconds, and rss-byte-days. The memory counts at each look: each second for a dedicated child, each 500 ms for an isolate. A bill of 5 credits does not wait for the tick (`endUnpaidPrograms`). The end of an instance bills the time since its last tick (`accrueFees` in `killByPid`). Out of funds means SIGKILL; a deleted source file SIGKILLs all its instances.
 
 The handler keeps a pre-computed public catalog at `/s/instances.html` (`regenerateInstanceCatalog`): one row per live `/s/`-sourced instance (pid, source link, started UTC, relay/direct links built from `server_name`), regenerated at every `/s/` pid-set change (boot via `launchExtensions`, launch commit, kill/death) and served as a plain `/s/` file, so directory readers (cwb's portless `luarpc://`) hit static content, never a query fan-out. Other sources stay unlisted; INSTANCES answers exact-source queries.
 

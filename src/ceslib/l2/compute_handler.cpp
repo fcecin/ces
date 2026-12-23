@@ -513,6 +513,8 @@ struct Instance : std::enable_shared_from_this<Instance> {
   uint32_t cpuBasisPoints = 0;          // 0..10000, of one core
   uint64_t cpuNsUnbilled = 0;           // worker isolate: CPU since the last bill
   uint64_t rssBytes = 0;                // resident pages × page size, last sample
+  uint64_t rssAtUs = 0;                 // time of that sample (monoMicros)
+  __uint128_t rssByteUs = 0;            // bytes x time from the last bill to that sample
   std::string socketPath;
   // Async-I/O endpoint to the child. Wraps the accepted fd as an
   // asio::local::stream_protocol::socket. All reads and writes run
@@ -881,6 +883,19 @@ uint64_t monoMicros() {
           .count());
 }
 
+// The start of the time whose memory is not in rssByteUs yet.
+uint64_t rssFrom(const Instance& inst) {
+  return std::max(inst.rssAtUs, inst.lastTickUs);
+}
+
+// The instance has `bytes` of memory at `now`. The time since the last look pays for them.
+void noteRss(Instance& inst, uint64_t bytes, uint64_t now) {
+  const uint64_t from = rssFrom(inst);
+  if (now > from) inst.rssByteUs += static_cast<__uint128_t>(bytes) * (now - from);
+  inst.rssBytes = bytes;
+  inst.rssAtUs = now;
+}
+
 // Sample the instance's process and refresh cpuBasisPoints + rssBytes.
 // Stale state is kept on failure (process may have gone; the zombie
 // reap path is responsible for teardown). CPU basis points are the
@@ -909,7 +924,7 @@ void sampleInstanceProc(Instance& inst, uint64_t nowUs) {
     bp = static_cast<uint32_t>(bp64);
   }
   inst.cpuBasisPoints = bp;
-  inst.rssBytes = s.rssBytes;
+  if (s.rssBytes > 0) noteRss(inst, s.rssBytes, nowUs);   // a child that ended has no pages
   inst.lastCpuTicks = s.ticks;
   inst.lastSampleUs = nowUs;
 }
@@ -1050,9 +1065,7 @@ void noteInstanceCrash(ComputeHandler& H, const Instance& inst, int signal) {
 void accrueUntilNow(ComputeHandler& H, Instance& inst) {
   if (isServerZone(inst.sourceName)) return;
   const uint64_t now = monoMicros();
-  const uint64_t lastRss = inst.rssBytes;
   if (!inst.worker) sampleInstanceProc(inst, now);
-  if (inst.rssBytes == 0) inst.rssBytes = lastRss;   // it ended, its pages are gone
   accrueFees(*H.server_, inst, now);
 }
 
@@ -4032,7 +4045,7 @@ void handleWorkerFrame(std::shared_ptr<WorkerProc> w) {
       if (auto it = H.instances_.find(pid);
           it != H.instances_.end() && it->second->worker == w) {
         auto& inst = *it->second;
-        inst.rssBytes = memBytes;
+        noteRss(inst, memBytes, nowMono);
         __uint128_t bp = (static_cast<__uint128_t>(cpuNs) * 10000ULL) /
                          (static_cast<__uint128_t>(deltaUs) * 1000ULL);
         inst.cpuBasisPoints = static_cast<uint32_t>(bp > 10000 ? 10000 : bp);
@@ -4895,9 +4908,9 @@ void endUnpaidPrograms(ComputeHandler& H) {
   std::vector<Due> due;
   for (auto& [pid, inst] : H.instances_) {
     if (isServerZone(inst->sourceName)) continue;
-    // For the last bill of a child that ends by itself: its pages are gone then.
+    // The bill counts the memory at each of these looks.
     if (uint64_t rss = 0; !inst->worker && readRssBytes(inst->ospid, rss) && rss > 0)
-      inst->rssBytes = rss;
+      noteRss(*inst, rss, now);
     // The caller that waits for a start can bring the credits.
     if (inst->hibernating || H.pendingWakes_.count(inst->sourceName)) continue;
     const __uint128_t most = static_cast<__uint128_t>(inst->pendingDebit) +
@@ -5037,9 +5050,12 @@ uint64_t feesSinceLastBill(const CesServer& server, const Instance& inst, uint64
   const __uint128_t cpuDebit = inst.worker
     ? std::min<uint64_t>(inst.cpuNsUnbilled, elapsedUs * 1000) * cpuRate / 1'000'000'000
     : cpuBp * cpuRate * elapsedUs / (10000ull * 1'000'000);
+  const uint64_t from = rssFrom(inst);
+  const __uint128_t rssByteUs = inst.rssByteUs +
+    static_cast<__uint128_t>(inst.rssBytes) * (now > from ? now - from : 0);
   const __uint128_t total =
     slotRate * elapsedUs / 1'000'000 +
-    inst.rssBytes * rssRate * elapsedUs / (86400ull * 1'000'000) +
+    rssByteUs * rssRate / (86400ull * 1'000'000) +
     cpuDebit +
     bucketBytes * bucketRate * elapsedUs / 1'000'000;
   return static_cast<uint64_t>(std::min<__uint128_t>(total, UINT64_MAX));
@@ -5054,6 +5070,7 @@ bool accrueFees(const CesServer& server, Instance& inst, uint64_t now) {
     static_cast<__uint128_t>(inst.pendingDebit) + total, UINT64_MAX));
   inst.lastTickUs = now;
   inst.cpuNsUnbilled = 0;
+  inst.rssByteUs = 0;
   return true;
 }
 

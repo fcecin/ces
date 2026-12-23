@@ -1033,6 +1033,69 @@ ces.run()
   cc.disconnect();
 }
 
+// The bill of a tick counts the memory of the full time since the last tick, and
+// not only the last report of the worker.
+BOOST_AUTO_TEST_CASE(ATickBillsTheMemoryThatWasFreedBeforeTheLastReport) {
+  ScaleServer env([](CesConfig& cfg) {
+    cfg.computeMaxInstances = 4;
+    cfg.computeWorkerCount = 1;
+    cfg.feeComputeCpuSec = 0;
+    cfg.feeComputeRssByteDay = 864'000;   // 1 MB costs 10 raw in a microsecond
+  });
+  env.uploadFile(env.alice, "/p/hold.lua", R"lua(
+local keep
+function on_l2call(memo)
+  keep = nil
+  if memo == "fill" then
+    keep = {}
+    for i = 1, 40 do keep[i] = string.rep(string.char(64 + i), 100000) end
+  else
+    -- Enough short strings for some full cycles of the collector.
+    for i = 1, 100 do local s = string.rep("x" .. i, 30000) end
+  end
+end
+ces.run()
+)lua");
+
+  ComputeHandler* h = env.server->computeHandler();
+  h->testSetWorkerTimes(std::chrono::milliseconds(50), std::chrono::seconds(5));
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", env.rpcPort, env.alice));
+  CesComputeClient::ServiceCreateParams p;
+  p.path = "hold@alice";
+  p.codePath = "/p/hold.lua";
+  p.initialDeposit = 50'000'000'000;
+  p.idleSleepS = 3600;
+  p.autoStart = true;
+  CesComputeClient::ServiceCreateResult r;
+  CES_REQUIRE_OK(cc.serviceCreate(p, r));
+  BOOST_REQUIRE(h->testInstanceOnWorker(r.pid));
+
+  auto ask = [&](const std::string& memo) {
+    ces::Bytes rep;
+    CES_REQUIRE_OK(cc.callByName(p.path, 0, ces::Bytes(memo.begin(), memo.end()), rep));
+  };
+  auto memory = [&] {
+    CesComputeClient::InstanceInfo info;
+    CES_REQUIRE_OK(cc.stat(r.pid, info));
+    return info.rssBytes;
+  };
+  minx::Hash wallet{};
+  std::memcpy(wallet.data(), r.programPubkey.data(), 32);
+
+  h->testForceTick();   // bills the start
+  const int64_t before = env.server->_l2ProgramAccountBalanceSync(wallet);
+  ask("fill");
+  BOOST_REQUIRE(waitUntil([&] { return memory() >= 4'000'000; }));
+  for (int i = 0; i < 5; ++i) BOOST_REQUIRE(waitReports(*h));   // ten reports, 500 ms
+  ask("drop");
+  BOOST_REQUIRE(waitUntil([&] { return memory() < 1'000'000; }));
+  h->testForceTick();
+  // 4 MB for half of that time.
+  BOOST_CHECK_GE(before - env.server->_l2ProgramAccountBalanceSync(wallet), 10'000'000);
+  cc.disconnect();
+}
+
 // The collector does not free a channel that only its waiting task holds, so
 // the wait ends at its time.
 BOOST_AUTO_TEST_CASE(AWaitOnAChannelThatNobodyElseHoldsEnds) {
