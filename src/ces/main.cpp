@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <set>
 #include <thread>
+#include <utility>
 #include <fcntl.h>
 #include <pthread.h>
 #include <sys/file.h>
@@ -1140,18 +1141,21 @@ int main(int argc, char* argv[]) {
           }
         }
         if constexpr (std::is_same_v<T, std::string> ||
-                      std::is_same_v<T, bool>)
-          var = v.value_or(var);
-        else if constexpr (std::is_same_v<T, uint8_t>)
-          var = static_cast<uint8_t>(v.value_or(static_cast<int64_t>(var)));
-        else if constexpr (std::is_same_v<T, uint16_t>)
-          var = static_cast<uint16_t>(v.value_or(static_cast<int64_t>(var)));
-        else if constexpr (std::is_same_v<T, int>)
-          var = static_cast<int>(v.value_or(static_cast<int64_t>(var)));
-        else if constexpr (std::is_same_v<T, double>)
-          var = v.value_or(var);  // a TOML integer or float
-        else
-          var = static_cast<T>(v.value_or(static_cast<int64_t>(var)));
+                      std::is_same_v<T, bool> || std::is_same_v<T, double>) {
+          if (auto x = v.template value<T>()) {
+            var = *x;
+            return;
+          }
+        } else {
+          if (auto n = v.template value<int64_t>(); n && std::in_range<T>(*n)) {
+            var = static_cast<T>(*n);
+            return;
+          }
+        }
+        // For example a number in quotes, or one that is too large.
+        std::cerr << "Warning: ces cannot use the value of the config key \""
+                  << tomlKey << "\" (its type or its size is wrong). ces uses "
+                  << "its default.\n";
       };
 
       applyIfDefault("log_level", optLogLevel, "--loglevel");

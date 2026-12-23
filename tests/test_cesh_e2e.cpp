@@ -2988,4 +2988,30 @@ BOOST_AUTO_TEST_CASE(CreditAndDebitSayWhatMoved) {
   fs::remove_all(dir, ec);
 }
 
+// A value that ces cannot use (a number in quotes, one that is too large for its
+// setting, a number where a text belongs) does not pass unseen.
+BOOST_AUTO_TEST_CASE(AConfigValueThatCesCannotUseGetsAWarning) {
+  const std::string ces = findCesBinary();
+  fs::path dir = makeUniqueTempDir("ces_cfg_types");
+  { std::ofstream f((dir / "c.toml").string());
+    f << "web_port = \"8080\"\nport = 153830\ndata_dir = 3\n"
+      << "fee_tx = 320000\nno_pow_engine = 1\ncompute_payout_factor = 3\n"; }
+  RunResult r = loadConfigOnly(ces, dir / "c.toml");
+  BOOST_CHECK_EQUAL(r.exitCode, 0);
+  for (const char* key : {"web_port", "port", "data_dir"})
+    assertContains(r.out, "cannot use the value of the config key \"" + std::string(key) + "\"");
+  for (const char* key : {"fee_tx", "no_pow_engine", "compute_payout_factor"})
+    assertNotContains(r.out, "\"" + std::string(key) + "\"");
+
+  // The template and the config of the main server have no such value.
+  RunResult dump = runShell("\"" + ces + "\" --config");
+  { std::ofstream f((dir / "template.toml").string()); f << dump.out; }
+  assertNotContains(loadConfigOnly(ces, dir / "template.toml").out, "cannot use the value");
+  assertNotContains(loadConfigOnly(ces, fs::path(CES_SOURCE_DIR) /
+                                        "config_ces_pubcom_org.toml").out,
+                    "cannot use the value");
+  boost::system::error_code ec;
+  fs::remove_all(dir, ec);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
