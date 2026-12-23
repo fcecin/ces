@@ -1011,10 +1011,15 @@ BOOST_AUTO_TEST_CASE(ASlowTerminalGetsAllTheOutput) {
   BOOST_REQUIRE(readUntil(master, "ready\r\n").find("ready\r\n") != std::string::npos);
   BOOST_REQUIRE_EQUAL(::write(master, "go\r", 3), 3);
   // Read nothing until the terminal is full: it has no room for some looks in a row.
+  // The kernel can make room and not wake the writer that waits for it. tcflow does.
   int full = 0;
   BOOST_REQUIRE(ces::waitUntil([&] {
     pollfd p{slave, POLLOUT, 0};
     full = ::poll(&p, 1, 0) == 0 ? full + 1 : 0;
+    if (full == 0) {
+      ::tcflow(slave, TCOOFF);
+      ::tcflow(slave, TCOON);
+    }
     return full == 5;
   }));
   const std::string got = readUntil(master, "end\r\n");
