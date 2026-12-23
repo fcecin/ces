@@ -300,6 +300,17 @@ BOOST_FIXTURE_TEST_CASE(ZeroAssetKeyReserved, CesFixture) {
   BOOST_CHECK_EQUAL(rc, static_cast<int>(CES_ERROR_BAD_INPUT));
 }
 
+// A range writes the index of the cell over the last 8 bytes of its first key.
+// So 24 zero bytes name the reserved key, whatever comes after them.
+BOOST_FIXTURE_TEST_CASE(ZeroAssetKeyReservedInARange, CesFixture) {
+  minx::Hash first{};
+  first[24] = 1;
+  BOOST_CHECK_EQUAL(client->createAssetRange(first, 1, 5),
+                    static_cast<int>(CES_ERROR_BAD_INPUT));
+  server->_drainLogic();
+  BOOST_CHECK(!server->_adminQueryAsset(minx::Hash{}).exists);
+}
+
 // The unsigned wire account query exposes the account -> alias link, so a
 // client can chase pubkey -> account -> cell (the root-alias discovery path).
 BOOST_FIXTURE_TEST_CASE(QueryAccountExposesAliasId, CesFixture) {

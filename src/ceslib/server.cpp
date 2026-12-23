@@ -3072,8 +3072,11 @@ uint8_t CesServer::createAssetRange(const minx::Hash& originKey,
   if (!origin.exists())
     return CES_ERROR_ORIGIN_NOT_FOUND;
 
-  if (count == 0 || count > CESVM_MAX_ASSET_RANGE ||
-      firstKey == minx::Hash{})   // all-zero key reserved (VM self sentinel)
+  // The key of the first cell may not be the reserved all-zero one (VM self
+  // sentinel), whatever the last 8 bytes of firstKey are.
+  minx::Hash key = firstKey;
+  rangeSetCellIndex(key, 0);
+  if (count == 0 || count > CESVM_MAX_ASSET_RANGE || key == minx::Hash{})
     return CES_ERROR_BAD_INPUT;
 
   uint64_t perCell = attenuatedFundCost(
@@ -3092,7 +3095,6 @@ uint8_t CesServer::createAssetRange(const minx::Hash& originKey,
   }
 
   // Atomic: reject the whole batch if any target key already exists.
-  minx::Hash key = firstKey;
   for (uint32_t i = 0; i < count; ++i) {
     rangeSetCellIndex(key, i);
     if (assets_.get(key).exists()) {
