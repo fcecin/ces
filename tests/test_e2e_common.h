@@ -97,6 +97,8 @@ public:
     return pid_ <= 0;
   }
 
+  pid_t pid() const { return pid_; }
+
   /// Send `signal`, and wait until it ended.
   bool stop(int signal = SIGTERM) {
     if (!ended()) ::kill(pid_, signal);

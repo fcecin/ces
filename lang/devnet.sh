@@ -43,13 +43,15 @@ EOF
     > "${SERVER_LOG}" 2>&1 &
   echo $! > "${SERVER_PID}"
 
+  # Another server can have the port. It has another key.
+  local ping=("${CESH_BIN}" --server localhost:${CES_PORT} --server-key "${SERVER_PUB}" ping)
   for _ in $(seq 1 20); do
-    if "${CESH_BIN}" --server localhost:${CES_PORT} ping >/dev/null 2>&1; then
+    if "${ping[@]}" >/dev/null 2>&1; then
       break
     fi
     sleep 0.5
   done
-  if ! "${CESH_BIN}" --server localhost:${CES_PORT} ping >/dev/null 2>&1; then
+  if ! "${ping[@]}" >/dev/null 2>&1; then
     echo "error: server did not come up; last log lines:" >&2
     tail -15 "${SERVER_LOG}" >&2
     exit 1
@@ -72,9 +74,20 @@ down() {
     rm -f "${SERVER_PID}"
     exit 0
   fi
-  kill "$(cat "${SERVER_PID}")"
-  rm -f "${SERVER_PID}"
-  echo "devnet stopped"
+  local pid
+  pid="$(cat "${SERVER_PID}")"
+  kill "${pid}"
+  # Until its end the server answers, and holds its port and its data directory.
+  for _ in $(seq 1 600); do
+    if ! server_alive; then
+      rm -f "${SERVER_PID}"
+      echo "devnet stopped"
+      return
+    fi
+    sleep 0.1
+  done
+  echo "error: the server (pid ${pid}) did not stop in 60 seconds" >&2
+  exit 1
 }
 
 status() {

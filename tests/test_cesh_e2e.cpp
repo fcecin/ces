@@ -2332,6 +2332,31 @@ BOOST_AUTO_TEST_CASE(ATakenRpcPortIsAnErrorInTheLog) {
   fs::remove_all(dir, ec);
 }
 
+// `devnet.sh down` ends after its server, so an `up` right after it does not meet
+// the old one.
+BOOST_AUTO_TEST_CASE(DevnetDownWaitsForItsServer) {
+  const fs::path dir = makeUniqueTempDir("devnet_down");
+  const fs::path lang = dir / "lang", net = lang / "build" / "devnet";
+  fs::create_directories(net);
+  for (const char* script : {"common.sh", "devnet.sh"})
+    fs::copy_file(fs::path(CES_SOURCE_DIR) / "lang" / script, lang / script);
+
+  CesProcess server("--port 0 --nopowengine --datadir " + (net / "data").string(),
+                    (net / "server.log").string());
+  BOOST_REQUIRE_MESSAGE(server.serves(), server.output());
+  { std::ofstream((net / "server.pid").string()) << server.pid() << "\n"; }
+
+  auto down = run("bash " + (lang / "devnet.sh").string() + " down");
+  const std::string log = server.output();
+  BOOST_CHECK_MESSAGE(down.exitCode == 0, down.out);
+  assertContains(log, "ces exit");   // the last line of a server
+  BOOST_CHECK(!fs::exists(net / "server.pid"));
+
+  BOOST_CHECK(server.stop());
+  boost::system::error_code ec;
+  fs::remove_all(dir, ec);
+}
+
 // A program in a loop reads nothing, so it does not see that its server crashed. It
 // ends with it.
 BOOST_AUTO_TEST_CASE(AProgramInALoopEndsWithAKilledServer) {
