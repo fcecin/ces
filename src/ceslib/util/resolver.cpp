@@ -205,10 +205,8 @@ Resolver::Probe Resolver::probe(const std::string& hostPort,
 
     sock.async_connect(tcpEp, [&](boost::system::error_code ec) {
       connectEc = ec;
-      if (!ec) {
-        connected = true;
-        timer.cancel();
-      }
+      connected = !ec;
+      timer.cancel();   // a refusal is an answer too
     });
 
     timer.async_wait([&](boost::system::error_code ec) {
