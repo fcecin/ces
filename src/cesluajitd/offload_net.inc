@@ -10,7 +10,9 @@
 //   g_pool_client — up to N workers, the endpoint verb-clients (independent
 //                   channels).
 // A saturated pool does NOT block the loop: the coroutine just stays parked
-// until a worker frees. Main-chunk callers (cannot yield) still block inline.
+// until a worker frees. A caller that cannot yield (the main chunk, a callback of
+// ces.extension_admin) waits for the worker of g_pool_main, and runs the job of a
+// verb-client itself.
 // ---------------------------------------------------------------------------
 
 // A worker runs the job and returns a "deliver" closure that, on the run-loop
@@ -37,8 +39,13 @@ void offload_complete(lua_State* co, OffloadDeliver deliver) {
 }
 
 struct WorkerPool {
+  struct Item {
+    lua_State* co = nullptr;   // the task that waits, or null when a thread waits on `done`
+    OffloadJob job;
+    std::shared_ptr<std::promise<OffloadDeliver>> done;
+  };
   std::vector<std::thread> threads;
-  std::deque<std::pair<lua_State*, OffloadJob>> q;
+  std::deque<Item> q;
   std::mutex mx;
   std::condition_variable cv;
   size_t busy = 0;   // workers that run a job
@@ -59,7 +66,7 @@ struct WorkerPool {
   }
   void run() {
     for (;;) {
-      std::pair<lua_State*, OffloadJob> item;
+      Item item;
       {
         std::unique_lock<std::mutex> lk(mx);
         cv.wait(lk, [this]() { return stop || !q.empty(); });
@@ -73,7 +80,7 @@ struct WorkerPool {
       // runs on the Lua thread) -- never host_log from here: a worker must not
       // write the IPC socket (it would race the main thread's frames).
       try {
-        deliver = item.second();
+        deliver = item.job();
       } catch (const std::exception& e) {
         std::string msg = e.what();
         deliver = [msg](lua_State* L) {
@@ -86,15 +93,28 @@ struct WorkerPool {
       }
       // Free before the task goes on, so that its next call finds this worker.
       { std::lock_guard<std::mutex> lk(mx); --busy; }
-      offload_complete(item.first, std::move(deliver));
+      if (item.done) item.done->set_value(std::move(deliver));
+      else offload_complete(item.co, std::move(deliver));
     }
   }
   void submit(lua_State* co, OffloadJob job) {
     {
       std::lock_guard<std::mutex> lk(mx);
-      q.push_back({co, std::move(job)});
+      q.push_back({co, std::move(job), nullptr});
     }
     cv.notify_one();
+  }
+  // Run `job` on a worker and wait for it. No task runs meanwhile, so it goes before
+  // the jobs of the tasks.
+  OffloadDeliver callAndWait(OffloadJob job) {
+    auto done = std::make_shared<std::promise<OffloadDeliver>>();
+    auto result = done->get_future();
+    {
+      std::lock_guard<std::mutex> lk(mx);
+      q.push_front({nullptr, std::move(job), std::move(done)});
+    }
+    cv.notify_one();
+    return result.get();
   }
   void shutdown() {
     { std::lock_guard<std::mutex> lk(mx); stop = true; }
@@ -173,6 +193,16 @@ int optRetryMs(lua_State* L, int argn) {
   return t > 0 ? t : 3000;
 }
 
+// Every main-port call runs here, because one client only can bind the outbound port.
+// A task yields until its job ends. A caller that cannot yield waits.
+int main_port_call(lua_State* L, OffloadJob job) {
+  g_pool_main.ensure(1);
+  if (!io_yieldable(L)) return g_pool_main.callAndWait(std::move(job))(L);
+  g_parked.insert(L);
+  g_pool_main.submit(L, std::move(job));
+  return lua_yield(L, 0);
+}
+
 // ces.remote_account_read(addr:string, account_pubkey:string(32) [, timeout_ms])
 //   → balance, nonce, last_xfer_dest(8B), last_xfer_amount, last_xfer_time
 //     | nil, err
@@ -201,62 +231,25 @@ int lua_ces_remote_account_read(lua_State* L) {
   ces::HashPrefix mapKey = ces::Account::getMapKey(pubkey);
   int retryMs = optRetryMs(L, 3);   // optional timeout_ms (arg 3)
 
-  if (io_yieldable(L)) {
-    lua_State* co = L;
-    g_parked.insert(co);
-    g_pool_main.ensure(1);
-    g_pool_main.submit(co, [where, mapKey, retryMs]() -> OffloadDeliver {
-      boost::asio::ip::udp::endpoint ep;
-      if (!resolveAddr(where, ep)) return deliverUnresolved();
-      ces::CesClient* c = poolMainClient(ep, 1, retryMs);
-      if (!c) return deliverCode(ces::CES_ERROR_INTERNAL);
-      if (!c->connect()) return deliverCode(ces::CES_ERROR_UNREACHABLE);
-      int64_t bal = 0; uint32_t nonce = 0; ces::HashPrefix ld{};
-      uint64_t la = 0; uint32_t lt = 0;
-      uint8_t rc = c->queryAccount(mapKey, bal, nonce, ld, la, lt);
-      if (rc != ces::CES_OK) return deliverCode(rc);
-      return [bal, nonce, ld, la, lt](lua_State* L) -> int {
-        lua_pushnumber(L, static_cast<lua_Number>(bal));
-        lua_pushnumber(L, static_cast<lua_Number>(nonce));
-        lua_pushlstring(L, reinterpret_cast<const char*>(ld.data()), ld.size());
-        lua_pushnumber(L, static_cast<lua_Number>(la));
-        lua_pushnumber(L, static_cast<lua_Number>(lt));
-        return 5;
-      };
-    });
-    return lua_yield(L, 0);
-  }
-
-  boost::asio::ip::udp::endpoint ep;
-  if (!resolveAddr(where, ep)) return deliverUnresolved()(L);
-
-  int64_t balance = 0;
-  uint32_t nonce = 0;
-  ces::HashPrefix lastDest{};
-  uint64_t lastAmt = 0;
-  uint32_t lastTime = 0;
-  uint8_t rc;
-  try {
-    ces::CesClient client(ep, /*useDataset=*/false, luaClientConfig());
-    client.setTries(1);
-    client.setRetryIntervalMs(retryMs);
-    if (!client.start(g_program_port)) return push_file_err(L, ces::CES_ERROR_INTERNAL);
-    if (!client.connect()) return push_file_err(L, ces::CES_ERROR_UNREACHABLE);
-    rc = client.queryAccount(mapKey, balance, nonce, lastDest, lastAmt, lastTime);
-    client.disconnect();
-    client.stop();
-  } catch (const std::exception& e) {
-    host_log(3, std::string("ces.remote_account_read: ") + e.what());
-    return push_file_err(L, STATUS_INTERNAL);
-  }
-  if (rc != ces::CES_OK) return push_file_err(L, rc);
-  lua_pushnumber(L, static_cast<lua_Number>(balance));
-  lua_pushnumber(L, static_cast<lua_Number>(nonce));
-  lua_pushlstring(L, reinterpret_cast<const char*>(lastDest.data()),
-                  lastDest.size());
-  lua_pushnumber(L, static_cast<lua_Number>(lastAmt));
-  lua_pushnumber(L, static_cast<lua_Number>(lastTime));
-  return 5;
+  return main_port_call(L, [where, mapKey, retryMs]() -> OffloadDeliver {
+    boost::asio::ip::udp::endpoint ep;
+    if (!resolveAddr(where, ep)) return deliverUnresolved();
+    ces::CesClient* c = poolMainClient(ep, 1, retryMs);
+    if (!c) return deliverCode(ces::CES_ERROR_INTERNAL);
+    if (!c->connect()) return deliverCode(ces::CES_ERROR_UNREACHABLE);
+    int64_t bal = 0; uint32_t nonce = 0; ces::HashPrefix ld{};
+    uint64_t la = 0; uint32_t lt = 0;
+    uint8_t rc = c->queryAccount(mapKey, bal, nonce, ld, la, lt);
+    if (rc != ces::CES_OK) return deliverCode(rc);
+    return [bal, nonce, ld, la, lt](lua_State* L) -> int {
+      lua_pushnumber(L, static_cast<lua_Number>(bal));
+      lua_pushnumber(L, static_cast<lua_Number>(nonce));
+      lua_pushlstring(L, reinterpret_cast<const char*>(ld.data()), ld.size());
+      lua_pushnumber(L, static_cast<lua_Number>(la));
+      lua_pushnumber(L, static_cast<lua_Number>(lt));
+      return 5;
+    };
+  });
 }
 
 // ces.ping(addr [, timeout_ms]) → {pubkey(32), rpc_port, min_difficulty} | nil, err
@@ -278,7 +271,7 @@ int lua_ces_ping(lua_State* L) {
   }
   size_t alen = 0;
   const char* addr = luaL_checklstring(L, 1, &alen);
-  int timeoutMs = static_cast<int>(luaL_optinteger(L, 2, 0));
+  int retryMs = optRetryMs(L, 2);   // optional timeout_ms (arg 2)
   const std::string where(addr, alen);
   // Builds the {pubkey, rpc_port, min_difficulty} result table.
   auto deliverInfo = [](minx::Hash key, uint16_t rpc, uint8_t md) {
@@ -302,53 +295,14 @@ int lua_ces_ping(lua_State* L) {
     };
   };
 
-  // From a coroutine: offload the round-trip to the single main-port worker
-  // (reused re-pointable client) and yield. Otherwise block inline.
-  if (io_yieldable(L)) {
-    lua_State* co = L;
-    g_parked.insert(co);
-    g_pool_main.ensure(1);
-    int retryMs = timeoutMs > 0 ? timeoutMs : 3000;
-    g_pool_main.submit(co, [where, retryMs, deliverInfo, deliverErr]()
-                              -> OffloadDeliver {
-      boost::asio::ip::udp::endpoint ep;
-      if (!resolveAddr(where, ep)) return deliverUnresolved();
-      ces::CesClient* c = poolMainClient(ep, 1, retryMs);
-      if (!c) return deliverErr("networking disabled");
-      if (!c->connect()) return deliverErr("unreachable");
-      return deliverInfo(c->getServerKey(), c->getServerRpcPort(),
-                         c->getMinDifficulty());
-    });
-    return lua_yield(L, 0);
-  }
-
-  boost::asio::ip::udp::endpoint ep;
-  if (!resolveAddr(where, ep)) return deliverUnresolved()(L);
-
-  minx::Hash serverKey;
-  uint16_t rpcPort = 0;
-  uint8_t minDiff = 0;
-  try {
-    ces::CesClient client(ep, /*useDataset=*/false, luaClientConfig());
-    client.setTries(1);  // fast-fail: a departed peer must not freeze the loop
-    if (timeoutMs > 0) client.setRetryIntervalMs(timeoutMs);
-    if (!client.start(g_program_port) || !client.connect()) {
-      lua_pushnil(L);
-      lua_pushstring(L, "unreachable");
-      return 2;
-    }
-    serverKey = client.getServerKey();
-    rpcPort = client.getServerRpcPort();
-    minDiff = client.getMinDifficulty();
-    client.disconnect();
-    client.stop();
-  } catch (const std::exception& e) {
-    host_log(3, std::string("ces.ping: ") + e.what());
-    lua_pushnil(L);
-    lua_pushstring(L, "ping failed");
-    return 2;
-  }
-  return deliverInfo(serverKey, rpcPort, minDiff)(L);
+  return main_port_call(L, [where, retryMs, deliverInfo, deliverErr]() -> OffloadDeliver {
+    boost::asio::ip::udp::endpoint ep;
+    if (!resolveAddr(where, ep)) return deliverUnresolved();
+    ces::CesClient* c = poolMainClient(ep, 1, retryMs);
+    if (!c) return deliverErr("networking disabled");
+    if (!c->connect()) return deliverErr("unreachable");
+    return deliverInfo(c->getServerKey(), c->getServerRpcPort(), c->getMinDifficulty());
+  });
 }
 
 // ces.peer_info(addr, index [, timeout_ms]) -> {count, found, pubkey(32)|nil, address|nil}
@@ -373,82 +327,36 @@ int lua_ces_peer_info(lua_State* L) {
 
   int retryMs = optRetryMs(L, 3);   // optional timeout_ms (arg 3)
 
-  if (io_yieldable(L)) {
-    lua_State* co = L;
-    g_parked.insert(co);
-    g_pool_main.ensure(1);
-    g_pool_main.submit(co, [where, index, retryMs]() -> OffloadDeliver {
-      boost::asio::ip::udp::endpoint ep;
-      if (!resolveAddr(where, ep)) return deliverUnresolved();
-      ces::CesClient* c = poolMainClient(ep, 1, retryMs);
-      auto err = [](const char* m) {
-        std::string s(m);
-        return [s](lua_State* L) {
-          lua_pushnil(L); lua_pushlstring(L, s.data(), s.size()); return 2;
-        };
+  return main_port_call(L, [where, index, retryMs]() -> OffloadDeliver {
+    boost::asio::ip::udp::endpoint ep;
+    if (!resolveAddr(where, ep)) return deliverUnresolved();
+    ces::CesClient* c = poolMainClient(ep, 1, retryMs);
+    auto err = [](const char* m) {
+      std::string s(m);
+      return [s](lua_State* L) {
+        lua_pushnil(L); lua_pushlstring(L, s.data(), s.size()); return 2;
       };
-      if (!c) return err("networking disabled");
-      if (!c->connect()) return err("unreachable");
-      uint16_t count = 0; bool found = false; ces::Hash pk{}; std::string paddr;
-      uint8_t rc = c->queryPeerInfo(index, count, found, pk, paddr);
-      if (rc != ces::CES_OK) return deliverCode(rc);
-      return [count, found, pk, paddr](lua_State* L) -> int {
-        lua_newtable(L);
-        lua_pushnumber(L, static_cast<lua_Number>(count));
-        lua_setfield(L, -2, "count");
-        lua_pushboolean(L, found ? 1 : 0);
-        lua_setfield(L, -2, "found");
-        if (found) {
-          lua_pushlstring(L, reinterpret_cast<const char*>(pk.data()), 32);
-          lua_setfield(L, -2, "pubkey");
-          lua_pushlstring(L, paddr.data(), paddr.size());
-          lua_setfield(L, -2, "address");
-        }
-        return 1;
-      };
-    });
-    return lua_yield(L, 0);
-  }
-
-  boost::asio::ip::udp::endpoint ep;
-  if (!resolveAddr(where, ep)) return deliverUnresolved()(L);
-
-  uint16_t count = 0;
-  bool found = false;
-  ces::Hash pubkey{};
-  std::string paddr;
-  uint8_t rc;
-  try {
-    ces::CesClient client(ep, /*useDataset=*/false, luaClientConfig());
-    client.setTries(1);  // fast-fail: a slow crawler must not block on a dead host
-    client.setRetryIntervalMs(retryMs);
-    if (!client.start(g_program_port) || !client.connect()) {
-      lua_pushnil(L);
-      lua_pushstring(L, "unreachable");
-      return 2;
-    }
-    rc = client.queryPeerInfo(index, count, found, pubkey, paddr);
-    client.disconnect();
-    client.stop();
-  } catch (const std::exception& e) {
-    host_log(3, std::string("ces.peer_info: ") + e.what());
-    lua_pushnil(L);
-    lua_pushstring(L, "peer_info failed");
-    return 2;
-  }
-  if (rc != ces::CES_OK) return push_file_err(L, rc);
-  lua_newtable(L);
-  lua_pushnumber(L, static_cast<lua_Number>(count));
-  lua_setfield(L, -2, "count");
-  lua_pushboolean(L, found ? 1 : 0);
-  lua_setfield(L, -2, "found");
-  if (found) {
-    lua_pushlstring(L, reinterpret_cast<const char*>(pubkey.data()), 32);
-    lua_setfield(L, -2, "pubkey");
-    lua_pushlstring(L, paddr.data(), paddr.size());
-    lua_setfield(L, -2, "address");
-  }
-  return 1;
+    };
+    if (!c) return err("networking disabled");
+    if (!c->connect()) return err("unreachable");
+    uint16_t count = 0; bool found = false; ces::Hash pk{}; std::string paddr;
+    uint8_t rc = c->queryPeerInfo(index, count, found, pk, paddr);
+    if (rc != ces::CES_OK) return deliverCode(rc);
+    return [count, found, pk, paddr](lua_State* L) -> int {
+      lua_newtable(L);
+      lua_pushnumber(L, static_cast<lua_Number>(count));
+      lua_setfield(L, -2, "count");
+      lua_pushboolean(L, found ? 1 : 0);
+      lua_setfield(L, -2, "found");
+      if (found) {
+        lua_pushlstring(L, reinterpret_cast<const char*>(pk.data()), 32);
+        lua_setfield(L, -2, "pubkey");
+        lua_pushlstring(L, paddr.data(), paddr.size());
+        lua_setfield(L, -2, "address");
+      }
+      return 1;
+    };
+  });
 }
 
 // ces.remote_transfer(addr:string, dest_pubkey:string(32), amount:number [, timeout_ms])
@@ -489,51 +397,22 @@ int lua_ces_remote_transfer(lua_State* L) {
   std::memcpy(dest.data(), pk, 32);
   int retryMs = optRetryMs(L, 4);   // optional timeout_ms (arg 4)
 
-  if (io_yieldable(L)) {
-    lua_State* co = L;
-    g_parked.insert(co);
-    g_pool_main.ensure(1);
-    g_pool_main.submit(co, [where, kp, dest, amount, retryMs]() -> OffloadDeliver {
-      boost::asio::ip::udp::endpoint ep;
-      if (!resolveAddr(where, ep)) return deliverUnresolved();
-      ces::CesClient* c = poolMainClient(ep, 3, retryMs);
-      if (!c) return deliverCode(ces::CES_ERROR_INTERNAL);
-      c->setKey(kp);
-      if (!c->connect()) return deliverCode(ces::CES_ERROR_UNREACHABLE);
-      int64_t newBal = 0;
-      uint8_t rc = c->openTransfer(dest, amount, newBal);
-      if (rc != ces::CES_OK) return deliverCode(rc);
-      return [newBal](lua_State* L) -> int {
-        lua_pushboolean(L, 1);
-        lua_pushnumber(L, static_cast<lua_Number>(newBal));
-        return 2;
-      };
-    });
-    return lua_yield(L, 0);
-  }
-
-  boost::asio::ip::udp::endpoint ep;
-  if (!resolveAddr(where, ep)) return deliverUnresolved()(L);
-
-  int64_t newBal = 0;
-  uint8_t rc;
-  try {
-    ces::CesClient client(ep, /*useDataset=*/false, luaClientConfig());
-    client.setKey(kp);
-    client.setRetryIntervalMs(retryMs);
-    if (!client.start(g_program_port)) return push_file_err(L, ces::CES_ERROR_INTERNAL);
-    if (!client.connect()) return push_file_err(L, ces::CES_ERROR_UNREACHABLE);
-    rc = client.openTransfer(dest, amount, newBal);
-    client.disconnect();
-    client.stop();
-  } catch (const std::exception& e) {
-    host_log(3, std::string("ces.remote_transfer: ") + e.what());
-    return push_file_err(L, STATUS_INTERNAL);
-  }
-  if (rc != ces::CES_OK) return push_file_err(L, rc);
-  lua_pushboolean(L, 1);
-  lua_pushnumber(L, static_cast<lua_Number>(newBal));
-  return 2;
+  return main_port_call(L, [where, kp, dest, amount, retryMs]() -> OffloadDeliver {
+    boost::asio::ip::udp::endpoint ep;
+    if (!resolveAddr(where, ep)) return deliverUnresolved();
+    ces::CesClient* c = poolMainClient(ep, 3, retryMs);
+    if (!c) return deliverCode(ces::CES_ERROR_INTERNAL);
+    c->setKey(kp);
+    if (!c->connect()) return deliverCode(ces::CES_ERROR_UNREACHABLE);
+    int64_t newBal = 0;
+    uint8_t rc = c->openTransfer(dest, amount, newBal);
+    if (rc != ces::CES_OK) return deliverCode(rc);
+    return [newBal](lua_State* L) -> int {
+      lua_pushboolean(L, 1);
+      lua_pushnumber(L, static_cast<lua_Number>(newBal));
+      return 2;
+    };
+  });
 }
 
 // ces.remote_cross_transfer(addr:string, dest_pubkey:string(32),
@@ -577,52 +456,22 @@ int lua_ces_remote_cross_transfer(lua_State* L) {
   std::string dsrvStr(dsrv, dsrv_len);
   int retryMs = optRetryMs(L, 5);   // optional timeout_ms (arg 5)
 
-  if (io_yieldable(L)) {
-    lua_State* co = L;
-    g_parked.insert(co);
-    g_pool_main.ensure(1);
-    g_pool_main.submit(co, [where, kp, dest, amount, dsrvStr, retryMs]()
-                              -> OffloadDeliver {
-      boost::asio::ip::udp::endpoint ep;
-      if (!resolveAddr(where, ep)) return deliverUnresolved();
-      ces::CesClient* c = poolMainClient(ep, 3, retryMs);
-      if (!c) return deliverCode(ces::CES_ERROR_INTERNAL);
-      c->setKey(kp);
-      if (!c->connect()) return deliverCode(ces::CES_ERROR_UNREACHABLE);
-      int64_t newBal = 0;
-      uint8_t rc = c->crossTransfer(dest, amount, dsrvStr, newBal);
-      if (rc != ces::CES_OK) return deliverCode(rc);
-      return [newBal](lua_State* L) -> int {
-        lua_pushboolean(L, 1);
-        lua_pushnumber(L, static_cast<lua_Number>(newBal));
-        return 2;
-      };
-    });
-    return lua_yield(L, 0);
-  }
-
-  boost::asio::ip::udp::endpoint ep;
-  if (!resolveAddr(where, ep)) return deliverUnresolved()(L);
-
-  int64_t newBal = 0;
-  uint8_t rc;
-  try {
-    ces::CesClient client(ep, /*useDataset=*/false, luaClientConfig());
-    client.setKey(kp);
-    client.setRetryIntervalMs(retryMs);
-    if (!client.start(g_program_port)) return push_file_err(L, ces::CES_ERROR_INTERNAL);
-    if (!client.connect()) return push_file_err(L, ces::CES_ERROR_UNREACHABLE);
-    rc = client.crossTransfer(dest, amount, std::string(dsrv, dsrv_len), newBal);
-    client.disconnect();
-    client.stop();
-  } catch (const std::exception& e) {
-    host_log(3, std::string("ces.remote_cross_transfer: ") + e.what());
-    return push_file_err(L, STATUS_INTERNAL);
-  }
-  if (rc != ces::CES_OK) return push_file_err(L, rc);
-  lua_pushboolean(L, 1);
-  lua_pushnumber(L, static_cast<lua_Number>(newBal));
-  return 2;
+  return main_port_call(L, [where, kp, dest, amount, dsrvStr, retryMs]() -> OffloadDeliver {
+    boost::asio::ip::udp::endpoint ep;
+    if (!resolveAddr(where, ep)) return deliverUnresolved();
+    ces::CesClient* c = poolMainClient(ep, 3, retryMs);
+    if (!c) return deliverCode(ces::CES_ERROR_INTERNAL);
+    c->setKey(kp);
+    if (!c->connect()) return deliverCode(ces::CES_ERROR_UNREACHABLE);
+    int64_t newBal = 0;
+    uint8_t rc = c->crossTransfer(dest, amount, dsrvStr, newBal);
+    if (rc != ces::CES_OK) return deliverCode(rc);
+    return [newBal](lua_State* L) -> int {
+      lua_pushboolean(L, 1);
+      lua_pushnumber(L, static_cast<lua_Number>(newBal));
+      return 2;
+    };
+  });
 }
 
 // ces.cross_transfer(dest_pubkey:string(32), amount:number, dest_server:string)

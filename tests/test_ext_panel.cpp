@@ -461,6 +461,39 @@ BOOST_AUTO_TEST_CASE(ACallbackDoesNotShareAClientWithATask) {
   stopExt(n);
 }
 
+// A callback of ces.extension_admin can ping after a task did. The client of the task
+// keeps the one outbound port of the program.
+BOOST_AUTO_TEST_CASE(ACallbackCanPingAfterATask) {
+  const std::string src = R"LUA(
+    local pinged
+    ces.extension_admin{ on_command = function(id, addr)
+      if id == "task" then
+        ces.spawn(function() pinged = ces.ping(addr, 60000) end)
+        return "started"
+      end
+      if id == "pinged" then return tostring(pinged ~= nil) end
+      local info, err = ces.ping(addr, 60000)
+      return info and "pong" or tostring(err)
+    end }
+    ces.run()
+  )LUA";
+  ExtNode n;
+  startPanelNode(n, 9, "pinger", src, /*computePorts=*/8);
+  const std::string addr = "127.0.0.1:" + std::to_string(n.mainPort);
+  const auto ask = [&](const std::string& id) {
+    std::string out;
+    BOOST_REQUIRE(waitUntil([&] {
+      out.clear();
+      return extensionCommand(n.server.get(), "pinger", id, addr, out);
+    }));
+    return out;
+  };
+  BOOST_REQUIRE_EQUAL(ask("task"), "started");
+  BOOST_REQUIRE(waitUntil([&] { return ask("pinged") == "true"; }));
+  BOOST_CHECK_EQUAL(ask("ping"), "pong");
+  stopExt(n);
+}
+
 // The config that the server sends at the registration reaches on_config, also
 // when the main chunk makes a host call right after it.
 BOOST_AUTO_TEST_CASE(TheSavedConfigSurvivesAHostCall) {
