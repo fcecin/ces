@@ -23,6 +23,7 @@
 #define BOOST_TEST_DYN_LINK
 #include "test_common.h"
 #include "test_echo_handler.h"
+#include "test_rent_age.h"
 #include "dial.h"
 
 #include <ces/cesplex/bind_client.h>
@@ -49,7 +50,6 @@
 #include <boost/asio/read.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/write.hpp>
-#include <toml++/toml.hpp>
 
 #include <array>
 #include <atomic>
@@ -2468,20 +2468,6 @@ BOOST_AUTO_TEST_CASE(FileResizeGrowAndShrink) {
   BOOST_CHECK_EQUAL(s2.size, 50u);
 }
 
-// Move the last rent charge of the file `name` back by `ageUs`, as if that time had
-// passed at the full rent (10000 bp).
-static void ageRent(CesServer& server, const std::string& name, uint64_t ageUs) {
-  const std::string sidecar = (fs::path(server._config().cesFileStoreDir) /
-                               (name.substr(1) + ".sidecar.toml")).string();
-  toml::table t = toml::parse_file(sidecar);
-  const auto last = t["last_rent_us"].value<int64_t>();
-  const auto index = t["rent_index"].value<int64_t>();
-  BOOST_REQUIRE(last && index);
-  t.insert_or_assign("last_rent_us", *last - static_cast<int64_t>(ageUs));
-  t.insert_or_assign("rent_index", *index - static_cast<int64_t>(ageUs / 1000 * 10000));
-  std::ofstream(sidecar, std::ios::trunc) << t << '\n';
-}
-
 BOOST_AUTO_TEST_CASE(FileRentKillsBrokeFile) {
   // With upfront rent enforcement, CREATE requires deposit ≥ 15 min
   // of rent on the reserved bytes. To exercise the lazy rent kill
@@ -2512,7 +2498,8 @@ BOOST_AUTO_TEST_CASE(FileRentKillsBrokeFile) {
                       name);
   CES_REQUIRE_RC_EQ(c.status, CES_OK);
 
-  ageRent(*fx.server, name, 300'000);
+  ageRent(fs::path(fx.server->_config().cesFileStoreDir) / (name.substr(1) + ".sidecar.toml"),
+          300'000);
 
   auto s = fileStat(peer.taskIO(), sel.stream, signer, sel.bindDigest, name);
   CES_CHECK_RC_EQ(s.status, CES_ERROR_FILE_NOT_FOUND);

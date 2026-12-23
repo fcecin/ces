@@ -26,7 +26,6 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
-#include <thread>
 
 #include <sys/stat.h>
 
@@ -76,7 +75,7 @@ struct RentFixture {
     server->start(0);
     rpcPort = server->_rpcBoundPort();
     server->_brr(ownerKey.getPublicKeyAsHash(), 10'000'000'000);
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    server->_drainLogic();
   }
   ~RentFixture() {
     if (server) server->stop();

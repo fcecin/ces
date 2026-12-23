@@ -2130,9 +2130,7 @@ BOOST_AUTO_TEST_CASE(ALargeAliasLogStartsASnapshot) {
       CES_REQUIRE_OK(srv.setAlias(uk, 0, ALIAS_OFF_CONTENT, ces::Bytes{i}, 0, id));
       srv._drainLogic();   // a snapshot runs on the strand before the next write
     }
-    for (int i = 0; i < 100 && !hasSnapshot(); ++i)   // its child writes the file
-      std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    BOOST_CHECK(hasSnapshot());
+    BOOST_CHECK(waitUntil(hasSnapshot));   // its child writes the file
     srv.stop();
   }
   boost::system::error_code ec;

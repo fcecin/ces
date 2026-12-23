@@ -722,24 +722,31 @@ BOOST_FIXTURE_TEST_CASE(PutOnATakenNamePaysNothing, CesFixture) {
   BOOST_CHECK_EQUAL(after, before);
 }
 
+// A client on a network with a gap: two answers in a row do not arrive, after some
+// chunks are paid.
+struct GapClient : CesClient {
+  using CesClient::CesClient;
+  std::atomic<int> answers{0};
+  void incomingMessage(const minx::SockAddr& addr,
+                       const minx::MinxMessage& msg) override {
+    const int n = ++answers;
+    if (n != 20 && n != 21) CesClient::incomingMessage(addr, msg);
+  }
+};
+
 // A short gap in the network does not lose an upload that is half paid.
 BOOST_FIXTURE_TEST_CASE(PutSurvivesAGap, CesFixture) {
-  client->setTries(1);
-  client->setRetryIntervalMs(200);
-  ces::Bytes data(60 * RAMFILE_CHUNK_DATA_SIZE, 0x5A);
+  GapClient uploader(testServerEp(serverPort), /*useDataset=*/false);
+  BOOST_REQUIRE(uploader.start(0));
+  uploader.setKey(clientKey);
+  BOOST_REQUIRE(uploader.connect());
+  uploader.setTries(1);
+  uploader.setRetryIntervalMs(50);
+  ces::Bytes data(30 * RAMFILE_CHUNK_DATA_SIZE, 0x5A);
   minx::Hash key; key.fill(0); key[0] = 0xDB;
-
-  // The gap starts when some chunks are paid, and is longer than one wait.
-  const int64_t start = server->_balanceOf(clientKey.getPublicKeyAsHash());
-  std::thread gap([&] {
-    while (server->_balanceOf(clientKey.getPublicKeyAsHash()) == start)
-      std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    server->pause();
-    std::this_thread::sleep_for(std::chrono::milliseconds(500));
-    server->resume();
-  });
-  const uint8_t rc = ramfilePut(*client, key, data.data(), data.size(), 1);
-  gap.join();
+  const uint8_t rc = ramfilePut(uploader, key, data.data(), data.size(), 1);
+  uploader.stop();
+  BOOST_CHECK_GT(uploader.answers, 21);
   CES_REQUIRE_OK(rc);
 
   ces::Bytes got;
@@ -776,26 +783,26 @@ BOOST_FIXTURE_TEST_CASE(PutAndFundBesideAnotherCommandOfTheKey, CesFixture) {
   const minx::Hash shop = KeyPair().getPublicKeyAsHash();
   server->_brr(shop, 1'000'000);
   server->_drainLogic();
-  CesClient other(testServerEp(serverPort), /*useDataset=*/false);
-  BOOST_REQUIRE(other.start(0));
-  other.setKey(clientKey);
-  BOOST_REQUIRE(other.connect());
-  std::atomic<bool> done{false};
-  std::thread second([&] {
+  // A transfer runs after each seventh answer to the upload, and before the upload
+  // takes that answer.
+  SteppedClient uploader(testServerEp(serverPort), /*useDataset=*/false);
+  BOOST_REQUIRE(uploader.start(0));
+  uploader.setKey(clientKey);
+  BOOST_REQUIRE(uploader.connect());
+  int transfers = 0;
+  uploader.step = [&] {
     int64_t left = 0;
-    while (!done) {
-      other.transfer(shop, 1, left);
-      std::this_thread::sleep_for(std::chrono::milliseconds(200));
-    }
-  });
+    if (client->transfer(shop, 1, left) == CES_OK) ++transfers;
+    uploader.stepAt = 7;
+  };
+  uploader.stepAt = 7;
 
   ces::Bytes data(30 * RAMFILE_CHUNK_DATA_SIZE, 0x5A);
   minx::Hash key; key.fill(0); key[0] = 0xDD;
-  const uint8_t put = ramfilePut(*client, key, data.data(), data.size(), 1);
-  const uint8_t fund = put == CES_OK ? ramfileFund(*client, key, 2) : put;
-  done = true;
-  second.join();
-  other.stop();
+  const uint8_t put = ramfilePut(uploader, key, data.data(), data.size(), 1);
+  const uint8_t fund = put == CES_OK ? ramfileFund(uploader, key, 2) : put;
+  uploader.stop();
+  BOOST_CHECK_GT(transfers, 10);
   CES_REQUIRE_OK(put);
   CES_REQUIRE_OK(fund);
 

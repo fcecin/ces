@@ -13,6 +13,8 @@
 #include <ces/cesvm.h>
 #include <ces/util/vmprogram.h>
 
+#include <array>
+
 using namespace ces;
 
 namespace {
@@ -545,20 +547,6 @@ void installWatchOn(CesServer* s, KeyPair& who, const AssetData& code,
   s->_drainLogic();
 }
 
-void waitChange(CesServer* s, const HashPrefix& k, int64_t was,
-                int timeoutMs = 12000) {
-  for (int i = 0; i < timeoutMs / 50; ++i) {
-    int64_t b = 0;
-    uint32_t n = 0;
-    HashPrefix xd{};
-    uint64_t xa = 0;
-    uint32_t xt = 0;
-    s->unsignedQueryAccount(k, b, n, xd, xa, xt);
-    if (b != was) return;
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-  }
-}
-
 } // namespace
 
 BOOST_AUTO_TEST_SUITE(AccountHookSettleTests)
@@ -624,8 +612,7 @@ BOOST_AUTO_TEST_CASE(SettlementHooksRecordCrossTransfers) {
   BOOST_CHECK_LT(aliceAfter, aliceBefore - 5'000'000);
 
   // Settlement lands on B and Bob's SETTLE_IN watch charges him.
-  waitChange(srvB.get(), Account::getMapKey(bob.getPublicKeyAsHash()),
-             bobBefore);
+  BOOST_REQUIRE(waitUntilSettled(std::array{srvA.get(), srvB.get()}));
   srvB->_drainLogic();
   int64_t bobAfter = balOf(srvB.get(), bob);
   BOOST_CHECK_GT(bobAfter, bobBefore);               // net positive: +5M - charge

@@ -4,6 +4,7 @@
 
 #define BOOST_TEST_DYN_LINK
 #include "test_common.h"
+#include "test_rent_age.h"
 
 #include <ces/keys.h>
 #include <ces/l2/file_client.h>
@@ -350,15 +351,13 @@ BOOST_AUTO_TEST_CASE(TheDailySweepKeepsABan) {
   BOOST_REQUIRE(fh->readProgramPubkey(cas, prog));
   BOOST_REQUIRE(fh->quarantineFile(cas, "policy", "test"));
 
-  // The balance is gone, and 1 MiB owes rent after 200 ms at the base price.
+  // The balance is gone, and 1 MiB owes the rent of a day.
   minx::Hash pk;
   std::memcpy(pk.data(), prog.data(), pk.size());
   BOOST_REQUIRE(server->_l2DebitProgramAccountSync(
       pk, server->_l2ProgramAccountBalanceSync(pk)).ok);
-  fh->_testPinRentBp(10000);
-  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  ageRent(dir / "cesfilestore" / (cas.substr(1) + ".sidecar.toml"), 86'400'000'000);
   fh->sweepQuarantine();
-  fh->_testPinRentBp(0);
 
   CesFileClient::StatInfo st{};
   BOOST_CHECK_EQUAL(mine.stat(cas, st), CES_ERROR_QUARANTINED);

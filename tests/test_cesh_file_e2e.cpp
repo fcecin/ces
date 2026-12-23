@@ -16,6 +16,10 @@
 #include <ces/server.h>
 #include <ces/util/ctrlc.h>
 
+#include <fcntl.h>
+#include <sys/ioctl.h>
+#include <sys/stat.h>
+
 #include <fstream>
 #include <regex>
 
@@ -469,17 +473,29 @@ BOOST_AUTO_TEST_CASE(GetIntoADirectoryPaysNothing) {
 }
 
 // A signal ends a put that reads stdin. The part that came so far does not go
-// over the old file. `timeout` sends SIGTERM after 2 s, and the input ends at 4 s.
+// over the old file.
 BOOST_AUTO_TEST_CASE(ASignalEndsAPutFromStdin) {
   auto good = writeTempFile(tempDir, "good.txt", "the full old content");
   BOOST_REQUIRE_EQUAL(
     runShell(cmd("file put " + good + " /p/keep.txt --deposit 5000000")).exitCode, 0);
 
-  // No -k: with it, the timeout of Ubuntu 26.04 sends SIGKILL at once.
-  runShell("(printf part; sleep 4) | CESH_WALLET=" + fundedWalletHex +
-           " CESH_SERVER=localhost:" + std::to_string(serverPort) + " timeout 2 " + ceshBin +
-           " -l fatal --rpc-port " + std::to_string(rpcPort) +
-           " file put - /p/keep.txt --deposit 1000000");
+  const std::string input = (tempDir / "input").string();
+  BOOST_REQUIRE_EQUAL(::mkfifo(input.c_str(), 0600), 0);
+  const int in = ::open(input.c_str(), O_RDWR | O_CLOEXEC);   // so the input has no end
+  BOOST_REQUIRE_GE(in, 0);
+  BOOST_REQUIRE_EQUAL(::write(in, "part", 4), 4);
+  {
+    // Not `ceshCmd`: its `timeout -k` also ends a put that ignores the signal.
+    ChildProcess put("env CESH_WALLET=" + fundedWalletHex + " CESH_SERVER=localhost:" +
+                       std::to_string(serverPort) + " " + ceshBin + " -l fatal --rpc-port " +
+                       std::to_string(rpcPort) +
+                       " file put - /p/keep.txt --deposit 1000000 < " + input,
+                     (tempDir / "put.log").string());
+    int unread = 0;
+    BOOST_CHECK(waitUntil([&] { return ::ioctl(in, FIONREAD, &unread) == 0 && unread == 0; }));
+    BOOST_CHECK(put.stop());
+  }
+  ::close(in);
 
   BOOST_CHECK_EQUAL(runShell(cmd("file get /p/keep.txt")).out, "the full old content");
 }

@@ -1125,7 +1125,7 @@ BOOST_AUTO_TEST_CASE(ABusyServerThreadDoesNotEndTheWorkers) {
   CES_REQUIRE_OK(cc.connect("127.0.0.1", env.rpcPort, env.alice));
   ComputeHandler* h = env.server->computeHandler();
   h->testSetWorkerTimes(std::chrono::milliseconds(10), std::chrono::seconds(5));
-  h->testSetIdleCheckEvery(std::chrono::milliseconds(50));
+  h->testSetIdleCheckEvery(std::chrono::milliseconds(10));
   CesComputeClient::ServiceCreateParams p;
   p.path = "calm@alice";
   p.codePath = "/p/calm.lua";
@@ -1137,10 +1137,13 @@ BOOST_AUTO_TEST_CASE(ABusyServerThreadDoesNotEndTheWorkers) {
 
   auto ex = env.server->_rpcTaskIOExecutor();
   BOOST_REQUIRE(h->testInstanceOnWorker(cr.pid));
-  runSync(ex, [&] { h->testSetWorkerStatsTimeout(std::chrono::milliseconds(300)); });
-  // The check comes right behind the busy time, before the reports are read.
-  boost::asio::post(ex, [] { std::this_thread::sleep_for(std::chrono::milliseconds(600)); });
+  // The busy time is the case. The check comes right behind it, before the reports are read.
+  boost::asio::post(ex, [h] {
+    h->testSetWorkerStatsTimeout(std::chrono::milliseconds(20));
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+  });
   h->testForceIdleCheck();
+  runSync(ex, [&] { h->testSetWorkerStatsTimeout(std::chrono::seconds(10)); });
 
   BOOST_CHECK(runSync(ex, [&] { return h->instanceExists(cr.pid); }));
   BOOST_CHECK_EQUAL(h->workerProcessCount(), 1u);

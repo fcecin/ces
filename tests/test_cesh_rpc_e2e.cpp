@@ -7,6 +7,7 @@
 #include "test_common.h"
 #include "test_compute_wait.h"
 #include "test_e2e_common.h"
+#include "test_rent_age.h"
 #include "disk_file.h"
 #include "rpc/lua_http.h"
 
@@ -28,8 +29,6 @@
 #include <boost/json.hpp>
 
 #include <cryptopp/base64.h>
-
-#include <toml++/toml.hpp>
 
 #include <atomic>
 #include <chrono>
@@ -272,12 +271,8 @@ struct RpcFixture {
   std::string home() const { return "/h/" + owner.getPublicKeyHexStr() + "/"; }
   // Move the last rent charge of `path` back, as if `days` had passed at the base price.
   void ageFile(const std::string& path, int64_t days) {
-    const std::string sidecar = server->_config().cesFileStoreDir + path + ".sidecar.toml";
-    toml::table t = toml::parse_file(sidecar);
-    const int64_t ms = days * 86'400'000;
-    t.insert_or_assign("last_rent_us", t["last_rent_us"].value_or<int64_t>(0) - ms * 1000);
-    t.insert_or_assign("rent_index", t["rent_index"].value_or<int64_t>(0) - ms * 10000);
-    std::ofstream(sidecar, std::ios::trunc) << t << '\n';
+    ageRent(server->_config().cesFileStoreDir + path + ".sidecar.toml",
+            static_cast<uint64_t>(days) * 86'400'000'000);
   }
 };
 
@@ -1836,11 +1831,11 @@ BOOST_AUTO_TEST_CASE(ALateReadOfAPricedFileIsPaidOneTime) {
       server->_l2Transact([&](LedgerTxn& t) {
         inTime = !answered && t.balance(friendKey.getPublicKeyAsHash()) > before - kPrice;
         // A read that can run again gets a quarter of the time, so stop for longer.
-        if (inTime) std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        if (inTime) std::this_thread::sleep_for(std::chrono::milliseconds(50));
       });
     });
     const json::object r = rpc->call("file_get", p({{"path", remote}, {"account", "@1"},
-                                                    {"timeout_ms", 400}}));
+                                                    {"timeout_ms", 120}}));
     answered = true;
     stop.join();
     server->_drainLogic();

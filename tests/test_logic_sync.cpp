@@ -19,6 +19,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <future>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -53,7 +54,7 @@ struct LogicSyncFixture {
 // What a call on another thread did: 0 = still waiting, 1 = threw the
 // body's exception, 2 = returned, 3 = threw something else.
 struct Outcome {
-  std::atomic<int> state{0};
+  std::promise<int> state;
   std::string what;
 };
 
@@ -61,21 +62,19 @@ struct Outcome {
 template <class F>
 int runWithLimit(F call, std::shared_ptr<Outcome> out,
                  std::chrono::milliseconds limit) {
+  auto state = out->state.get_future();
   std::thread([call, out]() mutable {
     try {
       call();
-      out->state = 2;
+      out->state.set_value(2);
     } catch (const std::runtime_error& e) {
       out->what = e.what();
-      out->state = 1;
+      out->state.set_value(1);
     } catch (...) {
-      out->state = 3;
+      out->state.set_value(3);
     }
   }).detach();
-  const auto end = std::chrono::steady_clock::now() + limit;
-  while (out->state.load() == 0 && std::chrono::steady_clock::now() < end)
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
-  return out->state.load();
+  return state.wait_for(limit) == std::future_status::ready ? state.get() : 0;
 }
 
 }  // namespace
@@ -142,8 +141,7 @@ BOOST_AUTO_TEST_CASE(AStopEndsWhileRpcHandlersWaitForTheLedger) {
   auto done = std::make_shared<std::atomic<int>>(0);
   auto ex = s->_rpcTaskIOExecutor();
   boost::asio::post(ex, Verb{s, ex, done});
-  while (done->load() < 10)
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  BOOST_REQUIRE(waitUntil([&] { return done->load() >= 10; }));
 
   auto out = std::make_shared<Outcome>();
   const int st =

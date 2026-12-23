@@ -9,6 +9,7 @@
 #include "test_compute_wait.h"
 #include "test_e2e_common.h"
 #include "test_loadable_common.h"   // LuaDialer
+#include "test_rent_age.h"
 
 #include <ces/alias.h>
 #include <ces/buffer.h>
@@ -176,17 +177,8 @@ struct ServiceFixture {
         /*collectPartial=*/true));
     BOOST_REQUIRE_EQUAL(wallet(programPubkey), reserve());
   }
-  // Move the last rent charge of `path` back by `ageUs`, as if that time had
-  // passed at the full rent multiplier (10000 bp).
   void ageRent(const std::string& path, uint64_t ageUs) {
-    const fs::path sp = sidecarOf(path);
-    toml::table t = toml::parse_file(sp.string());
-    const int64_t last = t["last_rent_us"].value_or<int64_t>(0);
-    t.insert_or_assign("last_rent_us", last - static_cast<int64_t>(ageUs));
-    if (auto idx = t["rent_index"].value<int64_t>())
-      t.insert_or_assign("rent_index",
-                         *idx - static_cast<int64_t>(ageUs / 1000 * 10000));
-    std::ofstream(sp.string(), std::ios::trunc) << t << '\n';
+    ces::ageRent(sidecarOf(path), ageUs);
   }
   // Stop the Activation of a service and wait until it is gone.
   void stopService(CesComputeClient& cc, const std::string& target) {
