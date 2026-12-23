@@ -15,14 +15,41 @@
 
 #include <boost/test/unit_test.hpp>
 
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
 #include <atomic>
 #include <cstring>
 #include <future>
+#include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
 
 using namespace ces;
+
+namespace {
+
+// The files that were written to the disk under the name of a new sidecar.
+std::mutex g_writtenMu;
+std::set<ino_t> g_written;
+
+}  // namespace
+
+// In place of the one of the C library: notes the file, and does the real call.
+extern "C" int sync_file_range(int fd, off64_t at, off64_t bytes, unsigned int flags) {
+  char name[4096];
+  const ssize_t n = ::readlink(("/proc/self/fd/" + std::to_string(fd)).c_str(), name, sizeof name);
+  struct stat st{};
+  if (n > 0 && std::string_view(name, static_cast<size_t>(n)).find("/.sidecar.tmp.") != std::string_view::npos &&
+      ::fstat(fd, &st) == 0 && st.st_size > 0) {
+    std::lock_guard lk(g_writtenMu);
+    g_written.insert(st.st_ino);
+  }
+  return static_cast<int>(::syscall(SYS_sync_file_range, fd, at, bytes, flags));
+}
 
 namespace {
 
@@ -464,6 +491,27 @@ BOOST_AUTO_TEST_CASE(AShrinkOnAFullDiskChangesNothing) {
   CES_REQUIRE_OK(mine.resize(name, 200, size));
   CES_REQUIRE_OK(mine.read(name, 100, 100, out, h));
   BOOST_CHECK(out == ces::Bytes(100, 0));
+}
+
+// When the disk saves a rename before the bytes, a power loss leaves an empty
+// sidecar, and nobody has the key of the file. So the bytes go to the disk first,
+// for the first sidecar of a file and for one that replaces it.
+BOOST_AUTO_TEST_CASE(ASidecarIsWrittenBeforeItsRename) {
+  const std::string name = home + "order.txt";
+  const fs::path sidecar = dir / "cesfilestore" / (name.substr(1) + ".sidecar.toml");
+  auto written = [&] {
+    struct stat st{};
+    BOOST_REQUIRE_EQUAL(::stat(sidecar.c_str(), &st), 0);
+    std::lock_guard lk(g_writtenMu);
+    const bool there = g_written.contains(st.st_ino);
+    g_written.clear();
+    return there;
+  };
+  make(name);
+  BOOST_CHECK(written());
+  uint64_t price = 0;
+  CES_REQUIRE_OK(mine.setPrice(name, 5, price));
+  BOOST_CHECK(written());
 }
 
 // /f/<name>/ belongs to the key that holds the name. When another key takes the

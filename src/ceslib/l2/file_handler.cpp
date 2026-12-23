@@ -853,6 +853,22 @@ void fsyncParentDirBestEffort(const std::filesystem::path& p) {
 #endif
 }
 
+// The bytes of a new file go to the disk before the rename that names it. XFS, for
+// one, can save the rename first, and a power loss then leaves an empty file.
+void writeBeforeRename(const std::filesystem::path& p) {
+#ifdef __linux__
+  // The order is enough here. An fsync also waits for the cache of the disk.
+  int fd = ::open(p.string().c_str(), O_RDONLY);
+  if (fd < 0) return;
+  (void)::sync_file_range(fd, 0, 0,
+                          SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WRITE |
+                              SYNC_FILE_RANGE_WAIT_AFTER);
+  ::close(fd);
+#else
+  fsyncPathBestEffort(p);
+#endif
+}
+
 bool copyAndSha256File(const std::filesystem::path& srcPath,
                        const std::filesystem::path& tmpDstPath,
                        minx::Hash& outHash,
@@ -1070,7 +1086,10 @@ bool writeSidecar(const std::filesystem::path& path, const Sidecar& s) {
     written = f.good();
   }
   std::error_code ec;
-  if (written) std::filesystem::rename(tmp, path, ec);
+  if (written) {
+    writeBeforeRename(tmp);
+    std::filesystem::rename(tmp, path, ec);
+  }
   if (written && !ec) return true;
   // The old sidecar stays. It has the only copy of the program key.
   std::filesystem::remove(tmp, ec);
