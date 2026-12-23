@@ -7064,7 +7064,9 @@ bool ComputeHandler::enableExtension(const std::string& source, std::string& err
 bool ComputeHandler::instanceAcceptsConnections(uint64_t pid) {
   auto it = instances_.find(pid);
   if (it == instances_.end()) return false;
-  return it->second->acceptsConnections;
+  // A program that is this far behind gets no new visitors. The old ones left their
+  // bytes in the outbox.
+  return it->second->acceptsConnections && it->second->outboxBytes <= kMaxOutboxBytes;
 }
 
 std::vector<uint8_t> ComputeHandler::instanceHello(uint64_t pid) {

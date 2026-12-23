@@ -1044,4 +1044,37 @@ BOOST_FIXTURE_TEST_CASE(ADirectDialKeepsAServiceAwake, PayoutLuaConnFixture) {
   BOOST_CHECK(waitUntil([&] { return !staysAwake(); }));
 }
 
+// What visitors sent before they left waits for the program, and nobody pays for it. All
+// of it together stays under the limit for slow readers.
+BOOST_FIXTURE_TEST_CASE(WhatVisitorsLeftBehindIsBounded, SmallBudgetLuaConnFixture) {
+  const std::string path = "/h/" + ownerKey.getPublicKeyHexStr() + "/asleep.lua";
+  uploadScript(path,
+    "ces.conn.set_listener({ on_open = function() ces.sleep(3600000) end })\n"
+    "ces.run()\n");
+  const uint64_t pid = launchScript(path);
+  BOOST_REQUIRE(waitInstanceListening(*server, pid));
+
+  const HashPrefix visitor = Account::getMapKey(userKey.getPublicKeyAsHash());
+  const auto gone = [&] {
+    for (const auto& row : server->_channelMeter()->snapshot())
+      if (row.payerPfx == visitor) return false;
+    return true;
+  };
+  constexpr std::size_t kVisitors = 40;
+  for (std::size_t i = 0; i < kVisitors; ++i) {
+    PlexLuaPeer p;
+    BOOST_REQUIRE(p.start() != 0);
+    ces::BindDigest digest{};
+    BOOST_REQUIRE(p.bind(rpcPort, userKey, digest));
+    CES_REQUIRE_RC_EQ(p.attach(userKey, digest, pid).status, CES_OK);
+    BOOST_REQUIRE(peerDeliver(p, ces::Bytes(2'000'000, 'x')));   // fits into the window
+    p.closeStream();
+    BOOST_REQUIRE(waitUntil(gone));
+  }
+  // 34 connections with 1.93 MB each are just below 64 MB.
+  const std::size_t held = server->luaHandler()->testFlow().held;
+  BOOST_CHECK_GT(held, 0u);
+  BOOST_CHECK_LE(held, 36u);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

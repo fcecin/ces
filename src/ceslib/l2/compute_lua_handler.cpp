@@ -87,6 +87,7 @@ struct LuaConnCtx : std::enable_shared_from_this<LuaConnCtx> {
   bool aborted = false;   // the program did not end it
   std::size_t waiting = 0;   // sent to the program and not taken yet
   std::size_t unread = 0;    // in writeQueue
+  std::size_t left = 0;      // in the stream when its user left
   bool readPaused = false;   // no read is armed (see kMaxWaitingBytes)
 };
 
@@ -488,6 +489,15 @@ void LuaHandler::handleConnTaken(uint64_t pid, uint64_t connId, std::size_t len)
   resumeRead(ctx);
 }
 
+void LuaHandler::channelEnded(const minx::SockAddr& peer, uint32_t channelId) {
+  for (auto& [key, ctx] : conns_) {
+    if (ctx->left || ctx->bound.channelId != channelId || ctx->bound.peer != peer) continue;
+    ctx->left = ctx->stream->available();
+    unreadTotal_ += ctx->left;
+  }
+  while (unreadTotal_ > maxUnreadTotal() && dropSlowestReader()) {}
+}
+
 LuaHandler::TestFlow LuaHandler::testFlow() {
   return runSync(server_->_rpcTaskIOExecutor(), [&] {
     TestFlow f{givenBytes_, takenBytes_, 0};
@@ -538,12 +548,13 @@ uint64_t LuaHandler::maxUnreadTotal() const {
 }
 
 void LuaHandler::dropQueue(LuaConnCtx& ctx) {
-  unreadTotal_ -= ctx.unread;
-  ctx.unread = 0;
+  unreadTotal_ -= ctx.unread + ctx.left;
+  ctx.unread = ctx.left = 0;
   ctx.writeQueue.clear();
 }
 
 bool LuaHandler::dropSlowestReader() {
+  const auto held = [](const LuaConnCtx& c) { return c.unread + c.left; };
   std::shared_ptr<LuaConnCtx> worst;
   std::size_t worstSum = 0;
   for (auto it = conns_.begin(); it != conns_.end();) {   // the pids are in order
@@ -551,8 +562,8 @@ bool LuaHandler::dropSlowestReader() {
     std::shared_ptr<LuaConnCtx> most;
     std::size_t sum = 0;
     for (; it != conns_.end() && it->first.first == pid; ++it) {
-      sum += it->second->unread;
-      if (!most || it->second->unread > most->unread) most = it->second;
+      sum += held(*it->second);
+      if (!most || held(*it->second) > held(*most)) most = it->second;
     }
     if (sum > worstSum) { worstSum = sum; worst = most; }
   }

@@ -52,6 +52,9 @@ public:
   // `clean` is false when the program did not end by itself. Its users then read an
   // error at the end and not eof, because the output can be a part.
   void onInstanceDying(uint64_t pid, bool clean);
+  // The channel of a user ended. Nobody pays for what he sent and the program did not
+  // take yet, so it counts for maxUnreadTotal.
+  void channelEnded(const minx::SockAddr& peer, uint32_t channelId);
 
   // The bytes of the users that went to their programs so far, the ones that the
   // programs took, and the connections that the server does not read because their
@@ -88,7 +91,7 @@ private:
 
   CesServer* server_;
   std::map<ConnKey, std::shared_ptr<LuaConnCtx>> conns_;
-  uint64_t unreadTotal_ = 0;   // the sum of LuaConnCtx::unread
+  uint64_t unreadTotal_ = 0;   // the sum of LuaConnCtx::unread and ::left
   uint64_t givenBytes_ = 0;    // for testFlow
   uint64_t takenBytes_ = 0;    // for testFlow
 };

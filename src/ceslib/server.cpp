@@ -7855,6 +7855,10 @@ bool CesServer::channelAlive(const L2CallerChannel& c) const {
 
 void CesServer::cesplexChannelClosed(const minx::SockAddr& peer, uint32_t channelId) {
   if (computeHandler_) computeHandler_->callerGone(peer, channelId);
+  // After this close, because the end of another connection calls into the Rudp.
+  boost::asio::post(rpcTaskIO_, [this, peer, channelId] {
+    if (luaHandler_) luaHandler_->channelEnded(peer, channelId);
+  });
 }
 
 bool CesServer::cesplexChannelMetered(const std::string& proto) {
