@@ -36,6 +36,16 @@ function makeTempConfig(overrides = {}) {
   return { cfg, dir, cleanup: () => fs.rmSync(dir, { recursive: true, force: true }) };
 }
 
+// One turn of the event loop: each promise that waits for no I/O goes on.
+const turn = () => new Promise((resolve) => setImmediate(resolve));
+
+// Resolves when the gateway got `n` more requests, one turn after the last one.
+function requests(gw, n = 1) {
+  return new Promise((resolve) => {
+    gw.server.on('request', () => { if (--n === 0) setImmediate(resolve); });
+  });
+}
+
 function rawHttpRequest(port, { method = 'GET', path: reqPath = '/', headers = {}, body = null }) {
   return new Promise((resolve, reject) => {
     const req = http.request({ host: '127.0.0.1', port, method, path: reqPath, headers }, (res) => {
@@ -141,6 +151,7 @@ test('50 concurrent readers on a hibernated service trigger EXACTLY 1 serviceSta
   let startCalls = 0;
   let activeLua = 0;
   let maxConcurrentLua = 0;
+  let allCame;
 
   const fakeRpc = {
     async serviceResolve() {
@@ -155,14 +166,14 @@ test('50 concurrent readers on a hibernated service trigger EXACTLY 1 serviceSta
     },
     async serviceStart() {
       startCalls++;
-      await new Promise((r) => setTimeout(r, 40));
+      await allCame;
       state = 'online';
       return { pid: 77, startedAtUs: Date.now() * 1000 };
     },
     async luaHttp(_node, params) {
       activeLua++;
       maxConcurrentLua = Math.max(maxConcurrentLua, activeLua);
-      await new Promise((r) => setTimeout(r, 15));
+      await turn();
       activeLua--;
       const reqStr = Buffer.from(params.request_b64, 'base64').toString('utf8');
       const m = reqStr.match(/^GET (\S+)/);
@@ -183,6 +194,7 @@ test('50 concurrent readers on a hibernated service trigger EXACTLY 1 serviceSta
   const gw = createGateway(cfg, { rpc: fakeRpc, log: () => {} });
   const { port } = await gw.listen();
   try {
+    allCame = requests(gw, 50);
     const reqs = Array.from({ length: 50 }, (_, i) =>
       rawHttpRequest(port, { path: `/service/blog/post/${i}` }),
     );
@@ -205,6 +217,7 @@ test('NOT_OWNER leader wake failure propagates to all waiting followers (no stam
   let startCalls = 0;
   let luaCalls = 0;
   let failLeader = true;
+  let allCame;
 
   const fakeRpc = {
     async serviceResolve() {
@@ -223,7 +236,7 @@ test('NOT_OWNER leader wake failure propagates to all waiting followers (no stam
     },
     async luaHttp() {
       luaCalls++;
-      await new Promise((r) => setTimeout(r, 30));
+      await allCame;
       if (failLeader) {
         throw new RpcError('COMPUTE_FUND_TOO_LOW', 'ran out of wake funds', true);
       }
@@ -249,6 +262,7 @@ test('NOT_OWNER leader wake failure propagates to all waiting followers (no stam
   try {
     // 1. 10 concurrent requests hit a third-party hibernated service whose leader attach fails with 402.
     // Leader failure MUST propagate to all 9 followers without any follower calling luaHttp!
+    allCame = requests(gw, 10);
     const resps = await Promise.all(
       Array.from({ length: 10 }, (_, i) => rawHttpRequest(port, { path: `/service/third/p/${i}` })),
     );
@@ -316,7 +330,9 @@ test('split positive/negative LRU prevents random-miss floods from evicting live
   assert.equal(resolveLiveCount, 1, 'miss flood must NEVER evict positive service cache');
 
   // Verify 429 miss rate limiter on gateway.
-  const missLimiter = new TokenBucketPool({ perIpRps: 1, perIpBurst: 2, globalRps: 100, globalBurst: 100 });
+  const missLimiter = new TokenBucketPool({
+    perIpRps: 1, perIpBurst: 2, globalRps: 100, globalBurst: 100, now: () => 0,
+  });
   const gw = createGateway(cfg, { rpc: fakeRpc, resolver, missLimiter, log: () => {} });
   const { port } = await gw.listen();
   try {
@@ -368,11 +384,17 @@ test('per-service concurrency queue cancels queued POST-with-body on client disc
   const { port } = await gw.listen();
   try {
     // 1. First request occupies the 1 active slot.
+    const firstCame = requests(gw);
     const p1 = rawHttpRequest(port, { path: '/service/q/first' });
-    await new Promise((r) => setTimeout(r, 20));
+    await firstCame;
 
     // 2. Second request is a POST WITH BODY that finishes sending its body, then waits in queue,
     // then client abruptly aborts TCP socket. res.once('close') must cancel its queued slot!
+    const queued = new Promise((resolve) => {
+      gw.server.once('request', (req, res) => {
+        req.on('end', () => setImmediate(resolve, res));
+      });
+    });
     const req2 = http.request({
       host: '127.0.0.1',
       port,
@@ -383,13 +405,17 @@ test('per-service concurrency queue cancels queued POST-with-body on client disc
     req2.on('error', () => {});
     req2.write('hello');
     req2.end();
-    await new Promise((r) => setTimeout(r, 30));
+    const res2 = await queued;
+    const [lane] = serviceProxy.gate.lanes.values();
+    assert.equal(lane.queue.length, 1, 'the POST waits in the queue');
+    const gone = new Promise((resolve) => res2.on('close', resolve));
     req2.destroy();
-    await new Promise((r) => setTimeout(r, 40));
+    await gone;
 
     // 3. Because req2's queue slot was freed on disconnect, req3 enters the 1-slot queue instead of 503!
+    const thirdCame = requests(gw);
     const p3 = rawHttpRequest(port, { path: '/service/q/third' });
-    await new Promise((r) => setTimeout(r, 20));
+    await thirdCame;
     releaseFirst();
 
     const [r1, r3] = await Promise.all([p1, p3]);
@@ -559,7 +585,7 @@ test('Slowloris body timeout returns 408 Request Timeout with Connection: close'
     config: cfg,
     resolver,
     rpc: fakeRpc,
-    bodyTimeoutMs: 80,
+    bodyTimeoutMs: 1,
   });
   const gw = createGateway(cfg, { rpc: fakeRpc, resolver, serviceProxy, log: () => {} });
   const { port } = await gw.listen();

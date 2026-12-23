@@ -3,9 +3,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
+import dgram from 'node:dgram';
 import fs from 'node:fs';
 import http from 'node:http';
-import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -20,12 +20,12 @@ const WORKER_BIN = path.join(BUILD_DIR, 'cesluaworkerd');
 
 function getFreePort() {
   return new Promise((resolve, reject) => {
-    const srv = net.createServer();
-    srv.listen(0, '127.0.0.1', () => {
-      const { port } = srv.address();
-      srv.close(() => resolve(port));
+    const sock = dgram.createSocket('udp6');
+    sock.on('error', reject);
+    sock.bind(0, () => {
+      const { port } = sock.address();
+      sock.close(() => resolve(port));
     });
-    srv.on('error', reject);
   });
 }
 
@@ -81,8 +81,6 @@ test('real CES node E2E: portal, healthz, /dev 410, cold-wake lua_http + 304 cac
   execFileSync(CES_BIN, ['-d', dataDir, 'credit', '1000000000000', gwKey.pub], { stdio: 'pipe' });
   execFileSync(CES_BIN, ['-d', dataDir, 'credit', '1000000000000', aliceKey.pub], { stdio: 'pipe' });
 
-  const cesLog = path.join(workDir, 'ces.log');
-  const logFd = fs.openSync(cesLog, 'w');
   const cesProc = spawn(CES_BIN, [
     '-d', dataDir,
     '--port', String(cesPort),
@@ -96,26 +94,22 @@ test('real CES node E2E: portal, healthz, /dev 410, cold-wake lua_http + 304 cac
     '--computemaxinstances', '16',
     '--computeuser', '',
     '--webport', '0',
-  ], { stdio: ['ignore', logFd, logFd] });
-  fs.closeSync(logFd);
+  ], { stdio: ['ignore', 'pipe', 'pipe'] });
+  let cesLog = '';
+  const running = new Promise((resolve, reject) => {
+    const read = (d) => {
+      cesLog += d;
+      if (cesLog.includes('ces running server')) resolve();
+    };
+    cesProc.stdout.on('data', read);
+    cesProc.stderr.on('data', read);
+    cesProc.once('close', () => reject(new Error(`ces ended early: ${cesLog}`)));
+    setTimeout(() => reject(new Error(`ces did not start: ${cesLog}`)), 60_000).unref();
+  });
 
   let gw = null;
   try {
-    // Wait for CES node readiness via cesh ping.
-    let ready = false;
-    for (let i = 0; i < 80; i++) {
-      if (cesProc.exitCode !== null) {
-        throw new Error(`ces died early: ${fs.readFileSync(cesLog, 'utf8')}`);
-      }
-      try {
-        execFileSync(CESH_BIN, ['-q', '--server', nodeAddr, 'ping'], { stdio: 'pipe', timeout: 2000 });
-        ready = true;
-        break;
-      } catch {
-        await new Promise((r) => setTimeout(r, 150));
-      }
-    }
-    assert.ok(ready, `ces did not start: ${fs.readFileSync(cesLog, 'utf8')}`);
+    await running;
 
     const ceshAlice = (args) => execFileSync(
       CESH_BIN,

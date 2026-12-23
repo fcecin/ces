@@ -28,6 +28,19 @@ function reqHttp(port, { method = 'GET', path: reqPath = '/', headers = {} }) {
   });
 }
 
+// The real one, also in a test that stops the clock.
+const { setImmediate } = globalThis;
+
+// One turn of the event loop: each promise that waits for no I/O goes on.
+const turn = () => new Promise((resolve) => setImmediate(resolve));
+
+// Resolves when the gateway got `n` more requests, one turn after the last one.
+function requests(gw, n = 1) {
+  return new Promise((resolve) => {
+    gw.server.on('request', () => { if (--n === 0) setImmediate(resolve); });
+  });
+}
+
 function makeTemp(overrides = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cesweb-fc-'));
   const cfg = validateConfig({
@@ -142,6 +155,7 @@ test('inline singleflight cold miss serves real bytes + ETag/304 + Range/If-Rang
   let statCalls = 0;
   let getCalls = 0;
   const modUs = 1700000000_000000;
+  let allCame;
   const files = {
     '/p/hello.txt': Buffer.from('0123456789abcdefghij'),
     '/p/empty.bin': Buffer.alloc(0),
@@ -152,14 +166,13 @@ test('inline singleflight cold miss serves real bytes + ETag/304 + Range/If-Rang
       statCalls++;
       const buf = files[p];
       if (!buf) throw new RpcError('FILE_NOT_FOUND', 'not found', true);
-      await new Promise((r) => setTimeout(r, 20));
+      await allCame;
       return { remote: p, size: buf.length, pricePerKb: 0, modifiedUs: modUs };
     },
     async fileGet(_node, params) {
       getCalls++;
       assert.equal(params.max_price_per_kb, 0);
       const buf = files[params.path];
-      await new Promise((r) => setTimeout(r, 20));
       fs.writeFileSync(params.out_path, buf);
       return { remote: params.path, size: buf.length, pricePerKb: 0, modifiedUs: modUs, out_path: params.out_path };
     },
@@ -169,6 +182,7 @@ test('inline singleflight cold miss serves real bytes + ETag/304 + Range/If-Rang
   const gw = createGateway(cfg, { rpc: fakeRpc, log: () => {} });
   const { port } = await gw.listen();
   try {
+    allCame = requests(gw, 10);
     const burst = await Promise.all(
       Array.from({ length: 10 }, () => reqHttp(port, { path: '/p/hello.txt' })),
     );
@@ -282,7 +296,7 @@ test('immutable versioned blobs keep serveEntry safe across concurrent backgroun
     assert.equal(rStale.body.toString(), v1.toString());
     assert.equal(rStale.headers.etag, `W/"${v1.length}-1000000"`);
 
-    await new Promise((r) => setTimeout(r, 60));
+    // The fakeRpc answers at once, so the update ended before the old copy arrived.
     const blob2 = fileCache.entries.get('/p/doc.txt').diskPath;
     assert.notEqual(blob2, blob1, 'revalidation must write to a new immutable versioned blob');
 
@@ -353,7 +367,8 @@ test('static XSS neutralization: CSP sandbox on untrusted zones & SVG everywhere
   }
 });
 
-test('bounded disk LRU evicts oldest unused entries and background revalidation honors hard timeout', async () => {
+test('bounded disk LRU evicts oldest unused entries and background revalidation honors hard timeout', async (t) => {
+  t.mock.timers.enable();
   const { cfg, dir, cleanup } = makeTemp();
   let fakeNow = 1000;
   let hangRevalidate = false;
@@ -408,8 +423,11 @@ test('bounded disk LRU evicts oldest unused entries and background revalidation 
     hangRevalidate = true;
     const hit = await cache.get('/p/a.bin');
     assert.equal(hit.ok, true);
+    t.mock.timers.tick(59);
+    await turn();
     assert.equal(cache.revalidating.has('/p/a.bin'), true);
-    await new Promise((r) => setTimeout(r, 120));
+    t.mock.timers.tick(1);
+    await turn();
     assert.equal(cache.revalidating.has('/p/a.bin'), false);
   } finally {
     cache.close();
@@ -464,21 +482,28 @@ test('a visitor that leaves during a cold fetch leaves no open file behind', asy
   };
   const gw = createGateway(cfg, { rpc: fakeRpc, log: () => {} });
   const { port } = await gw.listen();
-  const pause = (ms) => new Promise((r) => setTimeout(r, ms));
   const openInCache = () => fs.readdirSync('/proc/self/fd').filter((n) => {
     try { return fs.readlinkSync(`/proc/self/fd/${n}`).startsWith(dir); } catch { return false; }
   }).length;
   try {
+    const allLeft = new Promise((resolve) => {
+      let here = 0;
+      gw.server.on('request', (_req, res) => {
+        here++;
+        res.on('close', () => { if (--here === 0) resolve(); });
+      });
+    });
+    const allCame = requests(gw, 5);
     const reqs = Array.from({ length: 5 }, () => {
       const r = http.get({ host: '127.0.0.1', port, path: '/p/photo.bin' });
       r.on('error', () => {});
       return r;
     });
-    await pause(80);
+    await allCame;
     for (const r of reqs) r.destroy();
-    await pause(80);
+    await allLeft;
     releaseFetch();
-    await pause(200);
+    await turn();
     assert.equal(openInCache(), 0, 'each request that left must not keep the file open');
 
     // A visitor who stays still gets the file.
@@ -519,8 +544,7 @@ test('a file in quarantine leaves the cache, also when the server names the quar
 
     quarantined = true;
     fakeNow += 500;
-    await reqHttp(port, { path: casPath });          // starts the question to the server
-    await new Promise((r) => setTimeout(r, 60));
+    await reqHttp(port, { path: casPath });          // starts the question to the server, which answers at once
     assert.equal((await reqHttp(port, { path: casPath })).status, 404);
 
     // With no copy the answer is 404 too, and not "Could not reach CES backend".
@@ -578,7 +602,7 @@ test('an update gets the time of a first copy, and a file that grew over the lim
   const update = async () => {
     fakeNow += 10_000;
     await cache.get('/p/x.bin');
-    await new Promise((r) => setTimeout(r, 50));
+    await turn();
   };
   try {
     assert.equal((await cache.get('/p/x.bin')).ok, true);

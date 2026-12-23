@@ -9,9 +9,11 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { PassThrough } from 'node:stream';
 import { WebSocket } from 'ws';
 import { validateConfig } from '../src/config.js';
 import { NodeResolver } from '../src/resolver.js';
@@ -19,6 +21,24 @@ import { ProgWsManager } from '../src/progws.js';
 import { RpcError } from '../src/rpc.js';
 import { ServiceProxy } from '../src/service_proxy.js';
 import { createGateway } from '../src/server.js';
+
+// The real ones, also in a test that stops the clock.
+const { setImmediate, setTimeout } = globalThis;
+
+// One turn of the event loop: each promise that waits for no I/O goes on.
+const turn = () => new Promise((resolve) => setImmediate(resolve));
+
+// The arguments of the `n`th `event` from now, one turn after it. The limit only ends a wait that cannot end.
+function seen(emitter, event, n = 1) {
+  return new Promise((resolve, reject) => {
+    setTimeout(() => reject(new Error(`no '${event}' event`)), 30_000).unref();
+    emitter.on(event, function count(...args) {
+      if (--n > 0) return;
+      emitter.off(event, count);
+      setImmediate(resolve, args);
+    });
+  });
+}
 
 function createFakeDialScript(dir, mode = 'echo') {
   const scriptPath = path.join(dir, `fake-dial-${mode}.mjs`);
@@ -53,8 +73,13 @@ process.stdin.on('end', () => process.exit(0));
 `;
   } else if (mode === 'fail') {
     code = `#!/usr/bin/env node
-process.stderr.write('attach refused\\n');
-process.exit(1);
+let got = '';
+process.stdin.on('data', (d) => {
+  got += d;
+  if (!got.includes('refuse')) return;
+  process.stderr.write('attach refused\\n');
+  process.exit(1);
+});
 `;
   } else {
     code = `#!/usr/bin/env node
@@ -67,6 +92,31 @@ setInterval(() => {}, 1000);
   }
   fs.writeFileSync(scriptPath, code, { mode: 0o755 });
   return scriptPath;
+}
+
+// A `cesh dial` in this process: what it read goes out at its next tick, and a signal drops the rest.
+function createFakeDial() {
+  let queue = [];
+  const dial = Object.assign(new EventEmitter(), {
+    pid: 1,
+    exitCode: null,
+    signalCode: null,
+    stdin: { on() {}, write(d) { queue.push(d); } },
+    stdout: new PassThrough(),
+    stderr: new PassThrough(),
+    sent: '',
+    signals: [],
+    tick() {
+      dial.sent += Buffer.concat(queue).toString('latin1');
+      queue = [];
+    },
+    kill(signal) {
+      dial.signals.push(signal);
+      queue = [];
+    },
+  });
+  dial.stderr.write('ATTACH ok\n');
+  return dial;
 }
 
 function makeTemp(overrides = {}) {
@@ -86,6 +136,7 @@ test('WS pre-resolves, wake-coalesces once, enforces maxPayload, and preserves t
   const aliceHex = 'aa'.repeat(32);
   let state = 'hibernated';
   let startCalls = 0;
+  let bothCame;
 
   const fakeRpc = {
     async ping() { return { status: 'ok', rpcPort: 53831, serverPublicKey: 'bb'.repeat(32) }; },
@@ -110,7 +161,7 @@ test('WS pre-resolves, wake-coalesces once, enforces maxPayload, and preserves t
     },
     async serviceStart() {
       startCalls++;
-      await new Promise((r) => setTimeout(r, 30));
+      await bothCame;
       state = 'online';
       return { pid: 99 };
     },
@@ -153,15 +204,12 @@ test('WS pre-resolves, wake-coalesces once, enforces maxPayload, and preserves t
       ws.on('error', reject);
     });
 
-    const waitFor = async (pred, ms = 3000) => {
-      const t0 = Date.now();
-      while (!pred()) {
-        if (Date.now() - t0 > ms) throw new Error('timed out waiting for WS messages');
-        await new Promise((r) => setTimeout(r, 15));
-      }
+    const received = async (c, n) => {
+      while (c.msgs.length < n) await seen(c.ws, 'message');
     };
 
     // 2. Concurrent upgrades to hibernated /@alice/chat/ws trigger EXACTLY 1 wake.
+    bothCame = seen(gw.server, 'upgrade', 2);
     const [c1, c2] = await Promise.all([
       openClient('/@alice/chat/ws?room=1'),
       openClient('/@alice/chat/ws?room=2'),
@@ -172,7 +220,7 @@ test('WS pre-resolves, wake-coalesces once, enforces maxPayload, and preserves t
     c1.ws.send('hello-utf8');
     c1.ws.send(binPayload);
 
-    await waitFor(() => c1.msgs.length >= 3);
+    await received(c1, 3);
     assert.equal(c1.msgs[0].isBinary, false);
     assert.equal(c1.msgs[0].data.toString('utf8'), 'hs:GET /ws?room=1 HTTP/1.1');
     assert.equal(c1.msgs[1].isBinary, false);
@@ -191,11 +239,11 @@ test('WS pre-resolves, wake-coalesces once, enforces maxPayload, and preserves t
 
     // 4. Verified legacy PID 42 + subdomain WS upgrades work cleanly.
     const cPid = await openClient('/i/42/live');
-    await waitFor(() => cPid.msgs.length >= 1);
+    await received(cPid, 1);
     assert.equal(cPid.msgs[0].data.toString('utf8'), 'hs:GET /live HTTP/1.1');
 
     const cSub = await openClient('/live', { Host: 'blog-2026.svc.example.org' });
-    await waitFor(() => cSub.msgs.length >= 1);
+    await received(cSub, 1);
     assert.equal(cSub.msgs[0].data.toString('utf8'), 'hs:GET /live HTTP/1.1');
 
     c1.ws.close();
@@ -239,6 +287,7 @@ test('mid-upgrade ECONNRESET survives cleanly and atomic WS reserveSlot prevents
   try {
     // 1. Mid-upgrade abrupt TCP reset (RST / destroy) while prepareTarget awaits MUST NOT crash Node
     // and MUST release the reserved slot cleanly!
+    const upgraded = seen(gw.server, 'upgrade');
     const rawSock = net.connect(port, '127.0.0.1', () => {
       rawSock.write(
         'GET /service/slow/ws HTTP/1.1\r\n' +
@@ -249,14 +298,15 @@ test('mid-upgrade ECONNRESET survives cleanly and atomic WS reserveSlot prevents
         'Sec-WebSocket-Version: 13\r\n\r\n',
       );
     });
-    await new Promise((r) => setTimeout(r, 40));
+    const [, socket] = await upgraded;
+    const gone = seen(socket, 'close');
     rawSock.resetAndDestroy ? rawSock.resetAndDestroy() : rawSock.destroy();
-    await new Promise((r) => setTimeout(r, 40));
+    await gone;
 
     // 2. Concurrent TOCTOU burst: 5 simultaneous upgrades against maxTotal=2 while resolveGate is pending.
     // Atomic reserveSlot guarantees EXACTLY 2 reserve+open (after release) and 3 get 503/429!
     releaseResolve();
-    await new Promise((r) => setTimeout(r, 40));
+    await turn();
     assert.equal(progWs.reservedTotal, 0, 'aborted mid-upgrade slot must be released');
 
     let gate2Release;
@@ -267,13 +317,14 @@ test('mid-upgrade ECONNRESET survives cleanly and atomic WS reserveSlot prevents
       return { exists: true, isService: true, state: 'online', acceptsConn: true, canWake: true, path: `/p/${target}` };
     };
 
+    const allCame = seen(gw.server, 'upgrade', 5);
     const attempts = Array.from({ length: 5 }, (_, i) => new Promise((resolve) => {
       const ws = new WebSocket(`ws://127.0.0.1:${port}/service/race-${i}/ws`);
       ws.on('open', () => resolve({ ok: true, ws }));
       ws.on('unexpected-response', (_req, res) => resolve({ ok: false, status: res.statusCode }));
       ws.on('error', () => {});
     }));
-    await new Promise((r) => setTimeout(r, 50));
+    await allCame;
     gate2Release();
     const outcomes = await Promise.all(attempts);
     const opened = outcomes.filter((o) => o.ok);
@@ -318,20 +369,22 @@ test('NOT_OWNER WS wake holds followers behind leader dial and propagates leader
   try {
     // Leader upgrades and spawns failDial (exits 1 before attach); follower waiting on deferred wake
     // receives 503 pre-upgrade instead of spawning a second doomed dial!
+    const leader = new WebSocket(`ws://127.0.0.1:${port}/service/chat/ws`);
     const pLeader = new Promise((resolve) => {
+      leader.on('close', () => resolve('leader-closed'));
+      leader.on('unexpected-response', (_req, res) => resolve(`leader-${res.statusCode}`));
+      leader.on('error', () => {});
+    });
+    await seen(leader, 'open');
+    const followerCame = seen(gw.server, 'upgrade');
+    const pFollower = new Promise((resolve) => {
       const ws = new WebSocket(`ws://127.0.0.1:${port}/service/chat/ws`);
-      ws.on('close', () => resolve('leader-closed'));
-      ws.on('unexpected-response', (_req, res) => resolve(`leader-${res.statusCode}`));
+      ws.on('unexpected-response', (_req, res) => resolve(res.statusCode));
+      ws.on('open', () => { ws.close(); resolve(101); });
       ws.on('error', () => {});
     });
-    const pFollower = new Promise((resolve) => {
-      setTimeout(() => {
-        const ws = new WebSocket(`ws://127.0.0.1:${port}/service/chat/ws`);
-        ws.on('unexpected-response', (_req, res) => resolve(res.statusCode));
-        ws.on('open', () => { ws.close(); resolve(101); });
-        ws.on('error', () => {});
-      }, 10);
-    });
+    await followerCame;
+    leader.send('refuse');
 
     const [leaderRes, followerStatus] = await Promise.all([pLeader, pFollower]);
     assert.equal(leaderRes, 'leader-closed');
@@ -385,13 +438,16 @@ test('bounded pending queue rejects > 16 frames while spawning and teardown esca
     let spawnedChild = null;
     let onReady;
     const ready = new Promise((r) => { onReady = r; });
+    const signals = [];
     const mgrKill = new ProgWsManager({
       cesh: stubChildScript,
       resolver,
-      killGraceMs: 120,
+      killGraceMs: 1,
       spawnFn: (cmd, args, opts) => {
         spawnedChild = spawn(cmd, args, opts);
         spawnedChild.stderr.once('data', onReady);
+        const kill = spawnedChild.kill.bind(spawnedChild);
+        spawnedChild.kill = (sig) => { signals.push(sig); return kill(sig); };
         return spawnedChild;
       },
       log: () => {},
@@ -419,6 +475,7 @@ test('bounded pending queue rejects > 16 frames while spawning and teardown esca
     mgrKill.stop();
     const sig = await exitSig;
     assert.equal(sig, 'SIGKILL', 'child ignoring SIGTERM must be escalated to SIGKILL');
+    assert.deepEqual(signals, ['SIGTERM', 'SIGKILL']);
   } finally {
     mgr.stop();
     cleanup();
@@ -463,16 +520,17 @@ test('an upgrade that never opens gives its slot back: bad handshake and a clien
     assert.equal(progWs.perIp.size, 0);
 
     // 2. The visitor closes the tab (a FIN, no reset) while the lookup waits.
+    const upgraded = seen(gw.server, 'upgrade');
     const left = upgrade(
       'slow',
       'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n',
     );
-    await new Promise((r) => setTimeout(r, 40));
+    const [, socket] = await upgraded;
+    const fin = seen(socket, 'end');
     left.sock.end();
-    await new Promise((r) => setTimeout(r, 40));
+    await fin;
     releaseResolve();
     await left.closed;
-    await new Promise((r) => setTimeout(r, 40));
     assert.equal(progWs.reservedTotal, 0, 'a visitor that left must not keep a slot');
     assert.equal(progWs.perIp.size, 0);
   } finally {
@@ -487,12 +545,13 @@ test('a visitor that leaves during the start of a service does not block it for 
   let state = 'hibernated';
   let releaseStart;
   const startGate = new Promise((r) => { releaseStart = r; });
+  let starts = 0;
   const fakeRpc = {
     async ping() { return { status: 'ok', rpcPort: 53831, serverPublicKey: 'bb'.repeat(32) }; },
     async serviceResolve() {
       return { exists: true, isService: true, state, canWake: true, acceptsConn: state === 'online', path: '/p/chat' };
     },
-    async serviceStart() { await startGate; throw new RpcError('NOT_OWNER', 'not owner', true); },
+    async serviceStart() { starts++; await startGate; throw new RpcError('NOT_OWNER', 'not owner', true); },
     async luaHttp() {
       state = 'online';
       return { response_b64: Buffer.from('HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok').toString('base64') };
@@ -504,19 +563,21 @@ test('a visitor that leaves during the start of a service does not block it for 
   const progWs = new ProgWsManager({ cesh: fakeDial, resolver, serviceProxy, log: () => {} });
   const gw = createGateway(cfg, { rpc: fakeRpc, resolver, serviceProxy, progWs, log: () => {} });
   const { port } = await gw.listen();
-  const pause = () => new Promise((r) => setTimeout(r, 40));
   try {
+    const upgraded = seen(gw.server, 'upgrade');
     const sock = net.connect(port, '127.0.0.1');
     sock.on('error', () => {});
     sock.write(
       'GET /service/chat/ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n' +
       'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n',
     );
-    await pause();
+    const [, socket] = await upgraded;
+    const gone = seen(socket, 'close');
     sock.resetAndDestroy();
-    await pause();
+    await gone;
+    assert.equal(starts, 1, 'the visitor left during the start');
     releaseStart();
-    await pause();
+    await turn();
     assert.equal(serviceProxy.wakeState.get(`${cfg.node}\0/p/chat`)?.times.length ?? 0, 0,
       'a start that did not happen must not count');
 
@@ -564,21 +625,10 @@ test('a WebSocket to /i/<pid>/ works for a program of another owner and does not
   }
 });
 
-test('a message right before the close reaches the program, and the place is free after it', async () => {
-  const { cfg, dir, cleanup } = makeTemp();
-  const sent = path.join(dir, 'sent.txt');
-  const dial = path.join(dir, 'fake-dial-tick.mjs');
-  // As `cesh dial`: what it read goes out at the next tick, and SIGTERM drops the rest.
-  fs.writeFileSync(dial, `#!/usr/bin/env node
-import fs from 'node:fs';
-let queue = [];
-process.stderr.write('ATTACH ok\\n');
-process.stdin.on('data', (d) => queue.push(d));
-setInterval(() => {
-  if (queue.length) fs.appendFileSync(${JSON.stringify(sent)}, Buffer.concat(queue));
-  queue = [];
-}, 100);
-`, { mode: 0o755 });
+test('a message right before the close reaches the program, and the place is free after it', async (t) => {
+  t.mock.timers.enable();
+  const { cfg, cleanup } = makeTemp();
+  const dial = createFakeDial();
   const fakeRpc = {
     async ping() { return { status: 'ok', rpcPort: 53831, serverPublicKey: 'bb'.repeat(32) }; },
     async serviceResolve() {
@@ -588,22 +638,25 @@ setInterval(() => {
   };
   const resolver = new NodeResolver({ node: cfg.node, rpc: fakeRpc });
   const serviceProxy = new ServiceProxy({ config: cfg, resolver, rpc: fakeRpc });
-  const progWs = new ProgWsManager({ cesh: dial, resolver, serviceProxy, log: () => {} });
+  const progWs = new ProgWsManager({ resolver, serviceProxy, spawnFn: () => dial, log: () => {} });
   const gw = createGateway(cfg, { rpc: fakeRpc, resolver, serviceProxy, progWs, log: () => {} });
   const { port } = await gw.listen();
-  const until = async (cond) => {
-    for (let i = 0; i < 150 && !cond(); i++) await new Promise((r) => setTimeout(r, 20));
-    return cond();
-  };
-  const arrived = (text) => fs.existsSync(sent) && fs.readFileSync(sent, 'latin1').includes(text);
   try {
     const ws = new WebSocket(`ws://127.0.0.1:${port}/service/notes/ws`);
-    await new Promise((resolve, reject) => { ws.on('open', resolve); ws.on('error', reject); });
-    assert.ok(await until(() => arrived('GET /ws')), 'the dial runs and sent the handshake');
+    await seen(ws, 'open');
+    const [session] = progWs.sessions;
+    const closed = seen(session.ws, 'close');
     ws.send('the last words');
     ws.close();
-    assert.ok(await until(() => arrived('the last words')), 'the last message must reach the program');
-    assert.ok(await until(() => progWs.count() === 0), 'the place is free when the dial is gone');
+    await closed;
+    t.mock.timers.tick(100);
+    dial.tick();
+    assert.match(dial.sent, /GET \/ws.*the last words/s, 'the last message must reach the program');
+    t.mock.timers.tick(progWs.drainMs);
+    assert.deepEqual(dial.signals, ['SIGTERM']);
+    assert.equal(progWs.count(), 1, 'the place is taken while the dial runs');
+    dial.emit('exit', null, 'SIGTERM');
+    assert.equal(progWs.count(), 0, 'the place is free when the dial is gone');
     assert.equal(progWs.perIp.size, 0);
   } finally {
     await gw.close();
@@ -611,7 +664,8 @@ setInterval(() => {
   }
 });
 
-test('a visitor over the input rate is slowed down and not cut off', async () => {
+test('a visitor over the input rate is slowed down and not cut off', async (t) => {
+  t.mock.timers.enable();
   const { cfg, dir, cleanup } = makeTemp();
   const fakeRpc = {
     async ping() { return { status: 'ok', rpcPort: 53831, serverPublicKey: 'bb'.repeat(32) }; },
@@ -630,14 +684,25 @@ test('a visitor over the input rate is slowed down and not cut off', async () =>
   try {
     const ws = new WebSocket(`ws://127.0.0.1:${port}/service/up/ws`);
     const got = [];
-    let closed = false;
     ws.on('message', (d) => got.push(d.length));
-    ws.on('close', () => { closed = true; });
-    await new Promise((resolve, reject) => { ws.on('open', resolve); ws.on('error', reject); });
-    const t0 = Date.now();
-    for (let i = 0; i < 4; i++) ws.send('x'.repeat(3000));       // 12 KB at 4 KB each second
-    while (got.length < 5 && !closed && Date.now() - t0 < 10_000) await new Promise((r) => setTimeout(r, 20));
-    assert.equal(closed, false, 'the visitor must not be cut off');
+    await seen(ws, 'open');
+    const [s] = progWs.sessions;
+    const sendTwo = () => { for (let i = 0; i < 2; i++) ws.send('x'.repeat(3000)); };
+
+    const over = seen(s.ws, 'message', 2);
+    sendTwo();                                                   // 6 KB at 4 KB each second
+    await over;
+    assert.equal(s.down, false, 'the visitor must not be cut off');
+
+    sendTwo();
+    const [page] = await seen(http.get({ host: '127.0.0.1', port, path: '/dev' }), 'response');
+    page.resume();
+    assert.equal(s.totalIn, 6000, 'the gateway must read no more until these bytes had their time');
+
+    while (got.length < 5) {
+      t.mock.timers.tick(5000);
+      await seen(ws, 'message');
+    }
     assert.deepEqual(got.slice(1), [3000, 3000, 3000, 3000]);    // got[0] is the handshake
     ws.close();
   } finally {

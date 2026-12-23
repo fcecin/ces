@@ -3,6 +3,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { once } from 'node:events';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -16,6 +17,7 @@ function createFakeRpcScript(dir) {
   fs.writeFileSync(p, `#!/usr/bin/env node
 import readline from 'node:readline';
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+let rest = '';
 rl.on('line', (line) => {
   if (!line.trim()) return;
   const req = JSON.parse(line);
@@ -26,12 +28,6 @@ rl.on('line', (line) => {
   if (req.method === 'crash') {
     process.exit(2);
   }
-  if (req.method === 'slow') {
-    setTimeout(() => {
-      process.stdout.write(JSON.stringify({ id: req.id, ok: true, result: { slow: true } }) + '\\n');
-    }, 120);
-    return;
-  }
   if (req.method === 'oversize') {
     process.stdout.write('x'.repeat(2048) + '\\n');
     return;
@@ -39,9 +35,10 @@ rl.on('line', (line) => {
   if (req.method === 'chunked') {
     const out = JSON.stringify({ id: req.id, ok: true, result: { msg: 'split-ok' } }) + '\\n';
     process.stdout.write(out.slice(0, 10));
-    setTimeout(() => process.stdout.write(out.slice(10)), 15);
+    rest = out.slice(10);
     return;
   }
+  if (req.method === 'rest') process.stdout.write(rest);
   if (req.method === 'fail') {
     process.stdout.write(JSON.stringify({
       id: req.id,
@@ -67,7 +64,7 @@ test('RpcWorker reuses child, handles split chunks, enforces maxPending RPC_BUSY
     name: 'test-rpc',
     cesh: script,
     args: [],
-    backoffBaseMs: 25,
+    backoffBaseMs: 5,
     backoffMaxMs: 100,
     maxPending: 2,
     maxLineBytes: 512,
@@ -76,13 +73,16 @@ test('RpcWorker reuses child, handles split chunks, enforces maxPending RPC_BUSY
 
   try {
     const r1 = await worker.call('echo', { msg: 'one' });
-    const r2 = await worker.call('chunked', {});
+    const chunked = worker.call('chunked', {});
+    await once(worker.child.stdout, 'data');
+    await worker.call('rest', {});
+    const r2 = await chunked;
     assert.equal(r1.echo, 'one');
     assert.equal(r2.msg, 'split-ok');
 
     // maxPending = 2: 3rd concurrent call fails fast with RPC_BUSY instead of deadlocking stdin.
-    const s1 = worker.call('slow', {});
-    const s2 = worker.call('slow', {});
+    const s1 = worker.call('echo', { msg: 'first' });
+    const s2 = worker.call('echo', { msg: 'second' });
     await assert.rejects(
       () => worker.call('echo', { msg: 'overflow' }),
       (err) => err.code === 'RPC_BUSY' && err.preExec === true,
@@ -133,19 +133,24 @@ const out = (o) => process.stdout.write(JSON.stringify(o) + '\\n');
 const page = Buffer.from('HTTP/1.1 200 OK\\r\\nContent-Length: 2\\r\\n\\r\\nok').toString('base64');
 let running = 0;
 const line = [];
-function pump() {
-  while (running < 8 && line.length) {
-    const r = line.shift();
-    running++;
-    setTimeout(() => {
-      running--;
-      out({ id: r.id, ok: true, result: { response_b64: page } });
-      pump();
-    }, r.params.target === '/p/slow' ? 3000 : 5);
+let free;
+const freed = new Promise((r) => { free = r; });
+async function answer(r) {
+  running++;
+  if (r.params.target === '/p/slow') {
+    process.stderr.write('holds a lane\\n');
+    await freed;
   }
+  running--;
+  out({ id: r.id, ok: true, result: { response_b64: page } });
+  pump();
+}
+function pump() {
+  while (running < 8 && line.length) answer(line.shift());
 }
 readline.createInterface({ input: process.stdin }).on('line', (l) => {
   const r = JSON.parse(l);
+  if (r.method === 'free') return free();
   if (r.method === 'lua_http') { line.push(r); return pump(); }
   if (r.method === 'service_resolve') {
     return out({ id: r.id, ok: true, result: {
@@ -159,7 +164,15 @@ readline.createInterface({ input: process.stdin }).on('line', (l) => {
   const cfg = validateConfig({
     listen: '127.0.0.1:0', cache_dir: path.join(dir, 'cache'), cesh: script, wallet: '/dev/null',
   });
-  const gw = createGateway(cfg, { log: () => {} });
+  let held = 0;
+  let allHeld;
+  const eightHeld = new Promise((resolve, reject) => {
+    allHeld = resolve;
+    setTimeout(() => reject(new Error(`the slow service holds ${held} lanes, not 8`)), 30_000).unref();
+  });
+  const gw = createGateway(cfg, {
+    log: (l) => { if (l.endsWith('holds a lane') && ++held === 8) allHeld(); },
+  });
   const { port } = await gw.listen();
   const get = (p) => new Promise((resolve, reject) => {
     http.get({ host: '127.0.0.1', port, path: p }, (res) => {
@@ -169,10 +182,9 @@ readline.createInterface({ input: process.stdin }).on('line', (l) => {
   });
   try {
     const slow = Array.from({ length: 12 }, (_, i) => get(`/service/%2Fp%2Fslow/${i}`));
-    await new Promise((r) => setTimeout(r, 400));
-    const t0 = Date.now();
-    assert.equal(await get('/service/%2Fp%2Ffast/'), 200);
-    assert.ok(Date.now() - t0 < 1500, `the fast service waited ${Date.now() - t0} ms for the slow one`);
+    await eightHeld;
+    assert.equal(await get('/service/%2Fp%2Ffast/'), 200, 'the fast service must not wait for the slow one');
+    for (const w of gw.rpc.http) w.child?.stdin.write('{"method":"free"}\n');
     await Promise.all(slow);
   } finally {
     await gw.close();
