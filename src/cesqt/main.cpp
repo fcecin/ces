@@ -2770,6 +2770,18 @@ private:
   uint64_t buyAmount_ = 0;
 };
 
+// The bytes of a hex text. Spaces, line ends, ':' and '-' can stand between
+// the digits. QByteArray::fromHex drops each other character and moves the
+// digits, so a typing mistake would give other bytes and no error.
+static QByteArray hexToBytes(QString text) {
+  text.remove(QRegularExpression("[\\s:-]"));
+  if (text.size() % 2 != 0)
+    throw std::runtime_error("hex needs two digits for each byte");
+  const ces::Bytes raw = ces::parseHex(text.toStdString());
+  return QByteArray(reinterpret_cast<const char*>(raw.data()),
+                    static_cast<qsizetype>(raw.size()));
+}
+
 // =============================================================================
 // AssetsWidget — tracked assets management
 // =============================================================================
@@ -2864,8 +2876,11 @@ public:
     auto* updateRow = new QHBoxLayout;
     updateRow->addWidget(new QLabel("Update:"));
     updateContentEdit_ = new QLineEdit;
-    updateContentEdit_->setPlaceholderText("New content (text or hex)");
+    updateContentEdit_->setPlaceholderText(
+      "New content (text, or 64 hex digits for 32 bytes)");
     updateRow->addWidget(updateContentEdit_);
+    updateHexCheck_ = new QCheckBox("Binary input (hex)");
+    updateRow->addWidget(updateHexCheck_);
     auto* updateBtn = new QPushButton("Update Content");
     connect(updateBtn, &QPushButton::clicked,
       this, &AssetsWidget::onUpdateContent);
@@ -3101,7 +3116,14 @@ private slots:
 
     ces::AssetData content;
     try {
-      content = ces::parseAssetContent(contentStr.toStdString());
+      if (updateHexCheck_->isChecked()) {
+        const QByteArray raw = hexToBytes(contentStr);
+        if (raw.size() > 210) throw std::runtime_error("Content hex too long (max 210 bytes)");
+        content.fill(0);
+        memcpy(content.data(), raw.data(), raw.size());
+      } else {
+        content = ces::parseAssetContent(contentStr.toStdString());
+      }
     } catch (std::exception& e) {
       setStatus(QString("Parse error: %1").arg(e.what()), "#f44747");
       return;
@@ -3315,6 +3337,7 @@ private:
   // Action fields
   QSpinBox* fundDaysSpin_ = nullptr;
   QLineEdit* updateContentEdit_ = nullptr;
+  QCheckBox* updateHexCheck_ = nullptr;
   QLineEdit* priceEdit_ = nullptr;
   QLineEdit* giveDestEdit_ = nullptr;
 
@@ -3585,18 +3608,6 @@ private:
 
   void log(const QString& msg) {
     if (console_) console_->appendLog(msg);
-  }
-
-  // The bytes of a hex text. Spaces, line ends, ':' and '-' can stand between
-  // the digits. QByteArray::fromHex drops each other character and moves the
-  // digits, so a typing mistake would give other bytes and no error.
-  static QByteArray hexToBytes(QString text) {
-    text.remove(QRegularExpression("[\\s:-]"));
-    if (text.size() % 2 != 0)
-      throw std::runtime_error("hex needs two digits for each byte");
-    const ces::Bytes raw = ces::parseHex(text.toStdString());
-    return QByteArray(reinterpret_cast<const char*>(raw.data()),
-                      static_cast<qsizetype>(raw.size()));
   }
 
 
