@@ -519,6 +519,24 @@ int lua_ces_hyle_net_tick(lua_State* L) {
   bool prog = g_hyle_node->pump();
   const bool pending = g_hyle_node->app().mempool().size() > 0;
   const auto now = std::chrono::steady_clock::now();
+  // First, or each block of an idle chain starts the next one at once.
+  if (g_hyle_node->height() != g_hyle_net_last_h) {
+    g_hyle_net_last_h = g_hyle_node->height();
+    g_hyle_net_last_commit = now;
+    g_hyle_net_last_step = now;
+    // Refresh the transport peers from the LIVE validator set so membership changes (add/remove)
+    // route consensus correctly -- a newly added validator starts receiving, a removed one stops.
+    if (g_hyle_net_tp && g_hyle_key) {
+      const auto set = g_hyle_node->node().validators_for(g_hyle_node->height() + 1);
+      g_hyle_net_tp->peers.clear();
+      for (const auto& v : set) {
+        hyle::PubKey pk{};
+        std::memcpy(pk.data(), v.public_key.data(), 32);
+        if (std::memcmp(pk.data(), g_hyle_key->pub.data(), 32) != 0)
+          g_hyle_net_tp->peers.push_back(pk);
+      }
+    }
+  }
   const bool paced =
       std::chrono::duration_cast<std::chrono::milliseconds>(now - g_hyle_net_last_commit).count() >=
       static_cast<long long>(g_hyle_net_pace_ms);
@@ -543,23 +561,6 @@ int lua_ces_hyle_net_tick(lua_State* L) {
       250) {
     g_hyle_node->request_sync();
     g_hyle_net_last_syncreq = now;
-  }
-  if (g_hyle_node->height() != g_hyle_net_last_h) {
-    g_hyle_net_last_h = g_hyle_node->height();
-    g_hyle_net_last_commit = now;
-    g_hyle_net_last_step = now;
-    // Refresh the transport peers from the LIVE validator set so membership changes (add/remove)
-    // route consensus correctly -- a newly added validator starts receiving, a removed one stops.
-    if (g_hyle_net_tp && g_hyle_key) {
-      const auto set = g_hyle_node->node().validators_for(g_hyle_node->height() + 1);
-      g_hyle_net_tp->peers.clear();
-      for (const auto& v : set) {
-        hyle::PubKey pk{};
-        std::memcpy(pk.data(), v.public_key.data(), 32);
-        if (std::memcmp(pk.data(), g_hyle_key->pub.data(), 32) != 0)
-          g_hyle_net_tp->peers.push_back(pk);
-      }
-    }
   }
   const auto since = [now](std::chrono::steady_clock::time_point t) {
     return std::chrono::duration_cast<std::chrono::milliseconds>(now - t).count();

@@ -817,6 +817,17 @@ BOOST_AUTO_TEST_CASE(NetAStrangerCannotHoldTheTimeouts) {
   BOOST_TEST(nc.waitBlocks(0, 8), "the chain stood while a stranger sent noise");
 }
 
+// An idle chain makes one block for each block_pace_ms, and not a pair.
+BOOST_AUTO_TEST_CASE(NetAnIdleChainKeepsItsPace) {
+  NetChain nc(2, -1, 0, 10, 0, "block_pace_ms = 150\n");
+  const auto t0 = std::chrono::steady_clock::now();
+  const uint64_t h0 = nc.heightOf(0);
+  BOOST_REQUIRE(waitUntil([&] { return nc.heightOf(0) >= h0 + 7; }));
+  const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now() - t0).count();
+  BOOST_TEST(took >= 6 * 150);  // seven blocks, less the open pace
+}
+
 // Many large entries at the same moment are more than one message of the peer mesh. They go into
 // several blocks, and each of them reaches each node.
 BOOST_AUTO_TEST_CASE(NetLargeEntriesAtOnceAllCommit) {
