@@ -536,6 +536,9 @@ struct Instance : std::enable_shared_from_this<Instance> {
   size_t outboxBytes = 0;    // the sum of the outbox
   bool readPaused = false;   // no read is armed (see kMaxOutboxBytes)
   bool writing = false;
+  // The child closed its end. Nothing goes out any more, and the reader takes
+  // what the child wrote before.
+  bool writeEnded = false;
   // Inbound-frame read state.
   std::array<uint8_t, 4> rxLenBuf{};
   ces::Bytes rxBodyBuf;
@@ -1221,7 +1224,7 @@ void enqueueOutbound(std::shared_ptr<Instance> inst,
     enqueueWorkerFrame(inst->worker, std::move(wf));
     return;
   }
-  if (!inst->peer) return;
+  if (!inst->peer || inst->writeEnded) return;
   inst->outboxBytes += frame->size();
   inst->outbox.push_back(std::move(frame));
   kickOutboundIfIdle(inst);
@@ -1233,9 +1236,12 @@ void kickOutboundIfIdle(std::shared_ptr<Instance> inst) {
   if (inst->outbox.empty()) return;
   inst->writing = true;
   auto head = inst->outbox.front();
+  // Hold the socket for the whole write. A large frame goes out in steps, and
+  // teardownInstance() can drop inst->peer between two of them.
+  auto sock = inst->peer;
   boost::asio::async_write(
-    *inst->peer, boost::asio::buffer(*head),
-    [inst, head](const boost::system::error_code& ec, std::size_t) {
+    *sock, boost::asio::buffer(*head),
+    [inst, sock, head](const boost::system::error_code& ec, std::size_t) {
       inst->writing = false;
       if (!inst->outbox.empty()) {
         inst->outboxBytes -= inst->outbox.front()->size();
@@ -1244,8 +1250,17 @@ void kickOutboundIfIdle(std::shared_ptr<Instance> inst) {
       if (ec) {
         LOGDEBUG << "ipc write failed"
                  << VAR(inst->pid) << SVAR(ec.message());
-        killByPid(*inst->owner, inst->pid);
-        return;
+        // The child ended. Its last frames can still be in the socket, so the
+        // reader ends the instance after them.
+        const bool childEnded = ec == boost::asio::error::broken_pipe ||
+                                ec == boost::asio::error::connection_reset;
+        if (!childEnded) {
+          killByPid(*inst->owner, inst->pid);
+          return;
+        }
+        inst->writeEnded = true;
+        inst->outbox.clear();
+        inst->outboxBytes = 0;
       }
       if (inst->readPaused && inst->outboxBytes <= kMaxOutboxBytes) {
         inst->readPaused = false;
@@ -1353,7 +1368,8 @@ void fundingWorker(std::shared_ptr<Instance> inst, uint16_t corr,
     LOGDEBUG << "ext funding: transfer to " << destServer
              << " failed; refunded " << amount;
   try {
-    boost::asio::post(instExecutor(*inst), [inst, corr, granted]() {
+    // Not instExecutor(): the rpc thread can drop inst->peer at this moment.
+    boost::asio::post(server->_rpcTaskIOExecutor(), [inst, corr, granted]() {
       ces::Bytes tail;
       ces::Buffer::put<uint64_t>(tail, granted);
       sendApiReplyWithBody(inst, corr, kApiStatusOk, tail);

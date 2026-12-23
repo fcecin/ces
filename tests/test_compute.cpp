@@ -305,6 +305,47 @@ BOOST_FIXTURE_TEST_CASE(AnswersOfAnotherInstanceAreIgnored, TestIsTheChildFixtur
   caller.disconnect();
 }
 
+// What a program wrote before its end counts, also when the server answers it in
+// that moment. Here it makes a host call, answers a paid call, and ends.
+BOOST_FIXTURE_TEST_CASE(TheLastFramesOfAProgramCount, TestIsTheChildFixture) {
+  constexpr uint8_t kApiCall = 0x02, kCallIn = 0x1c, kResult = 0x1d, kReply = 0x1f, kGo = 0x21;
+  auto child = std::make_unique<ChildSocket>();
+  const uint64_t pid = launch(*child);
+  CesComputeClient caller;
+  caller.setServerPubkey(server->_serverKeyPair().getPublicKeyAsHash());
+  CES_REQUIRE_OK(caller.connect("localhost", rpcPort, otherKey));
+  ces::Bytes reply;
+  auto called = std::async(std::launch::async,
+                           [&] { return caller.call(pid, 1000, {}, reply); });
+  ces::Bytes last = child->recv(kCallIn, 0);
+  BOOST_REQUIRE_GT(last.size(), 8u);
+  last.resize(8);   // the id of the call
+  ces::Bytes start = last;
+  start.push_back(0);
+  BOOST_REQUIRE(child->send(kResult, 0, start));
+  BOOST_REQUIRE(!child->recv(kGo, 0).empty());
+
+  // The server reads the frames after the end of the program.
+  std::promise<void> held, ended;
+  boost::asio::post(server->_rpcTaskIOExecutor(), [&] {
+    held.set_value();
+    ended.get_future().wait();
+  });
+  held.get_future().wait();
+  const ces::Bytes randomBytes{0x02, 0x02, 0, 1};
+  const std::string text = "the last words";
+  last.insert(last.end(), text.begin(), text.end());
+  BOOST_CHECK(child->send(kApiCall, 1, randomBytes));
+  BOOST_CHECK(child->send(kReply, 0, last));
+  child.reset();
+  ended.set_value();
+
+  CES_CHECK_OK(called.get());
+  BOOST_CHECK_EQUAL(std::string(reply.begin(), reply.end()), text);
+  BOOST_CHECK(waitInstanceGone(*server, pid));
+  caller.disconnect();
+}
+
 BOOST_AUTO_TEST_CASE(LaunchKillRoundTrip) {
   CES_REQUIRE_OK(createSource(ownerKey, ownerPath, 1'000'000));
 
