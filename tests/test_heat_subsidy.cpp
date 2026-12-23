@@ -140,4 +140,28 @@ BOOST_AUTO_TEST_CASE(State_PersistsAndCoolsForDowntime) {
   fs::remove_all(dir, ec);
 }
 
+// A save on a full disk leaves the old state file, and the stop saves again. So a restart
+// does not give the budget away a second time.
+BOOST_AUTO_TEST_CASE(State_SurvivesAFullDisk) {
+  fs::path dir = makeUniqueTempDir("heatsub_full");
+  const auto cfg =
+      cfgOf(1'000'000, 1000, 1, (dir / "think_subsidy.state").string());
+  Clock c;
+  const auto afterAStart = [&] { return HeatSubsidy(cfg, c.fn()).heat(); };
+  uint64_t saved = 0, later = 0;
+  {
+    HeatSubsidy s(cfg, c.fn());
+    s.reserve(800'000, saved);
+    {
+      FullDisk full;
+      s.reserve(1'000, later);   // its save fails
+    }
+    BOOST_CHECK_GT(later, 0u);
+    BOOST_CHECK_EQUAL(afterAStart(), saved);   // the server crashed
+  }
+  BOOST_CHECK_EQUAL(afterAStart(), saved + later);   // it stopped, with space on the disk
+  boost::system::error_code ec;
+  fs::remove_all(dir, ec);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

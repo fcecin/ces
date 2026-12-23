@@ -29,6 +29,10 @@ HeatSubsidy::HeatSubsidy(Config cfg, std::function<uint64_t()> nowUs)
   }
 }
 
+HeatSubsidy::~HeatSubsidy() {
+  if (enabled_) saveLocked();
+}
+
 void HeatSubsidy::coolLocked() {
   const uint64_t now = now_();
   if (now <= lastUs_) return;
@@ -54,6 +58,7 @@ void HeatSubsidy::saveLocked() {
     if (!f) return;
     f.precision(17);
     f << heat_ << " " << lastUs_ << "\n";
+    f.flush();   // a full disk shows only here
     if (!f.good()) return;
   }
   std::error_code ec;

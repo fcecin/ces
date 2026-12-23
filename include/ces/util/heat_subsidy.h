@@ -10,9 +10,10 @@
 // of length T the total subsidy is at most budget + T * budget / tau, for any
 // pattern of use. That is the most the operator can lose.
 //
-// The heat is saved to a state file after each change. With no state file
-// (the first start ever) the service starts at rest (H = 0). On a restart the
-// saved heat cools for the time the server was down.
+// The heat is saved to a state file after each change. It is saved again at the
+// stop, because a save on a full disk fails. With no state file (the first
+// start ever) the service starts at rest (H = 0). On a restart the saved heat
+// cools for the time the server was down.
 
 #pragma once
 
@@ -35,6 +36,7 @@ class HeatSubsidy {
 
   explicit HeatSubsidy(Config cfg,
                        std::function<uint64_t()> nowUs = nullptr);
+  ~HeatSubsidy();
 
   bool enabled() const { return enabled_; }
 
