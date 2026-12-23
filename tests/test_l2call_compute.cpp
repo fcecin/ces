@@ -1146,4 +1146,28 @@ BOOST_AUTO_TEST_CASE(TheGiftExampleOfTheManualGivesOneGift) {
   BOOST_CHECK_EQUAL(balanceOf(pk), 1'000'000'000 + 1'000'000);
 }
 
+// The example of the manual that keeps a file on another server looks if the server has a
+// file store before it pays, and goes on when there is none.
+BOOST_AUTO_TEST_CASE(TheFileExampleOfTheManualLooksBeforeItPays) {
+  const ces::man::Page* page = ces::man::Manual::builtin().find("lua/servers");
+  BOOST_REQUIRE(page);
+  const size_t from = page->body.rfind("```lua\n") + 7;
+  const std::string example = page->body.substr(from, page->body.find("\n```", from) - from + 1);
+  BOOST_REQUIRE(example.find("ces.file_client(") != std::string::npos);
+  const std::string src =
+    "ces.ping = function() return { pubkey = ces.program_pubkey(), rpc_port = 0 } end\n"
+    "ces.file_client = function() return nil, 'closed' end\n"
+    "ces.remote_account_read = function() return 0 end\n"
+    "ces.cross_transfer = function() return nil, 'it paid first' end\n" + example;
+  const std::string path = "/h/" + myHex() + "/far.lua";
+  deploy(path, src);
+  const uint64_t pid = launch(path);
+
+  for (int i = 0; i < 2; ++i) {   // the second call shows that the program still runs
+    ces::Bytes reply;
+    CES_REQUIRE_OK(callVerb(pid, 0, "peer.example:53830", reply));
+    BOOST_CHECK_EQUAL(std::string(reply.begin(), reply.end()), "no file store there: closed");
+  }
+}
+
 BOOST_AUTO_TEST_SUITE_END()

@@ -162,11 +162,14 @@ local function fund(server, amount)
 end
 
 function on_l2call(memo)
-  local bal, err = fund(memo, 200000000)   -- 2 credits
-  if not bal then return err end
-  local info = ces.ping(memo)
+  local info, gone = ces.ping(memo)
+  if not info then return "no server: " .. gone end
   local host = memo:match("^(.*):%d+$")
-  local fc = ces.file_client(host .. ":" .. info.rpc_port, info.pubkey)
+  local fc, why = ces.file_client(host .. ":" .. info.rpc_port, info.pubkey)
+  if not fc then return "no file store there: " .. tostring(why) end
+  -- Pay only now: the credits are of no use on a server that keeps no files.
+  local bal, err = fund(memo, 200000000)   -- 2 credits
+  if not bal then fc:close() return err end
   local path = "/h/" .. hex(me) .. "/hello.txt"
   fc:delete(path)
   local fb, e = fc:create(path, 5, 0, 100000000)   -- the program key pays there
