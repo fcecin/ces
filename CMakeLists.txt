@@ -495,8 +495,7 @@ endif()  # NOT CES_CLIENT_ONLY: server, tools, cesluajitd, cesluaworkerd, and Lu
 # via corrosion) and builds hyle (core) + hyle_services (the node facilities: kv +
 # the a/e economy + mempool + the consensus-drive runtime; embedded, it builds the
 # libs only, not morphe's CLI or tests). cesluajitd links hyle_services (which
-# PUBLIC-links core), so the C++ side can drive a blockchain node over its own
-# transport. Wired now; unused (no #include) until cesluajitd starts using it.
+# PUBLIC-links core) and drives a node of the chain behind ces.hyle.
 option(CES_HYLE "Fetch + link the hyle consensus engine (core + services) into cesluajitd and cesh" OFF)
 if(CES_HYLE)
   FetchContent_Declare(
