@@ -295,6 +295,8 @@ BOOST_AUTO_TEST_CASE(TheCreditsPageNamesTheAssetPrices) {
     found = true;
     BOOST_CHECK(contains(p.body, "--price"));
     BOOST_CHECK(contains(p.body, "asset buy"));
+    // `asset update` needs the content too, so it is no command for the price alone.
+    BOOST_CHECK(!contains(p.body, "asset update <id> --price"));
   }
   BOOST_CHECK(found);
 }

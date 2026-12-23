@@ -29,7 +29,10 @@ The output of the commands also shows raw units, for example
 The price of an asset is a number of whole credits, in the commands and in their
 output:
 
-- `cesh asset update <id> --price <credits>` and `cesh asset meta <id> --price <credits>`.
+- `cesh asset meta <id> --price <credits>`: offer the asset. The price 0 takes it
+  off sale.
+- `cesh asset update <id> --content <text> --price <credits>`: write a new content
+  too. With no `--price`, the asset is off sale after it.
 - `cesh asset buy <id> --amount <credits>`: the most that you pay. The server takes the
   price of the asset, if it is not above this.
 
