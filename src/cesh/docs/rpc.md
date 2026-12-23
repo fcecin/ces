@@ -96,7 +96,7 @@ the next request connects again.
 | `compute_kill` | yes | `pid` | `pid`, `killed` |
 | `lua_http` | yes | `target` or `pid`, `request` or `request_b64`, `max_response_bytes` | `response_b64`, `bytes` |
 | `think` | yes | `prompt`, `file` | `text`, `charged`, `usage`, `limits`, and `file_error` with a file |
-| `mail_send` | yes | `to`, `subject`, `body` or `body_b64`, `attach` (a file with a price: its owner only) | `sent` |
+| `mail_send` | yes | `to` (one address, with no name), `subject`, `body` or `body_b64`, `attach` (a file with a price: its owner only) | `sent` |
 
 - `to` of `transfer` is a public key, `@N` or a key name. For a name you pay one
   query fee more, and the server signs which key has it. The answer of

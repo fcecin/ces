@@ -258,6 +258,18 @@ BOOST_AUTO_TEST_CASE(ACopyOfASendDoesNothing) {
   cpc.disconnect();
 }
 
+// The relay takes one plain address. Each other form is refused before the fee.
+BOOST_AUTO_TEST_CASE(Submit_OnlyOnePlainAddress) {
+  const int64_t before = balance();
+  for (const char* to : {"Ana <ana@example.com>", "<ana@example.com>", "ana@example.com ",
+                         "ana@example.com, ben@example.com", "ana@example.com;ben@example.com"})
+    BOOST_CHECK_MESSAGE(mail()->mailSubmit(me(), to, "Hi", "Body", "") == CES_ERROR_BAD_INPUT, to);
+  BOOST_CHECK_EQUAL(balance(), before);
+  CES_CHECK_OK(mail()->mailSubmit(me(), "ana.b+c@mail.example.com", "Hi", "Body", ""));
+  std::lock_guard<std::mutex> lk(rec.mu);
+  BOOST_CHECK_EQUAL(rec.last.to, "ana.b+c@mail.example.com");
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 BOOST_FIXTURE_TEST_SUITE(MailTooBigTests, MailTinyMaxFixture)

@@ -150,9 +150,9 @@ uint8_t MailHandler::mailSubmit(const minx::Hash& payer, const std::string& to,
                                 const std::string& attachmentPath,
                                 uint64_t keep, const minx::Hash* reader) {
   const auto& cfg = server_->_config();
-  // smtpSend refuses a line break in a header field, so say it here, before
-  // the fee.
-  if (to.find_first_of("\r\n") != std::string::npos ||
+  // smtpSend refuses a line break in a header field, and a relay takes one plain
+  // address, with no name. Say it here, before the fee.
+  if (to.find_first_of("\r\n\t ,;<>") != std::string::npos ||
       subject.find_first_of("\r\n") != std::string::npos)
     return CES_ERROR_BAD_INPUT;
   const bool hasAtt = !attachmentPath.empty();

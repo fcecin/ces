@@ -1000,7 +1000,8 @@ int ceshRun(int argc, char* argv[]) {
 
   auto* cmd_msend = cmd_mail->add_subcommand(
     "send", "Relay one email. Charges (burns) a per-MB fee from the signer.");
-  cmd_msend->add_option("--to", mail_to_arg, "Recipient address")->required();
+  cmd_msend->add_option("--to", mail_to_arg,
+                        "One address, with no name: ana@example.com")->required();
   cmd_msend->add_option("--subject", mail_subject_arg, "Subject line");
   cmd_msend->add_option("--in", mail_in_arg,
                         "Body (repeatable): text, text:T, hex:XX, file:path")
