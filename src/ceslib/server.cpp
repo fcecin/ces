@@ -6434,6 +6434,19 @@ void CesServer::deployBuiltinVmPrograms() {
   HashPrefix serverOwner =
     Account::getMapKey(serverKeyPair_.getPublicKeyAsHash());
 
+  // The asset still belongs to the key of the last start. After a change of the key,
+  // the account of the old one is an ordinary account with the balance of a server,
+  // for everybody who has that key. No user comes near half of this balance.
+  const ActiveAsset last = assets_.get(key);
+  if (last.exists() && last.getOwnerId() != serverOwner) {
+    ActiveAccount old = accounts_.get(last.getOwnerId());
+    if (old.balance() > int64_t(1) << 45) {
+      LOGWARNING << "the server has a new key, the account of its old key ends"
+                 << VAR(old.balance());
+      old.debitBill(static_cast<uint64_t>(old.balance()));
+    }
+  }
+
   // Canonical state: server-owned, current bytecode, max days, no
   // private/asset-owned/immutable bits, no price. Same struct on
   // first boot, on every subsequent boot, and after any squat.

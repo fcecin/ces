@@ -1001,4 +1001,31 @@ BOOST_AUTO_TEST_CASE(ARefusedRequestWithNoNumberIsFree) {
   BOOST_CHECK_EQUAL(server->_balanceOf(sk), 5000);
 }
 
+// After a change of the server key, the account of the old key does not keep the
+// balance of a server. Whoever has the old key could spend it.
+BOOST_AUTO_TEST_CASE(ANewServerKeyEndsTheAccountOfTheOldOne) {
+  const fs::path dir = makeUniqueTempDir("ces_new_key");
+  minx::Hash oldPriv; oldPriv.fill(0x5A);
+  minx::Hash newPriv; newPriv.fill(0x5B);
+  const minx::Hash oldKey = KeyPair(oldPriv).getPublicKeyAsHash();
+  const minx::Hash user = KeyPair().getPublicKeyAsHash();
+  {
+    CesServer srv(makeTestConfig(dir, oldPriv, 0));
+    BOOST_REQUIRE(srv.start(0) > 0);
+    srv._brr(user, 1'000'000'000);
+    srv._drainLogic();
+    BOOST_REQUIRE_EQUAL(srv._balanceOf(oldKey), int64_t(1) << 46);
+    srv.stop();
+  }
+  CesServer srv(makeTestConfig(dir, newPriv, 0));
+  BOOST_REQUIRE(srv.start(0) > 0);
+  srv._drainLogic();
+  BOOST_CHECK(!srv._accountExists(oldKey));
+  BOOST_CHECK_EQUAL(srv._balanceOf(user), 1'000'000'000);
+  BOOST_CHECK_EQUAL(srv._getTotalCredits(), 1'000'000'000);
+  srv.stop();
+  boost::system::error_code ec;
+  fs::remove_all(dir, ec);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
