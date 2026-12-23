@@ -253,6 +253,15 @@ bool writeAllStdoutRaw(const void* buf, std::size_t len) {
   return true;
 }
 
+bool stdoutReaderGone() {
+#ifdef _WIN32
+  return false;
+#else
+  pollfd p{STDOUT_FILENO, 0, 0};   // poll reports these events without a request
+  return ::poll(&p, 1, 0) > 0 && (p.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0;
+#endif
+}
+
 bool replaceFileAtomic(const std::filesystem::path& tmp,
                        const std::filesystem::path& dst,
                        std::error_code& ec) {

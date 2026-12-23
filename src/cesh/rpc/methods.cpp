@@ -2,6 +2,7 @@
 
 #include "common.h"
 #include "disk_file.h"
+#include "platform.h"
 
 #include <ces/alias.h>
 #include <ces/account.h>
@@ -212,11 +213,14 @@ json::object mine(Session& s, Params& p) {
   uint64_t shares = 0, credit = 0;
   bool submitted = false;
   std::string stopped;
-  auto goOn = [&] { return !stopMining && s.left() > Clock::duration::zero(); };
+  // The program ends, or nobody reads the reply any more. The end of stdin alone is no reason: a
+  // script closes stdin and waits for the reply.
+  auto ending = [] { return stopMining || platform::stdoutReaderGone(); };
+  auto goOn = [&] { return !ending() && s.left() > Clock::duration::zero(); };
   // The first request of a session builds the dataset. When its time is over, the
   // build goes on, and the next request finds it.
   if (!cc.preparePoWEngine(goOn))
-    stopped = stopMining ? "SHUTDOWN" : goOn() ? "UNREACHABLE" : "TIMEOUT";
+    stopped = ending() ? "SHUTDOWN" : goOn() ? "UNREACHABLE" : "TIMEOUT";
   while (shares < count && stopped.empty()) {
     MineResult r;
     try {
@@ -224,16 +228,14 @@ json::object mine(Session& s, Params& p) {
           cc, 1, {}, threads,
           [&](int status) {
             submitted = true;
-            if (status != minx::MINX_SOLUTION_SPENT &&
-                (stopMining || s.left() <= Clock::duration::zero()))
-              throw Stopped{};
+            if (status != minx::MINX_SOLUTION_SPENT && !goOn()) throw Stopped{};
           },
           [&](uint64_t) {
-            if (stopMining || s.left() <= Clock::duration::zero()) throw Stopped{};
+            if (!goOn()) throw Stopped{};
           },
           window);
     } catch (const Stopped&) {
-      stopped = stopMining ? "SHUTDOWN" : "TIMEOUT";
+      stopped = ending() ? "SHUTDOWN" : "TIMEOUT";
       break;
     }
     if (r.success) {

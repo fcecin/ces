@@ -65,6 +65,10 @@ std::string readSecretLine(const std::string& prompt);
 std::ptrdiff_t readStdinRaw(void* buf, std::size_t len);
 bool writeAllStdoutRaw(const void* buf, std::size_t len);
 
+// True when stdout is a pipe or a socket and nobody reads it any more. False
+// for a file and for an open terminal, and always on Windows.
+bool stdoutReaderGone();
+
 // Replace `dst` with `tmp` (overwriting an existing `dst` reliably on both
 // POSIX and Windows/MinGW-w64).
 bool replaceFileAtomic(const std::filesystem::path& tmp,

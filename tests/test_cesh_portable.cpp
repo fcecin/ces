@@ -20,6 +20,10 @@
 #include <boost/asio/io_context.hpp>
 #include <boost/test/unit_test.hpp>
 
+#ifndef _WIN32
+#include <unistd.h>
+#endif
+
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -282,6 +286,27 @@ BOOST_AUTO_TEST_CASE(PlatformHelpers_BasicInvariants) {
   const std::string hint = ces::platform::envExportHint("CESH_SERVER", "example.org:53830");
   BOOST_CHECK(hint.find("CESH_SERVER=example.org:53830") != std::string::npos);
 }
+
+#ifndef _WIN32
+// `cesh rpc` stops its search when nobody reads its replies any more.
+BOOST_AUTO_TEST_CASE(PlatformHelpers_StdoutReaderGone) {
+  int fds[2];
+  BOOST_REQUIRE_EQUAL(::pipe(fds), 0);
+  const int saved = ::dup(STDOUT_FILENO);
+  BOOST_REQUIRE_GE(saved, 0);
+  std::cout.flush();
+  std::fflush(stdout);
+  ::dup2(fds[1], STDOUT_FILENO);
+  const bool whileRead = ces::platform::stdoutReaderGone();
+  ::close(fds[0]);
+  const bool afterwards = ces::platform::stdoutReaderGone();
+  ::dup2(saved, STDOUT_FILENO);
+  ::close(saved);
+  ::close(fds[1]);
+  BOOST_CHECK(!whileRead);
+  BOOST_CHECK(afterwards);
+}
+#endif
 
 // The error about a key that cannot be read never shows the key. The error goes
 // to logs, to the caller of `cesh rpc` and into the conversation of `cesh chat`.
