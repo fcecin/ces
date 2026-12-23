@@ -371,6 +371,25 @@ BOOST_AUTO_TEST_CASE(Wallet_KeyWith0xInFront) {
   BOOST_CHECK_EQUAL(w.size(), 2);
 }
 
+static std::string inCapitals(std::string s) {
+  for (char& c : s) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+  return s;
+}
+
+// One key has more than one text. An import finds each of them.
+BOOST_AUTO_TEST_CASE(Wallet_OneKeyHasMoreTexts) {
+  const ces::KeyPair ed;
+  const ces::KeyPair secp(ces::KeyAlgo::SECP256K1);
+  ces::Wallet w;
+  w.loadFromString(ed.getPrivateKeyHexStr() + ":01" + secp.getPrivateKeyHexStr());
+  BOOST_REQUIRE_EQUAL(w.size(), 2);
+  BOOST_CHECK(!w.addKey(inCapitals(ed.getPrivateKeyHexStr())));
+  BOOST_CHECK(!w.addKey("00" + ed.getPrivateKeyHexStr()));
+  BOOST_CHECK(!w.addKey("01" + inCapitals(secp.getPrivateKeyHexStr())));
+  BOOST_CHECK(w.addKey("01" + ed.getPrivateKeyHexStr()));   // the other algorithm, so another key
+  BOOST_CHECK_EQUAL(w.size(), 3);
+}
+
 // Text with only zeros after it is shown as text. With any other byte after it, the
 // full content is shown as hex, so nothing is hidden.
 BOOST_AUTO_TEST_CASE(AssetContent_DisplayHidesNothing) {
