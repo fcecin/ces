@@ -497,7 +497,7 @@ Two output modes: default is human (headers plus aligned fields). Global `-q`/`-
 
 `cesh --help-all` for the full verb list. Server: `--server host:port` or `$CESH_SERVER`. Wallet priority: `--wallet PATH` over `$CESH_WALLET` (inline, colon-separated keys, the format `cesh keys export` emits, NOT a path) over `~/.cesh/CESH_WALLET`. `@N` selects a 0-based key index within the wallet.
 
-cesqt: Qt6 GUI wrapping cesh verbs. 11 tabs (Wallet/Account/Transfer/Mining/Create/Assets/Market/Keys/Servers/Console/About). Localhost JSON-RPC (`rpcserver.cpp`, port 21008) for browser apps with per-origin sandboxed keys. Built when the `CESQT` CMake option is enabled.
+cesqt: Qt6 GUI wrapping cesh verbs. 11 tabs (Wallet/Account/Transfer/Mining/Create/Assets/Market/Keys/Servers/Console/About). Localhost JSON-RPC (`rpcserver.cpp`, port 21008) for browser apps with per-origin sandboxed keys. Built when CMake finds Qt6 (`cmake/QtDiscovery.cmake`), and not with `CES_CLIENT_ONLY`.
 
 cesproxy: TCP/UDP proxy for non-UDP clients. `CesProxy` is a `MinxProxy` subclass plus wire-level validation.
 
