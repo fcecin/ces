@@ -5,7 +5,7 @@ from a read-only catalog into `/s/`, enable (launch), configure, command, read
 status, disable, uninstall. The mechanism is the privileged L2 compute already in
 CES; "extension" adds a management contract on top. Not a new runtime type: the
 Compute page still shows every instance raw; the Extensions page is the `/s/`
-lifecycle lens. A plain compute program (dice) appears as an extension that
+lifecycle lens. A plain compute program (cwb) appears as an extension that
 implements none of the contract, so its management cells read N/A.
 
 ## Progress
@@ -57,13 +57,10 @@ Open follow-ups:
 Notes / decisions log:
 - Catalog lives at repo-root `extensions/` (was `src/ceslib/extensions/`).
 - No uninstall hook (decision B). No per-extension metadata files (decision A).
-- Config edits are always hot and pushed live (decision C, below).
+- A config edit takes effect at once (decision C, below).
 - `[extension]` TOML stays the boot enabled-set; the dashboard is dynamic until
   Config -> Export Config snapshots it (decision E).
-- New IPC tags 0x0d..0x11 (REGISTER/REQ/REP/CONFIG/DISABLE_SELF). Found a latent
-  pre-existing bug while picking tags: TAG_HOST_LOG and TAG_NET_USAGE are BOTH
-  0x0c, so net-usage frames are mis-dispatched as host logs. Not touched here;
-  flagged for a separate fix.
+- New IPC tags 0x0d..0x11 (REGISTER/REQ/REP/CONFIG/DISABLE_SELF).
 
 ## The contract
 
@@ -87,10 +84,10 @@ ces.extension_admin{
 ```
 
 The host invokes these callbacks over IPC only for a running `/s/` extension. A
-program that never calls `ces.extension_admin{}` (dice) is a `/s/` program with no
+program that never calls `ces.extension_admin{}` (cwb) is a `/s/` program with no
 contract: every management cell renders N/A. Unimplemented fields render N/A
 individually. (Metadata is orthogonal: a program with no contract can still set
-`CES_MANIFEST` to report name/version/description — that's exactly dice.)
+`CES_MANIFEST` to report name/version/description — that's exactly cwb.)
 
 Fields:
 - `status` fn -> map of string->string. Polled for display.
@@ -131,21 +128,21 @@ cesdk it's `project.lua`'s `title`, a free string, defaulting to `name`). They
 may differ — the dashboard shows the display name, then version, then the slug
 grayed in parens (`Full-Contract Sample v1.0 (sample.lua)`).
 
-Metadata and the runtime contract are independent axes: dice sets `CES_MANIFEST`
+Metadata and the runtime contract are independent axes: cwb sets `CES_MANIFEST`
 but calls no `ces.extension_admin`, so it shows version/description but N/A
 status/commands/config.
 
 ## C — config
 
-Config is a `string->string` map, persisted as `/s/<name>.conf` and always hot.
-On a dashboard save: write the file AND push the parsed table to the running
-extension via `on_config(cfg)`. The extension applies it however it likes
-(bind to live variables now, or stash and apply on its own trigger). No
-generation counter; the event is the signal. No forced restart. If `on_config`
-is absent, the edit still persists and applies on next launch. `on_config` also
-fires once right after launch with the current file contents, so startup and
-live-edit are one path. Reset to defaults = write `config_defaults` -> file ->
-push `on_config`.
+Config is a `string->string` map, persisted as `/s/<name>.conf`. An edit takes
+effect at once. On a dashboard save: write the file AND push the parsed table to
+the running extension via `on_config(cfg)`. The extension applies it however it
+likes (bind to live variables now, or stash and apply on its own trigger). No
+generation counter; the event is the signal. An extension without `on_config`
+gets no push, so the save restarts it at once: its connections end, and its state
+in memory is gone. `on_config` also fires once right after launch with the
+current file contents, so startup and live-edit are one path. Reset to defaults =
+write `config_defaults` -> file, then the same as a save.
 
 ## B — uninstall, no hook
 
@@ -157,8 +154,9 @@ then calls `ces.extension_admin.disable_self()`. Not a lifecycle button.
 ## D — catalog
 
 A read-only, committed directory of single-file extensions, at repo-root
-`extensions/`. Runtime path configurable (`extensions_dir`; default the shipped
-`extensions/`). Install = copy `<name>.lua` -> `/s/<name>.lua` (the existing `/s/`
+`extensions/`. A server reads it only when `extensions_dir` names it. The default
+is empty, and then the server has no catalog and the page can install nothing.
+Install = copy `<name>.lua` -> `/s/<name>.lua` (the existing `/s/`
 reconcile then stamps the sidecar and mints the program account). Uninstall =
 delete the `/s/` copy; the catalog copy persists for one-click re-install.
 
@@ -189,7 +187,7 @@ Collapsed, a row is one thin line (chevron, name, version, badge, pid, lifecycle
 buttons) with a separator -- the whole list reads as a table. Click a row to
 expand it (as tall as it needs) into status / commands / config; click again to
 collapse. Expansion is per-row and remembered across refreshes. Status refreshes
-every 3s but ONLY for expanded rows while the tab is open (a collapsed or unseen
+every 500 ms but ONLY for expanded rows while the tab is open (a collapsed or unseen
 row is never polled). The row list rebuilds only on a real state change, so the
 steady-state status tick never flickers a row or loses an open editor. The
 number of installed extensions is bounded, so this stays cheap.
@@ -197,6 +195,6 @@ number of installed extensions is bounded, so this stays cheap.
 Per row: name/version/description (catalog header or live manifest), a state badge
 (Available / Installed / Enabled), the status k/v table (or N/A), command buttons
 (or none), a config editor with Save + Reset-to-defaults, and lifecycle buttons
-(Install / Enable / Disable / Uninstall). Status polls every few seconds; every
-action hits an ExtensionManager endpoint and re-renders. Distinct from the
-Compute page, which stays the raw all-instances view.
+(Install / Enable / Disable / Uninstall). Every action hits an ExtensionManager
+endpoint and re-renders. Distinct from the Compute page, which stays the raw
+all-instances view.

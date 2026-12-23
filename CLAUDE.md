@@ -88,9 +88,11 @@ lang/               CesVM language playground: example .casm/.cesl
                     land in lang/build/ (gitignored).
 extensions/         committed catalog of operator-deployable /s/ Lua
                     extensions (dice.lua + dice.md, discovery.lua +
-                    discovery.md); the default extensions_dir. Install
-                    copies one into a server's /s/. discovery.lua is a
-                    built cesdk bundle (source: cesdk apps/discovery).
+                    discovery.md). A server lists them when its
+                    extensions_dir names this directory (default: no
+                    catalog). Install copies one into a server's /s/.
+                    discovery.lua is a built cesdk bundle (source: cesdk
+                    apps/discovery).
 loadables/          Lua files that programs run with `ces.load(path)`
                     (vs1/vs1.lua). Deployed by hand into
                     <storeDir>/s/loadables/. See loadables/README.md.
