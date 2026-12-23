@@ -2913,6 +2913,62 @@ BOOST_AUTO_TEST_CASE(AReleasedStoreStaysReleased) {
   fs::remove_all(dir);
 }
 
+// A server that reports no usage: a picture must not count by its bytes.
+BOOST_AUTO_TEST_CASE(APictureWithNoUsageReportIsNotCountedByBytes) {
+  auto dir = makeUniqueTempDir("ces_agent_estimate_");
+  CesConfig cfg;
+  cfg.dataDir = dir;
+  cfg.serverPrivKey = KeyPair::generate().getPrivateKey();
+  cfg.taskThreads = 1;
+  cfg.minAcc = 1024;
+  cfg.maxAcc = 4096;
+  cfg.minAsset = 1024;
+  cfg.maxAsset = 4096;
+  cfg.feeDiscountEnabled = false;
+  cfg.rpcAutoPort = true;
+  cfg.cesFileStoreMaxBytes = 10 * 1024 * 1024;
+  cfg.cesFileStoreDir = (dir / "files").string();
+  cfg.cesplexMounts["/ces/file/1"] = "builtin:file";
+  cfg.agent.enabled = true;
+  cfg.agent.workDir = (dir / "agent").string();
+
+  struct NoUsageBackend : ThinkBackend {
+    ThinkOutcome run(const ThinkInput&, uint32_t, const std::atomic<bool>&,
+                     const std::function<bool(std::string_view)>& onText)
+        override {
+      onText(R"({"score":10,"category":"clean","reason":"ok"})");
+      ThinkOutcome o;
+      o.status = CES_OK;
+      o.billing = ThinkOutcome::kEstimate;
+      o.chat.finishReason = "stop";
+      return o;
+    }
+  };
+
+  CesServer srv(cfg);
+  BOOST_REQUIRE_GT(srv.start(0), 0);
+  {
+    IoRunner cb;
+    KeyPair user = KeyPair::generate();
+    srv._brr(user.getPublicKeyAsHash(), 500'000'000'000LL);
+    ces::agent::ContentMonitor monitor(srv);
+    monitor._testSetTools(ces::agent::ToolCapabilities{});
+    monitor._testSetThinkBackend(std::make_shared<NoUsageBackend>());
+
+    std::string png("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR", 16);
+    png += std::string(200 * 1024, 'x');
+    putUserFile(srv, cb.io, user, "/p/photo.png", png);
+    BOOST_CHECK_EQUAL(monitor.scanFileNow("/p/photo.png").stage, "stage2_vision");
+    const auto used = monitor.budget().snapshot().used;
+    BOOST_CHECK_GT(used, 1000u);
+    BOOST_CHECK_LT(used, 5000u);
+
+    cb.stop();
+    srv.stop();
+  }
+  fs::remove_all(dir);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 #endif  // CES_AGENT

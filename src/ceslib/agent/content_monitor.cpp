@@ -86,6 +86,24 @@ bool hasTextExtension(const std::string& p) {
          detail::endsWithCi(p, ".lua");
 }
 
+// The prompt tokens of a chat request, for a server that reports no usage: 4
+// bytes for each token. A picture is base64 text here, but a model counts it by
+// its size in points. The search text cannot be in a file text, because the
+// quotes of a file text are escaped in JSON.
+uint64_t estimatePromptTokens(const std::string& chat) {
+  constexpr std::string_view kPicture = "\"url\":\"data:image/";
+  constexpr uint64_t kTokensPerPicture = 1500;
+  uint64_t bytes = chat.size(), pictures = 0;
+  for (size_t at = chat.find(kPicture); at != std::string::npos;
+       at = chat.find(kPicture, at)) {
+    const size_t from = at + kPicture.size();
+    at = std::min(chat.find('"', from), chat.size());
+    bytes -= at - from;
+    ++pictures;
+  }
+  return bytes / 4 + 32 + pictures * kTokensPerPicture;
+}
+
 // Production in-process backend wired directly to CesServer for file ops and
 // owning its own independent ThinkBackend instance (completely separate from
 // builtin:think, no credit billing, no shared concurrency pool).
@@ -182,7 +200,6 @@ class CesServerAgentBackend final : public AgentBackend {
     ThinkInput in;
     in.chat = true;
     in.text = std::move(clean);
-    const size_t promptBytes = in.text.size();
 
     std::string text;
     constexpr size_t kMaxAgentReplyBytes = 256u * 1024;
@@ -216,7 +233,7 @@ class CesServerAgentBackend final : public AgentBackend {
       ct = o.usage.cachedTokens;
       ot = o.usage.outputTokens;
     } else if (o.status == CES_OK || !text.empty()) {
-      pt = promptBytes / 4 + 32;
+      pt = estimatePromptTokens(in.text);
       ot = text.size() / 4 + 1;
     }
     if (chargeBudget && (pt > 0 || ot > 0)) budget_.record(pt, ct, ot);
