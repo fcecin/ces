@@ -85,6 +85,7 @@ constexpr uint8_t kComputeExtReqStatus      = 0x00;
 constexpr uint8_t kComputeExtReqCommand     = 0x01;
 constexpr uint8_t kComputeExtReqPanelRender = 0x02;  // reply = render/toast frame JSON
 constexpr uint8_t kComputeExtReqPanelEvent  = 0x03;  // body = event JSON; reply as RENDER
+constexpr uint8_t kComputeExtReqTestClock   = 0x7f;  // tests: [u32 secs] for the clock of hyle
 
 struct ComputeExtInfo {
   // Identity, reported live via ces.manifest{} (may be set even with no contract).

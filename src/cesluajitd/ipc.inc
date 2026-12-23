@@ -55,6 +55,7 @@ constexpr uint8_t  EXT_REQ_STATUS       = 0x00;
 constexpr uint8_t  EXT_REQ_COMMAND      = 0x01;
 constexpr uint8_t  EXT_REQ_PANEL_RENDER = 0x02;  // reply = [status][render/toast frame JSON]
 constexpr uint8_t  EXT_REQ_PANEL_EVENT  = 0x03;  // body = event JSON; reply as RENDER
+constexpr uint8_t  EXT_REQ_TEST_CLOCK   = 0x7f;  // tests: [u32 secs], added to g_test_clock_skip
 
 constexpr uint8_t  EXT_CAP_STATUS          = 0x01;
 constexpr uint8_t  EXT_CAP_COMMANDS        = 0x02;

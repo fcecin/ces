@@ -205,6 +205,7 @@ int hySubmit(ces::DialLineSession& sess, const std::string& hexOps, const HyleCl
     std::cout << (c.quiet ? txid : ("submitted tx " + txid)) << "\n";
     return 0;
   }
+  int pause = 1;   // the next block can come at once
   for (int i = 0; i < 200; i++) {
     std::string t;
     if (std::string e = sess.request("txr " + txid, t); !e.empty()) return hyErr(e);
@@ -214,7 +215,8 @@ int hySubmit(ces::DialLineSession& sess, const std::string& hexOps, const HyleCl
                             : ("tx " + txid + (applied ? " applied" : " rejected"))) << "\n";
       return applied ? 0 : 1;
     }
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    std::this_thread::sleep_for(std::chrono::milliseconds(pause));
+    pause = pause < 25 ? pause * 2 : 50;
   }
   return hyErr("tx " + txid + " did not settle in time");
 }

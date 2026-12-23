@@ -4,9 +4,13 @@
 
 #include "test_wait.h"
 
+#include <ces/buffer.h>
 #include <ces/server.h>
 #include <ces/l2/compute_handler.h>
 #include <ces/util/sync_call.h>
+
+#include <cstdint>
+#include <string>
 
 #include <string>
 
@@ -39,6 +43,24 @@ inline std::string luaGate(uint16_t serverPort, const minx::Hash& key) {
          "  while ces.remote_account_read('::1:" + std::to_string(serverPort) +
          "', '" + k + "') ~= n do end\n"
          "end)() end\n";
+}
+
+// The pid of the program `source`, as soon as an ATTACH can land. 0 at the limit.
+inline uint64_t waitProgramListening(CesServer& s, const std::string& source) {
+  uint64_t pid = 0;
+  waitUntil([&] {
+    for (const auto& st : s.computeHandler()->snapshot())
+      if (st.source == source) pid = st.pid;
+    return pid != 0;
+  });
+  return pid != 0 && waitInstanceListening(s, pid) ? pid : 0;
+}
+
+// The clock of the hyle chain of the extension `pid` goes `secs` forward.
+inline bool skipChainClock(CesServer& s, uint64_t pid, uint32_t secs) {
+  ces::Bytes in, out;
+  ces::Buffer::put<uint32_t>(in, secs);
+  return s.computeHandler()->extRequest(pid, kComputeExtReqTestClock, in, out, 10'000);
 }
 
 // The instance `pid` is gone from the supervisor.

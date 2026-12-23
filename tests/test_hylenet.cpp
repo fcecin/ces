@@ -14,6 +14,7 @@
 #include "test_e2e_common.h"
 
 #include <ces/buffer.h>
+#include <ces/extension_manager.h>
 #include <ces/keys.h>
 #include <ces/server.h>
 #include <ces/l2/compute_client.h>
@@ -109,7 +110,7 @@ std::string hylenetSource(const std::vector<minx::Hash>& validators) {
   return
     "local V = {\n" + v + "}\n"
     "local ok, err = ces.hyle.net.start{\n"
-    "  chain_id = 'm0', validators = V, block_pace_ms = 500, consensus_timeout_ms = 200,\n"
+    "  chain_id = 'm0', validators = V, block_pace_ms = 20, consensus_timeout_ms = 50,\n"
     "  fee_transfer = 1, fee_entry = 1, fee_sudo = 1, rent_rate = 0, rip_bounty = 0,\n"
     "  member_cap = 8, member_floor = 1,\n"
     "}\n"
@@ -165,6 +166,7 @@ struct Line {
   std::unique_ptr<PlexLuaPeer> peer;
   std::unique_ptr<PlexLineReader> lines;
   void open(ExtNode& n, uint64_t pid) {
+    BOOST_REQUIRE(waitInstanceListening(*n.server, pid));
     const ces::KeyPair& srv = n.server->_serverKeyPair();
     peer = std::make_unique<PlexLuaPeer>();
     BOOST_REQUIRE(peer->start() != 0);
@@ -174,10 +176,14 @@ struct Line {
     CES_REQUIRE_RC_EQ(r.status, CES_OK);
     lines = std::make_unique<PlexLineReader>(*peer);
   }
-  std::string cmd(const std::string& line) {
+  void send(const std::string& line) {
     const std::string out = line + "\n";
     BOOST_REQUIRE(peerWrite(*peer, ces::Bytes(out.begin(), out.end())));
-    return lines->nextLine(std::chrono::seconds(10));
+  }
+  std::string reply() { return lines->nextLine(std::chrono::seconds(10)); }
+  std::string cmd(const std::string& line) {
+    send(line);
+    return reply();
   }
 };
 
@@ -196,15 +202,9 @@ int submitOutcome(Line& l, const std::string& hexops) {
   const std::string r = l.cmd("submit " + hexops);
   if (r.rfind("ok ", 0) != 0) return -1;
   const std::string txid = r.substr(3);
-  // Real 4-node BFT chain sharing one box with ~890 other cases: a commit can see a multi-second
-  // tail under load, so allow headroom. The systematic stall causes (tick-gated progress, timeout
-  // delivery, tx self-heal) are fixed; normal commits return in well under a second.
-  for (int t = 0; t < 300; t++) {
-    const std::string tr = l.cmd("txr " + txid);
-    if (tr.rfind("ok ", 0) == 0) return field(tr, "applied") == "1" ? 1 : 0;
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-  }
-  return -1;
+  std::string tr;
+  if (!waitUntil([&] { tr = l.cmd("txr " + txid); return tr.rfind("ok ", 0) == 0; })) return -1;
+  return field(tr, "applied") == "1" ? 1 : 0;
 }
 bool submitApplied(Line& l, const std::string& hexops) { return submitOutcome(l, hexops) == 1; }
 
@@ -216,55 +216,33 @@ minx::Hash serverPubOf(int idx) {
   return ces::KeyPair(priv, ces::KeyAlgo::ED25519).getPublicKeyAsHash();
 }
 
-uint64_t waitForInstance(ExtNode& n, const std::string& srcPath) {
-  for (int t = 0; t < 200; t++) {
-    CesComputeClient cc;
-    cc.setServerPubkey(n.server->_serverKeyPair().getPublicKeyAsHash());
-    std::vector<CesComputeClient::InstanceInfo> insts;
-    const bool ok = cc.connect("localhost", n.rpcPort, n.server->_serverKeyPair()) == CES_OK &&
-                    cc.instances(srcPath, insts) == CES_OK && !insts.empty();
-    const uint64_t pid = ok ? insts[0].pid : 0;
-    cc.disconnect();
-    if (pid) return pid;
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-  }
-  return 0;
-}
-
-// Poll the dialed nodes until all commit to `target` (proves consensus carried votes over the
-// mesh), then require a common height where every node reports the same AppHash (BFT safety).
+// Look at the dialed nodes until each of them was seen at one same height, `target` or a later one
+// (proves consensus carried votes over the mesh). At no height may two nodes have two AppHashes
+// (BFT safety).
 void pollCommitAndAgree(std::vector<Line>& ls, uint64_t target) {
-  const int N = static_cast<int>(ls.size());
-  bool reached = false;
-  for (int t = 0; t < 400 && !reached; t++) {
-    reached = true;
-    for (int i = 0; i < N; i++) {
-      const std::string h = ls[i].cmd("height");
-      if (!(h.rfind("ok ", 0) == 0 && std::stoull(h.substr(3)) >= target)) { reached = false; break; }
-    }
-    if (!reached) std::this_thread::sleep_for(std::chrono::milliseconds(50));
-  }
-  BOOST_REQUIRE_MESSAGE(reached, "the chain did not commit to height " + std::to_string(target) +
-                                     " on all nodes");
-  bool agreed = false;
+  std::map<uint64_t, std::map<size_t, std::string>> seen;  // height -> node -> AppHash
   std::string lastRow;
-  for (int t = 0; t < 200 && !agreed; t++) {
-    std::string h0, a0;
-    bool same = true;
+  const bool common = waitUntil([&] {
+    for (Line& l : ls) l.send("info");
     lastRow.clear();
-    for (int i = 0; i < N; i++) {
-      const std::string info = ls[i].cmd("info");
+    bool all = false;
+    for (size_t i = 0; i < ls.size(); i++) {
+      const std::string info = ls[i].reply();
       const std::string h = field(info, "height");
       const std::string a = field(info, "app_hash");
       lastRow += " n" + std::to_string(i) + "(h=" + h + ",a=" + a.substr(0, 12) + ")";
-      if (i == 0) { h0 = h; a0 = a; }
-      else if (h != h0 || a != a0) same = false;
+      if (h.empty()) continue;  // it has no chain yet
+      const uint64_t height = std::stoull(h);
+      seen[height][i] = a;
+      if (height >= target && seen[height].size() == ls.size()) all = true;
     }
-    if (same && !h0.empty() && h0 != "0" && !a0.empty()) { agreed = true; break; }
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-  }
-  if (!agreed) BOOST_TEST_MESSAGE("last sample:" << lastRow);
-  BOOST_TEST(agreed, "nodes never agreed on an AppHash at a common height");
+    return all;
+  });
+  BOOST_REQUIRE_MESSAGE(common, "the nodes were never seen at one height from " +
+                                    std::to_string(target) + " on, last sample:" + lastRow);
+  for (const auto& [height, hashes] : seen)
+    for (const auto& [node, hash] : hashes)
+      BOOST_TEST(hash == hashes.begin()->second, "node " << node << " forks at height " << height);
 }
 
 // A running N-validator hylenet chain for the ported feature suite. Users are funded the ONLY
@@ -285,13 +263,13 @@ struct NetChain {
     std::string vhex;
     for (int i = 0; i < numVal; i++) { if (i) vhex += " "; vhex += hexOf(serverPubOf(i)); }
     const std::string conf =
-      "chain_id = " + chain + "\nvalidators = " + vhex + "\nblock_pace_ms = 300\n"
-      "consensus_timeout_ms = 200\n"  // in-process RTT is microseconds; fast round timeout
+      "chain_id = " + chain + "\nvalidators = " + vhex + "\nblock_pace_ms = 20\n"
+      "consensus_timeout_ms = 50\n"  // in-process RTT is microseconds; fast round timeout
       "fee_transfer = 10\nfee_entry = " + std::to_string(feeEntry) + "\nfee_sudo = 1\n"
       "rent_rate = " + std::to_string(rentRate) + "\nrip_bounty = 10\n"
       "credit_autofill_ceiling = 100000000\nrefill_rate = 10000000\n"
       "max_state_bytes = " + std::to_string(maxStateBytes) + "\n"
-      "member_cap = 16\nmember_floor = 1\nautostart = 1\n" + extraConf;
+      "member_cap = 16\nmember_floor = 1\nautostart = 0\n" + extraConf;
     for (int i = 0; i < N; i++) {
       auto nn = std::make_unique<ExtNode>();
       startExtNode(*nn, i, bin, "hylenet", conf);
@@ -300,29 +278,45 @@ struct NetChain {
     meshPeers(nodes);
     ls.resize(N);
     pids.assign(N, 0);
-    for (int i = 0; i < N; i++) {
-      pids[i] = waitForInstance(*nodes[i], "/s/hylenet.lua");
-      BOOST_REQUIRE_MESSAGE(pids[i] != 0, "hylenet never launched on node " + std::to_string(i));
-      ls[i].open(*nodes[i], pids[i]);
-    }
-    for (int i = 0; i < numVal; i++) {  // wait only for the genesis validators; followers sync later
-      bool up = false;
-      for (int t = 0; t < 400 && !up; t++) {
-        const std::string h = ls[i].cmd("height");
-        up = h.rfind("ok ", 0) == 0 && std::stoull(h.substr(3)) >= 1;
-        if (!up) std::this_thread::sleep_for(std::chrono::milliseconds(50));
-      }
-      BOOST_REQUIRE_MESSAGE(up, "chain not up on node " + std::to_string(i));
-    }
+    for (int i = 0; i < N; i++) openLine(i);
+    // Only now: a proposal that finds no link is lost, and its round lasts until the timeout. A
+    // follower starts when the test says so.
+    for (int i = 0; i < numVal; i++) startChain(i);
+    for (int i = 0; i < numVal; i++)
+      BOOST_REQUIRE_MESSAGE(waitUntil([&] { return heightOf(i) >= 1; }),
+                            "chain not up on node " + std::to_string(i));
+  }
+
+  // Dial the program of node i, as soon as it listens.
+  void openLine(int i) {
+    pids[i] = waitProgramListening(*nodes[i]->server, "/s/hylenet.lua");
+    BOOST_REQUIRE_MESSAGE(pids[i] != 0, "hylenet never launched on node " + std::to_string(i));
+    ls[i] = Line{};
+    ls[i].open(*nodes[i], pids[i]);
+  }
+
+  // Start the chain of node i, at height 0.
+  void startChain(int i) {
+    std::string out;
+    BOOST_REQUIRE(extensionCommand(nodes[i]->server.get(), "hylenet", "start", "", out));
+    BOOST_REQUIRE_MESSAGE(out.rfind("started", 0) == 0, out);
+  }
+
+  // 0 while node i has no chain.
+  uint64_t heightOf(int i) {
+    const std::string h = cmd(i, "height");
+    return h.rfind("ok ", 0) == 0 ? std::stoull(h.substr(3)) : 0;
+  }
+
+  // Wait until node i commits n more blocks.
+  bool waitBlocks(int i, uint64_t n) {
+    const uint64_t goal = heightOf(i) + n;
+    return waitUntil([&] { return heightOf(i) >= goal; });
   }
 
   // Wait until node 0 reports the active validator count == want.
   bool waitValidatorCount(int want) {
-    for (int t = 0; t < 400; t++) {
-      if (field(cmd(0, "info"), "validators") == std::to_string(want)) return true;
-      std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    }
-    return false;
+    return waitUntil([&] { return field(cmd(0, "info"), "validators") == std::to_string(want); });
   }
   ~NetChain() {
     for (auto& l : ls) if (l.peer) l.peer->stop();
@@ -350,12 +344,8 @@ struct NetChain {
     ces::KeyPair userCes = ces::KeyPair::generate();  // ed25519 -> its hyle account too
     hyle::KeyPair user = hyleKeyOf(userCes);
     nodes[0]->server->_brr(userCes.getPublicKeyAsHash(), amount + 1'000'000);
-    const std::string sellerHex = hexOf(serverPubOf(0));
-    for (int t = 0; t < 400; t++) {
-      const std::string b = field(cmd(0, "account " + sellerHex), "balance");
-      if (!b.empty() && std::stoull(b) >= amount) break;
-      std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    }
+    BOOST_REQUIRE_MESSAGE(waitUntil([&] { return balOf(0, serverPubOf(0)) >= amount; }),
+                          "validator 0 never got autofilled credit to sell");
     {
       CesComputeClient cc;
       cc.setServerPubkey(nodes[0]->server->_serverKeyPair().getPublicKeyAsHash());
@@ -363,31 +353,29 @@ struct NetChain {
       ces::Bytes reply;
       CES_REQUIRE_RC_EQ(cc.call(pids[0], amount, ces::Bytes{'b', 'u', 'y'}, reply), CES_OK);
       cc.disconnect();
+      const std::string text(reply.begin(), reply.end());
+      BOOST_REQUIRE_MESSAGE(text.rfind("ok ", 0) == 0, text);
     }
-    // Best-effort: give every node a chance to apply the purchase, since a later op may be submitted
-    // to any node and mempool admission rejects a transfer whose sender is not yet in that node's
-    // committed state. Only node 0 (where the sale committed) is REQUIRED -- a single validator can
-    // lag under load and, absent state sync, may not catch up, but the chain proceeds on quorum.
+    // A later op may be submitted to any node, and mempool admission rejects a transfer whose sender
+    // is not yet in that node's committed state. A node that lags catches up.
     const int settleNodes = settleAll ? N : 1;
-    for (int t = 0; t < 300; t++) {
-      bool all = true;
-      for (int n = 0; n < settleNodes; n++) if (balOf(n, user.pub) < amount) { all = false; break; }
-      if (all) break;
-      std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    }
-    BOOST_REQUIRE_MESSAGE(balOf(0, user.pub) >= amount, "the CES->hyle purchase never credited the buyer");
+    BOOST_REQUIRE_MESSAGE(waitUntil([&] {
+      for (int n = 0; n < settleNodes; n++)
+        if (balOf(n, user.pub) < amount) return false;
+      return true;
+    }), "the CES->hyle purchase never credited the buyer on each node");
     return user;
   }
 
   // Poll `entry <name>` on `node` until its owner matches `owner`; returns the record line ("" on
   // timeout). Proves replication when read from a node other than where the op was submitted.
   std::string waitEntryOwned(int node, const std::string& name, const hyle::PubKey& owner) {
-    for (int t = 0; t < 200; t++) {
-      const std::string e = cmd(node, "entry " + name);
-      if (e.rfind("ok ", 0) == 0 && field(e, "owner") == hexOf(owner)) return e;
-      std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    }
-    return "";
+    std::string e;
+    const bool owned = waitUntil([&] {
+      e = cmd(node, "entry " + name);
+      return e.rfind("ok ", 0) == 0 && field(e, "owner") == hexOf(owner);
+    });
+    return owned ? e : "";
   }
 };
 
@@ -431,8 +419,8 @@ BOOST_AUTO_TEST_CASE(FourValidatorsViaShippedExtension) {
   std::string vhex;
   for (int i = 0; i < N; i++) { if (i) vhex += " "; vhex += hexOf(serverPubOf(i)); }
   const std::string conf =
-    "chain_id = shipped\nvalidators = " + vhex + "\nblock_pace_ms = 500\n"
-    "consensus_timeout_ms = 200\n"
+    "chain_id = shipped\nvalidators = " + vhex + "\nblock_pace_ms = 20\n"
+    "consensus_timeout_ms = 50\n"
     "fee_transfer = 1\nfee_entry = 1\nfee_sudo = 1\nrent_rate = 0\nrip_bounty = 0\n"
     "member_cap = 8\nmember_floor = 1\nautostart = 1\n";
 
@@ -446,7 +434,7 @@ BOOST_AUTO_TEST_CASE(FourValidatorsViaShippedExtension) {
   meshPeers(nodes);
   std::vector<Line> ls(N);
   for (int i = 0; i < N; i++) {
-    const uint64_t pid = waitForInstance(*nodes[i], "/s/hylenet.lua");
+    const uint64_t pid = waitProgramListening(*nodes[i]->server, "/s/hylenet.lua");
     BOOST_REQUIRE_MESSAGE(pid != 0, "hylenet extension never launched on node " + std::to_string(i));
     ls[i].open(*nodes[i], pid);
   }
@@ -470,8 +458,8 @@ BOOST_AUTO_TEST_CASE(NameWrittenOnOneNodeReadsBackFromAnother) {
   // and only then can it register an 'e' (hyle apply_entry requires the account to exist) and pay
   // fee_entry. This is the only user on-ramp.
   const std::string conf =
-    "chain_id = " + chain + "\nvalidators = " + vhex + "\nblock_pace_ms = 500\n"
-    "consensus_timeout_ms = 200\n"
+    "chain_id = " + chain + "\nvalidators = " + vhex + "\nblock_pace_ms = 20\n"
+    "consensus_timeout_ms = 50\n"
     "fee_transfer = 1\nfee_entry = 10\nfee_sudo = 1\nrent_rate = 0\nrip_bounty = 0\n"
     "credit_autofill_ceiling = 1000000\nrefill_rate = 100000\n"
     "member_cap = 8\nmember_floor = 1\nautostart = 1\n";
@@ -486,21 +474,19 @@ BOOST_AUTO_TEST_CASE(NameWrittenOnOneNodeReadsBackFromAnother) {
   std::vector<Line> ls(N);
   std::vector<uint64_t> pids(N, 0);
   for (int i = 0; i < N; i++) {
-    pids[i] = waitForInstance(*nodes[i], "/s/hylenet.lua");
+    pids[i] = waitProgramListening(*nodes[i]->server, "/s/hylenet.lua");
     BOOST_REQUIRE_MESSAGE(pids[i] != 0, "hylenet never launched on node " + std::to_string(i));
     ls[i].open(*nodes[i], pids[i]);
   }
 
   // Wait until validator 0 (the seller) is autofilled, so it has hyle to sell. We only read its
   // balance -- the test never holds any validator key; funding comes from the buyer burning CES.
-  const std::string sellerHex = hexOf(serverPubOf(0));
-  bool sellerFunded = false;
-  for (int t = 0; t < 400 && !sellerFunded; t++) {
-    const std::string bal = field(ls[0].cmd("account " + sellerHex), "balance");
-    sellerFunded = !bal.empty() && std::stoull(bal) >= 1000;
-    if (!sellerFunded) std::this_thread::sleep_for(std::chrono::milliseconds(50));
-  }
-  BOOST_REQUIRE_MESSAGE(sellerFunded, "validator 0 never got autofilled credit to sell");
+  auto hasCredit = [&](const std::string& keyHex) {
+    const std::string bal = field(ls[0].cmd("account " + keyHex), "balance");
+    return !bal.empty() && std::stoull(bal) >= 1000;
+  };
+  BOOST_REQUIRE_MESSAGE(waitUntil([&] { return hasCredit(hexOf(serverPubOf(0))); }),
+                        "validator 0 never got autofilled credit to sell");
 
   // The user BUYS hyle with CES: fund its CES account, then a paid compute CALL to node 0's hylenet
   // instance sells it hyle 1:1 into its 'a' (one key, two ledgers). The only user on-ramp.
@@ -516,13 +502,8 @@ BOOST_AUTO_TEST_CASE(NameWrittenOnOneNodeReadsBackFromAnother) {
     BOOST_TEST(std::string(reply.begin(), reply.end()).rfind("ok", 0) == 0u);
     cc.disconnect();
   }
-  bool bought = false;
-  for (int t = 0; t < 200 && !bought; t++) {
-    const std::string bal = field(ls[0].cmd("account " + hexOf(user.pub)), "balance");
-    bought = !bal.empty() && std::stoull(bal) >= 1000;
-    if (!bought) std::this_thread::sleep_for(std::chrono::milliseconds(50));
-  }
-  BOOST_REQUIRE_MESSAGE(bought, "the CES->hyle purchase never credited the buyer's account");
+  BOOST_REQUIRE_MESSAGE(waitUntil([&] { return hasCredit(hexOf(user.pub)); }),
+                        "the CES->hyle purchase never credited the buyer's account");
 
   // The funded user registers bob -> "value-of-bob", paying fee_entry from its bought credit.
   BOOST_REQUIRE_MESSAGE(
@@ -531,18 +512,13 @@ BOOST_AUTO_TEST_CASE(NameWrittenOnOneNodeReadsBackFromAnother) {
       "the user's entry-put never applied on node 0");
 
   // The mapping must be readable from a DIFFERENT node with the same owner and value: replication.
-  bool replicated = false;
   std::string last;
-  for (int t = 0; t < 200 && !replicated; t++) {
+  const bool replicated = waitUntil([&] {
     last = ls[3].cmd("entry bob");
-    if (last.rfind("ok ", 0) == 0 && field(last, "owner") == hexOf(user.pub)) {
-      BOOST_TEST(field(last, "payload") == hexStr("value-of-bob"));
-      replicated = true;
-      break;
-    }
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-  }
+    return last.rfind("ok ", 0) == 0 && field(last, "owner") == hexOf(user.pub);
+  });
   BOOST_REQUIRE_MESSAGE(replicated, "the name did not replicate to node 3: " + last);
+  BOOST_TEST(field(last, "payload") == hexStr("value-of-bob"));
 
   for (auto& l : ls) if (l.peer) l.peer->stop();
   for (auto& n : nodes) stopExt(*n);
@@ -570,7 +546,7 @@ BOOST_AUTO_TEST_CASE(NetPublishUpdateAndProtectOwnership) {
       encEntry(hyle::services::make_entry_put(s, sv("site"), 0, 0, sv("hax"), nc.cv()))) == 0);
 
   std::string e2;
-  for (int t = 0; t < 200; t++) { e2 = nc.cmd(2, "entry site"); if (field(e2, "payload") == hexStr("v2")) break; std::this_thread::sleep_for(std::chrono::milliseconds(50)); }
+  waitUntil([&] { e2 = nc.cmd(2, "entry site"); return field(e2, "payload") == hexStr("v2"); });
   BOOST_TEST(field(e2, "payload") == hexStr("v2"));
   BOOST_TEST(field(e2, "owner") == hexOf(u.pub));
 }
@@ -592,17 +568,13 @@ BOOST_AUTO_TEST_CASE(NetOwnershipGivenAwayThenDeleted) {
   const uint64_t before = nc.balOf(0, heir.pub);
   BOOST_REQUIRE(submitApplied(nc.ls[1],
       encEntry(hyle::services::make_entry_del(heir, sv("dom"), 0, nc.cv()))));
-  bool gone = false;
-  for (int t = 0; t < 300 && !gone; t++) {
-    if (nc.cmd(3, "entry dom").rfind("err", 0) == 0) gone = true;
-    else std::this_thread::sleep_for(std::chrono::milliseconds(50));
-  }
-  BOOST_REQUIRE_MESSAGE(gone, "the delete did not replicate to node 3");
+  BOOST_REQUIRE_MESSAGE(waitUntil([&] { return nc.cmd(3, "entry dom").rfind("err", 0) == 0; }),
+                        "the delete did not replicate to node 3");
   // Refund lands in the del block; poll node 0 (where `before` was read) until it applies that
   // block -- the del was confirmed on node 1 and observed gone on node 3, so node 0 may lag.
   const uint64_t want = before + 500u - 10u;  // refund of the entry balance, less fee_entry
   uint64_t after = 0;
-  for (int t = 0; t < 300; t++) { after = nc.balOf(0, heir.pub); if (after == want) break; std::this_thread::sleep_for(std::chrono::milliseconds(50)); }
+  waitUntil([&] { return (after = nc.balOf(0, heir.pub)) == want; });
   BOOST_TEST(after == want);
 }
 
@@ -620,7 +592,7 @@ BOOST_AUTO_TEST_CASE(NetAnyoneFundsSomeoneElsesKey) {
   BOOST_REQUIRE(submitApplied(nc.ls[1],
       encTransfer(hyle::services::make_transfer(patron, hyle::wire::View(ed.data(), ed.size()), 700, 0, nc.cv()))));
   std::string e;
-  for (int t = 0; t < 200; t++) { e = nc.cmd(2, "entry k"); if (field(e, "balance") == "710") break; std::this_thread::sleep_for(std::chrono::milliseconds(50)); }
+  waitUntil([&] { e = nc.cmd(2, "entry k"); return field(e, "balance") == "710"; });
   BOOST_TEST(field(e, "balance") == "710");
   BOOST_TEST(field(e, "owner") == hexOf(owner.pub));
 }
@@ -635,8 +607,7 @@ BOOST_AUTO_TEST_CASE(NetTransferBetweenAccounts) {
   const hyle::wire::Bytes bd = acctDest(b.pub);
   BOOST_REQUIRE(submitApplied(nc.ls[0],
       encTransfer(hyle::services::make_transfer(a, hyle::wire::View(bd.data(), bd.size()), 500, 0, nc.cv()))));
-  for (int t = 0; t < 200; t++) { if (nc.balOf(3, b.pub) == 500) break; std::this_thread::sleep_for(std::chrono::milliseconds(50)); }
-  BOOST_TEST(nc.balOf(3, b.pub) == 500u);
+  BOOST_TEST(waitUntil([&] { return nc.balOf(3, b.pub) == 500u; }));
   BOOST_TEST(nc.balOf(0, a.pub) == a0 - 500u - 10u);  // amount + fee_transfer
 }
 
@@ -647,12 +618,13 @@ BOOST_AUTO_TEST_CASE(NetUnfundedSignerRejected) {
   hyle::KeyPair poor = hyleKeyOf(poorCes);
   BOOST_TEST(submitOutcome(nc.ls[0],
       encEntry(hyle::services::make_entry_put(poor, sv("nope"), 0, 0, sv("v"), nc.cv()))) != 1);
-  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  // An op that a mempool took would be in one of the next blocks.
+  BOOST_REQUIRE(nc.waitBlocks(0, 3));
   BOOST_TEST(nc.cmd(0, "entry nope").rfind("err", 0) == 0u);
 }
 
 BOOST_AUTO_TEST_CASE(NetRentStarvesAKeyAndAnyoneReapsIt) {
-  NetChain nc(4, 4, /*rentRate=*/1000);  // high rent drains an entry in a couple seconds
+  NetChain nc(4, 4, /*rentRate=*/1);  // the entry has 72 bytes, so its fund pays for 277 s
   hyle::KeyPair u = nc.buyHyle(200000);
   BOOST_REQUIRE(submitApplied(nc.ls[0],
       encEntry(hyle::services::make_entry_put(u, sv("doomed"), 0, /*fund=*/20000, sv("x"), nc.cv()))));
@@ -660,33 +632,13 @@ BOOST_AUTO_TEST_CASE(NetRentStarvesAKeyAndAnyoneReapsIt) {
   // A rip needs no signature, sequence, or funds -- the culler is a stranger who never paid.
   ces::KeyPair cullerCes = ces::KeyPair::generate();
   hyle::KeyPair culler = hyleKeyOf(cullerCes);
-  // A rip is admitted only once the node it reaches already sees the entry as
-  // starved (rent_owed >= balance); before that the node refuses it as "bad
-  // shape". Submit, wait for that tx to apply, and retry while rent accrues. A
-  // not_found read on another node is not a reap signal: it is also not_found
-  // before that node has replicated the put.
-  const bool reaped = waitUntil([&] {
-    const std::string r =
-      nc.cmd(0, "submit " + encEntry(hyle::services::make_entry_rip(sv("doomed"), culler.pub)));
-    if (r.rfind("ok ", 0) != 0) return false;
-    const std::string txid = r.substr(3);
-    const auto deadline = std::chrono::steady_clock::now() + kTestWaitLimit;
-    for (;;) {
-      const std::string tr = nc.cmd(0, "txr " + txid);
-      if (tr.rfind("ok ", 0) == 0) return field(tr, "applied") == "1";
-      if (std::chrono::steady_clock::now() >= deadline) return false;
-      std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    }
-  }, kTestWaitLimit, std::chrono::milliseconds(250));
-  BOOST_REQUIRE_MESSAGE(reaped, "the starved entry was never reaped");
-  // The rip and its bounty land in the same block. Read the bounty on node 0,
-  // where the tx applied, and poll because the account read may race the block.
-  uint64_t bounty = 0;
-  for (int j = 0; j < 200 && bounty == 0; j++) {
-    bounty = nc.balOf(0, culler.pub);
-    if (bounty == 0) std::this_thread::sleep_for(std::chrono::milliseconds(50));
-  }
-  BOOST_TEST(bounty == 10u);  // rip_bounty, to a key that never signed or paid
+  const std::string rip = encEntry(hyle::services::make_entry_rip(sv("doomed"), culler.pub));
+  BOOST_TEST(submitOutcome(nc.ls[0], rip) == -1, "a node took a rip of an entry that has its rent");
+  for (int i = 0; i < nc.N; i++)
+    BOOST_REQUIRE(skipChainClock(*nc.nodes[i]->server, nc.pids[i], 300));
+  BOOST_REQUIRE_MESSAGE(submitApplied(nc.ls[0], rip), "the starved entry was never reaped");
+  // The rip and its bounty land in the same block.
+  BOOST_TEST(nc.balOf(0, culler.pub) == 10u);  // rip_bounty, to a key that never signed or paid
 }
 
 BOOST_AUTO_TEST_CASE(NetGarbageIsRejectedNotCrashed) {
@@ -694,13 +646,7 @@ BOOST_AUTO_TEST_CASE(NetGarbageIsRejectedNotCrashed) {
   BOOST_TEST(nc.cmd(0, "submit zzzz").rfind("ok ", 0) != 0u);          // bad hex
   BOOST_TEST(nc.cmd(0, "submit 00ff00ff").rfind("ok ", 0) != 0u);      // valid hex, not ops
   // The chain is unharmed and still commits.
-  const uint64_t h = std::stoull(nc.cmd(0, "height").substr(3));
-  bool advanced = false;
-  for (int t = 0; t < 200 && !advanced; t++) {
-    advanced = std::stoull(nc.cmd(0, "height").substr(3)) > h;
-    if (!advanced) std::this_thread::sleep_for(std::chrono::milliseconds(50));
-  }
-  BOOST_TEST(advanced);
+  BOOST_TEST(nc.waitBlocks(0, 2));
 }
 
 // ---- Multi-node-specific: the coverage a single-validator dev net cannot have. ----
@@ -747,21 +693,17 @@ BOOST_AUTO_TEST_CASE(NetMembershipRemove) {
 // transport (ValueReq/ValueResp, driven by request_sync) and participates.
 BOOST_AUTO_TEST_CASE(NetMembershipAdd) {
   NetChain nc(5, 4);  // 5 nodes, genesis validators = first 4; node 4 follows from height 0
+  nc.startChain(4);
   const std::string newbie = hexOf(serverPubOf(4));
   for (int i = 0; i < 3; i++)  // 3 of the 4 current validators = quorum
     BOOST_TEST(nc.cmd(i, "vote_add " + newbie).rfind("ok", 0) == 0u);
   BOOST_REQUIRE_MESSAGE(nc.waitValidatorCount(5), "the vote did not grow the validator set to 5");
 
-  // node 4 started at height 0 while the chain ran ahead. It must SYNC to head. Poll until its
-  // applied height reaches an original validator's.
-  bool caught = false;
-  for (int t = 0; t < 400 && !caught; t++) {
-    const uint64_t h4 = std::stoull(nc.cmd(4, "height").substr(3));
-    const uint64_t h0 = std::stoull(nc.cmd(0, "height").substr(3));
-    caught = (h0 > 0 && h4 >= h0);
-    if (!caught) std::this_thread::sleep_for(std::chrono::milliseconds(50));
-  }
-  BOOST_REQUIRE_MESSAGE(caught, "the newly-added validator never synced to head");
+  // node 4 started at height 0 while the chain ran ahead. It must SYNC to the head that an original
+  // validator has now.
+  const uint64_t head = nc.heightOf(0);
+  BOOST_REQUIRE_MESSAGE(waitUntil([&] { return nc.heightOf(4) >= head; }),
+                        "the newly-added validator never synced to head");
 
   // Prove it genuinely PARTICIPATES, not that the original quorum carries a passive member. Fund
   // while all five are up (fast), then take an ORIGINAL offline, leaving {0,2,3,4}=4=quorum for
@@ -782,12 +724,13 @@ BOOST_AUTO_TEST_CASE(NetMembershipAdd) {
 // artifact arrives across two independently-ordered lanes, out of order, and the offset-addressed
 // chunker must still reassemble it byte-for-byte on the follower.
 BOOST_AUTO_TEST_CASE(NetJoinerReassemblesMultiPieceState) {
-  NetChain nc(5, 4);  // 4 genesis validators + follower node 4 (syncs from height 0)
+  // 4 genesis validators + follower node 4, which starts later. A large proposal takes its time.
+  NetChain nc(5, 4, 0, 10, 0, "consensus_timeout_ms = 200\n");
 
   // Grow committed state well past a single 64 KiB piece: several 40 KiB entries. Each block stays a
-  // normal-sized proposal, but their retained batch (snapshots default off) is chunked into several
-  // pieces; the mesh size-routes each one on its own, so full pieces go to bulk and the smaller tail
-  // to control. Fund from node 0 only -- the follower is deliberately behind and cannot yet credit.
+  // normal-sized proposal, but their retained batch is chunked into several pieces; the mesh
+  // size-routes each one on its own, so full pieces go to bulk and the smaller tail to control. Fund
+  // from node 0 only -- the follower has no chain yet and cannot credit.
   hyle::KeyPair u = nc.buyHyle(100000, /*settleAll=*/false);
   const std::string blob(40 * 1024, '\xA7');
   const int kEntries = 4;  // ~160 KiB of entry payload => a multi-piece, split catch-up artifact
@@ -798,6 +741,9 @@ BOOST_AUTO_TEST_CASE(NetJoinerReassemblesMultiPieceState) {
         "large entry " + name + " never applied");
   }
 
+  // The follower starts at height 0 now, so its first catch-up brings all the entries at once.
+  nc.startChain(4);
+
   // vote the follower in; it must SYNC the multi-piece state before it can be a working validator.
   const std::string newbie = hexOf(serverPubOf(4));
   for (int i = 0; i < 3; i++)
@@ -807,14 +753,9 @@ BOOST_AUTO_TEST_CASE(NetJoinerReassemblesMultiPieceState) {
   // The follower must catch up over the multi-piece artifact. Capture a height that already holds the
   // big entries, then wait for the follower to reach it -- a threshold, not a live-height equality
   // (the chain keeps advancing, so two separate info reads race and rarely read equal under load).
-  const uint64_t head = std::stoull(nc.cmd(0, "height").substr(3));
-  bool caught = false;
-  for (int t = 0; t < 600 && !caught; t++) {
-    const std::string h = nc.cmd(4, "height");
-    caught = h.rfind("ok ", 0) == 0 && std::stoull(h.substr(3)) >= head;
-    if (!caught) std::this_thread::sleep_for(std::chrono::milliseconds(100));
-  }
-  BOOST_REQUIRE_MESSAGE(caught, "the follower never caught up to head over the multi-piece sync");
+  const uint64_t head = nc.heightOf(0);
+  BOOST_REQUIRE_MESSAGE(waitUntil([&] { return nc.heightOf(4) >= head; }),
+                        "the follower never caught up to head over the multi-piece sync");
 
   // Every big value reassembled byte-for-byte on the follower: the split, out-of-order pieces landed
   // at their offsets and the whole artifact is exact. A chunker that assumed sequence would strand it.
@@ -830,14 +771,13 @@ BOOST_AUTO_TEST_CASE(NetJoinerReassemblesMultiPieceState) {
 // A node that restarts has nothing. With the shipped settings it gets the chain back from its
 // peers, also when they do not have the first blocks any more.
 BOOST_AUTO_TEST_CASE(NetRestartedNodeComesBackToAnOldChain) {
-  NetChain nc(4, -1, 0, 10, 0, "block_retention = 8\nblock_pace_ms = 20\n");
+  NetChain nc(4, -1, 0, 10, 0, "block_retention = 8\nblock_pace_ms = 1\n");
   hyle::KeyPair u = nc.buyHyle(100000);
   BOOST_REQUIRE(submitApplied(nc.ls[0],
       encEntry(hyle::services::make_entry_put(u, sv("old"), 0, 0, sv("x"), nc.cv()))));
-  auto height = [&](int n) { return std::stoull(nc.cmd(n, "height").substr(3)); };
   // Past the first snapshot (256), so that block 1 is gone on each node.
-  BOOST_REQUIRE(waitUntil([&] { return height(0) > 300; }, std::chrono::seconds(120),
-                          std::chrono::milliseconds(100)));
+  BOOST_REQUIRE(waitUntil([&] { return nc.heightOf(0) > 260; }, std::chrono::seconds(120)));
+  const uint64_t head = nc.heightOf(0);
 
   // Restart the program of node 3.
   CesServer& s3 = *nc.nodes[3]->server;
@@ -849,14 +789,9 @@ BOOST_AUTO_TEST_CASE(NetRestartedNodeComesBackToAnOldChain) {
   uint64_t startedAt = 0;
   CES_REQUIRE_OK(cc.launch("/s/hylenet.lua", nc.pids[3], startedAt));
   cc.disconnect();
-  BOOST_REQUIRE(waitInstanceListening(s3, nc.pids[3]));
-  nc.ls[3] = Line{};
-  nc.ls[3].open(*nc.nodes[3], nc.pids[3]);
-
-  // "err no_chain" until the settings arrive.
-  BOOST_REQUIRE(waitUntil([&] { return nc.cmd(3, "height").rfind("ok ", 0) == 0; }));
-  BOOST_REQUIRE_MESSAGE(waitUntil([&] { return height(3) > 300; }, std::chrono::seconds(60),
-                                  std::chrono::milliseconds(100)),
+  nc.openLine(3);
+  nc.startChain(3);
+  BOOST_REQUIRE_MESSAGE(waitUntil([&] { return nc.heightOf(3) >= head; }),
                         "the restarted node never came back");
   BOOST_TEST(!nc.waitEntryOwned(3, "old", u.pub).empty());
 }
@@ -875,20 +810,17 @@ BOOST_AUTO_TEST_CASE(NetAStrangerCannotHoldTheTimeouts) {
         for (int i = 0; i < 3; i++)
           stranger.peerHandler()->sendMessage(nc.nodes[i]->pub, service, m.data(), m.size());
       });
-      std::this_thread::sleep_for(std::chrono::milliseconds(50));   // the timeout is 200 ms
+      // The pace of the noise. The timeout is 50 ms.
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
   });
-  auto height = [&] { return std::stoull(nc.cmd(0, "height").substr(3)); };
-  const uint64_t h = height();
-  BOOST_TEST(waitUntil([&] { return height() >= h + 8; }, std::chrono::seconds(40),
-                       std::chrono::milliseconds(100)),
-             "the chain stood while a stranger sent noise");
+  BOOST_TEST(nc.waitBlocks(0, 8), "the chain stood while a stranger sent noise");
 }
 
 // Many large entries at the same moment are more than one message of the peer mesh. They go into
 // several blocks, and each of them reaches each node.
 BOOST_AUTO_TEST_CASE(NetLargeEntriesAtOnceAllCommit) {
-  NetChain nc(4);
+  NetChain nc(4, -1, 0, 10, 0, "consensus_timeout_ms = 200\n");  // a large proposal takes its time
   hyle::KeyPair u = nc.buyHyle(100000);
   const std::string blob(100 * 1024, '\xA7');
   const int kEntries = 6;

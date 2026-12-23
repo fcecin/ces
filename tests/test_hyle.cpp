@@ -37,7 +37,9 @@
 #include <cctype>
 #include <cstring>
 #include <fstream>
+#include <future>
 #include <iterator>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -69,17 +71,6 @@ std::string hexOf(const std::string& s) {
 
 hyle::wire::View sv(const std::string& s) {
   return hyle::wire::View(reinterpret_cast<const uint8_t*>(s.data()), s.size());
-}
-
-void unhex(const std::string& h, uint8_t* out, std::size_t n) {
-  auto nyb = [](char c) -> int {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return 0;
-  };
-  for (std::size_t i = 0; i < n && i * 2 + 1 < h.size(); i++)
-    out[i] = static_cast<uint8_t>((nyb(h[i * 2]) << 4) | nyb(h[i * 2 + 1]));
 }
 
 // The invariant the whole design rests on: a CES ed25519 identity IS a hyle identity.
@@ -136,28 +127,19 @@ struct HyleFixture {
   ExtNode node;
   ces::KeyPair userKey;  // binds the CES channel AND owns the hyle account: same 32 bytes
   hyle::KeyPair user;
-  hyle::KeyPair validator;  // the node key, read via nodekey; the only key that may mint
+  hyle::KeyPair validator;  // the node key, the key of the program; the only key that may mint
   uint64_t pid = 0;
   std::unique_ptr<PlexLuaPeer> peer;
   std::unique_ptr<PlexLineReader> lines;
 
-  explicit HyleFixture(uint64_t rentRate = 0, int paceMs = 40)
+  explicit HyleFixture(uint64_t rentRate = 0, int paceMs = 5)
       : user(hyleKeyOf(userKey)) {
     const std::string bin = ces::e2e::findBinary("cesluajitd");
     startExtNode(node, 0, bin, "hylesolo", confFor(rentRate, paceMs));
     node.server->_brr(userKey.getPublicKeyAsHash(), 10'000'000'000);
     node.server->_drainLogic();
 
-    waitUntil([&] {
-      CesComputeClient cc;
-      cc.setServerPubkey(node.server->_serverKeyPair().getPublicKeyAsHash());
-      std::vector<CesComputeClient::InstanceInfo> insts;
-      if (cc.connect("localhost", node.rpcPort, userKey) == CES_OK &&
-          cc.instances("/s/hylesolo.lua", insts) == CES_OK && !insts.empty())
-        pid = insts[0].pid;
-      cc.disconnect();
-      return pid != 0;
-    }, kTestWaitLimit, std::chrono::milliseconds(100));
+    pid = ces::waitProgramListening(*node.server, "/s/hylesolo.lua");
     BOOST_REQUIRE_MESSAGE(pid != 0, "hylesolo extension never launched");
 
     peer = std::make_unique<PlexLuaPeer>();
@@ -168,35 +150,20 @@ struct HyleFixture {
     CES_REQUIRE_RC_EQ(r.status, CES_OK);
     lines = std::make_unique<PlexLineReader>(*peer);
 
-    // Read the node/validator private key over an owner-authenticated channel (the server is the
-    // extension owner). Only this key can mint; the fixture uses it to fund test accounts.
-    {
-      PlexLuaPeer sp;
-      BOOST_REQUIRE(sp.start() != 0);
-      ces::BindDigest st{};
-      BOOST_REQUIRE(sp.bind(node.rpcPort, node.server->_serverKeyPair(), st));
-      auto sr = sp.attach(node.server->_serverKeyPair(), st, pid);
-      CES_REQUIRE_RC_EQ(sr.status, CES_OK);
-      PlexLineReader sl(sp);
-      const std::string q = "nodekey\n";
-      BOOST_REQUIRE(peerWrite(sp, ces::Bytes(q.begin(), q.end())));
-      const std::string nk = sl.nextLine(std::chrono::seconds(10));
-      BOOST_REQUIRE_MESSAGE(nk.rfind("ok ", 0) == 0, "nodekey failed: " + nk);
-      hyle::PrivKey vsec{};
-      unhex(nk.substr(3), vsec.data(), 32);
-      validator = hyle::KeyPair::from_secret(vsec);
-      sp.stop();
-    }
+    // Only the validator can mint; the fixture uses its key to fund test accounts. `nodekey` has
+    // its test in CeshClientDrivesTheChain.
+    hyle::PrivKey vsec{};
+    BOOST_REQUIRE(node.server->fileHandler()->readProgramPrivkey("/s/hylesolo.lua", vsec));
+    validator = hyle::KeyPair::from_secret(vsec);
 
     // The chain autostarts. A refused genesis is the likely reason it did not, and the
     // program reports it, so surface that rather than time out on a bare "no chain".
     std::string last;
-    for (int i = 0; i < 100; i++) {
+    const bool up = waitUntil([&] {
       last = cmd("height");
-      if (last.rfind("ok ", 0) == 0 && std::stoull(last.substr(3)) >= 1) return;
-      std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    }
-    BOOST_FAIL("chain never produced a block: " + last);
+      return last.rfind("ok ", 0) == 0 && std::stoull(last.substr(3)) >= 1;
+    });
+    BOOST_REQUIRE_MESSAGE(up, "chain never produced a block: " + last);
   }
 
   ~HyleFixture() {
@@ -231,17 +198,20 @@ struct HyleFixture {
     return numField(cmd("account " + hexOf(pk)), "balance");
   }
 
+  // What the chain says about a tx when its block is there: "1" applied, "0" rejected.
+  std::string verdict(const std::string& txid) {
+    std::string t;
+    const bool settled = waitUntil([&] {
+      t = cmd("txr " + txid);
+      return t.rfind("ok ", 0) == 0;
+    });
+    return settled ? field(t, "applied") : "";
+  }
+
   // Submit signed op bytes and block until the chain says what happened to them.
   bool submitApplied(const std::string& hexOps) {
     const std::string r = cmd("submit " + hexOps);
-    if (r.rfind("ok ", 0) != 0) return false;
-    const std::string txid = r.substr(3);
-    for (int i = 0; i < 120; i++) {
-      const std::string t = cmd("txr " + txid);
-      if (t.rfind("ok ", 0) == 0) return numField(t, "applied") == 1;
-      std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    }
-    return false;
+    return r.rfind("ok ", 0) == 0 && verdict(r.substr(3)) == "1";
   }
 
   // Mint to the user, signed by the node/validator key: a sudo propose whose act is an unsigned
@@ -301,9 +271,6 @@ BOOST_AUTO_TEST_CASE(FaucetSudoMintsToTheBoundCaller) {
   BOOST_TEST(HyleFixture::numField(f.cmd("info"), "sudo_minted") == 0u);
 
   BOOST_REQUIRE(f.faucet(10000));
-  waitUntil([&] { return f.balOf(f.user.pub) != 0; }, kTestWaitLimit,
-            std::chrono::milliseconds(50));
-
   BOOST_TEST(f.balOf(f.user.pub) == 10000u);
   const std::string i2 = f.cmd("info");
   BOOST_TEST(HyleFixture::numField(i2, "sudo_minted") == 10000u);
@@ -331,27 +298,33 @@ BOOST_AUTO_TEST_CASE(PaidCallBuysHyleFromTheExtension) {
   CES_REQUIRE_RC_EQ(rc, CES_OK);
   BOOST_TEST(std::string(reply.begin(), reply.end()).rfind("ok ", 0) == 0u);
 
-  // Poll the buyer's hyle account (line protocol) until the credit commits.
-  const bool credited = waitUntil([&] { return f.balOf(f.user.pub) == buy; },
-                                  kTestWaitLimit, std::chrono::milliseconds(50));
-  BOOST_TEST(credited);
+  // The sale is in a block when the reply comes.
+  BOOST_TEST(f.balOf(f.user.pub) == buy);
 }
 
 // Each buyer pays, so each one gets the hyle, also when a sale waits for its block.
 BOOST_AUTO_TEST_CASE(EachSaleInOneBlockTimeIsDelivered) {
-  HyleFixture f(/*rentRate=*/0, /*paceMs=*/500);
-  CesComputeClient cc;
-  cc.setServerPubkey(f.node.server->_serverKeyPair().getPublicKeyAsHash());
-  CES_REQUIRE_OK(cc.connect("localhost", f.node.rpcPort, f.userKey));
+  HyleFixture f(/*rentRate=*/0, /*paceMs=*/20);
+  std::vector<std::unique_ptr<CesComputeClient>> clients;
   for (int i = 0; i < 3; i++) {
-    ces::Bytes reply;
-    CES_REQUIRE_RC_EQ(cc.call(f.pid, 1000, ces::Bytes{'b', 'u', 'y'}, reply), CES_OK);
-    const std::string text(reply.begin(), reply.end());
+    clients.push_back(std::make_unique<CesComputeClient>());
+    clients.back()->setServerPubkey(f.node.server->_serverKeyPair().getPublicKeyAsHash());
+    CES_REQUIRE_OK(clients.back()->connect("localhost", f.node.rpcPort, f.userKey));
+  }
+  // The three calls come at the same moment, so they share a block time.
+  std::vector<std::future<std::string>> sales;
+  for (auto& cc : clients)
+    sales.push_back(std::async(std::launch::async, [&f, &cc] {
+      ces::Bytes reply;
+      const uint8_t rc = cc->call(f.pid, 1000, ces::Bytes{'b', 'u', 'y'}, reply);
+      return rc == CES_OK ? std::string(reply.begin(), reply.end())
+                          : "rc " + std::to_string(rc);
+    }));
+  for (auto& s : sales) {
+    const std::string text = s.get();
     BOOST_TEST(text.rfind("ok ", 0) == 0u, text);
   }
-  cc.disconnect();
-  BOOST_TEST(waitUntil([&] { return f.balOf(f.user.pub) == 3000u; }, kTestWaitLimit,
-                       std::chrono::milliseconds(50)));
+  BOOST_TEST(f.balOf(f.user.pub) == 3000u);
 }
 
 // The validator has 1000000000. A buyer of more gets what is there, and the rest comes back.
@@ -383,8 +356,6 @@ BOOST_AUTO_TEST_CASE(ASaleOverTheStockGivesTheRestBack) {
 BOOST_AUTO_TEST_CASE(SignerPublishesAndUpdatesAKeyValue) {
   HyleFixture f;
   BOOST_REQUIRE(f.faucet(10000));
-  waitUntil([&] { return f.balOf(f.user.pub) != 0; }, kTestWaitLimit,
-            std::chrono::milliseconds(50));
 
   BOOST_REQUIRE(f.submitApplied(encEntry(hyle::services::make_entry_put(
       f.user, sv("greeting"), f.seqOf(f.user.pub), /*fund=*/500, sv("hello"), sv(kChain)))));
@@ -407,8 +378,6 @@ BOOST_AUTO_TEST_CASE(SignerPublishesAndUpdatesAKeyValue) {
 BOOST_AUTO_TEST_CASE(AStrangerCannotOverwriteYourKey) {
   HyleFixture f;
   BOOST_REQUIRE(f.faucet(10000));
-  waitUntil([&] { return f.balOf(f.user.pub) != 0; }, kTestWaitLimit,
-            std::chrono::milliseconds(50));
 
   BOOST_REQUIRE(f.submitApplied(encEntry(hyle::services::make_entry_put(
       f.user, sv("mine"), f.seqOf(f.user.pub), 0, sv("v1"), sv(kChain)))));
@@ -423,14 +392,7 @@ BOOST_AUTO_TEST_CASE(AStrangerCannotOverwriteYourKey) {
   const std::string r = f.cmd("submit " + encEntry(hyle::services::make_entry_put(
       other, sv("mine"), f.seqOf(other.pub), 0, sv("stolen"), sv(kChain))));
   BOOST_REQUIRE(r.rfind("ok ", 0) == 0);
-  const std::string txid = r.substr(3);
-  bool applied = true;
-  for (int i = 0; i < 120; i++) {
-    const std::string t = f.cmd("txr " + txid);
-    if (t.rfind("ok ", 0) == 0) { applied = HyleFixture::numField(t, "applied") == 1; break; }
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-  }
-  BOOST_TEST(!applied);
+  BOOST_TEST(f.verdict(r.substr(3)) == "0");
 
   const std::string e = f.cmd("entry mine");
   BOOST_TEST(HyleFixture::field(e, "owner") == hexOf(f.user.pub));
@@ -440,8 +402,6 @@ BOOST_AUTO_TEST_CASE(AStrangerCannotOverwriteYourKey) {
 BOOST_AUTO_TEST_CASE(OwnershipIsGivenAwayAndTheNewOwnerDeletes) {
   HyleFixture f;
   BOOST_REQUIRE(f.faucet(10000));
-  waitUntil([&] { return f.balOf(f.user.pub) != 0; }, kTestWaitLimit,
-            std::chrono::milliseconds(50));
 
   ces::KeyPair heirCes;
   const hyle::KeyPair heir = hyleKeyOf(heirCes);
@@ -471,8 +431,6 @@ BOOST_AUTO_TEST_CASE(OwnershipIsGivenAwayAndTheNewOwnerDeletes) {
 BOOST_AUTO_TEST_CASE(AnyoneCanFundSomeoneElsesKey) {
   HyleFixture f;
   BOOST_REQUIRE(f.faucet(10000));
-  waitUntil([&] { return f.balOf(f.user.pub) != 0; }, kTestWaitLimit,
-            std::chrono::milliseconds(50));
 
   BOOST_REQUIRE(f.submitApplied(encEntry(hyle::services::make_entry_put(
       f.user, sv("shared"), f.seqOf(f.user.pub), /*fund=*/100, sv("data"), sv(kChain)))));
@@ -491,14 +449,12 @@ BOOST_AUTO_TEST_CASE(AnyoneCanFundSomeoneElsesKey) {
   BOOST_TEST(HyleFixture::field(e, "owner") == hexOf(f.user.pub));  // funding buys no control
 }
 
-// With rent on, a starved entry can be reaped by anyone.
+// With rent on, a starved entry can be reaped by anyone, and not before.
 BOOST_AUTO_TEST_CASE(RentStarvesAKeyAndAnyoneMayReapIt) {
-  HyleFixture f(/*rentRate=*/1000);
+  HyleFixture f(/*rentRate=*/1);
   BOOST_REQUIRE(f.faucet(50000));
-  waitUntil([&] { return f.balOf(f.user.pub) != 0; }, kTestWaitLimit,
-            std::chrono::milliseconds(50));
 
-  // footprint = 1 + name + 64 + payload; at rate 1000 this drains thousands per second
+  // footprint = 1 + name + 64 + payload = 72 bytes, so the fund pays for 277 seconds
   BOOST_REQUIRE(f.submitApplied(encEntry(hyle::services::make_entry_put(
       f.user, sv("doomed"), f.seqOf(f.user.pub), /*fund=*/20000, sv("x"), sv(kChain)))));
   BOOST_TEST(f.cmd("entry doomed").rfind("ok ", 0) == 0);
@@ -507,13 +463,11 @@ BOOST_AUTO_TEST_CASE(RentStarvesAKeyAndAnyoneMayReapIt) {
   ces::KeyPair cullerCes;
   const hyle::KeyPair culler = hyleKeyOf(cullerCes);
 
-  // Each try submits a rip, then reads the entry until the chain commits it.
-  const bool reaped = waitUntil([&] {
-    f.cmd("submit " + encEntry(hyle::services::make_entry_rip(sv("doomed"), culler.pub)));
-    return waitUntil([&] { return f.cmd("entry doomed") == "err not_found"; },
-                     std::chrono::seconds(1), std::chrono::milliseconds(50));
-  }, kTestWaitLimit, std::chrono::milliseconds(250));
-  BOOST_TEST(reaped);
+  const std::string rip = encEntry(hyle::services::make_entry_rip(sv("doomed"), culler.pub));
+  BOOST_TEST(f.cmd("submit " + rip) == "err bad shape");  // the entry has its rent
+  BOOST_REQUIRE(ces::skipChainClock(*f.node.server, f.pid, 300));
+  BOOST_REQUIRE(f.submitApplied(rip));
+  BOOST_TEST(f.cmd("entry doomed") == "err not_found");
   BOOST_TEST(f.balOf(culler.pub) == 10u);  // rip_bounty, paid to a key that never signed
 }
 
@@ -547,12 +501,24 @@ BOOST_AUTO_TEST_CASE(GarbageIsRejectedNotCrashed) {
 
 namespace {
 
-const char* kOpsProgram = R"LUA(
+// Before and after a program that checks itself: ok() takes a result, and a dial gets them all.
+const char* kCheckHead = R"LUA(
 local out = {}
 local function ok(name, cond, detail)
   out[#out + 1] = (cond and "PASS " or "FAIL ") .. name ..
                   (detail ~= nil and (" [" .. tostring(detail) .. "]") or "")
 end
+)LUA";
+const char* kCheckTail = R"LUA(
+out[#out + 1] = "DONE"
+
+ces.conn.set_listener{
+  on_open = function(c) c:write(table.concat(out, "\n") .. "\n") end,
+}
+ces.run()
+)LUA";
+
+const char* kOpsProgram = R"LUA(
 local function tick(n)
   for _ = 1, (n or 2) do ces.hyle.solo.tick() end
 end
@@ -652,18 +618,10 @@ ok("sudo refuses the sentinel as owner",
 -- admitting a validator that does not exist raises the quorum to 2 on a chain with one
 -- node, and the chain stops producing. Done last for that reason.
 ok("vote_add", ces.hyle.vote_add(ces.random_bytes(32)) == true)
-
-out[#out + 1] = "DONE"
-
-ces.conn.set_listener{
-  on_open = function(c) c:write(table.concat(out, "\n") .. "\n") end,
-}
-ces.run()
 )LUA";
 
-}  // namespace
-
-BOOST_AUTO_TEST_CASE(TheProgramFacingSurfaceOfTheBinding) {
+// Run a program that checks itself, on a server of its own.
+void runChecks(const std::string& program) {
   ExtNode n;
   const std::string bin = ces::e2e::findBinary("cesluajitd");
   startExtNode(n, 1, bin, "", "");  // plain node; we deploy our own /s/ program
@@ -675,7 +633,7 @@ BOOST_AUTO_TEST_CASE(TheProgramFacingSurfaceOfTheBinding) {
 
   // /s/ is operator-only: the server's own key is the one that may write there.
   const std::string path = "/s/hyleops.lua";
-  const std::string src = kOpsProgram;
+  const std::string src = kCheckHead + program + kCheckTail;
   {
     CesFileClient fc;
     fc.setServerPubkey(srv.getPublicKeyAsHash());
@@ -698,32 +656,22 @@ BOOST_AUTO_TEST_CASE(TheProgramFacingSurfaceOfTheBinding) {
   }
   BOOST_REQUIRE(pid > 0);
 
-  // The program runs its whole script before it opens the accept gate, and a refused
-  // ATTACH closes the channel, so each attempt needs a fresh one.
-  std::unique_ptr<PlexLuaPeer> peer;
-  PlexLuaPeer::AttachResult r{};
-  waitUntil([&] {
-    peer = std::make_unique<PlexLuaPeer>();
-    if (peer->start() == 0) return false;
-    ces::BindDigest bindDigest{};
-    if (!peer->bind(n.rpcPort, user, bindDigest)) {
-      peer->stop();
-      return false;
-    }
-    r = peer->attach(user, bindDigest, pid);
-    if (r.status != CES_OK) peer->stop();
-    return r.status == CES_OK;
-  }, kTestWaitLimit, std::chrono::milliseconds(250));
-  CES_REQUIRE_RC_EQ(r.status, CES_OK);
+  // The program runs its whole script before it opens the accept gate.
+  BOOST_REQUIRE_MESSAGE(ces::waitInstanceListening(*n.server, pid), "the program never listened");
+  PlexLuaPeer peer;
+  BOOST_REQUIRE(peer.start() != 0);
+  ces::BindDigest bindDigest{};
+  BOOST_REQUIRE(peer.bind(n.rpcPort, user, bindDigest));
+  CES_REQUIRE_RC_EQ(peer.attach(user, bindDigest, pid).status, CES_OK);
 
-  PlexLineReader lines(*peer);
+  PlexLineReader lines(peer);
   std::vector<std::string> report;
   for (int i = 0; i < 200; i++) {
     const std::string line = lines.nextLine(std::chrono::seconds(10));
     if (line.empty() || line == "DONE") break;
     report.push_back(line);
   }
-  peer->stop();
+  peer.stop();
 
   BOOST_REQUIRE_MESSAGE(!report.empty(), "the program reported nothing");
   for (const std::string& line : report)
@@ -731,6 +679,12 @@ BOOST_AUTO_TEST_CASE(TheProgramFacingSurfaceOfTheBinding) {
   BOOST_TEST_MESSAGE("binding surface checks: " << report.size());
 
   stopExt(n);
+}
+
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(TheProgramFacingSurfaceOfTheBinding) {
+  runChecks(kOpsProgram);
 }
 
 // A hyle-hosting program that sells credits for CES: it autofills its validator
@@ -742,8 +696,9 @@ ces.hyle.solo.start{
   credit_autofill_ceiling = 1000000, refill_rate = 100000,
   fee_transfer = 1, fee_entry = 1, rent_rate = 0,
 }
+ces.hyle.solo.tick()   -- the first block fills the validator, before any call runs
 -- Timed block production (the dev net's cadence); handlers never force a tick.
-ces.every(25, function() ces.hyle.solo.tick() end)
+ces.every(5, function() ces.hyle.solo.tick() end)
 function on_l2call(memo, ctx)
   if memo == "q" then                       -- value-0 balance query for the caller
     local a = ces.hyle.account(ctx.payer)
@@ -790,7 +745,6 @@ BOOST_AUTO_TEST_CASE(PayCesReceiveHyle) {
     cc.disconnect();
   }
   BOOST_REQUIRE(pid > 0);
-  std::this_thread::sleep_for(std::chrono::seconds(1));  // let the chain start
 
   const uint64_t buy = 1000;
   CesComputeClient cc;
@@ -807,7 +761,7 @@ BOOST_AUTO_TEST_CASE(PayCesReceiveHyle) {
     ces::Bytes q;
     return cc.call(pid, 0, ces::Bytes{'q'}, q) == CES_OK &&
            std::string(q.begin(), q.end()) == std::to_string(buy);
-  }, kTestWaitLimit, std::chrono::milliseconds(50));
+  });
   cc.disconnect();
   BOOST_TEST(credited);
 
@@ -1034,7 +988,7 @@ BOOST_FIXTURE_TEST_CASE(CeshClientDrivesTheChain, HyleFixture) {
 // only bites with rent_rate > 0, so this stands up its own high-rent chain.
 BOOST_AUTO_TEST_CASE(CeshRipsAStarvedEntry) {
   namespace e2e = ces::e2e;
-  HyleFixture f(/*rentRate=*/1000);
+  HyleFixture f(/*rentRate=*/1);
   const std::string cesh = e2e::findCeshBinary();
   const std::string wallet = "00" + hexOf(f.userKey.getPrivateKey().data(), 32);
   const std::string srvKey = hexOf(f.node.server->_serverKeyPair().getPublicKeyAsHash());
@@ -1044,21 +998,18 @@ BOOST_AUTO_TEST_CASE(CeshRipsAStarvedEntry) {
                          std::to_string(f.pid) + " ";
 
   BOOST_REQUIRE(f.faucet(50000));
-  waitUntil([&] { return f.balOf(f.user.pub) != 0; }, kTestWaitLimit,
-            std::chrono::milliseconds(50));
 
-  // A small fund against a live footprint drains thousands per second: the entry starves in
-  // seconds. Fund is charged to the owner up front, so capture the balance after the put.
+  // The fund pays the rent of the entry for 277 seconds. It is charged to the owner up front, so
+  // capture the balance after the put.
   e2e::assertContains(e2e::runExpect(ph + "put doomed x --fund 20000 --wait").out, "applied",
                       "put a doomed entry");
   e2e::assertContains(e2e::runExpect(ph + "entry doomed").out, "Owner", "the entry exists");
   const uint64_t before = f.balOf(f.user.pub);
 
-  const bool reaped = waitUntil([&] {
-    e2e::runShell(ph + "rip doomed");
-    return e2e::runShell(ph + "entry doomed").out.find("not_found") != std::string::npos;
-  }, kTestWaitLimit, std::chrono::milliseconds(250));
-  BOOST_TEST(reaped, "the shell's rip verb reaped the starved entry");
+  BOOST_REQUIRE(ces::skipChainClock(*f.node.server, f.pid, 300));
+  e2e::assertContains(e2e::runExpect(ph + "rip doomed --wait").out, "applied",
+                      "the shell's rip verb reaped the starved entry");
+  e2e::assertContains(e2e::runShell(ph + "entry doomed").out, "not_found", "the entry is gone");
   // The culler (this wallet's hyle identity) collected the bounty; a rip refunds the owner nothing.
   BOOST_TEST(f.balOf(f.user.pub) == before + 10);
 }
@@ -1114,7 +1065,7 @@ BOOST_AUTO_TEST_CASE(ALineWithNoEndClosesTheConnection) {
   CES_REQUIRE_RC_EQ(p.attach(f.userKey, digest, f.pid).status, CES_OK);
   PlexLineReader rd(p);
   // The longest honest line has 8392704 bytes.
-  peerWrite(p, ces::Bytes(9'000'000, 'x'));   // fails when the program closes first
+  peerWrite(p, ces::Bytes(9'000'000, 'x'), kTestWaitLimit);   // fails when the program closes first
   BOOST_TEST(rd.nextLine(std::chrono::seconds(30)) == "err line too long");
   p.stop();
   BOOST_TEST(f.cmd("height").rfind("ok ", 0) == 0u);
@@ -1136,22 +1087,13 @@ BOOST_AUTO_TEST_CASE(ALargeEntryReadsBack) {
 BOOST_AUTO_TEST_CASE(CeshWritesToAChainWithASpaceInItsName) {
   namespace e2e = ces::e2e;
   ExtNode n;
-  std::string conf = confFor(0, 40);
+  std::string conf = confFor(0, 5);
   const std::string line = std::string("chain_id = ") + kChain;
   conf.replace(conf.find(line), line.size(), "chain_id = my chain");
   startExtNode(n, 2, e2e::findBinary("cesluajitd"), "hylesolo", conf);
   const ces::KeyPair& srv = n.server->_serverKeyPair();
-  uint64_t pid = 0;
-  BOOST_REQUIRE(waitUntil([&] {
-    CesComputeClient cc;
-    cc.setServerPubkey(srv.getPublicKeyAsHash());
-    std::vector<CesComputeClient::InstanceInfo> insts;
-    if (cc.connect("localhost", n.rpcPort, srv) == CES_OK &&
-        cc.instances("/s/hylesolo.lua", insts) == CES_OK && !insts.empty())
-      pid = insts[0].pid;
-    cc.disconnect();
-    return pid != 0;
-  }, kTestWaitLimit, std::chrono::milliseconds(100)));
+  const uint64_t pid = ces::waitProgramListening(*n.server, "/s/hylesolo.lua");
+  BOOST_REQUIRE(pid != 0);
 
   auto cesh = [&](const std::string& priv, const std::string& args) {
     return e2e::runShell("CESH_WALLET=\"00" + priv + "\" " + e2e::findCeshBinary() +
@@ -1160,9 +1102,8 @@ BOOST_AUTO_TEST_CASE(CeshWritesToAChainWithASpaceInItsName) {
   };
   // The owner reads the validator key, and the validator publishes.
   const std::string owner = hexOf(srv.getPrivateKey().data(), 32);
-  std::string nk;
-  BOOST_REQUIRE(waitUntil([&] { nk = cesh(owner, "nodekey"); return nk.rfind("ok ", 0) == 0; },
-                          kTestWaitLimit, std::chrono::milliseconds(250)));
+  const std::string nk = cesh(owner, "nodekey");
+  BOOST_REQUIRE_MESSAGE(nk.rfind("ok ", 0) == 0, nk);
   const std::string vpriv = nk.substr(3, 64);
   n.server->_brr(ces::KeyPair(vpriv, ces::KeyAlgo::ED25519).getPublicKeyAsHash(), 10'000'000'000);
   n.server->_drainLogic();
@@ -1170,23 +1111,36 @@ BOOST_AUTO_TEST_CASE(CeshWritesToAChainWithASpaceInItsName) {
   stopExt(n);
 }
 
-// `info` counts the state one time for each block, and not for each question.
-BOOST_AUTO_TEST_CASE(ManyInfoLinesDoNotStopTheChain) {
-  HyleFixture f(/*rentRate=*/0, /*paceMs=*/1000);
-  BOOST_REQUIRE(f.faucet(100000));
-  const std::string blob(400 * 1024, '\xA7');
-  for (int i = 0; i < 20; i++)
-    BOOST_REQUIRE(f.submitApplied(encEntry(hyle::services::make_entry_put(
-        f.user, sv("b" + std::to_string(i)), f.seqOf(f.user.pub), 0, sv(blob), sv(kChain)))));
+namespace {
 
-  std::string lines;
-  for (int i = 0; i < 300; i++) lines += "info\n";
-  const auto t0 = std::chrono::steady_clock::now();
-  BOOST_REQUIRE(peerWrite(*f.peer, ces::Bytes(lines.begin(), lines.end())));
-  for (int i = 0; i < 300; i++)
-    BOOST_REQUIRE(HyleFixture::numField(f.lines->nextLine(std::chrono::seconds(60)), "entries") == 20u);
-  const auto took = std::chrono::steady_clock::now() - t0;
-  BOOST_TEST(took < std::chrono::seconds(3));
+// A block copies the state for its hash, so blocks are the measure for the cost of a question.
+const char* kInfoProgram = R"LUA(
+ces.hyle.solo.start{ chain_id = "info", alloc = 1000000, rent_rate = 0 }
+ces.hyle.solo.tick()
+for i = 1, 8 do
+  ces.hyle.submit(ces.hyle.op.entry_put{ name = "b" .. i, payload = string.rep("x", 256 * 1024) })
+  ces.hyle.solo.tick()   -- the block of this tick can be older than the entry
+  ces.hyle.solo.tick()
+end
+
+local info, cheap
+for _ = 1, 3 do   -- a busy machine can stop the program at any moment
+  local t0 = ces.now()
+  for _ = 1, 20 do ces.hyle.solo.tick() ces.hyle.info() end
+  local t1 = ces.now()
+  for _ = 1, 1000 do info = ces.hyle.info() end
+  cheap = ces.now() - t1 < t1 - t0
+  if cheap then break end
+end
+ok("entries", info.entries == 8, info.entries)
+ok("1000 questions at one height cost less than 20 blocks", cheap)
+)LUA";
+
+}  // namespace
+
+// `info` counts the state one time for each block, and not for each question.
+BOOST_AUTO_TEST_CASE(ManyInfoCallsDoNotStopTheChain) {
+  runChecks(kInfoProgram);
 }
 
 // A put on a taken name is rejected. When the name is free, the same put works, and the chain says so.

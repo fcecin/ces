@@ -108,6 +108,9 @@ public:
   // on rpcTaskIO_); dials it kicks off finish async, poll isLinked.
   void reconcileNow();
 
+  // Test hook: the messages that went to a link so far. Any thread.
+  uint64_t _testSentMessages() const { return sentMessages_.load(); }
+
   // Test hook: the bytes of the messages that wait for this peer.
   std::size_t _testQueuedBytes(const minx::Hash& ckey);
 
@@ -146,6 +149,7 @@ private:
 
   CesServer* server_;
   std::atomic<bool> running_{false};
+  std::atomic<uint64_t> sentMessages_{0};
   std::shared_ptr<boost::asio::steady_timer> reconcileTimer_;
   std::shared_ptr<boost::asio::steady_timer> keepaliveTimer_;
   std::chrono::milliseconds reconcileInterval_{15000};

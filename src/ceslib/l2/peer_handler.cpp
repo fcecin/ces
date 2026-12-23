@@ -680,6 +680,7 @@ void PeerHandler::sendMessage(const minx::Hash& destKey,
   if (len > 0) frame->insert(frame->end(), data, data + len);
   ch.queued += frame->size();
   ch.writeQueue.push_back(OutFrame{std::move(frame), 0});
+  ++sentMessages_;
   kickWrite(link, bulk);
 }
 

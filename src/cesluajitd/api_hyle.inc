@@ -65,6 +65,12 @@ struct HyleCells {
 };
 static HyleCells g_hyle_cells;
 
+// The clock of the chain, in seconds.
+static uint64_t hyle_now() {
+  return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(
+           std::chrono::system_clock::now().time_since_epoch()).count()) + g_test_clock_skip;
+}
+
 static hyle::wire::View hyle_chain_view() {
   return hyle::wire::View(reinterpret_cast<const uint8_t*>(g_hyle_chain.data()),
                           g_hyle_chain.size());
@@ -251,6 +257,7 @@ int lua_ces_hyle_start(lua_State* L) {
   opts.mempool_capacity  = static_cast<std::size_t>(hyle_cfg_u64(L, "mempool_capacity", 8192));
   // data_dir/evidence_dir left empty: solo is in-RAM, no WAL, and dies on stop.
   g_hyle_node = std::make_unique<hyle::services::Runtime>(g, *g_hyle_key, opts, nullptr);
+  g_hyle_node->app().set_now_fn(hyle_now);
 
   g_hyle_txs = 0;
   g_hyle_queries = 0;
@@ -491,6 +498,7 @@ int lua_ces_hyle_net_start(lua_State* L) {
 
   g_hyle_key = std::move(key);
   g_hyle_node = std::make_unique<hyle::services::Runtime>(g, *g_hyle_key, opts, g_hyle_net_tp.get());
+  g_hyle_node->app().set_now_fn(hyle_now);
   g_hyle_txs = 0;
   g_hyle_queries = 0;
   g_hyle_cells = {};

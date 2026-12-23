@@ -11,6 +11,7 @@ int  g_ext_command_ref = LUA_NOREF;
 int  g_ext_config_ref  = LUA_NOREF;
 int  g_ext_panel_ref   = LUA_NOREF;   // mene.app registered via `panel`
 bool g_ext_registered  = false;
+uint64_t g_test_clock_skip = 0;       // the seconds that a test moved the hyle clock forward
 
 std::string ext_str_field(lua_State* L, int tbl, const char* key) {
   lua_getfield(L, tbl, key);
@@ -307,6 +308,9 @@ bool dispatch_ext_frame(lua_State* L, Frame f) {
       rep.push_back(STATUS_OK);
       put_bytes(rep, frame.data(), frame.size());
     }
+  } else if (kind == EXT_REQ_TEST_CLOCK && f.body.size() == 1 + sizeof(uint32_t)) {
+    g_test_clock_skip += get_u32(f.body.data() + 1);
+    rep.push_back(STATUS_OK);
   } else {
     rep.push_back(STATUS_INTERNAL);
   }
