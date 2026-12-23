@@ -492,10 +492,10 @@ channel_idle_secs = )" << DEFAULT_RPC_RUDP_CHANNEL_IDLE_SECS << R"(
 # /s/ extensions — operator-deployed Lua programs that get
 # autolaunched at boot. Drop dice.lua / chat.lua / etc. into
 # <storeDir>/s/; the server auto-generates the sidecar (owner =
-# server pubkey, file_balance = 0, /s/ is unmetered) and, for any
-# name listed below as truthy, launches one cesluajitd instance.
-# Programs in /s/ run with owner = server, so ces.transfer pulls
-# from the server's bottomless auto-topped account.
+# server pubkey, /s/ is unmetered) and, for any name listed below
+# as truthy, launches one cesluajitd instance. ces.transfer of such
+# a program takes from the account of the program, which the server
+# fills up to ext_local_budget at boot and once a day.
 #
 # Names are arbitrary; the value just needs to be truthy.
 # Requires: rpc_port > 0, builtin:file with file_store_max_bytes > 0,

@@ -49,8 +49,8 @@ cp extensions/dice.lua <data_dir>/cesfilestore/s/dice.lua
 `<storeDir>` is `file_store_dir` if set, otherwise
 `<data_dir>/cesfilestore`. At boot the file handler walks `s/`,
 sees an /s/dice.lua content file with no sidecar, and auto-generates
-one (owner = server pubkey, file_balance = 0). Then the autolaunch
-path picks it up.
+one (owner = server pubkey, with a new program key, the house). Then
+the autolaunch path picks it up.
 Look for these lines in the log:
 
 ```
