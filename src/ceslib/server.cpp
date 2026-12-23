@@ -2553,18 +2553,19 @@ uint8_t CesServer::transfer(const minx::Hash& originKey,
   // ignored, delivery already happened (fail-open). Safe mode only, same
   // exemption as the gates above (settlement / payment legs never fire a hook).
   // An account has one sidecar, so at most one of GATE (above) / WATCH fires per
-  // side. Dest's IN watch, then origin's OUT watch. The helper re-peeks fresh,
-  // so both see post-transfer balances.
-  if (mode == TransferMode::Safe) {
-    if (amount >= hookFreeGrant())   // inbound dust floor; outbound has none
-      fireAccountHook(destKey, ALIAS_OP_HOOK_WATCH, INVOKE_HOOK_XFER_IN,
-                      originKey, amount);
-    fireAccountHook(originKey, ALIAS_OP_HOOK_WATCH, INVOKE_HOOK_XFER_OUT,
-                    destKey, amount);
-  }
+  // side.
+  if (mode == TransferMode::Safe)
+    fireXferWatches(originKey, destKey, amount);
 
   LOGTRACE << "transfer ok" << VAR(amount) << VAR(outOriginBalance);
   return CES_OK;
+}
+
+void CesServer::fireXferWatches(const minx::Hash& from, const minx::Hash& to,
+                                uint64_t amount) {
+  if (amount >= hookFreeGrant())   // inbound dust floor; outbound has none
+    fireAccountHook(to, ALIAS_OP_HOOK_WATCH, INVOKE_HOOK_XFER_IN, from, amount);
+  fireAccountHook(from, ALIAS_OP_HOOK_WATCH, INVOKE_HOOK_XFER_OUT, to, amount);
 }
 
 uint8_t CesServer::bulkTransfer(const minx::Hash& originKey,
@@ -2666,6 +2667,11 @@ uint8_t CesServer::bulkTransfer(const minx::Hash& originKey,
 
   outOriginBalance = origin.balance();
   checkAutoSnapshot();
+
+  // After the last payment, so that no watch changes which ones are made. No
+  // gate, as for an open transfer. `origin` is not valid after a run.
+  for (size_t i = 0; i < outSuccessfulCount; ++i)
+    fireXferWatches(originKey, items[i].destKey, items[i].amount);
   return rc;
 }
 

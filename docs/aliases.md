@@ -222,7 +222,8 @@ classes:
   abort/fault/out-of-gas = reject, surfacing `CES_ERROR_HOOK_REJECTED` to
   the sender). Fail-closed: a rotted pointer target rejects.
 - WATCH runs AFTER the transfer commits. Fail-open: its outcome never blocks
-  delivery.
+  delivery. A bulk transfer runs the watches of each payment that it made,
+  after the last one. It runs no gate.
 
 Fire points: local transfer in (`INVOKE_HOOK_XFER_IN`) and out
 (`INVOKE_HOOK_XFER_OUT`), and a program's `SYS_TRANSFER` crediting a hooked

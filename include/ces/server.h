@@ -2122,6 +2122,10 @@ private:
   bool fireAccountHook(const minx::Hash& accountKey, uint16_t wantOp,
                        uint64_t invokeKind, const minx::Hash& counterpartyKey,
                        uint64_t amount);
+  // The watches of a local payment that is made: the receiver's, above the dust
+  // floor, then the payer's. A caller uses no ActiveAccount after it.
+  void fireXferWatches(const minx::Hash& from, const minx::Hash& to,
+                       uint64_t amount);
   // The account-hook free grant = MINIMUM COMPUTE at the live rates
   // (CESVM_HOOK_GRANT_*). Doubles as the inbound dust floor: a transfer worth
   // less than the cost of screening it fires no hook ("thanks for the money").

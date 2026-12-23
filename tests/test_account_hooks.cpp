@@ -443,6 +443,39 @@ BOOST_AUTO_TEST_CASE(SameTriggerDispatchesOnInvokeKind) {
                     static_cast<int>(CES_ERROR_HOOK_REJECTED));
 }
 
+// Each payment that a bulk transfer made runs the watches that a single transfer
+// runs: the receiver's above the dust floor, and the sender's for any amount.
+BOOST_AUTO_TEST_CASE(BulkTransferRunsTheWatches) {
+  const AssetData burn =
+    burnHook(/*iters=*/2000, /*refillReq=*/10'000'000, /*crash=*/false);
+  installHookOn(recv, burn, ALIAS_OP_HOOK_WATCH, /*ceiling=*/20'000'000, 0x5A);
+  installHookOn(send, burn, ALIAS_OP_HOOK_WATCH, /*ceiling=*/20'000'000, 0x5B);
+  const int64_t above = kAbove, dust = kDust;
+
+  // One payment. The gas that each watch takes from its account is in the numbers.
+  int64_t recvBefore = bal(recv), sendBefore = bal(send);
+  BOOST_REQUIRE_EQUAL(sendToRecv(kAbove), static_cast<int>(CES_OK));
+  const int64_t got = bal(recv) - recvBefore, paid = sendBefore - bal(send);
+  BOOST_REQUIRE_LT(got, above);
+  BOOST_REQUIRE_GT(paid, above + static_cast<int64_t>(BASE_FEE_TRANSACTION));
+
+  // The sender cannot pay the fourth one, so three are made.
+  const minx::Hash to = recv.getPublicKeyAsHash();
+  const std::vector<BulkTransferItem> items{
+    {to, kAbove}, {to, kDust}, {to, kAbove}, {to, 1'000'000'000'000}, {to, kAbove}};
+  recvBefore = bal(recv);
+  sendBefore = bal(send);
+  int64_t left = 0;
+  uint8_t made = 0;
+  CES_CHECK_RC_EQ(server->bulkTransfer(send.getPublicKeyAsHash(), items, 0, left, made),
+                  CES_ERROR_INSUFFICIENT_BALANCE);
+  server->_drainLogic();
+  BOOST_CHECK_EQUAL(static_cast<int>(made), 3);
+  BOOST_CHECK_EQUAL(bal(recv) - recvBefore, 2 * got + dust);
+  BOOST_CHECK_EQUAL(sendBefore - bal(send), 3 * paid - above + dust +
+                                              static_cast<int64_t>(BASE_FEE_QUERY));
+}
+
 // Settlement / open-mode transfers are exempt: a reject gate does NOT block an
 // Open-mode transfer (how an incoming cross settlement lands). Gating those
 // would break vostro/reserve conservation, since the origin already committed.
