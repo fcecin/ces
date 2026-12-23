@@ -443,7 +443,6 @@ struct WorkerProc : std::enable_shared_from_this<WorkerProc> {
 
   struct PendingSpawn {
     std::shared_ptr<Instance> inst;
-    std::shared_ptr<LaunchSlot> slot;
     std::shared_ptr<boost::asio::steady_timer> timer;
     std::function<void(uint64_t, bool)> done;  // (pid, hostFailure)
     bool settled = false;
@@ -1080,7 +1079,6 @@ void killByPid(ComputeHandler& H, uint64_t pid) {
       if (!ps->settled) {
         ps->settled = true;
         if (ps->timer) ps->timer->cancel();
-        ps->slot.reset();
         if (ps->done) ps->done(0, /*hostFailure=*/false);
       }
     }
@@ -3805,7 +3803,6 @@ void handleWorkerDeath(std::shared_ptr<WorkerProc> w) {
     if (!ps->settled) {
       ps->settled = true;
       if (ps->timer) ps->timer->cancel();
-      ps->slot.reset();
       if (ps->done) ps->done(0, /*hostFailure=*/true);
     }
   }
@@ -3889,7 +3886,6 @@ void handleWorkerFrame(std::shared_ptr<WorkerProc> w) {
     ps->settled = true;
     if (ps->timer) ps->timer->cancel();
     if (st == 0 && H.instances_.count(pid)) {
-      ps->slot.reset();  // registered in instances_; release launch reservation
       if (ps->done) ps->done(pid, /*hostFailure=*/false);
     } else {
       LOGWARNING << "worker isolate spawn failed"
@@ -3899,7 +3895,6 @@ void handleWorkerFrame(std::shared_ptr<WorkerProc> w) {
         iit->second->workerAlreadyExited = true;
         killByPid(H, pid);
       }
-      ps->slot.reset();
       // Only refund upfront on host-side worker capacity rejection
       // (SPAWN_STATUS_CAPACITY == 5, never emitted by tenant errors/OOM).
       bool hostCapFail = (st == 5);
@@ -4241,10 +4236,10 @@ void allocateAndSpawnOnWorker(
         H->byName_[inst->sourceName].insert(inst->pid);
         w->isolates.insert(inst->pid);
         server->registerSinkTarget(inst->programPubkey);
+        slot.reset();   // instances_ counts it now
 
         auto ps = std::make_shared<WorkerProc::PendingSpawn>();
         ps->inst = inst;
-        ps->slot = std::move(slot);
         ps->done = std::move(done);
         ps->timer = std::make_shared<boost::asio::steady_timer>(
             server->_rpcTaskIOExecutor());
@@ -4256,7 +4251,6 @@ void allocateAndSpawnOnWorker(
           if (ec || ps->settled) return;
           ps->settled = true;
           w->pendingSpawns.erase(pidCopy);
-          ps->slot.reset();
           // The program is still at its top, for example it loads its data. It
           // lives and pays, so the start worked, as on the dedicated tier.
           if (ps->done) ps->done(pidCopy, /*hostFailure=*/false);

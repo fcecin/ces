@@ -268,6 +268,15 @@ struct ServiceMemoryBillFixture : ServiceFixture {
         }) {}
 };
 
+// A server with room for two programs.
+struct TwoPlacesFixture : ServiceFixture {
+  TwoPlacesFixture()
+      : ServiceFixture([](CesConfig& c) {
+          c.computeMaxInstances = 2;
+          c.cesComputeWorkerBinary = ces::e2e::findBinary("cesluaworkerd");
+        }) {}
+};
+
 struct ServiceRentFixture : ServiceFixture {
   ServiceRentFixture()
       : ServiceFixture([](CesConfig& c) {
@@ -2953,6 +2962,40 @@ while true do ces.sleep(1) end
   CES_CHECK_OK(cc.callByName("loop@alice", 0, {}, rep));
   BOOST_CHECK_EQUAL(std::string(rep.begin(), rep.end()), "called");
   cc.disconnect();
+}
+
+// A service that is still at its top takes one place of compute_max_instances.
+BOOST_FIXTURE_TEST_CASE(AStartingServiceTakesOnePlace, TwoPlacesFixture) {
+  uploadFile(alice, "/p/top.lua", "ces.chan():recv(1e9)\n");
+  uploadFile(alice, "/p/v1.lua", "ces.run()\n");
+  CesComputeClient a, b;
+  CES_REQUIRE_OK(a.connect("127.0.0.1", rpcPort, alice));
+  CES_REQUIRE_OK(b.connect("127.0.0.1", rpcPort, alice));
+  CesComputeClient::ServiceCreateParams p;
+  p.path = "top@alice";
+  p.codePath = "/p/top.lua";
+  p.initialDeposit = 20'000'000;
+  CesComputeClient::ServiceCreateResult cr;
+  CES_REQUIRE_OK(a.serviceCreate(p, cr));
+  p.path = "next@alice";
+  p.codePath = "/p/v1.lua";
+  CES_REQUIRE_OK(a.serviceCreate(p, cr));
+
+  ces::Bytes rep;
+  auto wake = std::async(std::launch::async, [&] {
+    return a.callByName("top@alice", 0, {}, rep);
+  });
+  BOOST_CHECK(waitUntil([&] {
+    return runSync(server->_rpcTaskIOExecutor(), [&] {
+      return server->computeHandler()->instances_.size() == 1;
+    });
+  }));
+  uint64_t pid = 0, at = 0;
+  CES_CHECK_OK(b.serviceStart("next@alice", pid, at));
+  a.cancel();
+  wake.wait();
+  a.disconnect();
+  b.disconnect();
 }
 
 // A program gets no connection and no tick of ces.every while it still loads its data
