@@ -101,7 +101,8 @@ BOOST_AUTO_TEST_CASE(DefaultClient_HasSmallRecvRing) {
 // loopback, as a server does for a client on another host.
 struct StrictServer : minx::MinxListener {
   ces::KeyPair kp;
-  const uint8_t difficulty;
+  std::atomic<uint8_t> difficulty;
+  std::atomic<bool> engine{true};
   std::atomic<int> works{0};   // the proofs of work that came in
   asio::io_context netIO, taskIO;
   asio::executor_work_guard<asio::io_context::executor_type>
@@ -133,7 +134,7 @@ struct StrictServer : minx::MinxListener {
   void incomingGetInfo(const minx::SockAddr& addr,
                        const minx::MinxGetInfo& msg) override {
     minx::Bytes data(8);   // a client wants 7 bytes or more
-    data[7] = 1;           // there is a PoW engine
+    data[7] = engine;
     minx->sendInfo(addr, minx::MinxInfo{msg.version, minx->generatePassword(),
                                         msg.gpassword, difficulty,
                                         kp.getPublicKeyAsHash(), std::move(data)});
@@ -193,6 +194,33 @@ BOOST_AUTO_TEST_CASE(ASolutionWithNoReceiptGetsItsState) {
   BOOST_CHECK_EQUAL(c.proveWork(work, who, credit, at),
                     static_cast<int>(minx::MINX_SOLUTION_UNSPENT));
   BOOST_CHECK_EQUAL(server.works.load(), 1);   // the ticket was good one time
+  c.stop();
+}
+
+// The operator raises the difficulty, or turns the engine off, while a search runs. The
+// server can never take that solution, so the client does not send it again.
+BOOST_AUTO_TEST_CASE(ASolutionThatTheServerCannotTakeIsGivenUp) {
+  blog::init();
+  blog::set_level(blog::fatal);
+  StrictServer server(/*diff=*/0);
+  CesClient c(testServerEp(server.port), /*useDataset=*/false);
+  BOOST_REQUIRE(c.start(0));
+  c.setKey(KeyPair());
+  c.setRetryIntervalMs(50);
+  const auto once = [&] {
+    int asked = 0;
+    return mineOnce(c, 0, {}, 1, [&](int) {
+      if (++asked > 1) throw std::runtime_error("the client sent the solution again");
+    });
+  };
+  BOOST_REQUIRE(c.connect());   // the search takes the difficulty of this INFO
+  server.difficulty = 200;
+  BOOST_TEST(once().status == static_cast<int>(minx::MINX_SOLUTION_UNKNOWN));
+
+  server.difficulty = 0;
+  BOOST_REQUIRE(c.connect());
+  server.engine = false;
+  BOOST_TEST(once().status == static_cast<int>(minx::MINX_SOLUTION_UNKNOWN));
   c.stop();
 }
 

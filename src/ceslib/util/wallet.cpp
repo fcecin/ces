@@ -503,6 +503,13 @@ MineResult mineOnce(CesClient& client, int extraDifficulty,
     if (r == minx::MINX_SOLUTION_UNTIMELY)
       return {false, 0, r, found};
 
+    // The server drops a solution that is below its difficulty and says nothing, so
+    // its state stays "unspent". The operator can raise the difficulty, or turn the
+    // engine off, while a search runs. The INFO before the question has both.
+    if (r == minx::MINX_SOLUTION_UNSPENT &&
+        (client.getServerPowEngine() == 0 || found < client.getMinDifficulty()))
+      return {false, 0, minx::MINX_SOLUTION_UNKNOWN, found};
+
     if (r == minx::MINX_SOLUTION_UNKNOWN) {
       if (++attempts > MINE_UNKNOWN_RESPONSE_RETRIES)
         return {false, 0, r, found};
