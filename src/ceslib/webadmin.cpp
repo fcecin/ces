@@ -3415,7 +3415,7 @@ async function loadFile(){let fs,cfg;try{fs=await api('/api/filestore');cfg=awai
     $('#fileOff').textContent='';
   }else{$('#fileStats').innerHTML='';$('#fileOff').innerHTML='<b>File handler not mounted.</b> Wire <span class="mono">"/ces/file/1" = "builtin:file"</span> in <span class="mono">[cesplex_mounts]</span> and restart.';}
   if(!fileReady){$('#fileFees').innerHTML=feeRows(FEES_FILE);
-    if(fs.enabled){$('#fileCapEdit').innerHTML=capEditorHtml('cesFileStoreMaxBytes','capFileMax','applyFileCap');$('#capFileMax').value=fs.maxBytes;}
+    if(fs.enabled){$('#fileCapEdit').innerHTML=capEditorHtml('file_store_max_bytes','capFileMax','applyFileCap');$('#capFileMax').value=fs.maxBytes;}
     else $('#fileCapEdit').innerHTML='<p class="hint">file handler not mounted — wire <span class="mono">/ces/file/1 = builtin:file</span> in <span class="mono">[cesplex_mounts]</span> and restart.</p>';
     fileReady=true;}
   fillFees(cfg.knobs,FEES_FILE);
@@ -3437,9 +3437,9 @@ function renderCompute(cp,cfg){
     $('#computeTbl').innerHTML='<tr><th>pid</th><th>source</th><th title="service = a permanent Compute Service, program = a launched file; micro #N = an isolate in cesluaworkerd process N, dedicated = its own cesluajitd process">kind, tier</th><th class="num">CPU</th><th class="num">RSS</th><th class="num">uptime</th><th class="num" title="outbound CES-client port / inbound /ces/luarpc/1 host port (0 = none)">ports (CES/rpc)</th></tr>'+(cp.instances.length?cp.instances.map(i=>`<tr><td class="mono">${i.pid}</td><td class="mono">${esc(i.source)}</td><td class="mono">${i.isService?'service':'program'}, ${i.isMicro?('micro #'+i.workerId):'dedicated'}</td><td class="num">${(i.cpuBp/100).toFixed(0)}%</td><td class="num">${fmtBytes(i.rssBytes)}</td><td class="num">${fmtDur(i.uptimeSecs)}</td><td class="num">${i.clientPort||'-'} / ${i.rpcPort||'-'}</td></tr>`).join(''):'<tr><td colspan="7" class="muted">no running instances</td></tr>');
     $('#computeTrunc').textContent=cp.truncated?('showing top '+cp.instances.length+' of '+fmtNum(cp.totalInstances)+' live instances'):'';
     $('#computeOff').textContent='';
-  }else{$('#computeStats').innerHTML='';$('#computeTbl').innerHTML='';$('#computeTrunc').textContent='';$('#computeOff').innerHTML='<b>Compute handler not mounted.</b> Wire <span class="mono">"/ces/compute/1" = "builtin:compute"</span> (plus file) in <span class="mono">[cesplex_mounts]</span>, set <span class="mono">computeMaxInstances</span> &gt; 0, and restart.';}
+  }else{$('#computeStats').innerHTML='';$('#computeTbl').innerHTML='';$('#computeTrunc').textContent='';$('#computeOff').innerHTML='<b>Compute handler not mounted.</b> Wire <span class="mono">"/ces/compute/1" = "builtin:compute"</span> (plus file) in <span class="mono">[cesplex_mounts]</span>, set <span class="mono">compute_max_instances</span> &gt; 0, and restart.';}
   if(!computeReady){$('#computeFees').innerHTML=feeRows(FEES_COMPUTE);
-    if(cp.enabled){$('#computeCapEdit').innerHTML=capEditorHtml('computeMaxInstances','capCompMax','applyComputeCap');$('#capCompMax').value=cp.maxInstances;}
+    if(cp.enabled){$('#computeCapEdit').innerHTML=capEditorHtml('compute_max_instances','capCompMax','applyComputeCap');$('#capCompMax').value=cp.maxInstances;}
     else $('#computeCapEdit').innerHTML='<p class="hint">compute handler not mounted — wire <span class="mono">/ces/compute/1 = builtin:compute</span> in <span class="mono">[cesplex_mounts]</span> and restart.</p>';
     computeReady=true;}
   fillFees(cfg.knobs,FEES_COMPUTE);
@@ -3628,7 +3628,7 @@ async function localBudgetApply(){
 async function loadExtensions(){
   loadFunding();
   let d;try{d=await api('/api/extensions');}catch(e){return;}
-  if(!d.enabled){$('#extList').innerHTML='';extSig='';$('#extOff').innerHTML='<b>Extensions not available.</b> They need file and compute both mounted — wire <span class="mono">/ces/file/1</span>, <span class="mono">/ces/lua/1</span> and <span class="mono">/ces/compute/1</span> in <span class="mono">[cesplex_mounts]</span> (and set <span class="mono">computeMaxInstances</span> &gt; 0), then restart.';return;}
+  if(!d.enabled){$('#extList').innerHTML='';extSig='';$('#extOff').innerHTML='<b>Extensions not available.</b> They need file and compute both mounted — wire <span class="mono">/ces/file/1</span>, <span class="mono">/ces/lua/1</span> and <span class="mono">/ces/compute/1</span> in <span class="mono">[cesplex_mounts]</span> (and set <span class="mono">compute_max_instances</span> &gt; 0), then restart.';return;}
   $('#extOff').innerHTML=d.catalog?'':'<b>No catalog.</b> Set <span class="mono">extensions_dir</span> to a folder of single-file .lua extensions to install from. Installed /s/ extensions still appear.';
   // Rebuild the rows only on a real structural change (state/caps/pid), and NOT
   // while a config editor is open (a rebuild would clobber the textarea). Status

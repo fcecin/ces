@@ -106,6 +106,15 @@ BOOST_AUTO_TEST_CASE(ServesDashboardHtml) {
   BOOST_CHECK(has(r.body, "/api/status"));
 }
 
+// The page names a setting as the config file does.
+BOOST_AUTO_TEST_CASE(ThePageNamesTheKeysOfTheConfig) {
+  const std::string page = httpReq(port, "GET", "/").body;
+  for (const char* wrong : {">computeMaxInstances<", "capEditorHtml('computeMaxInstances'",
+                            "capEditorHtml('cesFileStoreMaxBytes'"})
+    BOOST_CHECK_MESSAGE(page.find(wrong) == std::string::npos, wrong);
+  BOOST_CHECK(page.find(">compute_max_instances<") != std::string::npos);
+}
+
 BOOST_AUTO_TEST_CASE(StatusEndpoint) {
   auto r = httpReq(port, "GET", "/api/status");
   BOOST_CHECK_EQUAL(r.status, 200);
