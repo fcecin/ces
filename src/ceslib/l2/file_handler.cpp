@@ -7144,12 +7144,24 @@ uint8_t FileHandler::readAttachment(const std::string& name, uint64_t maxBytes,
   return CES_OK;
 }
 
+namespace {
+
+// The dashboard changes files of /s/ on its own thread. The rpc thread makes the
+// catalog.
+void postServerZoneMutation(CesServer* server, const std::string& name) {
+  if (auto ex = server->_rpcTaskIOExecutor())
+    boost::asio::post(ex, [server, name] { noteServerZoneMutation(server, name); });
+}
+
+}  // namespace
+
 bool FileHandler::writeServerFile(const std::string& name, const std::string& content) {
   CesServer* server = server_;
   if (!server || !isServerZone(name)) return false;
   const std::string& dir = server->_config().cesFileStoreDir;
   auto cPath = resolveContentPath(dir, name);
   std::error_code ec;
+  const bool isNew = !std::filesystem::exists(cPath, ec);
   std::filesystem::create_directories(cPath.parent_path(), ec);
   // Atomic temp + rename: a crash mid-write never leaves a half file.
   auto tmp = cPath; tmp += ".tmp";
@@ -7165,6 +7177,7 @@ bool FileHandler::writeServerFile(const std::string& name, const std::string& co
   // Re-stamp the sidecar to the new content (reconcileOneServerZoneFile).
   Sidecar sc{};
   reconcileOneServerZoneFile(server, dir, name, sc);
+  if (isNew) postServerZoneMutation(server, name);
   return true;
 }
 
@@ -7175,6 +7188,7 @@ bool FileHandler::removeServerFile(const std::string& name) {
   std::error_code ec;
   std::filesystem::remove(resolveContentPath(dir, name), ec);
   std::filesystem::remove(resolveSidecarPath(dir, name), ec);
+  postServerZoneMutation(server, name);
   return true;
 }
 

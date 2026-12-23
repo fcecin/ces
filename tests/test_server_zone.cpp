@@ -21,6 +21,7 @@
 #include <ces/l2/file_handler.h>
 #include <ces/cesplex/mux.h>
 #include <ces/server.h>
+#include <ces/util/sync_call.h>
 
 #include <array>
 #include <cstring>
@@ -221,6 +222,27 @@ BOOST_AUTO_TEST_CASE(ServerZoneAutoIndex) {
   BOOST_CHECK_MESSAGE(idx2.find("/s/alpha.txt") == std::string::npos,
                       "deleted file must drop out of the catalog");
   BOOST_CHECK(idx2.find("/s/beta.lua") != std::string::npos);
+}
+
+// The dashboard installs and removes extensions. The public list follows, with no
+// restart.
+BOOST_AUTO_TEST_CASE(TheListFollowsTheFilesOfTheDashboard) {
+  auto fc = connectClient(otherKey);
+  auto listed = [&](const std::string& name) {
+    runSync(server->_rpcTaskIOExecutor(), [] {});
+    CesFileClient::StatInfo si;
+    ces::Bytes data;
+    minx::Hash h;
+    CES_REQUIRE_OK(fc->stat("/s/index.html", si));
+    CES_REQUIRE_OK(fc->read("/s/index.html", 0, static_cast<uint32_t>(si.size), data, h));
+    return std::string(data.begin(), data.end()).find("\"" + name + "\"") != std::string::npos;
+  };
+  const std::string name = "/s/installed.lua";
+  BOOST_CHECK(!listed(name));
+  BOOST_REQUIRE(server->fileHandler()->writeServerFile(name, "return 1"));
+  BOOST_CHECK(listed(name));
+  BOOST_REQUIRE(server->fileHandler()->removeServerFile(name));
+  BOOST_CHECK(!listed(name));
 }
 
 // The bundled /s/welcome demo site ships inside the binary and is published into
