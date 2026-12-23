@@ -3764,6 +3764,33 @@ BOOST_AUTO_TEST_CASE(DupAndStackOps) {
   BOOST_CHECK_EQUAL(assertFail.error, static_cast<uint64_t>(CESVM_ABORT));
 }
 
+// VPOP gives the value that VPUSH stored, the last one first, and not its index.
+BOOST_AUTO_TEST_CASE(VpopGivesTheValueOfVpush) {
+  VmProgram p;
+  p.set(Imm(20), Imm(100));   // the first element goes to cell 101
+  p.rawOp(OP_VPUSH, {Imm(20), Imm(7)});
+  p.rawOp(OP_VPUSH, {Imm(20), Imm(9)});
+  p.rawOp(OP_VPOP, {Imm(20), Imm(16)});
+  p.rawOp(OP_VPOP, {Imm(20), Imm(17)});
+  p.set(Imm(18), Ref(20));
+  p.setOutputBytes(16, 3, 24);
+  p.term();
+  const ces::Bytes code = p.buildBytes();
+  for (const bool reference : {false, true}) {
+    CesVM vm;
+    vm._setLegacyCore(reference);
+    auto host = makeNullHost();
+    const auto r = vm.execute(code, host, 1'000'000);
+    BOOST_REQUIRE_EQUAL(r.error, static_cast<uint64_t>(CESVM_OK));
+    BOOST_REQUIRE_EQUAL(r.output.size(), 24u);
+    uint64_t got[3];
+    std::memcpy(got, r.output.data(), sizeof(got));
+    BOOST_CHECK_EQUAL(got[0], 9u);
+    BOOST_CHECK_EQUAL(got[1], 7u);
+    BOOST_CHECK_EQUAL(got[2], 100u);   // the list is empty again
+  }
+}
+
 BOOST_AUTO_TEST_CASE(StackConditionalJumps) {
   // jfStack: popped 0 takes the jump, skipping the abort.
   auto a = runR([](VmProgram& p) {

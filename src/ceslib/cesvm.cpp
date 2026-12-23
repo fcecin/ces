@@ -250,12 +250,13 @@ void CesVM::stepSlow(CesVMHost& host) {
       term_ = CESVM_ABORT;
       break;
     case OP_VPUSH:
+      // A list in io: cell op1 holds the index of its last element.
       op1 = read(); op2 = read();
       ++get(op1); get(get(op1)) = op2;
       break;
     case OP_VPOP:
       op1 = read(); op2 = read();
-      get(op2) = get(op1); --get(op1);
+      get(op2) = get(get(op1)); --get(op1);
       break;
     case OP_CALL: {
       op1 = read(true);
@@ -814,7 +815,7 @@ vm_dispatch:
 
   VM_TARGET(VPOP) {
     a = VMOP(0); b = VMOP(1);
-    get(b) = get(a); --get(a);
+    get(b) = get(get(a)); --get(a);
   } VM_NEXT;
 
   // ctxPush snapshots the registers with PC = nextPc (the return
