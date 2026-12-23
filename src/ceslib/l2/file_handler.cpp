@@ -1883,10 +1883,9 @@ void checkZoneOwnership(
 //
 // /s/ is the only WRITE-operator-only zone (server key alone can create/write
 // there), so listing it can only ever reveal operator-curated, public content -
-// no untrusted uploads, no abuse surface. Every other zone is deliberately
-// non-enumerable (knowing the path is the capability). So we keep a generated
-// /s/index.html catalog in sync: regenerated on every /s/ file-set change, and
-// at boot if it is missing.
+// no untrusted uploads, no abuse surface. No other zone has a list. So we keep
+// a generated /s/index.html catalog in sync: regenerated on every /s/ file-set
+// change, and at boot if it is missing.
 //
 // Pure disk I/O on the file/rpc strand: it never touches logicStrand_ (no fee,
 // no program account), and it writes the index DIRECTLY here - not through the

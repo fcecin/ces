@@ -1,6 +1,6 @@
 ---
 title: Zones
-summary: The path zones /h/ /f/ /p/ /s/ /m/, who can create files in each, and why paths are capabilities
+summary: The path zones /h/ /f/ /p/ /s/ /m/, who can create files in each, and who can read them
 order: 1
 ---
 
@@ -17,7 +17,8 @@ Each file path starts with a zone. A path in no zone fails with
 
 - With `cesh file put`, a bare name such as `notes.txt` becomes
   `/h/<signer>/notes.txt`.
-- Anyone can read a file in `/h/`, `/f/`, `/p/` or `/s/`, if they know its
-  path. Only `/s/` has a list. For the other zones the path is the
-  capability: a path that nobody knows is a file that nobody finds.
+- Files are public. Anyone who knows the path of a file in `/h/`, `/f/`,
+  `/p/` or `/s/` can read it. Only `/s/` has a list, but a path is not a
+  secret: for example, the server shows everyone the path of a program that
+  runs. Only `/m/` is private.
 - The owner is set when the file is made, and does not change.

@@ -914,9 +914,9 @@ void teardownInstance(Instance& inst) {
 // endpoints. The /s/ pid set changes only at launch commit, kill/death, and
 // boot, so the catalog is regenerated at those boundaries and served as a
 // plain /s/ file -- readers (cwb's portless luarpc://) get static content,
-// never a per-hit query fan-out. Non-/s/ sources are capabilities and stay
-// unlisted by design; INSTANCES answers exact-source queries. Runs on the
-// rpcTaskIO strand (every call site already does).
+// never a per-hit query fan-out. Other sources stay unlisted by design;
+// INSTANCES answers exact-source queries. Runs on the rpcTaskIO strand (every
+// call site already does).
 void regenerateInstanceCatalog(ComputeHandler& H) {
   CesServer* server = H.server_;
   if (!server) return;
