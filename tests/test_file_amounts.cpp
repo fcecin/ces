@@ -49,7 +49,7 @@ extern "C" int sync_file_range(int fd, off64_t at, off64_t bytes, unsigned int f
   struct stat st{};
   const std::string_view file(name, n > 0 ? static_cast<size_t>(n) : 0);
   const bool sidecar = file.find("/.sidecar.tmp.") != std::string_view::npos;
-  if ((sidecar || file.ends_with("/.store.toml.tmp")) && ::fstat(fd, &st) == 0 &&
+  if ((sidecar || file.ends_with(".toml.tmp")) && ::fstat(fd, &st) == 0 &&
       st.st_size > 0) {
     if (sidecar && g_atSidecar) g_atSidecar();
     std::lock_guard lk(g_writtenMu);
@@ -606,6 +606,15 @@ BOOST_AUTO_TEST_CASE(TheStoreFileIsWrittenBeforeItsRename) {
   make(home + "second.txt");   // changes the totals
   struct stat st{};
   BOOST_REQUIRE_EQUAL(::stat((dir / "cesfilestore" / ".store.toml").c_str(), &st), 0);
+  std::lock_guard lk(g_writtenMu);
+  BOOST_CHECK(g_written.contains(st.st_ino));
+}
+
+// So does a saved config, which has the private key of the server.
+BOOST_AUTO_TEST_CASE(ASavedConfigIsWrittenBeforeItsRename) {
+  const std::string path = server->_exportConfig();
+  struct stat st{};
+  BOOST_REQUIRE_EQUAL(::stat(path.c_str(), &st), 0);
   std::lock_guard lk(g_writtenMu);
   BOOST_CHECK(g_written.contains(st.st_ino));
 }

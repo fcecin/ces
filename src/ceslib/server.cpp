@@ -12,6 +12,7 @@
 #include <ces/cesvm.h>
 #include <ces/util/ctrlc.h>
 #include <ces/util/fileperm.h>
+#include <ces/util/filesync.h>
 #include <ces/util/hash.h>
 #include <ces/util/helpers.h>
 #include <ces/ramfilestore.h>
@@ -1341,6 +1342,7 @@ static void replaceFile(const std::string& path, const std::string& content,
     std::filesystem::remove(tmp, ec);
     throw std::runtime_error("write to " + path + " failed: " + why);
   }
+  writeBeforeRename(tmp);
   std::filesystem::rename(tmp, path);
 }
 

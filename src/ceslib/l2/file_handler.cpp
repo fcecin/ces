@@ -46,6 +46,7 @@
 #include <ces/keys.h>
 #include <ces/server.h>
 #include <ces/types.h>
+#include <ces/util/filesync.h>
 #include <ces/util/sync_call.h>
 
 #include <minx/blog.h>
@@ -853,48 +854,6 @@ struct SealPathGuard {
   SealPathGuard(const SealPathGuard&) = delete;
   SealPathGuard& operator=(const SealPathGuard&) = delete;
 };
-
-void fsyncPathBestEffort(const std::filesystem::path& p) {
-#ifndef _WIN32
-  int fd = ::open(p.string().c_str(), O_RDONLY);
-  if (fd >= 0) {
-    (void)::fsync(fd);
-    ::close(fd);
-  }
-#else
-  (void)p;
-#endif
-}
-
-void fsyncParentDirBestEffort(const std::filesystem::path& p) {
-#ifndef _WIN32
-  auto parent = p.parent_path();
-  if (parent.empty()) return;
-  int fd = ::open(parent.string().c_str(), O_RDONLY | O_DIRECTORY);
-  if (fd >= 0) {
-    (void)::fsync(fd);
-    ::close(fd);
-  }
-#else
-  (void)p;
-#endif
-}
-
-// The bytes of a new file go to the disk before the rename that names it. XFS, for
-// one, can save the rename first, and a power loss then leaves an empty file.
-void writeBeforeRename(const std::filesystem::path& p) {
-#ifdef __linux__
-  // The order is enough here. An fsync also waits for the cache of the disk.
-  int fd = ::open(p.string().c_str(), O_RDONLY);
-  if (fd < 0) return;
-  (void)::sync_file_range(fd, 0, 0,
-                          SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WRITE |
-                              SYNC_FILE_RANGE_WAIT_AFTER);
-  ::close(fd);
-#else
-  fsyncPathBestEffort(p);
-#endif
-}
 
 // The credits that left the account of a file go to the disk before the sidecar goes,
 // which has the only key of that account. A power loss can save the deletion only.
