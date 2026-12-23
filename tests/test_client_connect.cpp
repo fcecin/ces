@@ -295,6 +295,8 @@ struct CopiedAnswerServer : minx::MinxListener {
   // How the server answers the question about the number of an account.
   enum class Nonce { Right, AnotherKey, NoSignature, OldAnswer };
   std::atomic<Nonce> nonce{Nonce::Right};
+  std::atomic<int64_t> balance{0};   // of the account of the client
+  std::atomic<uint32_t> number{41};
   minx::Bytes nonceAnswer;           // of the last question with Right
   std::atomic<int> payments{0};
   asio::io_context netIO, taskIO;
@@ -347,7 +349,7 @@ struct CopiedAnswerServer : minx::MinxListener {
     case CES_QUERY_NONCE: {
       CesQueryNonce req{};
       req.fromBytes(msg.data);
-      CesQueryNonceResult res{req.accountMapKey, req.challenge, 41};
+      CesQueryNonceResult res{req.accountMapKey, req.challenge, balance, number};
       minx::Bytes data = res.toBytes(kp);
       const Nonce how = nonce.load();
       if (how == Nonce::Right) nonceAnswer = data;
@@ -498,6 +500,32 @@ BOOST_AUTO_TEST_CASE(AnOldNumberIsNoNumber) {
   c.setRetryIntervalMs(3000);
   CES_CHECK_OK(c.transfer(to, 5000, left));
   BOOST_CHECK_EQUAL(server.payments.load(), 2);
+  c.stop();
+}
+
+// A key with no account, or with an unpaid bill, can pay nothing. A request that it signs
+// is good later, when the first credits come. So the client signs none.
+BOOST_AUTO_TEST_CASE(AKeyThatCanPayNothingSignsNothing) {
+  blog::init();
+  blog::set_level(blog::fatal);
+  CopiedAnswerServer server;
+  CesClient c(testServerEp(server.port), /*useDataset=*/false);
+  BOOST_REQUIRE(c.start(0));
+  c.setKey(KeyPair());
+  BOOST_REQUIRE(c.connect());
+  const Hash to = KeyPair().getPublicKeyAsHash();
+  int64_t left = 0;
+
+  server.number = 0;       // no account
+  CES_CHECK_RC_EQ(c.transfer(to, 5, left), CES_ERROR_ORIGIN_NOT_FOUND);
+  server.number = 2;       // a bill for one day
+  server.balance = -1;
+  CES_CHECK_RC_EQ(c.transfer(to, 5, left), CES_ERROR_INSUFFICIENT_BALANCE);
+  BOOST_CHECK_EQUAL(server.payments.load(), 0);
+
+  server.balance = 100;
+  CES_CHECK_OK(c.transfer(to, 5, left));
+  BOOST_CHECK_EQUAL(server.payments.load(), 1);
   c.stop();
 }
 

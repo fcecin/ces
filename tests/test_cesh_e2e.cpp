@@ -1390,7 +1390,7 @@ BOOST_AUTO_TEST_CASE(GossipHelpGivesTheRealUnit) {
 
 // A payment with no reply can have taken place, and cesh says so.
 BOOST_AUTO_TEST_CASE(APaymentWithNoReplyIsNotCalledRefused) {
-  auto nobody = makeUnfunded();
+  auto nobody = makeUnanswered();
   auto r = run(cmdW(nobody.walletHex, "--tries 1 --test-reply-ms 500 transfer " +
                                         fundedPubHex() + " 1000"));
   BOOST_CHECK_EQUAL(r.exitCode, 1);
@@ -1398,7 +1398,7 @@ BOOST_AUTO_TEST_CASE(APaymentWithNoReplyIsNotCalledRefused) {
   assertContains(r.out, "can have taken place");
 
   // A refusal is a refusal.
-  auto refused = run(cmd("transfer " + nobody.pubHex + " 1000"));
+  auto refused = run(cmd("transfer " + makeUnfunded().pubHex + " 1000"));
   assertContains(refused.out, "CES_ERROR_TARGET_NOT_FOUND");
   assertNotContains(refused.out, "can have taken place");
 }
@@ -1621,7 +1621,7 @@ BOOST_AUTO_TEST_CASE(TheRandomKeyOfAnAssetIsAlwaysShown) {
     std::regex_search(quiet.out, m, std::regex("\"handle\":\"([0-9a-f]{64})\"")), quiet.out);
   BOOST_CHECK_EQUAL(run(cmd("asset query " + m[1].str())).exitCode, 0);
 
-  auto nobody = makeUnfunded();
+  auto nobody = makeUnanswered();
   for (const std::string c : {"asset range 3 --days 2", "autoexec install someprogram"}) {
     auto lost = run(cmdW(nobody.walletHex, "--tries 1 --test-reply-ms 500 " + c));
     BOOST_CHECK_EQUAL(lost.exitCode, 1);

@@ -70,20 +70,17 @@ BOOST_AUTO_TEST_CASE(SignedOpOnUnsettledPaymentAccountDoesNotDeleteIt) {
   uint8_t rc = client->createPayment(bill.getPublicKeyAsHash(), 1000, 5, newBal);
   CES_REQUIRE_OK(rc);
 
-  // Payee signs an op from their OWN balance<0 payment account. A signed
-  // self-query is the realistic trigger. We don't care about its rc (expected
-  // INSUFFICIENT_BALANCE) — only that the account survives.
-  {
-    CesClient bc(testServerEp(serverPort), false);
-    bc.start(0);
-    bc.connect();
-    bc.setKey(bill);
-    std::vector<AccountEntry> entries;
-    bc.queryAccountSigned(Account::getMapKey(bill.getPublicKeyAsHash()), 0,
-                          entries);
-    bc.disconnect();
-    bc.stop();
-  }
+  // The payee signs a request with the key of the bill. CesClient signs none with
+  // such a key, so the request goes in by hand.
+  CesQueryAccount req;
+  req.originId = bill.getPublicKeyAsHash();
+  req.serverId = Account::getMapKey(server->_serverKeyPair().getPublicKeyAsHash());
+  req.reqNonce = 7;   // the next one: the field has 6, the days
+  req.queryId = Account::getMapKey(bill.getPublicKeyAsHash());
+  server->incomingMessage(
+    minx::SockAddr(boost::asio::ip::address_v6::loopback(), 40000),
+    minx::MinxMessage{0, 0, 0, req.toBytes(bill)});
+  server->_drainLogic();
 
   // The payment account must still exist, still unsettled (-1000, nonce 6).
   CesClient check(testServerEp(serverPort), false);

@@ -613,7 +613,8 @@ struct CesQueryNonce {
 };
 
 #define CES_QUERY_NONCE_RESULT_FIELDS(X)                                       \
-  X(HashPrefix, accountMapKey) X(uint64_t, challenge) X(uint32_t, nonce)
+  X(HashPrefix, accountMapKey) X(uint64_t, challenge) X(int64_t, balance)      \
+  X(uint32_t, nonce)
 struct CesQueryNonceResult {
   CES_DECLARE_FIELDS(CES_QUERY_NONCE_RESULT_FIELDS)
   Signature sig{};

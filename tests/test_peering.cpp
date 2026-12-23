@@ -2765,7 +2765,7 @@ BOOST_AUTO_TEST_CASE(AnImpostorIsNotVerified) {
         }
         CesQueryNonce req;
         req.fromBytes(msg.data);
-        CesQueryNonceResult res{req.accountMapKey, req.challenge, 0};
+        CesQueryNonceResult res{req.accountMapKey, req.challenge, 1'000'000, 0};
         answer(addr, msg, res.toBytes(kp));
       }
     }

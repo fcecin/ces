@@ -328,6 +328,17 @@ struct E2EServerFixture {
   /// Create a fresh key with no funding.
   FreshKey makeUnfunded() { return FreshKey(); }
 
+  // A key whose requests get no answer: another key has the account of its first
+  // 8 bytes.
+  FreshKey makeUnanswered() {
+    FreshKey k;
+    minx::Hash other = k.kp.getPublicKeyAsHash();
+    other[31] ^= 1;
+    server->_brr(other, 1'000'000'000);
+    server->_drainLogic();
+    return k;
+  }
+
   /// Ensure the server's PoW engine is initialized (for tests that mine).
   void ensurePoWEngine() {
     if (!server->isPoWEngineReady()) {

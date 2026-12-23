@@ -4468,6 +4468,7 @@ void CesServer::incomingMessage(const SockAddr& addr, const MinxMessage& msg) {
       postLogic( [this, addr, msg, req]() {
         const auto acc = accounts_.get(req.accountMapKey);
         CesQueryNonceResult res{req.accountMapKey, req.challenge,
+                                acc.exists() ? acc.balance() : 0,
                                 acc.exists() ? acc.nonce() : 0};
         sendSignedReply(addr, msg, std::move(res));
       });
