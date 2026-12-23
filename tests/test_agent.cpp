@@ -1971,6 +1971,68 @@ BOOST_AUTO_TEST_CASE(TheMarksOfTheModeratorFollowTheContent) {
   fs::remove_all(dir);
 }
 
+// A rules.json with a typing mistake stays as it is. It has the only copy of what the
+// operator decided.
+BOOST_AUTO_TEST_CASE(ARulesFileThatDoesNotParseIsNotReplaced) {
+  using namespace ces::agent;
+  struct Fake : AgentBackend {
+    ThinkCallResult think(const std::string&, uint32_t) override { return {}; }
+    bool hasBackend() const override { return false; }
+    std::string serverName() const override { return "unit.test"; }
+    std::string modelName() const override { return "mock"; }
+    std::string baseUrl() const override { return ""; }
+    bool fileList(const std::vector<std::string>&, bool, std::vector<AdminFileInfo>&) override {
+      return false;
+    }
+    bool fileRead(const std::string&, uint64_t, ces::Bytes&, uint64_t&, std::string&,
+                  uint8_t&) override { return false; }
+    bool fileQuarantine(const std::string&, const std::string&, const std::string&) override {
+      return false;
+    }
+    bool fileDelete(const std::string&) override { return false; }
+  } bk;
+  const fs::path dir = makeUniqueTempDir("ces_agent_rules_");
+  const std::string path = (dir / "rules.json").string();
+  const auto text = [&] {
+    std::ifstream f(path, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(f), {});
+  };
+  ContentMonitorConfig cfg;
+  cfg.workDir = dir.string();
+  const std::string sha(64, 'a');
+
+  // A comma behind the last rule.
+  const std::string typo =
+      R"({"rules":[{"id":"r1","kind":"keyword_flag","pattern":"bad_kit","score":900},]})";
+  std::ofstream(path, std::ios::binary) << typo;
+  {
+    ContentMonitor mon(cfg, bk);
+    BOOST_CHECK(json::serialize(mon.stateJson()).find("rules.json does not parse") !=
+                std::string::npos);
+    mon.allowOperatorReleasedSha256(sha, "/p/a.txt");
+  }
+  BOOST_CHECK_EQUAL(text(), typo);
+
+  // An empty file has nothing to keep.
+  std::ofstream(path, std::ios::binary | std::ios::trunc);
+  {
+    ContentMonitor mon(cfg, bk);
+    mon.allowOperatorReleasedSha256(sha, "/p/a.txt");
+  }
+  BOOST_CHECK(text().find(sha) != std::string::npos);
+
+  // The corrected file has its rule back, and takes a new one.
+  std::ofstream(path, std::ios::binary | std::ios::trunc)
+      << R"({"rules":[{"id":"r1","kind":"keyword_flag","pattern":"bad_kit","score":900}]})";
+  {
+    ContentMonitor mon(cfg, bk);
+    mon.allowOperatorReleasedSha256(sha, "/p/a.txt");
+  }
+  BOOST_CHECK(text().find("bad_kit") != std::string::npos);
+  BOOST_CHECK(text().find(sha) != std::string::npos);
+  fs::remove_all(dir);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 #ifdef CES_AGENT

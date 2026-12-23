@@ -530,8 +530,13 @@ void ContentMonitor::loadPersistentState() {
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
     auto rulesPath = dir / "rules.json";
-    if (std::filesystem::exists(rulesPath, ec)) {
-      stage0_.loadFile(rulesPath.string());
+    if (std::filesystem::exists(rulesPath, ec) &&
+        !stage0_.loadFile(rulesPath.string())) {
+      rulesBroken_ = std::filesystem::file_size(rulesPath, ec) > 0;
+      LOGERROR << "rules.json does not parse, so the agent runs with no rules. "
+                  "Correct the file and restart. Until then no rule is saved"
+               << VAR(rulesPath.string());
+      logActivity("rules.json does not parse: no rule is in use");
     }
     if (auto th = stage0_.persistedThreshold()) cfg_.scoreThreshold = *th;
     policy_ = readTextFile(dir / "POLICY.md");
@@ -558,7 +563,8 @@ void ContentMonitor::loadPersistentState() {
 
 void ContentMonitor::saveRulesFile() {
   if (cfg_.workDir.empty()) return;
-  stage0_.saveFile((std::filesystem::path(cfg_.workDir) / "rules.json").string());
+  if (!rulesBroken_)
+    stage0_.saveFile((std::filesystem::path(cfg_.workDir) / "rules.json").string());
   flushVerdictCache(/*force=*/true);
 }
 

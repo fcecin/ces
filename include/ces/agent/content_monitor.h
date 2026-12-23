@@ -295,6 +295,7 @@ class ContentMonitor {
   std::function<void(std::shared_ptr<ThinkBackend>)> setThinkBackendFn_;
   AgentBackend* backend_ = nullptr;
   Stage0Filter stage0_;
+  bool rulesBroken_ = false;   // rules.json does not parse, so nothing writes over it
   ToolCapabilities tools_;
   uint64_t fileHookId_ = 0;
   uint32_t debounceMs_ = 400;   // of a write in the file store
