@@ -48,6 +48,9 @@
 using namespace ces::chat;
 
 #ifdef CES_CLIENT_ONLY
+#ifndef _WIN32
+using ces::test_util::FullDisk;
+#endif
 namespace {
 std::filesystem::path makeUniqueTempDir(const std::string& prefix) {
   return ces::test_util::makeShortTempDir(prefix);
@@ -1360,6 +1363,7 @@ BOOST_AUTO_TEST_CASE(Turn_TwoChatsKeepEachOthersNotes) {
 #endif
 }
 
+#ifndef _WIN32
 // A write that the disk refuses keeps the old file and the old notes, and says
 // that it failed.
 BOOST_AUTO_TEST_CASE(Files_AFullDiskKeepsTheOldFile) {
@@ -1392,6 +1396,7 @@ BOOST_AUTO_TEST_CASE(Files_AFullDiskKeepsTheOldFile) {
   BOOST_CHECK_EQUAL(contentOf(program), "the old program\n");
   BOOST_CHECK(has(chat.transcript(), "the file could not be written"));
 }
+#endif
 
 // The user sees each line of a file before the yes, also one that looks like a
 // fence of markdown.

@@ -12,7 +12,6 @@
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
-#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
@@ -30,6 +29,7 @@
 #include <thread>
 #include <vector>
 
+#include "test_portable_tmp.h"
 #include "test_wait.h"
 
 using namespace ces;
@@ -154,22 +154,7 @@ inline fs::path makeUniqueTempDir(const std::string& prefix) {
   return dir;
 }
 
-/// A full disk for this process: a write past byte `fileBytes` of a file fails, and
-/// an open does not. Print nothing while it lives.
-struct FullDisk {
-  rlimit old{};
-  explicit FullDisk(rlim_t fileBytes = 0) {
-    std::signal(SIGXFSZ, SIG_IGN);
-    ::getrlimit(RLIMIT_FSIZE, &old);
-    rlimit cut = old;
-    cut.rlim_cur = fileBytes;
-    ::setrlimit(RLIMIT_FSIZE, &cut);
-  }
-  ~FullDisk() {
-    ::setrlimit(RLIMIT_FSIZE, &old);
-    std::signal(SIGXFSZ, SIG_DFL);
-  }
-};
+using ces::test_util::FullDisk;
 
 // A client that calls `step` before it takes its answer number `stepAt`. So a test can
 // do a thing between two requests of a longer operation.

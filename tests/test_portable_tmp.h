@@ -10,6 +10,12 @@
 #include <stdexcept>
 #include <string>
 
+#ifndef _WIN32
+#include <sys/resource.h>
+
+#include <csignal>
+#endif
+
 namespace ces::test_util {
 
 inline std::filesystem::path makeShortTempDir(const std::string& prefix) {
@@ -35,5 +41,24 @@ struct TempDirGuard {
   TempDirGuard(const TempDirGuard&) = delete;
   TempDirGuard& operator=(const TempDirGuard&) = delete;
 };
+
+#ifndef _WIN32
+/// A full disk for this process: a write past byte `fileBytes` of a file fails, and
+/// an open does not. Print nothing while it lives.
+struct FullDisk {
+  rlimit old{};
+  explicit FullDisk(rlim_t fileBytes = 0) {
+    std::signal(SIGXFSZ, SIG_IGN);
+    ::getrlimit(RLIMIT_FSIZE, &old);
+    rlimit cut = old;
+    cut.rlim_cur = fileBytes;
+    ::setrlimit(RLIMIT_FSIZE, &cut);
+  }
+  ~FullDisk() {
+    ::setrlimit(RLIMIT_FSIZE, &old);
+    std::signal(SIGXFSZ, SIG_DFL);
+  }
+};
+#endif
 
 }  // namespace ces::test_util
