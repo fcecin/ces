@@ -31,8 +31,12 @@ for store in accounts assets aliases keynames; do
   rsync -az "$SERVER:$LATEST" "$DEST/$store/"
 done
 
-# Also grab the server config (no private key in the backup name, just the file)
+# Also grab the server config. The private key of the server is in another file
+# (server_key_file), and it does not come along.
 rsync -az "$SERVER:/opt/ces/server.toml" "$DEST/"
 
 echo "Done. Backup at: $DEST"
+echo "NOT in this backup: the private key of the server (server_key_file in"
+echo "server.toml) and the files of the users (cesfilestore). Keep a copy of the key"
+echo "in a safe place: without it, nobody can bring this server back."
 ls -lhR "$DEST"
