@@ -188,7 +188,7 @@ if(NOT CES_CLIENT_ONLY)
   FetchContent_Declare(
       mene
       GIT_REPOSITORY https://github.com/fcecin/mene.git
-      GIT_TAG        1ad758ddd51587602fe145653a45c9d76d36b11a
+      GIT_TAG        0df095498c8ebccab39a2d5e2c2373d95cccd31e
       SOURCE_SUBDIR  cpp
   )
   FetchContent_MakeAvailable(mene)
