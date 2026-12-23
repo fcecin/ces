@@ -1945,6 +1945,82 @@ BOOST_FIXTURE_TEST_CASE(TheInfoTellsTheRestartCutoff, CesFixture) {
   c.stop();
 }
 
+// A server pays back the work of a peer one time. The peer does not pay the payback
+// back, also after a restart, or two servers never stop.
+BOOST_AUTO_TEST_CASE(APaybackIsNotPaidBack) {
+  struct Node {
+    bfs::path dir;
+    CesConfig cfg;
+    std::unique_ptr<CesServer> server;
+    minx::Hash key;
+    uint16_t port = 0;
+    std::atomic<int> works{0};
+    Node(const char* name, uint8_t fill) : dir(makeUniqueTempDir(name)) {
+      minx::Hash priv; priv.fill(fill);
+      cfg = makePeeringConfig(dir, priv);
+      cfg.peerTarget = 0;
+      cfg.peerPowInboundReciprocationBps = 10000;
+      cfg.peerMinerIntervalSecs = 0;
+      open();
+    }
+    ~Node() {
+      server.reset();
+      boost::system::error_code ec;
+      bfs::remove_all(dir, ec);
+    }
+    void open() {
+      server = std::make_unique<CesServer>(cfg);
+      key = server->_serverKeyPair().getPublicKeyAsHash();
+      port = server->start(0);
+      BOOST_REQUIRE(port > 0);
+      server->_testClaimPoWEngine();
+    }
+    // The miner of this node does its work for `to`.
+    void minesFor(Node& to) {
+      server->_testSetPeerMine([this, &to](
+          const std::string&, int difficulty,
+          const std::map<std::string, std::string>& appData) {
+        ++works;
+        using Map = logkv::serializer<std::map<std::string, std::string>>;
+        std::vector<char> data(Map::get_size(appData));
+        Map::write(data.data(), data.size(), appData);
+        to.server->incomingProveWork(
+          minx::SockAddr(boost::asio::ip::address_v6::loopback(), 40000),
+          minx::MinxProveWork{0, 0, 0, key, {}, 0, 0, {}, data}, difficulty);
+        to.server->_drainLogic();
+        return MineResult{true, 1000ull << (difficulty - 1), minx::MINX_SOLUTION_SPENT,
+                          difficulty};
+      });
+    }
+    bool rounds(uint64_t n) {
+      server->startPeerMiner();
+      const uint64_t until = server->_peerMinerCycles() + n;
+      return waitUntil([&] { return server->_peerMinerCycles() >= until; });
+    }
+  } a("ces_payback_a", 0xEA), b("ces_payback_b", 0xEB);
+
+  // The first work is from A, as the dashboard does it.
+  b.server->_upsertPeerForTest(a.key, "127.0.0.1:" + std::to_string(a.port), 1000);
+  b.minesFor(a);
+  a.minesFor(b);
+  BOOST_REQUIRE(b.rounds(3));
+  BOOST_REQUIRE_EQUAL(b.works.load(), 1);
+  BOOST_REQUIRE_EQUAL(a.server->_peerSnapshot().size(), 1u);
+  BOOST_CHECK_GT(a.server->_peerSnapshot()[0].totalInboundPoW, 0u);
+  BOOST_REQUIRE(a.rounds(3));
+  BOOST_CHECK_EQUAL(a.works.load(), 0);
+
+  a.server->stop();
+  a.server.reset();
+  a.open();
+  a.minesFor(b);
+  BOOST_REQUIRE(a.rounds(3));
+  BOOST_CHECK_EQUAL(a.works.load(), 0);
+  a.server->stop();
+  b.server->stop();
+  BOOST_CHECK_EQUAL(b.works.load(), 1);
+}
+
 // A server that an extension found gets no work beyond the target. This one takes no
 // solution that is worth less than 84 credits, and the target is one credit.
 BOOST_AUTO_TEST_CASE(NoWorkForAFoundPeerBeyondTheTarget) {

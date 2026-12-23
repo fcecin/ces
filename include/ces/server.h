@@ -1416,7 +1416,7 @@ public:
   // can be unit-tested without real PoW + a live signed server-info exchange.
   void _upsertPeerForTest(const minx::Hash& ckey, const std::string& address,
                           uint64_t inboundCredit) {
-    upsertPeer(ckey, address, inboundCredit);
+    upsertPeer(ckey, address, inboundCredit, /*payback=*/false);
   }
   bool _setPeerVerifiedForTest(const minx::Hash& ckey, bool v) {
     std::lock_guard<std::mutex> lock(peerTableMutex_);
@@ -2682,6 +2682,9 @@ private:
     boost::asio::ip::udp::endpoint resolvedEndpoint;
     bool resolvedEndpointValid = false;
     uint64_t totalInboundPoW = 0;
+    // The part of totalInboundPoW that paid back our own work. We do not pay it
+    // back again, or two servers never stop.
+    uint64_t inboundPayback = 0;
     uint64_t totalOutboundPoW = 0;
     int64_t ourBalanceThere = -1;
     uint64_t lastInboundTime = 0;
@@ -2732,7 +2735,7 @@ private:
   std::vector<PeerEntry> peerTable_;
   std::set<minx::Hash> refusedPeers_;   // see _setPeerRefused; under peerTableMutex_
   void upsertPeer(const minx::Hash& ckey, const std::string& address,
-                   uint64_t inboundCredit);
+                   uint64_t inboundCredit, bool payback);
 
   // -- Auto-nonce dedup constants --
   static constexpr uint64_t DEDUP_WINDOW_US = CES_NONCELESS_DEDUP_WINDOW_US;

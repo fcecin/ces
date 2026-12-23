@@ -201,7 +201,8 @@ peer_miner_interval = )" << DEFAULT_PEER_MINER_INTERVAL_SECS << R"(
 
 # Inbound PoW reciprocation (basis points): outbound PoW we mine per unit of
 # inbound PoW a peer mines on us. 0 = off (never mine on inbound-only peers).
-# 10000 = 1:1, 20000 = 2x, 5000 = half. Outbound peers ignore this.
+# 10000 = 1:1, 20000 = 2x, 5000 = half. Outbound peers ignore this. Work that
+# pays back ours does not count.
 peer_pow_inbound_reciprocation_bps = )" << DEFAULT_PEER_POW_INBOUND_RECIPROCATION_BPS << R"(
 
 # Peer-table size: peers persisted to disk and exposed to ces.peers(). The number

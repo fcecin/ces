@@ -1536,7 +1536,7 @@ CesServer::CesServer(const CesConfig& config)
   for (auto& pc : cfg_.peers) {
     minx::Hash key;
     minx::stringToHash(key, pc.pubKeyHex);
-    upsertPeer(key, pc.address, 0);
+    upsertPeer(key, pc.address, 0, false);
     // Mark as outbound
     std::lock_guard lock(peerTableMutex_);
     for (auto& p : peerTable_) {
@@ -5462,6 +5462,9 @@ bool CesServer::delegateProveWork(const SockAddr& addr,
   return true;
 }
 
+// A name in the data of a proof of work: the peer miner pays back work that it got.
+static constexpr const char* kPaybackField = "payback";
+
 void CesServer::incomingProveWork(const SockAddr& addr,
                                   const MinxProveWork& msg,
                                   const int difficulty) {
@@ -5534,7 +5537,8 @@ void CesServer::incomingProveWork(const SockAddr& addr,
           // the packet we just received from it (addr) — never from anything it
           // claims about itself. A peer with a real serverName is kept verbatim.
           std::string peerAddr = Resolver::fillHost(it->second, addr.address());
-          upsertPeer(msg.ckey, peerAddr, creditAmount);
+          upsertPeer(msg.ckey, peerAddr, creditAmount,
+                     appData.count(kPaybackField) != 0);
           // Start the peer miner (idempotent) so the discovered inbound peer is
           // probed for reachability and the table is persisted each cycle. A
           // pure-receiver node (peer_target 0) otherwise never runs the miner,
@@ -7467,7 +7471,7 @@ static bool splitHostPort(const std::string& a,
 }
 
 void CesServer::upsertPeer(const minx::Hash& ckey, const std::string& address,
-                            uint64_t inboundCredit) {
+                            uint64_t inboundCredit, bool payback) {
   // NOTE: this runs on the logic strand (incomingProveWork posts here with an
   // UNTRUSTED appData["server"] address). Do NOT resolve DNS here — a blocking
   // getaddrinfo on a hostile hostname would stall the whole ledger thread.
@@ -7518,6 +7522,7 @@ void CesServer::upsertPeer(const minx::Hash& ckey, const std::string& address,
         p.lastCheckTime = 0;
       }
       p.totalInboundPoW += inboundCredit;
+      if (payback) p.inboundPayback += inboundCredit;
       if (inboundCredit > 0) p.lastInboundTime = minx::getSecsSinceEpoch();
       return;
     }
@@ -7553,13 +7558,14 @@ void CesServer::upsertPeer(const minx::Hash& ckey, const std::string& address,
   pe.ckey = ckey;
   pe.declaredAddress = address;
   pe.totalInboundPoW = inboundCredit;
+  if (payback) pe.inboundPayback = inboundCredit;
   if (inboundCredit > 0) pe.lastInboundTime = minx::getSecsSinceEpoch();
   peerTable_.push_back(pe);
 }
 
 void CesServer::_markPeerReachable(const minx::Hash& ckey,
                                    const std::string& address) {
-  upsertPeer(ckey, address, 0);
+  upsertPeer(ckey, address, 0, false);
   const auto ep = Resolver::resolveUdp(address);   // on this thread, as a probe does
   std::lock_guard lock(peerTableMutex_);
   for (auto& p : peerTable_) {
@@ -7845,7 +7851,7 @@ std::vector<CesServer::PeerInfo> CesServer::_peerSnapshot() {
 
 bool CesServer::_addOutboundPeer(const minx::Hash& ckey,
                                  const std::string& address, bool pinned) {
-  upsertPeer(ckey, address, 0);  // locks peerTableMutex_ internally
+  upsertPeer(ckey, address, 0, false);  // locks peerTableMutex_ internally
   bool added = false;
   {
     std::lock_guard lock(peerTableMutex_);
@@ -8517,6 +8523,8 @@ void CesServer::loadPeerData() {
           // (off-strand). Keeps DNS off any path that could be hit eagerly.
           pe.totalInboundPoW = static_cast<uint64_t>(
             (*t)["total_inbound_pow"].value_or(int64_t(0)));
+          pe.inboundPayback = static_cast<uint64_t>(
+            (*t)["inbound_payback"].value_or(int64_t(0)));
           pe.totalOutboundPoW = static_cast<uint64_t>(
             (*t)["total_outbound_pow"].value_or(int64_t(0)));
           pe.ourBalanceThere = (*t)["our_balance"].value_or(int64_t(-1));
@@ -8590,6 +8598,7 @@ void CesServer::savePeerData() {
       f << "key = \"" << minx::hashToString(pe.ckey) << "\"\n";
       f << "address = \"" << pe.declaredAddress << "\"\n";
       f << "total_inbound_pow = " << num(pe.totalInboundPoW) << "\n";
+      f << "inbound_payback = " << num(pe.inboundPayback) << "\n";
       f << "total_outbound_pow = " << num(pe.totalOutboundPoW) << "\n";
       f << "our_balance = " << pe.ourBalanceThere << "\n";
       f << "last_inbound_time = " << pe.lastInboundTime << "\n";
@@ -8728,13 +8737,15 @@ void CesServer::peerMinerLoop() {
     //     10000, progress = our self-counted lifetime PoW on them
     //     (totalOutboundPoW). Never trusts a remote balance reading. bps =
     //     peerPowInboundReciprocationBps (0 = off); for bps <= 10000 our total
-    //     mined stays <= their proven work, for any number of hosts.
+    //     mined stays <= their proven work, for any number of hosts. H_in has no
+    //     work that paid back ours.
     const uint64_t inboundBps = cfg_.peerPowInboundReciprocationBps;
     auto mineTarget = [&](const PeerEntry& p) -> int64_t {
       if (p.outbound) return static_cast<int64_t>(peerTarget_.load());
       if (inboundBps == 0) return 0;
       // H_in * bps / 10000, split so it stays within uint64 for realistic H_in.
-      const uint64_t hin = p.totalInboundPoW;
+      const uint64_t hin =
+        p.totalInboundPoW - std::min(p.inboundPayback, p.totalInboundPoW);
       return static_cast<int64_t>((hin / 10000) * inboundBps
                                   + (hin % 10000) * inboundBps / 10000);
     };
@@ -8954,6 +8965,7 @@ void CesServer::peerMinerLoop() {
           } else {
             std::map<std::string, std::string> appData;
             appData["server"] = myServerAddr;
+            if (!peer.outbound) appData[kPaybackField] = "1";
 
             // Smart difficulty: scale UP from the peer's floor toward the
             // remaining credit gap, so a large target is reached in a few big
