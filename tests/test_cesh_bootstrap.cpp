@@ -12,6 +12,8 @@
 
 #include <boost/test/unit_test.hpp>
 
+#include <sys/stat.h>
+
 using namespace ces;
 using namespace ces::e2e;
 
@@ -86,6 +88,32 @@ BOOST_AUTO_TEST_CASE(NoWallet_DeclinedStops) {
   auto r = runShell(cesh("", "bootstrap --solutions 0", "n\\n"));
   BOOST_CHECK_EQUAL(r.exitCode, 1);
   BOOST_CHECK(!fs::exists(tempDir / "home" / ".cesh" / "CESH_WALLET"));
+}
+
+// Another cesh makes the wallet while bootstrap waits for its answer. That key stays.
+BOOST_AUTO_TEST_CASE(AWalletMadeDuringTheQuestion_Stays) {
+  const fs::path file = tempDir / "home" / ".cesh" / "CESH_WALLET";
+  auto wallet = [&] {
+    std::ifstream in(file.string());
+    return std::string(std::istreambuf_iterator<char>(in), {});
+  };
+  const std::string answers = (tempDir / "answers").string();
+  BOOST_REQUIRE_EQUAL(::mkfifo(answers.c_str(), 0600), 0);
+  ChildProcess boot("env -u CESH_WALLET -u CESH_SERVER HOME=" + (tempDir / "home").string() + " " +
+                      ceshBin + " -l fatal -c --server localhost:" + std::to_string(serverPort) +
+                      " bootstrap --solutions 0 < " + answers,
+                    (tempDir / "boot.log").string());
+  std::ofstream answer(answers);   // it opens when cesh reads
+  BOOST_REQUIRE(waitUntil([&] { return has(boot.output(), "No wallet yet") || boot.ended(); }));
+
+  BOOST_REQUIRE_EQUAL(runShell(cesh("", "keys gen 1 -w")).exitCode, 0);
+  const std::string made = wallet();
+  BOOST_REQUIRE(!made.empty());
+  answer << "y\n" << std::flush;
+  BOOST_REQUIRE(waitUntil([&] { return boot.ended(); }));
+
+  BOOST_CHECK_EQUAL(wallet(), made);
+  BOOST_CHECK_MESSAGE(has(boot.output(), "1 key") && !has(boot.output(), "(new)"), boot.output());
 }
 
 BOOST_AUTO_TEST_CASE(DeadServer_Says_So) {

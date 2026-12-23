@@ -120,11 +120,15 @@ int runBootstrap(const BootstrapArgs& args, BootstrapEnv env) {
       return 1;
     }
     try {
-      env.wallet->generate(1);
-      std::error_code ec;
-      std::filesystem::create_directories(env.walletPath.parent_path(), ec);
-      env.wallet->saveToFile(env.walletPath);
-      created = true;
+      // Another cesh can have made the file while this one waited for the answer.
+      if (std::filesystem::exists(env.walletPath)) env.wallet->loadFromFile(env.walletPath);
+      if (env.wallet->size() == 0) {
+        env.wallet->generate(1);
+        std::error_code ec;
+        std::filesystem::create_directories(env.walletPath.parent_path(), ec);
+        env.wallet->saveToFile(env.walletPath);
+        created = true;
+      }
     } catch (const std::exception& e) {
       s.row("wallet", s.r(std::string("cannot make the wallet: ") + e.what()));
       return 1;
