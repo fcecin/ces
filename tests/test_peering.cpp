@@ -2121,6 +2121,50 @@ BOOST_AUTO_TEST_CASE(APeerOfTheOperatorStays) {
   bfs::remove_all(dir, ec);
 }
 
+// A proof of work moves no verified peer and no peer of the operator, also when the
+// fee of the new account takes all that it is worth.
+BOOST_AUTO_TEST_CASE(ASolutionThatPaysOnlyTheFeeMovesNoPeer) {
+  bfs::path dir = makeUniqueTempDir("ces_peer_zero");
+  minx::Hash priv; priv.fill(0xDE);
+  CesConfig cfg = makePeeringConfig(dir, priv);
+  cfg.peerTarget = 0;
+  cfg.feeAccount = 512'000;   // what a solution of difficulty 10 is worth
+  const std::string at = "127.0.0.1:9";   // nobody answers there
+  minx::Hash verified; verified.fill(0x73);
+  minx::Hash pinned; pinned.fill(0x74);
+  auto srv = std::make_unique<CesServer>(cfg);
+  srv->_addOutboundPeer(verified, at, /*pinned=*/false);
+  BOOST_REQUIRE(srv->_setPeerVerifiedForTest(verified, true));
+  srv->_addOutboundPeer(pinned, at);
+  BOOST_REQUIRE(srv->start(0) > 0);
+
+  // MINX gives the server each solution after the check.
+  const std::map<std::string, std::string> claim{{"server", "127.0.0.1:10"}};
+  using Map = logkv::serializer<std::map<std::string, std::string>>;
+  std::vector<char> data(Map::get_size(claim));
+  Map::write(data.data(), data.size(), claim);
+  for (const minx::Hash& key : {verified, pinned}) {
+    srv->incomingProveWork(
+      minx::SockAddr(boost::asio::ip::address_v6::loopback(), 40000),
+      minx::MinxProveWork{0, 0, 0, key, {}, 0, 0, {}, data}, 10);
+    srv->_drainLogic();
+    BOOST_REQUIRE(srv->_accountExists(key));
+    BOOST_REQUIRE_EQUAL(srv->_balanceOf(key), 0);
+  }
+
+  const auto peers = srv->_peerSnapshot();
+  BOOST_REQUIRE_EQUAL(peers.size(), 2u);
+  for (const auto& p : peers) {
+    BOOST_CHECK_EQUAL(p.declaredAddress, at);
+    BOOST_CHECK_EQUAL(p.verified, p.ckey == verified);
+    BOOST_CHECK(p.inbound);   // the solution counts as work of the peer
+  }
+  srv->stop();
+  srv.reset();
+  boost::system::error_code ec;
+  bfs::remove_all(dir, ec);
+}
+
 // A peer with no PoW engine does not keep the work from the other peers.
 BOOST_AUTO_TEST_CASE(APeerThatTakesNoWorkDoesNotBlockTheOthers) {
   bfs::path dir = makeUniqueTempDir("ces_nowork");

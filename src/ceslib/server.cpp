@@ -5561,7 +5561,9 @@ void CesServer::incomingProveWork(const SockAddr& addr,
           // the packet we just received from it (addr) — never from anything it
           // claims about itself. A peer with a real serverName is kept verbatim.
           std::string peerAddr = Resolver::fillHost(it->second, addr.address());
-          upsertPeer(msg.ckey, peerAddr, creditAmount,
+          // 0 means the operator there. The fee of a new account can take all that
+          // this solution is worth.
+          upsertPeer(msg.ckey, peerAddr, std::max<uint64_t>(creditAmount, 1),
                      appData.count(kPaybackField) != 0);
           // Start the peer miner (idempotent) so the discovered inbound peer is
           // probed for reachability and the table is persisted each cycle. A
