@@ -1526,12 +1526,15 @@ BOOST_AUTO_TEST_CASE(SettlementRetriesUnderSteadyTraffic) {
 struct MinedPeer : TicketCheckingPeer {
   const uint8_t difficulty;
   const int engineAnswers;   // how many answers say that a PoW engine is there
+  const uint8_t delayMinutes;   // until it takes a proof of work
   std::atomic<int> infos{0};
-  MinedPeer(uint8_t diff, int engine) : difficulty(diff), engineAnswers(engine) {}
+  MinedPeer(uint8_t diff, int engine, uint8_t delay = 0)
+    : difficulty(diff), engineAnswers(engine), delayMinutes(delay) {}
 
   void incomingGetInfo(const minx::SockAddr& addr,
                        const minx::MinxGetInfo& msg) override {
     minx::Bytes data(8);     // the last byte: bit 0 = a PoW engine
+    data[0] = delayMinutes;
     data[7] = infos.fetch_add(1) < engineAnswers ? 1 : 0;
     minx->sendInfo(addr, minx::MinxInfo{msg.version, minx->generatePassword(),
                                         msg.gpassword, difficulty,
@@ -1566,6 +1569,28 @@ BOOST_AUTO_TEST_CASE(NoWorkForAnInboundPeerBeyondItsOwn) {
   BOOST_REQUIRE(minerRan(srv));
   BOOST_REQUIRE_EQUAL(srv->_peerMinerCycles(), 1u);
   BOOST_CHECK_EQUAL(peer.infos.load(), 1);
+  srv->stop();
+  srv.reset();
+  boost::system::error_code ec;
+  bfs::remove_all(dir, ec);
+}
+
+// A peer that restarted takes no proof of work for some time. The miner does not mine
+// for it, and does not wait for it.
+BOOST_AUTO_TEST_CASE(APeerInItsPowDelayIsLeftAlone) {
+  bfs::path dir = makeUniqueTempDir("ces_powdelay");
+  minx::Hash priv; priv.fill(0xD6);
+  CesConfig cfg = makePeeringConfig(dir, priv);
+  cfg.peerTarget = 1'000'000;
+  cfg.peerMinerIntervalSecs = 3600;   // one cycle
+  MinedPeer peer(1, 1, 125);
+  auto srv = std::make_unique<CesServer>(cfg);
+  srv->_addOutboundPeer(peer.kp.getPublicKeyAsHash(),
+                        "127.0.0.1:" + std::to_string(peer.port));
+  BOOST_REQUIRE(srv->start(0) > 0);
+  srv->startPeerMiner();
+  BOOST_REQUIRE(minerRan(srv));
+  BOOST_CHECK_EQUAL(peer.infos.load(), 1);   // the probe, and no handshake to mine
   srv->stop();
   srv.reset();
   boost::system::error_code ec;

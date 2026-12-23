@@ -8860,7 +8860,8 @@ void CesServer::peerMinerLoop() {
         peer.rpcPort = client.getServerRpcPort();
         peer.settles = !client.getServerRefusesNonceless();
         peerDiff = client.getMinDifficulty();
-        takesWork = client.getServerPowEngine() != 0 && peerDiff <= maxDiff;
+        takesWork = client.getServerPowEngine() != 0 && peerDiff <= maxDiff &&
+                    client.getMinSecsPoW() == 0;   // else it is in its pow_delay
         peer.pingFailures = 0;
         peer.lastCheckTime = minx::getSecsSinceEpoch();
 
