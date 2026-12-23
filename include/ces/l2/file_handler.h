@@ -126,7 +126,8 @@ struct ServiceMeta {
 // on WRITE/APPEND, feeFileRead + price_per_kb on non-owner READ,
 // upfront rent on CREATE/APPEND/RESIZE-grow, initial_deposit on
 // CREATE, etc.), except that STAT and the kv verbs other than the
-// create take no feeQuery. The PAYER for every credit that would normally hit
+// create take no feeQuery. A kv verb that loads a closed store pays feeFileRead
+// for its bytes. The PAYER for every credit that would normally hit
 // the wire signer's account is `sourceName` - the file_balance of
 // the program's source file ("the program's wallet"). Refunds that
 // would normally go to the wire signer's account (WITHDRAW amount,
@@ -470,7 +471,7 @@ public:
   // Public-zone helpers for builtin:audit: refuse /m/, /s/, invalid names, and
   // for non-owners also paywalled files (price_per_kb > 0) and the stores of
   // services. Serialized on rpcTaskIO_ so sidecar metadata and content bytes
-  // are read atomically.
+  // are read atomically. `callerHex` (64 hex) pays the load of a closed kv store.
   static bool isValidPublicAuditPath(const std::string& name);
   bool auditStatPublicFile(const std::string& name,
                            const std::string& callerHex,
@@ -546,9 +547,9 @@ public:
   void _testPinRentBp(uint16_t bp);
   // Test hook: runs in quarantineFileIfMatch between the hash and the action.
   std::function<void()> _testAfterHash;
-  // Test hook: the memory that all open kv stores together can take. Gives the
-  // number of open stores.
-  size_t _testSetKvMemory(uint64_t bytes);
+  // Test hook: the memory that all open kv stores together can take, and how many
+  // can be open (0 = as it is). Gives the number of open stores.
+  size_t _testSetKvMemory(uint64_t bytes, size_t stores = 0);
 
   // In-process verb execution. See FileExecReq / FileExecResp above.
   void exec(const FileExecReq& req,

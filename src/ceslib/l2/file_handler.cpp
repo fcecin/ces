@@ -21,7 +21,8 @@
 // economic flows (amount deposited, amount withdrawn, write cost,
 // read price) go where the spec says - file_balance, or between
 // signer and file_balance, as each verb defines. For a program, STAT and
-// the kv verbs except the create take no feeQuery.
+// the kv verbs except the create take no feeQuery. A kv verb that loads a
+// closed store pays feeFileRead for its bytes.
 //
 // Fee-discount policy. The per-channel RUDP rates that apply to a
 // bound CesPlex channel are discounted at the ChannelMeter tick
@@ -481,14 +482,25 @@ struct FileKvCache {
   }
 
   // Close the stores that were idle the longest, until the others fit. The one
-  // that was used last stays.
+  // that was used last stays. When only their number is too high, the smallest of
+  // the idle half goes. Else cheap loads of small stores close a large one, and
+  // another program pays to load it again.
   void evictLocked() {
     uint64_t open = 0;
     for (const auto& [key, st] : stores) open += openBytesLocked(key);
     while (lruOrder.size() > 1 &&
            (stores.size() > maxOpenStores || open > maxOpenBytes)) {
-      std::string victim = std::move(lruOrder.back());
-      lruOrder.pop_back();
+      auto pick = std::prev(lruOrder.end());
+      if (open <= maxOpenBytes) {
+        uint64_t least = openBytesLocked(*pick);
+        auto it = pick;
+        for (size_t left = lruOrder.size() / 2; left > 1; --left) {
+          const uint64_t bytes = openBytesLocked(*--it);
+          if (bytes < least) { least = bytes; pick = it; }
+        }
+      }
+      const std::string victim = *pick;
+      lruOrder.erase(pick);
       lruPos.erase(victim);
       if (auto sit = stores.find(victim); sit != stores.end()) {
         open -= openBytesLocked(victim);
@@ -550,7 +562,8 @@ constexpr uint64_t kStoreBaseBytes = 4 * 1024;
 // Open (or return the cached) logkv store for kv-file `name`. The content
 // directory must already exist (the driver creates it at CREATE). Returns
 // nullptr if the directory is missing or logkv fails to load. Caller holds
-// the kv cache mutex.
+// the kv cache mutex. Nobody pays for the load: a verb opens a store with
+// kvOpenPaidLocked.
 KvStore* kvStoreOpenLocked(CesServer* server, const std::string& dir,
                            const std::string& name) {
   auto& kv = *server->fileHandler()->kv_;
@@ -590,6 +603,18 @@ KvStore* kvStoreOpenLocked(CesServer* server, const std::string& dir,
   } catch (...) {
     return nullptr;
   }
+}
+
+// The bytes of the files of a store, its snapshot and its log. A load reads them all.
+uint64_t kvFileBytes(const std::filesystem::path& cPath) {
+  uint64_t bytes = 0;
+  std::error_code ec, sizeEc;
+  for (auto it = std::filesystem::directory_iterator(cPath, ec);
+       !ec && it != std::filesystem::directory_iterator(); it.increment(ec)) {
+    const uint64_t n = it->file_size(sizeEc);
+    if (!sizeEc) bytes += n;
+  }
+  return bytes;
 }
 
 // ces::Bytes (vector<uint8_t>) <-> logkv::Bytes (vector<char>).
@@ -2079,16 +2104,21 @@ void noteServerZoneMutation(CesServer* server, const std::string& name) {
 struct L2ChargeResult { uint8_t rc; bool duplicate; bool paid = true; };
 using L2Billing = std::function<L2ChargeResult(ces::LedgerTxn&, uint64_t cost)>;
 
-// Network billing: signer pays `cost`, with NONCELESS replay dedup.
+// Network billing: signer pays `cost`, with NONCELESS replay dedup. The first
+// charge uses up the request, and a later one of the same verb is a plain debit.
 inline L2Billing signerBilling(const ces::PublicKey& signer, uint32_t reqNonce,
                                uint64_t sigHash, int64_t errFee) {
   minx::Hash signerHash = signer.getHash();
-  return [signerHash, reqNonce, sigHash, errFee]
-         (ces::LedgerTxn& t, uint64_t cost) -> L2ChargeResult {
+  return [signerHash, reqNonce, sigHash, errFee, charged = false]
+         (ces::LedgerTxn& t, uint64_t cost) mutable -> L2ChargeResult {
+    if (charged)
+      return { t.debitAccount(signerHash, cost)
+                 ? CES_OK : CES_ERROR_INSUFFICIENT_BALANCE, false };
     if (reqNonce == CES_NONCELESS && t.isReplay(sigHash)) return { CES_OK, true };
     uint8_t rc = t.signerSpend(signerHash, cost, reqNonce, errFee);
     if (rc != CES_OK) return { rc, false };
     if (reqNonce == CES_NONCELESS) t.recordDedup(sigHash);
+    charged = true;
     return { CES_OK, false };
   };
 }
@@ -2895,14 +2925,14 @@ StatOutcome statCore(CesServer* server, const std::string& name,
     return { reservedPath ? CES_ERROR_QUARANTINED : CES_ERROR_FILE_NOT_FOUND, {}, 0, 0, 0, 0, 0 };
   if (!chargeRentOrDelete(server, cPath, sPath, sc, cfg.feeFileRent, cfg.cesFileStoreDir))
     return { CES_ERROR_FILE_NOT_FOUND, {}, 0, 0, 0, 0, 0 };
-  // For a kv-backed file the reported size is its live data (the counter), not
-  // the sidecar's disk-use estimate.
+  // The size of an open kv store is its live data. A STAT loads no store, so a
+  // closed one gives the bytes of its files.
   uint64_t reportSize = sc.size;
   if (isKvBacked(sc.type)) {
-    std::lock_guard<std::mutex> kvLk(server->fileHandler()->kv_->mutex);
-    if (kvStoreOpenLocked(server, cfg.cesFileStoreDir, name))
-      reportSize = server->fileHandler()->kv_->liveBytes[
-          resolveContentPath(cfg.cesFileStoreDir, name).string()];
+    FileKvCache& kv = *server->fileHandler()->kv_;
+    std::lock_guard<std::mutex> kvLk(kv.mutex);
+    const auto live = kv.liveBytes.find(cPath.string());
+    reportSize = live != kv.liveBytes.end() ? live->second : kvFileBytes(cPath);
   }
 
   minx::Hash prog{};
@@ -3352,7 +3382,8 @@ void dispatchResize(std::shared_ptr<ReqCtx> ctx, ces::Bytes pre) {
 // cell and an ERASE charge it, for the old value (settleCellRent). A PUT pays the
 // per-KB write cost (feeFileWrite; 0 in the /s/ zone) and its deposit. Both are
 // burned, and the cell header records the deposit. On growth it runs the cap/GC
-// check (checkCapAndMaybeGc) -- there is no 15-min upfront rent on kv puts. The
+// check (checkCapAndMaybeGc) -- there is no 15-min upfront rent on kv puts. Each
+// verb that loads a closed store pays for the load (kvOpenPaidLocked). The
 // sidecar `size` is an estimate of the disk use. The logkv store is accessed under the
 // kv cache mutex; the ledger transaction is taken while holding it (no path takes
 // the store-meta mutex then the kv mutex, so the brief store-meta acquisitions
@@ -3369,6 +3400,30 @@ struct KvStatOutcome    { uint8_t status; bool found; uint64_t size;
 struct KvRangeOutcome   { uint8_t status; ces::Bytes effectiveHi;
                           std::vector<ces::Bytes> keys;
                           std::vector<ces::Bytes> values; };
+
+// Open the store of `name` for a verb. The load of a closed store holds up all other
+// verbs, so this one first pays the read fee for its files, and for 4 KiB at least. In
+// /s/ a load is free, as a READ is. Caller holds the kv mutex.
+uint8_t kvOpenPaidLocked(CesServer* server, const std::string& name,
+                         const L2Billing& bill, KvStore*& st) {
+  const auto& cfg = server->_config();
+  const auto cPath = resolveContentPath(cfg.cesFileStoreDir, name);
+  uint64_t cost = 0;
+  if (!isServerZone(name) && !server->fileHandler()->kv_->stores.contains(cPath.string()))
+    cost = mulAmounts(kbCeil(std::max(kvFileBytes(cPath), kStoreBaseBytes)),
+                      static_cast<uint64_t>(cfg.feeFileRead));
+  if (cost > 0) {
+    uint8_t rc = CES_ERROR_INTERNAL;
+    server->_l2Transact([&](ces::LedgerTxn& t) {
+      const L2ChargeResult c = bill(t, cost);
+      rc = c.rc;
+      if (c.duplicate) rc = CES_ERROR_WRONG_NONCE;   // a copy pays nothing
+    });
+    if (rc != CES_OK) return rc;
+  }
+  st = kvStoreOpenLocked(server, cfg.cesFileStoreDir, name);
+  return st ? CES_OK : CES_ERROR_INTERNAL;
+}
 
 // Update a kv store's sidecar `size` -- its estimated disk use (live bytes or
 // snapshot, whichever is larger, + current events log, floored at
@@ -3506,8 +3561,9 @@ KvPutOutcome kvPutCore(CesServer* server, const std::string& name,
   uint64_t unpaidRent = 0;
   {
     std::lock_guard<std::mutex> kvLk(server->fileHandler()->kv_->mutex);
-    KvStore* st = kvStoreOpenLocked(server, cfg.cesFileStoreDir, name);
-    if (!st) return { CES_ERROR_INTERNAL, 0, 0 };
+    KvStore* st = nullptr;
+    rc = kvOpenPaidLocked(server, name, bill, st);
+    if (rc != CES_OK) return { rc, 0, 0 };
 
     { auto it = st->find(k);
       if (it != st->end()) {
@@ -3597,8 +3653,9 @@ KvDepositOutcome kvDepositCore(CesServer* server, const std::string& name,
   logkv::Bytes k = toLogkvBytes(key);
 
   std::lock_guard<std::mutex> kvLk(server->fileHandler()->kv_->mutex);
-  KvStore* st = kvStoreOpenLocked(server, cfg.cesFileStoreDir, name);
-  if (!st) return { CES_ERROR_INTERNAL, 0 };
+  KvStore* st = nullptr;
+  rc = kvOpenPaidLocked(server, name, bill, st);
+  if (rc != CES_OK) return { rc, 0 };
   auto it = st->find(k);
   if (it == st->end()) return { CES_ERROR_FILE_NOT_FOUND, 0 };
   KvCell c{};
@@ -3611,17 +3668,16 @@ KvDepositOutcome kvDepositCore(CesServer* server, const std::string& name,
   logkv::Bytes nv = kvCellBuild(funded, c.lastChargedUs, c.user, c.userLen);
 
   uint8_t status = CES_ERROR_INTERNAL;
-  bool duplicate = false;
   server->_l2Transact([&](ces::LedgerTxn& t) {
     L2ChargeResult ch = bill(t, addAmounts(amount, writeCost));
     if (ch.rc != CES_OK) { status = ch.rc; return; }
-    if (ch.duplicate) { duplicate = true; status = CES_OK; return; }
+    // A copy gets no OK: the request can have paid for the load only.
+    if (ch.duplicate) { status = CES_ERROR_WRONG_NONCE; return; }
     // Burned, not credited: the cell's prepaid-rent counter (updated below) is
     // the only record; there is no program account to hold it.
     status = CES_OK;
   });
   if (status != CES_OK) return { status, 0 };
-  if (duplicate) return { CES_OK, c.balance };
 
   st->update(k, nv);
   st->flush(true);
@@ -3646,9 +3702,11 @@ uint64_t kvCellTtlSecs(FileHandler* fh, uint64_t bytes, int64_t feeRent,
   return static_cast<uint64_t>(std::min<__uint128_t>(secs, kKvNoExpiry - 1));
 }
 
-// Size, prepaid rent and time to live of one key. No value bytes, no charge.
+// Size, prepaid rent and time to live of one key. No value bytes, and no charge
+// but for the load of a closed store.
 KvStatOutcome kvStatCore(CesServer* server, const std::string& name,
-                         const ces::Bytes& key, const minx::Hash& caller) {
+                         const ces::Bytes& key, const minx::Hash& caller,
+                         const L2Billing& bill) {
   if (key.empty() || key.size() > kMaxKvKeyLen)
     return { CES_ERROR_BAD_INPUT, false, 0, 0, 0, {} };
   const auto& cfg = server->_config();
@@ -3657,8 +3715,9 @@ KvStatOutcome kvStatCore(CesServer* server, const std::string& name,
   if (rc != CES_OK) return { rc, false, 0, 0, 0, {} };
 
   std::lock_guard<std::mutex> kvLk(server->fileHandler()->kv_->mutex);
-  KvStore* st = kvStoreOpenLocked(server, cfg.cesFileStoreDir, name);
-  if (!st) return { CES_ERROR_INTERNAL, false, 0, 0, 0, {} };
+  KvStore* st = nullptr;
+  rc = kvOpenPaidLocked(server, name, bill, st);
+  if (rc != CES_OK) return { rc, false, 0, 0, 0, {} };
   auto it = st->find(toLogkvBytes(key));
   if (it == st->end()) return { CES_OK, false, 0, 0, 0, {} };
   KvCell c{};
@@ -3676,16 +3735,16 @@ KvStatOutcome kvStatCore(CesServer* server, const std::string& name,
 KvGetOutcome kvGetCore(CesServer* server, const std::string& name,
                        const ces::Bytes& key, const minx::Hash& caller,
                        const L2Billing& bill) {
-  (void)bill;  // reads are free at the kv layer (bandwidth is billed at the channel)
   if (key.empty() || key.size() > kMaxKvKeyLen) return { CES_ERROR_BAD_INPUT, {}, false };
-  const auto& cfg = server->_config();
   Sidecar sc{};
   uint8_t rc = kvReadGate(server, name, caller, sc);
   if (rc != CES_OK) return { rc, {}, false };
 
+  // A read of an open store is free here: the channel meters the bytes.
   std::lock_guard<std::mutex> kvLk(server->fileHandler()->kv_->mutex);
-  KvStore* st = kvStoreOpenLocked(server, cfg.cesFileStoreDir, name);
-  if (!st) return { CES_ERROR_INTERNAL, {}, false };
+  KvStore* st = nullptr;
+  rc = kvOpenPaidLocked(server, name, bill, st);
+  if (rc != CES_OK) return { rc, {}, false };
   auto it = st->find(toLogkvBytes(key));
   if (it == st->end()) return { CES_OK, {}, false };
   KvCell c{};
@@ -3714,8 +3773,9 @@ KvEraseOutcome kvEraseCore(CesServer* server, const std::string& name,
   uint64_t live = 0;
   {
     std::lock_guard<std::mutex> kvLk(server->fileHandler()->kv_->mutex);
-    KvStore* st = kvStoreOpenLocked(server, cfg.cesFileStoreDir, name);
-    if (!st) return { CES_ERROR_INTERNAL, 0 };
+    KvStore* st = nullptr;
+    rc = kvOpenPaidLocked(server, name, bill, st);
+    if (rc != CES_OK) return { rc, 0 };
     logkv::Bytes k = toLogkvBytes(key);
     auto it = st->find(k);
     if (it != st->end()) {
@@ -3747,15 +3807,14 @@ KvEraseOutcome kvEraseCore(CesServer* server, const std::string& name,
 KvIterOutcome kvIterCore(CesServer* server, const std::string& name,
                          const minx::Hash& caller, const L2Billing& bill,
                          uint64_t maxBytes) {
-  (void)bill;  // iteration is free at the kv layer
-  const auto& cfg = server->_config();
   Sidecar sc{};
   uint8_t rc = kvReadGate(server, name, caller, sc);
   if (rc != CES_OK) return { rc, {} };
 
   std::lock_guard<std::mutex> kvLk(server->fileHandler()->kv_->mutex);
-  KvStore* st = kvStoreOpenLocked(server, cfg.cesFileStoreDir, name);
-  if (!st) return { CES_ERROR_INTERNAL, {} };
+  KvStore* st = nullptr;
+  rc = kvOpenPaidLocked(server, name, bill, st);
+  if (rc != CES_OK) return { rc, {} };
   std::vector<ces::Bytes> keys;
   uint64_t bytes = 0;
   for (auto& kv : st->getObjects()) {
@@ -3772,12 +3831,11 @@ KvIterOutcome kvIterCore(CesServer* server, const std::string& name,
 // delivered; effectiveHi < hi is the next undelivered key (resume point), so
 // the caller continues with range(effectiveHi, hi). At least one in-range pair
 // is always returned so a lone oversized value cannot stall a scan. Read-only,
-// unbilled at the kv layer (the channel meters the bytes).
+// and free while the store is open (the channel meters the bytes).
 KvRangeOutcome kvRangeCore(CesServer* server, const std::string& name,
                            const ces::Bytes& lo, const ces::Bytes& hi,
                            uint64_t maxBytes, uint32_t maxEntries,
-                           const minx::Hash& caller) {
-  const auto& cfg = server->_config();
+                           const minx::Hash& caller, const L2Billing& bill) {
   Sidecar sc{};
   uint8_t rc = kvReadGate(server, name, caller, sc);
   if (rc != CES_OK) return { rc, {}, {}, {} };
@@ -3787,8 +3845,9 @@ KvRangeOutcome kvRangeCore(CesServer* server, const std::string& name,
   logkv::Bytes hiB = toLogkvBytes(hi);
 
   std::lock_guard<std::mutex> kvLk(server->fileHandler()->kv_->mutex);
-  KvStore* st = kvStoreOpenLocked(server, cfg.cesFileStoreDir, name);
-  if (!st) return { CES_ERROR_INTERNAL, {}, {}, {} };
+  KvStore* st = nullptr;
+  rc = kvOpenPaidLocked(server, name, bill, st);
+  if (rc != CES_OK) return { rc, {}, {}, {} };
   auto& m = st->getObjects();
 
   KvRangeOutcome out{}; out.status = CES_OK;
@@ -4361,13 +4420,24 @@ void execKvDeposit(CesServer* server, FileExecReq req,
 void execKvStat(CesServer* server, FileExecReq req,
                 std::function<void(FileExecResp)> cb,
                 boost::asio::any_io_executor cbEx) {
-  // KV_STAT is read-only and free for the in-process caller (no source rent
-  // roll or sidecar rewrite), matching execStat.
-  KvStatOutcome out = kvStatCore(server, req.name, req.key,
-                                 hashOf(req.ownerPubkey));
-  FileExecResp r; r.status = out.status; r.found = out.found;
-  r.size = out.size; r.fileBalance = out.balance; r.ttlSecs = out.ttlSecs;
-  std::memcpy(r.ownerPubkey.data(), out.owner.data(), 32);
+  auto run = [&](L2Billing bill, minx::Hash, bool) -> FileExecResp {
+    KvStatOutcome out = kvStatCore(server, req.name, req.key,
+                                   hashOf(req.ownerPubkey), bill);
+    FileExecResp r; r.status = out.status; r.found = out.found;
+    r.size = out.size; r.fileBalance = out.balance; r.ttlSecs = out.ttlSecs;
+    std::memcpy(r.ownerPubkey.data(), out.owner.data(), 32);
+    return r;
+  };
+  // KV_STAT is free for the in-process caller (no source rent roll or sidecar
+  // rewrite), matching execStat. Only a load costs. So the first run can pay
+  // nothing, and for a closed store the source pays in a second one.
+  FileExecResp r = run([](ces::LedgerTxn&, uint64_t) -> L2ChargeResult {
+    return { CES_ERROR_INSUFFICIENT_BALANCE, false };
+  }, {}, false);
+  if (r.status == CES_ERROR_INSUFFICIENT_BALANCE) {
+    execWithSource(server, req, std::move(cb), cbEx, run);
+    return;
+  }
   boost::asio::post(cbEx, [cb = std::move(cb), r = std::move(r)]() mutable {
     cb(std::move(r));
   });
@@ -4411,10 +4481,10 @@ void execKvRange(CesServer* server, FileExecReq req,
                  std::function<void(FileExecResp)> cb,
                  boost::asio::any_io_executor cbEx) {
   execWithSource(server, req, cb, cbEx,
-    [&](L2Billing, minx::Hash, bool) -> FileExecResp {
+    [&](L2Billing bill, minx::Hash, bool) -> FileExecResp {
       KvRangeOutcome out = kvRangeCore(server, req.name, req.rangeLo,
                                        req.rangeHi, req.amount, req.maxEntries,
-                                       hashOf(req.ownerPubkey));
+                                       hashOf(req.ownerPubkey), bill);
       FileExecResp r; r.status = out.status;
       r.keys = std::move(out.keys); r.values = std::move(out.values);
       r.rangeEnd = std::move(out.effectiveHi); return r;
@@ -5319,9 +5389,10 @@ RentRate FileHandler::beginKvSweep(uint64_t nowUs) {
   return rate;
 }
 
-size_t FileHandler::_testSetKvMemory(uint64_t bytes) {
+size_t FileHandler::_testSetKvMemory(uint64_t bytes, size_t stores) {
   std::lock_guard<std::mutex> lk(kv_->mutex);
   kv_->maxOpenBytes = bytes;
+  if (stores > 0) kv_->maxOpenStores = stores;
   return kv_->stores.size();
 }
 
@@ -5959,13 +6030,13 @@ constexpr uint64_t kAuditKvCap = 1024ull * 1024;
 
 bool serializeKvForAuditLocked(CesServer* server, FileKvCache* kv,
                                const std::string& dir, const std::string& name,
-                               ces::Bytes& outFull,
+                               const L2Billing& bill, ces::Bytes& outFull,
                                std::string* outSha256Hex = nullptr,
                                uint64_t* outMutationGen = nullptr) {
   if (!kv) return false;
   std::lock_guard<std::mutex> kvLk(kv->mutex);
-  KvStore* st = kvStoreOpenLocked(server, dir, name);
-  if (!st) return false;
+  KvStore* st = nullptr;
+  if (kvOpenPaidLocked(server, name, bill, st) != CES_OK) return false;
   if (outMutationGen) {
     std::string key = resolveContentPath(dir, name).string();
     auto git = kv->mutationGen.find(key);
@@ -6149,10 +6220,14 @@ bool FileHandler::auditReadPublicFile(
 
         if (isKvBacked(sc.type)) {
           snap->isKv = true;
+          // The caller pays for the load of a closed store, as a program does.
+          minx::Hash payer{};
+          if (!hexTo(callerHex, payer.data(), payer.size())) return false;
           // Copy bounded KV bytes on rpcTaskIO_ without hashing; SHA-256 runs
           // off-thread below so rpcTaskIO_ is not stalled by hashing.
           if (!serializeKvForAuditLocked(server_, kv_.get(), dir, name,
-                                         snap->kvData, nullptr)) {
+                                         accountBilling(payer), snap->kvData,
+                                         nullptr)) {
             return false;
           }
           snap->size = snap->kvData.size();
@@ -6317,7 +6392,7 @@ bool FileHandler::quarantineFileIfMatch(const std::string& name,
         if (isKvBacked(sc.type)) {
           snap->isKv = true;
           return serializeKvForAuditLocked(server_, kv_.get(), dir, name,
-                                           snap->kvData, nullptr,
+                                           noBilling(), snap->kvData, nullptr,
                                            &snap->kvMutationGen);
         }
         if (sc.size > kAuditHashCap) return false;
@@ -6524,7 +6599,7 @@ bool FileHandler::adminDeleteFileIfMatch(const std::string& name,
         if (isKvBacked(sc.type)) {
           snap->isKv = true;
           return serializeKvForAuditLocked(server_, kv_.get(), dir, name,
-                                           snap->kvData, nullptr,
+                                           noBilling(), snap->kvData, nullptr,
                                            &snap->kvMutationGen);
         }
         if (sc.size > kAuditHashCap) return false;

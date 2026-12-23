@@ -25,6 +25,15 @@ stops.
 - The server holds an open store in its memory. One store can take a quarter of
   that memory. Then a `put` fails with `STORE_FULL`. For more data, use more
   than one store.
+- When the server needs room for other stores, it closes one that nobody uses. A
+  restart of the server closes all of them. The next call loads the store again,
+  and the program pays the read fee for each KB that the store has on the disk, and
+  for 4 KB at least: `feeFileRead` in `cesh builtin-info file`. 1 MB costs about
+  0.0001 credits. With too few credits the call fails with `INSUFFICIENT_BALANCE`.
+  While a store is open, `get`, `stat`, `keys` and `range` are free.
+- `ces.file_stat(path).size` is the bytes of the keys and values of an open
+  store. For a closed one it is the bytes on the disk. They can have old values
+  too, so this can be more.
 - Each key has a balance of its own that pays its rent. A key with a
   balance of 0 goes at the next daily rent sweep. Give each key that must
   stay a deposit, with `put` or `deposit`.
@@ -46,7 +55,7 @@ stops.
   10000` raw a day. The bytes of a key are its name, its value and 16 more.
 - In a service, `ces.kv` is the handle of its own store. Its `deposit` never
   takes the credits that the service needs for 24 hours of its own rent. It
-  fails with `INSUFFICIENT_BALANCE` and takes nothing.
+  fails with `INSUFFICIENT_BALANCE` and takes nothing but the fee for a load.
 - `range` gives a part when the range is big: then `next` is the first key
   that it did not give. Call `range(next, hi)` again until `next` is `hi`.
 

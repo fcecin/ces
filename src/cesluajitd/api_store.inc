@@ -267,8 +267,9 @@ int lua_ces_store_range(lua_State* L) {
 
 // db:deposit(key, amount) → cell_balance | nil, err
 //   Add `amount` to an existing key's rent balance: the funding that keeps the
-//   record alive against the rent sweep. Any caller may fund any key. No write
-//   fee. A service pays only the credits above the reserve for its shell rent.
+//   record alive against the rent sweep. Any caller may fund any key. It pays the
+//   write fee of the value, as a put does. A service pays only the credits above
+//   the reserve for its shell rent.
 int lua_ces_store_deposit(lua_State* L) {
   std::string path;
   if (!store_path_arg(L, path)) {

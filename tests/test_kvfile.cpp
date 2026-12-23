@@ -15,6 +15,7 @@
 #define BOOST_TEST_DYN_LINK
 #include "test_common.h"
 
+#include <ces/cesplex/session.h>
 #include <ces/l2/file_handler.h>
 #include <ces/util/sync_call.h>
 #include <boost/asio/post.hpp>
@@ -173,6 +174,35 @@ struct KvFixture {
     BOOST_REQUIRE(resp.found);
     return resp;
   }
+  int64_t credits() {
+    return server->_l2ProgramAccountBalanceSync(ownerKey.getPublicKeyAsHash());
+  }
+  // What the owner pays for a verb that works.
+  int64_t costOf(FileExecReq r) {
+    r.payByAccount = true;
+    r.payerAccount = toArr(ownerKey.getPublicKeyAsHash());
+    const int64_t before = credits();
+    CES_CHECK_OK(exec(r).status);
+    return before - credits();
+  }
+  // The bytes of the files of a store.
+  uint64_t fileBytes(const std::string& name) {
+    uint64_t total = 0;
+    for (fs::directory_iterator it(contentPath(name)), end; it != end; ++it)
+      total += fs::file_size(it->path());
+    return total;
+  }
+  // The read fee for a load: the files of the store, and 4 KB at least.
+  int64_t loadFee(const std::string& name) {
+    return static_cast<int64_t>((std::max<uint64_t>(fileBytes(name), 4096) + 1023) / 1024) *
+           server->_config().feeFileRead;
+  }
+  // Close all stores but a new empty one. From now on, one is open at a time.
+  void closeStores() {
+    server->fileHandler()->_testSetKvMemory(1);
+    createStore(home() + "new" + std::to_string(++newStores) + ".kv");
+  }
+  int newStores = 0;
   // The rent sweep of the next day. A cell with a balance of 1 is dry then.
   void sweepTomorrow() {
     server->fileHandler()->sweepKvRent(getMicrosSinceEpoch() + kDayUs);
@@ -279,6 +309,179 @@ BOOST_AUTO_TEST_CASE(AStoreLargerThanTheMemoryIsFull) {
   auto er = req(KV_ERASE, name); er.key = b_("1000");
   CES_CHECK_OK(exec(er).status);
   CES_CHECK_OK(put(name, "9999", "v", 1));
+}
+
+// A closed store loads in full, and all other work waits. So each verb that loads one
+// pays the read fee for its bytes, also an erase of a key that is not there. Else one
+// person stops the server at no cost, with two stores that do not fit into the memory
+// together.
+BOOST_AUTO_TEST_CASE(ALoadOfAClosedStoreIsPaid) {
+  server->_brr(ownerKey.getPublicKeyAsHash(), 100'000'000'000'000ull);
+  server->_drainLogic();
+  const std::string name = home() + "cold.kv";
+  createStore(name);
+  CES_REQUIRE_OK(put(name, "k", std::string(20'000, 'x'), 1'000'000'000'000ull));
+
+  for (uint8_t verb : {KV_GET, KV_STAT, KV_ITER, KV_RANGE, KV_PUT, KV_DEPOSIT, KV_ERASE}) {
+    BOOST_TEST_CONTEXT(int(verb)) {
+      auto r = req(verb, name);
+      r.key = b_(verb == KV_ERASE ? "none" : "k");
+      r.value = b_(std::string(20'000, 'y'));
+      r.amount = 1;
+      closeStores();
+      const int64_t load = loadFee(name);
+      BOOST_CHECK_GE(load, 20 * server->_config().feeFileRead);
+      const int64_t cold = costOf(r);
+      const int64_t open = costOf(r);
+      BOOST_CHECK_EQUAL(cold, open + load);
+      if (verb != KV_PUT && verb != KV_DEPOSIT) BOOST_CHECK_EQUAL(open, 0);
+    }
+  }
+
+  // To open an empty store takes time too. It costs as much as 4 KB.
+  const std::string empty = home() + "empty.kv";
+  createStore(empty);
+  closeStores();
+  BOOST_CHECK_EQUAL(costOf(req(KV_ITER, empty)), 4 * server->_config().feeFileRead);
+
+  // Who cannot pay gets no load, so the next reader still pays for it.
+  closeStores();
+  KeyPair poor;
+  server->_brr(poor.getPublicKeyAsHash(), 1000);
+  server->_drainLogic();
+  auto get = req(KV_GET, name);
+  get.key = b_("k");
+  auto broke = get;
+  broke.payByAccount = true;
+  broke.payerAccount = toArr(poor.getPublicKeyAsHash());
+  CES_CHECK_RC_EQ(exec(broke).status, CES_ERROR_INSUFFICIENT_BALANCE);
+  BOOST_CHECK_EQUAL(server->_l2ProgramAccountBalanceSync(poor.getPublicKeyAsHash()), 1000);
+  BOOST_CHECK_EQUAL(costOf(get), loadFee(name));
+
+  // An audit reads the store too, and its signer pays.
+  const auto audit = [&](const KeyPair& who) {
+    uint64_t size = 0;
+    std::string sha, ownerHex;
+    return server->fileHandler()->auditStatPublicFile(
+        name, who.getPublicKeyHexStr(), size, sha, ownerHex);
+  };
+  closeStores();
+  BOOST_CHECK(!audit(poor));
+  int64_t before = credits();
+  BOOST_CHECK(audit(ownerKey));
+  BOOST_CHECK_EQUAL(before - credits(), loadFee(name));
+  before = credits();
+  BOOST_CHECK(audit(ownerKey));
+  BOOST_CHECK_EQUAL(before - credits(), 0);
+
+  // A program pays from the balance of its file, which also pays its own rent here.
+  auto make = req(0x01, home() + "prog.lua");
+  make.size = 1;
+  make.initialDeposit = 1'000'000'000'000ull;
+  CES_REQUIRE_OK(exec(make).status);
+  std::array<uint8_t, 32> pk{};
+  BOOST_REQUIRE(server->fileHandler()->readProgramPubkey(make.name, pk));
+  minx::Hash wallet{};
+  std::memcpy(wallet.data(), pk.data(), pk.size());
+  closeStores();
+  const int64_t load = loadFee(name);
+  before = server->_l2ProgramAccountBalanceSync(wallet);
+  get.sourceName = make.name;
+  CES_CHECK_OK(exec(get).status);
+  const int64_t paid = before - server->_l2ProgramAccountBalanceSync(wallet);
+  BOOST_CHECK_GE(paid, load);
+  BOOST_CHECK_LT(paid, 2 * load);
+}
+
+// On the wire, a deposit pays for the load and for itself, and it arrives. A STAT
+// loads no store, because a web gateway pays for the STAT of any visitor. The channels
+// stay open to the end, so the sums have no bill of the network.
+BOOST_AUTO_TEST_CASE(OnTheWireADepositPaysForTheLoadAndAStatLoadsNothing) {
+  const minx::Hash owner = ownerKey.getPublicKeyAsHash();
+  server->_brr(owner, 100'000'000'000'000ull);
+  server->_drainLogic();
+  const std::string name = home() + "cold.kv";
+  createStore(name);
+  CES_REQUIRE_OK(put(name, "k", std::string(20'000, 'x'), 1000));
+
+  CesFileClient fc;
+  fc.setServerPubkey(server->_serverKeyPair().getPublicKeyAsHash());
+  CES_REQUIRE_OK(fc.connect("localhost", rpcPort, ownerKey));
+  CesFileClient::StatInfo info;
+  CES_REQUIRE_OK(fc.stat(name, info));
+  BOOST_CHECK_EQUAL(info.size, 1 + HDR + 20'000);   // open: its data
+  closeStores();
+  int64_t before = credits();
+  CES_REQUIRE_OK(fc.stat(name, info));
+  BOOST_CHECK_EQUAL(before - credits(), static_cast<int64_t>(server->_config().feeQuery));
+  BOOST_CHECK_EQUAL(info.size, fileBytes(name));    // closed: its files
+
+  // The write fee of 20 KB, the deposit of 5, and the load.
+  const int64_t itself = 20 * server->_config().feeFileWrite + 5;
+  uint64_t cell = 0;
+  before = credits();
+  int64_t load = loadFee(name);
+  CES_CHECK_OK(fc.kvDeposit(name, b_("k"), 5, cell));
+  BOOST_CHECK_EQUAL(cell, 1005u);
+  BOOST_CHECK_EQUAL(before - credits(), itself + load);
+
+  // A deposit into a missing key made the server load the store too.
+  closeStores();
+  before = credits();
+  load = loadFee(name);
+  CES_CHECK_RC_EQ(fc.kvDeposit(name, b_("none"), 5, cell), CES_ERROR_FILE_NOT_FOUND);
+  BOOST_CHECK_EQUAL(before - credits(), load);
+
+  // The two charges are one request, with a number and without one. A copy of it pays
+  // nothing and gets no OK, when the store is open and when it is closed.
+  CesPlexClient cpc;
+  cpc.setServerPubkey(server->_serverKeyPair().getPublicKeyAsHash());
+  CES_REQUIRE_OK(cpc.connect("localhost", rpcPort, "/ces/file/1", ownerKey));
+  for (const bool numbered : {false, true}) {
+    BOOST_TEST_CONTEXT("numbered " << numbered) {
+      closeStores();
+      server->_drainLogic();
+      ces::Bytes pre, resp;
+      ces::Buffer::put<uint32_t>(pre, numbered ? server->_nonceOf(owner) + 1 : CES_NONCELESS);
+      ces::Buffer::put<uint64_t>(pre, 5);
+      ces::Buffer::put<uint16_t>(pre, 1);
+      pre.push_back('k');
+      ces::Buffer::put<uint16_t>(pre, static_cast<uint16_t>(name.size()));
+      pre.insert(pre.end(), name.begin(), name.end());
+      const auto env = cpc.buildEnvelope(KV_DEPOSIT, pre);
+      const auto send = [&] {
+        return cpc.driveVerb(KV_DEPOSIT, env, /*fixedPre=*/8, nullptr, resp);
+      };
+      before = credits();
+      load = loadFee(name);
+      CES_REQUIRE_OK(send());
+      cell += 5;
+      BOOST_CHECK_EQUAL(ces::Buffer::peek<uint64_t>(resp.data()), cell);
+      BOOST_CHECK_EQUAL(before - credits(), itself + load);
+      for (const bool closed : {false, true}) {
+        if (closed) closeStores();
+        before = credits();
+        CES_CHECK_RC_EQ(send(), CES_ERROR_WRONG_NONCE);
+        BOOST_CHECK_EQUAL(before - credits(), 0);
+      }
+    }
+  }
+}
+
+// A small store loads for almost nothing. So many of them close each other, and not
+// the large store of another program, which would pay to load it again.
+BOOST_AUTO_TEST_CASE(SmallStoresDoNotCloseALargeOne) {
+  constexpr size_t kStores = 8;
+  const std::string large = home() + "large.kv";
+  createStore(large);
+  CES_REQUIRE_OK(put(large, "k", std::string(300 * 1024, 'x'), 1'000'000'000'000ull));
+  FileHandler* fh = server->fileHandler();
+  fh->_testSetKvMemory(uint64_t(1) << 30, kStores);
+  for (int i = 0; i < 20; ++i) createStore(home() + "s" + std::to_string(i) + ".kv");
+  BOOST_CHECK_EQUAL(fh->_testSetKvMemory(uint64_t(1) << 30), kStores);
+  auto get = req(KV_GET, large);
+  get.key = b_("k");
+  BOOST_CHECK_EQUAL(costOf(get), 0);   // it is open
 }
 
 BOOST_AUTO_TEST_CASE(PutGetEraseIterAndSize) {
@@ -1423,12 +1626,6 @@ BOOST_AUTO_TEST_CASE(AClosedDirectoryHidesNoFile) {
 // when its rent runs out, so the cap counts what is on the disk.
 BOOST_AUTO_TEST_CASE(TheFilesOfAStoreFollowItsDataDown) {
   const std::string big(300 * 1024, 'x');
-  auto disk = [&](const std::string& name) {
-    uint64_t total = 0;
-    for (fs::directory_iterator it(contentPath(name)), end; it != end; ++it)
-      total += fs::file_size(it->path());
-    return total;
-  };
   auto erase = [&](const std::string& name, int i) {
     auto r = req(KV_ERASE, name);
     r.key = b_("k" + std::to_string(i));
@@ -1445,14 +1642,14 @@ BOOST_AUTO_TEST_CASE(TheFilesOfAStoreFollowItsDataDown) {
   fill(erased);
   for (int i = 0; i < 9; ++i) erase(erased, i);
   CES_REQUIRE_OK(put(erased, "small", "v", 1'000'000'000'000ull));
-  BOOST_CHECK_LT(disk(erased), 80u * 1024);
-  BOOST_CHECK_GE(sidecarSize(erased) + 4u * 1024, disk(erased));
+  BOOST_CHECK_LT(fileBytes(erased), 80u * 1024);
+  BOOST_CHECK_GE(sidecarSize(erased) + 4u * 1024, fileBytes(erased));
 
   const std::string expired = home() + "expired.kv";
   fill(expired);
   sweepTomorrow();
-  BOOST_CHECK_LT(disk(expired), 80u * 1024);
-  BOOST_CHECK_GE(sidecarSize(expired) + 4u * 1024, disk(expired));
+  BOOST_CHECK_LT(fileBytes(expired), 80u * 1024);
+  BOOST_CHECK_GE(sidecarSize(expired) + 4u * 1024, fileBytes(expired));
 
   // The new snapshot has the rest of the data.
   restartServer();

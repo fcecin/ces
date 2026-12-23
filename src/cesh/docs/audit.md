@@ -74,3 +74,6 @@ block. The caller does not pay for this question.
   account.
 - Identical submissions hit the server's review cache and incur zero audit fee
   and zero repeat LLM invocation.
+- `audit.stat` and `audit.read` of a key-value store that is closed pay the read
+  fee for its bytes, as a program does (see [Key-value store](lua/store.md)).
+  Without the credits for it, the store is not found.
