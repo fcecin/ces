@@ -1955,11 +1955,13 @@ void WebAdminSession::wsSend(const std::string& text) {
 
 void WebAdminSession::wsWriteFrame(std::shared_ptr<std::string> out) {
   auto self = shared_from_this();
-  boost::asio::async_write(socket_, boost::asio::buffer(*out),
-    [this, self, out](boost::system::error_code ec, size_t) {
-      if (ec) { wsClose(); return; }
-      wsWriteNext();
-    });
+  boost::asio::dispatch(socket_.get_executor(), [this, self, out]() {
+    boost::asio::async_write(socket_, boost::asio::buffer(*out),
+      [this, self, out](boost::system::error_code ec, size_t) {
+        if (ec) { wsClose(); return; }
+        wsWriteNext();
+      });
+  });
 }
 
 void WebAdminSession::wsWriteNext() {
@@ -1989,9 +1991,12 @@ void WebAdminSession::wsClose() {
     wsClosed_ = true;
   }
   admin_.wsUnregister(this);
-  boost::system::error_code ic;
-  socket_.shutdown(boost::asio::ip::tcp::socket::shutdown_both, ic);
-  socket_.close(ic);
+  // The socket belongs to the strand of the session (WebAdmin::doAccept).
+  boost::asio::dispatch(socket_.get_executor(), [this, self = shared_from_this()]() {
+    boost::system::error_code ic;
+    socket_.shutdown(boost::asio::ip::tcp::socket::shutdown_both, ic);
+    socket_.close(ic);
+  });
 }
 
 void WebAdminSession::respondJson(const std::string& json) {
@@ -2389,7 +2394,10 @@ void WebAdmin::doAccept() {
   std::weak_ptr<std::atomic<bool>> wAlive = alive_;
   std::lock_guard<std::mutex> lk(wsMu_);
   if (stopping_ || !acceptor_) return;
+  // The web threads share io_. A strand for each connection keeps its socket on
+  // one thread at a time.
   acceptor_->async_accept(
+    boost::asio::make_strand(io_),
     [this, wAlive](boost::system::error_code ec,
                    boost::asio::ip::tcp::socket socket) {
       auto al = wAlive.lock();
