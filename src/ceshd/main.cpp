@@ -1,6 +1,6 @@
 // ceshd: runs cesh commands for many people (the wire is in ceshd.h).
 //
-// The parent never starts a thread. It waits in poll() for a request, a
+// The parent never starts a thread. It waits in ppoll() for a request, a
 // child that ends, a deadline, or a client that leaves. For each request it
 // forks a child. The child is a copy of the parent: it starts at once, and
 // it shares the pages of the parent until it writes them. Each child runs
@@ -12,7 +12,7 @@
 // in a new scratch directory, which goes when the command ends.
 //
 // ceslib catches SIGINT and SIGTERM (ces/util/ctrlc.h): they set a flag, and
-// poll() returns EINTR. Then ceshd stops its children and ends. A child
+// ppoll() returns EINTR. Then ceshd stops its children and ends. A child
 // keeps the handlers of cesh, as a cesh that a person starts.
 
 #include "ceshd.h"
@@ -367,6 +367,13 @@ int main(int argc, char* argv[]) {
 
   const pid_t self = ::getpid();
   std::map<int, Child> children;  // by pidfd
+  // A stop signal comes only inside ppoll, so none is lost between the look at the
+  // flag and the wait.
+  sigset_t stopSignals, outside;
+  ::sigemptyset(&stopSignals);
+  ::sigaddset(&stopSignals, SIGINT);
+  ::sigaddset(&stopSignals, SIGTERM);
+  ::sigprocmask(SIG_BLOCK, &stopSignals, &outside);
   while (ces::notInterrupted()) {
     std::vector<pollfd> pfds{{lsn, POLLIN, 0}};
     auto wait = std::chrono::milliseconds(-1);
@@ -379,7 +386,10 @@ int main(int argc, char* argv[]) {
       if (!c.timedOut && (wait.count() < 0 || left < wait))
         wait = std::max(left, std::chrono::milliseconds(0));
     }
-    int n = ::poll(pfds.data(), pfds.size(), static_cast<int>(wait.count()));
+    timespec ts{};
+    ts.tv_sec = static_cast<time_t>(wait.count() / 1000);
+    ts.tv_nsec = static_cast<long>(wait.count() % 1000) * 1'000'000;
+    int n = ::ppoll(pfds.data(), pfds.size(), wait.count() < 0 ? nullptr : &ts, &outside);
     if (n < 0) {
       if (errno == EINTR)
         continue;
@@ -476,8 +486,10 @@ int main(int argc, char* argv[]) {
     std::cerr.flush();
     std::fflush(nullptr);
     pid_t pid = ::fork();
-    if (pid == 0)
+    if (pid == 0) {
+      ::sigprocmask(SIG_SETMASK, &outside, nullptr);
       runChild(req, fds, dir, scratch.empty() ? homeMax : 0, limits, self);
+    }
     closeAll(fds);
     if (pid < 0) {
       reply(conn, "error fork: " + std::string(std::strerror(errno)));
