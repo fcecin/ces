@@ -8056,7 +8056,7 @@ CesServer::FileStat CesServer::_fileStat(const std::string& path) {
   req.name = path;
   auto pr = std::make_shared<std::promise<FileExecResp>>();
   auto fut = pr->get_future();
-  // fileHandlerExec runs the verb body (sidecar read-modify-write + lazy rent)
+  // FileHandler::exec runs the verb body (sidecar read-modify-write + lazy rent)
   // on the CALLER thread; only the callback is posted to the executor. Run the
   // whole call on rpcTaskIO so it stays serialized with the handler's other
   // verbs instead of racing them from this web thread, then block on the future.

@@ -1,6 +1,6 @@
 // ---------------------------------------------------------------------------
 // ces.file_* — file-storage bindings. Each call routes through the
-// host's fileHandlerExec, which enforces full owner semantics 1:1
+// host's FileHandler::exec, which enforces full owner semantics 1:1
 // with `cesh file`. No feeQuery charged (no network signed-op).
 // ---------------------------------------------------------------------------
 

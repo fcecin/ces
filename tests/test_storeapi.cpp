@@ -7,7 +7,7 @@
 // :keys) ride the in-process file path with kv verbs, billed and evicted like
 // any file. These tests drive the WHOLE stack on the real runtime: a spawned
 // cesluajitd child runs Lua that calls ces.store; the kv verbs cross the
-// supervisor IPC into compute_handler, which dispatches fileHandlerExec's kv
+// supervisor IPC into compute_handler, which dispatches FileHandler::exec's kv
 // cores; the reply round-trips back to Lua. Needs the real cesluajitd binary.
 //
 //   StoreRoundTrip               — create/put/get/erase/keys + binary values

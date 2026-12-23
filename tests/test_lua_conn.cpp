@@ -307,7 +307,7 @@ BOOST_AUTO_TEST_CASE(OnCloseFiresOnUserClose) {
 }
 
 // SIGKILLing the cesluajitd child cascades through the supervisor's
-// luaHandlerOnInstanceDying: every routed connection is dropped. The
+// LuaHandler::onInstanceDying: every routed connection is dropped. The
 // user side observes its stream die.
 BOOST_AUTO_TEST_CASE(InstanceDyingCascadesToUser) {
   const std::string ownerHex = ownerKey.getPublicKeyHexStr();

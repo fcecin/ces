@@ -748,7 +748,7 @@ struct CesConfig {
   // /s/ is operator-controlled at the disk level — fileHandler's
   // startup reconcile auto-generates sidecars for any files the
   // operator placed there. At boot, CesServer::launchExtensions
-  // calls computeHandlerLaunchInternal("/s/<name>.lua") for each
+  // calls ComputeHandler::launchInternal("/s/<name>.lua") for each
   // entry: source missing → WRN, skip; otherwise one cesluajitd
   // instance is launched.
   // Requires: rpcPort > 0, cesplex builtin:file mounted with
@@ -2721,13 +2721,11 @@ private:
   // Strand-only access.
   void deployBuiltinVmPrograms();
 
-  // One-shot at boot, after CesPlex/file/compute handlers have all
-  // bound: deploy any [extension] /s/<name>.lua sources to the file
-  // store (if missing) and launch one cesluajitd instance of each.
-  // Posted onto rpcTaskIO_ — the file deploy uses the
-  // fileHandlerEnsureServerFile cross-handler primitive; the launch
-  // uses computeHandlerLaunchInternal. Skipped silently if any
-  // prereq is missing (compute disabled, file disabled, etc.).
+  // One-shot at boot, on rpcTaskIO_, after the CesPlex, file and compute
+  // handlers are bound. It launches one cesluajitd instance of each
+  // [extension] from /s/<name>.lua, which the operator puts there
+  // (ComputeHandler::launchInternal). A launch that fails gives a warning.
+  // With compute off it does nothing.
   void launchExtensions();
 
   void reply(const SockAddr& addr, const MinxMessage& msg);

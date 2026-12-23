@@ -9,7 +9,7 @@
 // are burned to the server, then it pays its own rent (feeFileRent x (key+value
 // bytes) x time) on the daily sweep and is evicted when its balance hits 0. A kv
 // file has no program account and no whole-file rent: the per-cell headers are
-// the sole balance record. These tests drive fileHandlerExec directly (the
+// the sole balance record. These tests drive FileHandler::exec directly (the
 // in-process path builtin:compute uses) and call the sweep directly.
 
 #define BOOST_TEST_DYN_LINK
