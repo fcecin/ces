@@ -401,6 +401,7 @@ public:
              ces::Bytes requestBody,
              uint32_t responseTimeoutMs,
              size_t maxResponseBytes,
+             std::chrono::microseconds keepAliveEvery,
              ChannelMeter* netBilling,
              const ces::KeyPair& serverKey,
              Callback cb)
@@ -412,6 +413,7 @@ public:
       requestBody_(std::move(requestBody)),
       responseTimeoutMs_(responseTimeoutMs),
       maxResponseBytes_(maxResponseBytes),
+      keepAliveEvery_(keepAliveEvery),
       channelMeter_(netBilling),
       serverKey_(serverKey),
       cb_(std::move(cb)),
@@ -479,6 +481,7 @@ private:
   ces::Bytes requestBody_;
   uint32_t responseTimeoutMs_;
   size_t maxResponseBytes_;
+  std::chrono::microseconds keepAliveEvery_;
   ChannelMeter* channelMeter_;
   const ces::KeyPair& serverKey_;
   Callback cb_;
@@ -520,6 +523,9 @@ private:
             self->peer_, self->channelId_, tag.str(),
             getHashPrefix(self->serverKey_.getPublicKeyAsHash()));
         }
+        // The answer can take longer than the idle time of a channel. Only the
+        // response timer limits it.
+        self->stream_->setKeepAlive(self->keepAliveEvery_);
         self->write_request_body();
       });
   }
@@ -9715,10 +9721,13 @@ void CesServer::executeRpc(std::shared_ptr<PendingRpc> pending) {
     channelId = static_cast<uint32_t>(rd());
 
   auto self = this;
+  const std::chrono::seconds idle(std::max<uint32_t>(cfg_.rpcRudpChannelIdleSecs, 1));
   auto session = std::make_shared<RpcSession>(
     rpcTaskIO_, *rpcRudp_, peer, channelId,
     std::move(pending->requestBody),
     cfg_.rpcResponseTimeoutMs, cfg_.rpcMaxResponseBytes,
+    std::min(std::chrono::microseconds(std::chrono::seconds(20)),
+             std::chrono::microseconds(idle) / 3),
     channelMeter_.get(), serverKeyPair_,
     [self, pending, peer, channelId]
     (uint8_t rc, ces::Bytes body) {

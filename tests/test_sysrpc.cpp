@@ -77,6 +77,7 @@
 #include <map>
 #include <memory>
 #include <thread>
+#include <utility>
 #include <vector>
 
 // ---------------------------------------------------------------------------
@@ -136,6 +137,10 @@ public:
     acceptedProtoName_ = std::move(name);
   }
 
+  // Hold each answer until a packet comes 100 ms or more after its request. Only the
+  // keepalive of a caller that waits sends one then.
+  void answerAfterAProbe() { holdForProbe_ = true; }
+
   // Starts the mock server on an ephemeral port. Returns the bound
   // port on success, 0 on failure.
   uint16_t start(const boost::asio::ip::address_v6& bindTo =
@@ -162,6 +167,8 @@ public:
         [this](const minx::SockAddr& peer, uint64_t key,
                const minx::Bytes& payload) {
           if (rudp_) rudp_->onPacket(peer, key, payload, ces::getMonotonicMicros());
+          if (held_ && ces::getMonotonicMicros() - heldAtUs_ > 100'000)
+            std::exchange(held_, nullptr)->answer();
         });
       minx_->setExtensionHandler(std::move(stdExt).build());
     }
@@ -189,6 +196,7 @@ public:
     if (netThread_.joinable()) netThread_.join();
     if (taskThread_.joinable()) taskThread_.join();
     sessions_.clear();
+    held_.reset();
     tickTimer_.reset();
     rudp_.reset();
     minx_.reset();
@@ -381,9 +389,15 @@ private:
     }
 
     void dispatch() {
-      ces::Bytes response = parent.transform_(bodyBuf);
-      sendResponse(std::move(response));
+      if (parent.holdForProbe_) {
+        parent.held_ = shared_from_this();
+        parent.heldAtUs_ = ces::getMonotonicMicros();
+        return;
+      }
+      answer();
     }
+
+    void answer() { sendResponse(parent.transform_(bodyBuf)); }
 
     void sendResponse(ces::Bytes body) {
       auto out = std::make_shared<ces::Bytes>();
@@ -455,6 +469,9 @@ private:
   std::shared_ptr<boost::asio::steady_timer> tickTimer_;
   std::map<std::pair<minx::SockAddr, uint32_t>,
            std::shared_ptr<Session>> sessions_;
+  std::atomic<bool> holdForProbe_{false};
+  std::shared_ptr<Session> held_;
+  uint64_t heldAtUs_ = 0;
   uint16_t port_ = 0;
 };
 
@@ -964,6 +981,11 @@ struct ShortTimeoutFixture : SysRpcFixture {
     [](CesConfig& c) { c.rpcResponseTimeoutMs = 50; }) {}
 };
 
+struct ShortIdleFixture : SysRpcFixture {
+  ShortIdleFixture() : SysRpcFixture(
+    [](CesConfig& c) { c.rpcRudpChannelIdleSecs = 1; }) {}
+};
+
 struct OneChannelFixture : SysRpcFixture {
   OneChannelFixture() : SysRpcFixture(
     [](CesConfig& c) { c.rpcRudpMaxChannelsPerPeer = 1; }) {}
@@ -1139,6 +1161,26 @@ BOOST_FIXTURE_TEST_CASE(ShortTimeoutFailsAsync, ShortTimeoutFixture) {
                         "completion observer never fired");
   uint8_t status = doneF.get();
   BOOST_CHECK_EQUAL((int)status, (int)CES_ERROR_TIMEOUT);
+}
+
+// A call that waits for its answer keeps its channel, so the answer can take longer than
+// the idle time of the channel.
+BOOST_FIXTURE_TEST_CASE(ACallThatWaitsKeepsItsChannel, ShortIdleFixture) {
+  mock->answerAfterAProbe();
+  std::promise<uint8_t> doneP;
+  auto doneF = doneP.get_future();
+  server->_rpcCompletionObserver = [&doneP](uint8_t status) {
+    try { doneP.set_value(status); } catch (...) { /* already set */ }
+  };
+  minx::Hash gatewayKey{}, followupKey{}, fileKey{};
+  gatewayKey[0] = 0xF0;
+  followupKey[0] = 0xF1;
+  fileKey[0] = 0xF2;
+  const ces::Bytes body(20, 'x');
+  CES_REQUIRE_OK(ramfilePut(*client, fileKey, body.data(), body.size(), 1));
+  CES_REQUIRE_OK(runObservableGateway(*client, mockPort, gatewayKey, followupKey, fileKey));
+  BOOST_REQUIRE(doneF.wait_for(ces::kTestWaitLimit) == std::future_status::ready);
+  CES_CHECK_RC_EQ(doneF.get(), CES_OK);
 }
 
 // A host name or the port 0 is a mistake of the program, and not a fault of the
