@@ -13,6 +13,8 @@
 #include "man/markdown.h"
 #include "rpc/methods.h"
 
+#include <ces/alias.h>
+
 #include <boost/asio/connect.hpp>
 #include <boost/asio/read.hpp>
 #include <boost/asio/write.hpp>
@@ -361,6 +363,18 @@ BOOST_AUTO_TEST_CASE(TheRpcPageNamesEachMethod) {
   for (const auto& m : ces::rpc::methods())
     BOOST_CHECK_MESSAGE(contains(body, "| `" + std::string(m.name) + "` |"),
                         "rpc.md has no " << m.name);
+}
+
+// The page about aliases says where the content starts, and the errors page has the
+// code of a write at a wrong place.
+BOOST_AUTO_TEST_CASE(TheAliasPageSaysWhereTheContentStarts) {
+  const Page* aliases = Manual::builtin().find("names/aliases");
+  BOOST_REQUIRE(aliases);
+  BOOST_CHECK(contains(aliases->body,
+                       "| " + std::to_string(ces::ALIAS_OFF_CONTENT) + " | The content"));
+  const Page* errors = Manual::builtin().find("basics/errors");
+  BOOST_REQUIRE(errors);
+  BOOST_CHECK(contains(errors->body, "CES_ERROR_BAD_INPUT"));
 }
 
 // Two pages start the same program. A deposit of 1 credit is gone after some seconds on
