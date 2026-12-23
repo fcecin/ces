@@ -2008,6 +2008,12 @@ void CesServer::stop(bool flushEvents) {
     if (rpcTaskIOThread_.joinable())
       rpcTaskIOThread_.join();
     rpcTickTimer_.reset();
+    // Compute gives the fee of a start that is not done back, on logicStrand_.
+    if (luaHandler_) luaHandler_->stop();
+    if (computeHandler_) {
+      computeHandler_->fundingDrain();  // let in-flight request_funds transfers finish
+      computeHandler_->stop();
+    }
   }
 
   LOGDEBUG << "stop closing socket";
@@ -2056,17 +2062,10 @@ void CesServer::stop(bool flushEvents) {
     // CesPlex holds references into rpcRudp_ (via its per-session
     // RudpStreams) and registers callbacks on it. Tear it down
     // before rpcRudp_ so no callback fires into a half-destroyed
-    // CesPlex, and no RudpStream outlives its Rudp. Compute unbind
-    // must run BEFORE its rpcTaskIO_ executor goes away — it cancels
-    // the supervisor timer and SIGKILLs live instances.
+    // CesPlex, and no RudpStream outlives its Rudp.
     if (thinkHandler_) thinkHandler_->stop();   // no-op: stopped above
     if (auditHandler_) auditHandler_->stop();   // no-op: stopped above
     if (peerHandler_) peerHandler_->stop();
-    if (luaHandler_) luaHandler_->stop();
-    if (computeHandler_) {
-      computeHandler_->fundingDrain();  // let in-flight request_funds transfers finish
-      computeHandler_->stop();
-    }
     if (fileHandler_) fileHandler_->stop();   // after compute (depends on file)
     cesplex_.reset();
     thinkHandler_.reset();

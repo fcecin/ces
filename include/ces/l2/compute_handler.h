@@ -434,6 +434,9 @@ public:
   std::map<std::string, std::pair<uint64_t, std::string>> lastExtDeath_;
   std::map<std::string, uint64_t> serviceTags_;
   uint64_t nextPid_ = 1;
+  // The starts that wait for the connection of their process, by pid. A function
+  // ends its start, which gives its slot, its ports and its fee back.
+  std::map<uint64_t, std::function<void()>> startsInFlight_;
   std::map<uint16_t, std::shared_ptr<ExtPending>> extPending_;
   uint16_t extCorr_ = 1;
   uint64_t pendingLaunches_ = 0;

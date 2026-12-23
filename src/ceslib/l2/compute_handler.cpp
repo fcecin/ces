@@ -3221,6 +3221,25 @@ struct LaunchAccept {
   std::shared_ptr<PortLease> rpcPortLease;
 };
 
+// End a start whose process does not get the program. The executor can hold `st`
+// longer than the handler lives, so nothing in it may use the handler after this.
+void failStart(const std::shared_ptr<LaunchAccept>& st) {
+  if (st->finished) return;
+  st->finished = true;
+  ComputeHandler& H = *st->inst->owner;
+  H.startsInFlight_.erase(st->inst->pid);
+  boost::system::error_code ec;
+  st->timer->cancel();
+  st->acceptor->close(ec);
+  endProcess(H, st->inst->ospid);
+  teardownInstance(*st->inst);
+  st->slot.reset();
+  st->portLease.reset();
+  st->rpcPortLease.reset();
+  auto done = std::move(st->done);
+  done(0);
+}
+
 // Strand-only (rpcTaskIO_). Allocate a fresh instance, spawn the child
 // binary, and asynchronously await its connect-back on the per-instance
 // Unix socket. On success: register in instances_, send the bootstrap
@@ -3373,24 +3392,18 @@ void allocateAndSpawnInstance(
     LOGWARNING << "acceptor assign failed"
                << SVAR(aec.message());
     ::close(lfd);
-    endProcess(*H, inst->ospid);
-    teardownInstance(*inst);
-    st->done(0);
+    failStart(st);
     return;
   }
+  H->startsInFlight_[pid] = [st] { failStart(st); };
 
   // Deadline: the child must connect back within acceptTimeout_. On
   // expiry, abort the accept, reap the child, tear the instance down.
   st->timer->expires_after(H->acceptTimeout_);
   st->timer->async_wait([st](const boost::system::error_code& tec) {
     if (tec || st->finished) return;
-    st->finished = true;
-    boost::system::error_code ig;
-    st->acceptor->close(ig);
     LOGWARNING << "accept timed out" << VAR(st->inst->pid);
-    endProcess(*st->inst->owner, st->inst->ospid);
-    teardownInstance(*st->inst);
-    st->done(0);
+    failStart(st);
   });
 
   // Async accept the child's connect-back. Never blocks the strand.
@@ -3398,27 +3411,18 @@ void allocateAndSpawnInstance(
     *st->peer,
     [st](const boost::system::error_code& cec) {
       if (st->finished) return;
+      if (cec) {
+        LOGWARNING << "accept failed" << SVAR(cec.message());
+        failStart(st);
+        return;
+      }
       st->finished = true;
       boost::system::error_code ig;
       st->timer->cancel();
       st->acceptor->close(ig);
       auto inst = st->inst;
-      if (cec) {
-        LOGWARNING << "accept failed" << SVAR(cec.message());
-        endProcess(*inst->owner, inst->ospid);
-        teardownInstance(*inst);
-        st->done(0);
-        return;
-      }
-      // Handler stopped mid-launch (server shutting down): don't register
-      // a zombie into instances_ after teardown ran.
       ComputeHandler& H = *inst->owner;
-      if (H.stopped_.load()) {
-        endProcess(H, inst->ospid);
-        teardownInstance(*inst);
-        st->done(0);
-        return;
-      }
+      H.startsInFlight_.erase(inst->pid);
       inst->peer = st->peer;
       inst->startedAtUs = st->now;
       inst->lastTickUs = inst->lastSampleUs = monoMicros();
@@ -5996,6 +6000,9 @@ void ComputeHandler::stop() {
     boost::system::error_code ec;
     idleTimer_->cancel();
   }
+  auto starts = std::move(startsInFlight_);
+  startsInFlight_.clear();
+  for (auto& [pid, end] : starts) end();
   // Kill all instances. Iterate over a snapshot since killByPid erases.
   std::vector<uint64_t> ids;
   ids.reserve(instances_.size());

@@ -2423,6 +2423,50 @@ BOOST_FIXTURE_TEST_CASE(AStopDuringAStartStopsTheService, SlowStartFixture) {
   b.disconnect();
 }
 
+// A server that stops in the middle of a start gives the fee of the start back.
+static void stopTheServerDuringAStart(SlowStartFixture& fx, ServiceTier tier) {
+  fx.uploadFile(fx.alice, "/p/v1.lua", "ces.run()\n");
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", fx.rpcPort, fx.alice));
+  CesComputeClient::ServiceCreateResult cr;
+  auto params = SlowStartFixture::manual("slow@alice", "/p/v1.lua", tier);
+  params.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::WakeOnCall);
+  CES_REQUIRE_OK(cc.serviceCreate(params, cr));
+  const uint64_t before = fx.wallet(cr.programPubkey);
+
+  ces::Bytes rep;
+  auto wake = std::async(std::launch::async, [&] {
+    return cc.callByName("slow@alice", 0, {}, rep);
+  });
+  BOOST_CHECK(waitUntil([&] { return fx.waiting("slow") == 1; }));
+  BOOST_CHECK_LT(fx.wallet(cr.programPubkey), before);
+
+  auto stopped = std::make_shared<std::promise<void>>();
+  std::thread([s = fx.server.get(), stopped] {
+    s->stop();
+    stopped->set_value();
+  }).detach();
+  const bool ended =
+      stopped->get_future().wait_for(kTestWaitLimit) == std::future_status::ready;
+  cc.cancel();
+  wake.wait();
+  if (!ended) {
+    fx.server.release();   // the stop still uses it
+    BOOST_FAIL("the stop of the server hangs");
+  }
+  minx::Hash key{};
+  std::memcpy(key.data(), cr.programPubkey.data(), 32);
+  BOOST_CHECK_EQUAL(fx.server->_balanceOf(key), static_cast<int64_t>(before));
+}
+
+BOOST_FIXTURE_TEST_CASE(AServerStopDuringAMicroStartGivesTheFeeBack, SlowStartFixture) {
+  stopTheServerDuringAStart(*this, ServiceTier::Micro);
+}
+
+BOOST_FIXTURE_TEST_CASE(AServerStopDuringADedicatedStartGivesTheFeeBack, SlowStartFixture) {
+  stopTheServerDuringAStart(*this, ServiceTier::Dedicated);
+}
+
 BOOST_FIXTURE_TEST_CASE(AnUpgradeDuringAStartRunsTheNewCode, SlowStartFixture) {
   uploadFile(alice, "/p/v1.lua", "function on_l2call() return 'v1' end\nces.run()\n");
   uploadFile(alice, "/p/v2.lua", "function on_l2call() return 'v2' end\nces.run()\n");
