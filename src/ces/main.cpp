@@ -1917,12 +1917,12 @@ int main(int argc, char* argv[]) {
   }
 
   bool locked = lockDataDir(optDataDir);
-  if (!cmd_credit->parsed() && !cmd_debit->parsed() && !cmd_snapshot->parsed()) {
-    // A server that is still stopping gets 5 seconds.
-    for (uint32_t ms = 0; !locked && ms < optTestLockWaitMs; ms += 100) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(100));
-      locked = lockDataDir(optDataDir);
-    }
+  if (!locked && !cmd_credit->parsed() && !cmd_debit->parsed() &&
+      !cmd_snapshot->parsed()) {
+    // A server that is still stopping gets 5 seconds. Ctrl+C ends the wait.
+    locked = ces::waitFor(optTestLockWaitMs, [&] {
+      return lockDataDir(optDataDir);
+    }) == ces::WaitResult::Success;
   }
   if (!locked) {
     std::cerr << "Error: another ces process uses the ledger in " << optDataDir

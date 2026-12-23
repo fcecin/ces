@@ -2345,6 +2345,17 @@ BOOST_AUTO_TEST_CASE(ALedgerInUseIsRefused) {
     BOOST_CHECK_NE(r.exitCode, 0);
     assertContains(r.out, "another ces process uses the ledger");
   }
+  {
+    // Ctrl+C ends that wait.
+    CesProcess waits("--config " + tomlPath + " -l info --test-lock-wait-ms 60000"
+                     " --peer " + user + "@127.0.0.1:1",
+                     (tempDir / "waits.log").string());
+    BOOST_REQUIRE(waitUntil([&] {   // the last line before the wait
+      return waits.output().find("  peer 0:") != std::string::npos;
+    }));
+    BOOST_CHECK(waits.stop(SIGINT));
+    assertContains(waits.output(), "another ces process uses the ledger");
+  }
   BOOST_CHECK(files() == before);
 
   // The server stops, and the command works again.
