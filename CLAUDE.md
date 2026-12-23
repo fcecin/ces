@@ -383,9 +383,9 @@ Consumer (L2 Lua): L1 never interprets the message. On a gossip (received or sel
 
 Requires `rpc_port != 0` (default 0 = disabled, returns `CES_ERROR_DISABLED`). A second MINX instance (`rpcMinx_`) is wired to RUDP via the `stdext` dispatcher.
 
-Three-stage flow: `queueRpc` (logicStrand) reads the request from a ramfile, builds a signed envelope, queues it; `executeRpc` (rpcTaskIO) opens an RUDP channel, sends, waits 30s (`rpcSessions_` lives only here); `completeRpc` (logicStrand) writes the response into a file chain and schedules a follow-up VM run.
+Three-stage flow: `queueRpc` (logicStrand) reads the request from a ramfile and queues it; `executeRpc` (rpcTaskIO) opens an RUDP channel, binds it on `/ces/rpc/1` with the server key, sends, waits 30s (`rpcSessions_` lives only here); `completeRpc` (logicStrand) writes the response into the same file chain and schedules a follow-up VM run.
 
-The request is a signed envelope (body + timestamp + sender key + sig). The follow-up VM run receives the status and the response file-head key.
+The request and the response are `[u32 BE length][body]` on the bound channel. They have no signature, no time and no key of their own. So the target sees the server as the sender of each program's call. The follow-up VM run receives the status and the response file-head key.
 
 Backpressure: `rpcMaxPending` / `rpcMaxRequestBytes` / `rpcMaxResponseBytes` / `rpcResponseTimeoutMs`. RUDP-level pacing via `rpcRudpBytesPerSecond` / `rpcRudpBurstBytes`.
 

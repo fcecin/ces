@@ -350,7 +350,7 @@ struct CesConfig {
   // Backpressure against buggy VM programs and slow peers. rpcMaxPending
   // caps concurrent in-flight outbound calls; queueRpc returns
   // CES_ERROR_QUEUE_FULL past this. rpcMaxRequestBytes /
-  // rpcMaxResponseBytes cap the envelope body size in either direction.
+  // rpcMaxResponseBytes cap the body size in either direction.
   // rpcResponseTimeoutMs arms an asio timer per session.
   uint32_t rpcMaxPending       = DEFAULT_RPC_MAX_PENDING;
   size_t   rpcMaxRequestBytes  = DEFAULT_RPC_MAX_REQUEST_BYTES;
@@ -2181,9 +2181,8 @@ private:
   std::shared_ptr<boost::asio::steady_timer> rpcTickTimer_;
 
   // RUDP-tier billing. Constructed alongside rpcRudp_ when rpc_port is
-  // enabled. Bills per-channel byte/memory/age deltas against the bound
-  // payer each tick; runs observability-only (delta tracking, no debits
-  // or evictions) when the feeNet* rates are 0, the default.
+  // enabled. Each tick it reports the byte/memory/age deltas of each channel,
+  // and cesplexReportUsage prices them and debits the bound payer.
   std::unique_ptr<ChannelMeter> channelMeter_;
 
   // CesPlex — the L2 protocol multiplexer. Lives on rpcTaskIO_,
@@ -2217,9 +2216,9 @@ private:
   AccountHolds accountHolds_;
 
   // SYS_RPC dispatcher state. queueRpc runs on the logic strand
-  // (validates the file, materializes request bytes, signs the
-  // envelope); executeRpc runs on rpcTaskIO_ (allocates a channel,
-  // constructs an RpcSession, kicks off async_write); completeRpc
+  // (validates the file, materializes request bytes); executeRpc runs
+  // on rpcTaskIO_ (allocates a channel, constructs an RpcSession, which
+  // binds it with the server key and sends the raw bytes); completeRpc
   // runs on the logic strand (writes response into the same file,
   // schedules the followup).
   std::atomic<size_t> rpcPendingCount_{0};
@@ -2235,9 +2234,8 @@ private:
 
   // Host-callback entry point. Runs on the logic strand. Validates
   // the destination, the request file's auth + size, materializes
-  // the request bytes, builds the signed envelope, and posts to
-  // rpcTaskIO_. Returns CES_OK on successful queue, error code
-  // otherwise.
+  // the request bytes, and posts to rpcTaskIO_. Returns CES_OK on
+  // successful queue, error code otherwise.
   struct PendingRpc {
     std::string host;                  // destination host / IP (ASCII)
     uint16_t port = 0;

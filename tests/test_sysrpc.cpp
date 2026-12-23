@@ -6,20 +6,18 @@
 // program on a CesServer issues the syscall, the dispatcher opens an
 // RUDP channel over the server's dedicated rpcMinx_, performs the
 // CesPlex bind handshake negotiating protocol "/ces/rpc/1", sends
-// a signed envelope, receives a response from a MockRpcServer
+// the raw request, receives a response from a MockRpcServer
 // running inline in this file (on its own Minx + Rudp +
 // io_context + thread), writes the response back into the same
 // ramfile asset chain, and schedules a followup.
 //
-// Wire layout:
+// Wire layout, after the CesPlex bind (include/ces/cesplex/wire.h) that the
+// server signs with its own key:
 //
-//   Outbound (CesServer → target):
-//     [u16 BE 11]["/ces/rpc/1"]        CesPlex select
-//     [u8 status]                       inbound — 0x01 OK / 0x00 NACK
-//     [u32 BE body_len][body][137B footer]  signed envelope
+//   Outbound (CesServer -> target):   [u32 BE body_len][body]
+//   Inbound (target -> CesServer):    [u32 BE body_len][body]
 //
-//   Inbound (target → CesServer):
-//     [u32 BE body_len][body][137B footer]  response envelope
+// The body has no signature, no time and no key of its own.
 //
 // CesPlex wraps the rpc protocol identically to any other protocol
 // on the secondary port — see include/ces/cesplex/mux.h. A NACK (0x00)
@@ -118,8 +116,8 @@ private:
 
 class MockRpcServer {
 public:
-  // Transform: takes the verified request body, returns the bytes to
-  // send back as the response body.
+  // Transform: takes the request body, returns the bytes to send back
+  // as the response body.
   using Transform =
     std::function<ces::Bytes(const ces::Bytes&)>;
 
@@ -202,12 +200,13 @@ public:
 
 private:
   // One inbound call. Wire shape:
-  //   1. Read signed bind preamble (u16 name_len + name + 137-byte
-  //      tail with time/pubkey/sha256/sig).
-  //   2. Send signed bind reply (status + 52-byte body + 32 sha256 +
+  //   1. Read the first part of the bind: u16 name_len + name.
+  //   2. Send the server hello: the key of the mock + a challenge.
+  //   3. Read the signed 137-byte tail (time/pubkey/sha256/sig).
+  //   4. Send signed bind reply (status + 52-byte body + 32 sha256 +
   //      65 sig). Mock signs with its own keypair.
-  //   3. Read [u32 body_len][body bytes] (no per-rpc envelope).
-  //   4. Apply transform_ to body, write [u32 len][body] back.
+  //   5. Read [u32 body_len][body bytes] (no per-rpc envelope).
+  //   6. Apply transform_ to body, write [u32 len][body] back.
   struct Session : std::enable_shared_from_this<Session> {
     MockRpcServer& parent;
     minx::SockAddr peer;
@@ -441,7 +440,7 @@ private:
 
   Transform transform_;
   std::string acceptedProtoName_ = "/ces/rpc/1";
-  // Server keypair, used to sign Step-3 bind replies. The mock has
+  // Server keypair, used to sign the bind replies. The mock has
   // no inherent identity; tests don't validate the mock's pubkey.
   ces::KeyPair serverKey_;
   minx::MinxListener listener_;  // no-op defaults
