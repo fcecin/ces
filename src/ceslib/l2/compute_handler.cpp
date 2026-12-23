@@ -775,7 +775,10 @@ pid_t spawnChild(const std::string& binary,
 
 // SIGKILL + reap the pid. Best-effort — returns true on success, but
 // callers shouldn't branch on it: a reaped child is a reaped child.
-bool killAndReap(pid_t pid) {
+// `statusOut` gets its wait status, or 0. A child that crashed before keeps
+// the status of its crash.
+bool killAndReap(pid_t pid, int* statusOut = nullptr) {
+  if (statusOut) *statusOut = 0;
   if (pid <= 0) return true;
   ::kill(pid, SIGKILL);
   // Non-blocking reap loop. The child is dead or dying; WNOHANG
@@ -784,6 +787,7 @@ bool killAndReap(pid_t pid) {
   for (int i = 0; i < 50; ++i) {
     int status = 0;
     pid_t r = ::waitpid(pid, &status, WNOHANG);
+    if (r == pid && statusOut) *statusOut = status;
     if (r == pid || r < 0) return true;
     // Not reaped yet.
     ::usleep(1000);
@@ -997,6 +1001,13 @@ void regenerateInstanceCatalog(ComputeHandler& H) {
   fh->writeServerFile("/s/instances.idx", idx);
 }
 
+// A dedicated child ended by a signal that the server did not send.
+void noteInstanceCrash(ComputeHandler& H, const Instance& inst, int status) {
+  ++H.crashedInstances_;
+  LOGWARNING << "compute instance crashed" << VAR(inst.pid)
+             << " signal=" << WTERMSIG(status) << SVAR(inst.sourceName);
+}
+
 // Kill an instance by pid, remove from registries, clean up resources.
 // No fee refund on kill: the upfront slot-fee paid for a commitment the
 // host already honored by running.
@@ -1063,7 +1074,12 @@ void killByPid(ComputeHandler& H, uint64_t pid) {
     }
     inst->worker.reset();
   } else {
-    killAndReap(inst->ospid);
+    // A child that crashed closes its socket, so its end comes here first and
+    // not to the tick. SIGKILL is the signal of this server.
+    int status = 0;
+    killAndReap(inst->ospid, &status);
+    if (WIFSIGNALED(status) && WTERMSIG(status) != SIGKILL)
+      noteInstanceCrash(H, *inst, status);
     teardownInstance(*inst);
   }
   releaseComputePort(H, inst->clientPort);
@@ -3874,6 +3890,10 @@ void startWorkerReader(std::shared_ptr<WorkerProc> w) {
       *sock, boost::asio::buffer(w->rxLenBuf),
       [w, sock](const boost::system::error_code& ec, std::size_t) {
         if (ec) {
+          if (!w->dead && !w->owner->stopped_.load()) {
+            LOGWARNING << "worker process ended" << VAR(w->workerId)
+                       << " services=" << w->isolates.size();
+          }
           handleWorkerDeath(w);
           return;
         }
@@ -4896,9 +4916,7 @@ void supervisorTick(ComputeHandler& H, bool forceFlush = false) {
       pid_t r = ::waitpid(inst->ospid, &status, WNOHANG);
       if (r == inst->ospid) {
         if (WIFSIGNALED(status)) {
-          ++H.crashedInstances_;
-          LOGWARNING << "compute instance crashed" << VAR(pid)
-                     << " signal=" << WTERMSIG(status) << SVAR(inst->sourceName);
+          noteInstanceCrash(H, *inst, status);
         } else {
           LOGDEBUG << "child exited" << VAR(pid) << VAR(status);
         }

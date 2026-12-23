@@ -32,6 +32,7 @@
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 using namespace ces;
@@ -181,7 +182,8 @@ struct ChildSocket {
 struct TestIsTheChildFixture : ComputeE2EFixture {
   CesComputeClient cc;
 
-  TestIsTheChildFixture() : ComputeE2EFixture("true") {
+  explicit TestIsTheChildFixture(const std::string& child = "true")
+      : ComputeE2EFixture(child) {
     CES_REQUIRE_OK(createSource(ownerKey, ownerPath, 1'000'000));
     cc.setServerPubkey(server->_serverKeyPair().getPublicKeyAsHash());
     CES_REQUIRE_OK(cc.connect("localhost", rpcPort, ownerKey));
@@ -752,6 +754,40 @@ BOOST_AUTO_TEST_CASE(LaunchRefusesASourceThatDoesNotFitAFrame) {
   CES_REQUIRE_OK(cc.kill(pid));
   fc.disconnect();
   cc.disconnect();
+}
+
+namespace {
+// A program that ends by a signal at once, with no core dump.
+struct CrashingChild {
+  fs::path dir = makeUniqueTempDir("crash_child");
+  std::string bin = (dir / "child").string();
+  CrashingChild() {
+    std::ofstream(bin) << "#!/bin/sh\nkill -USR1 $$\n";
+    fs::permissions(bin, fs::owner_all);
+  }
+  ~CrashingChild() {
+    boost::system::error_code ec;
+    fs::remove_all(dir, ec);
+  }
+};
+struct CrashingChildFixture : CrashingChild, TestIsTheChildFixture {
+  CrashingChildFixture() : TestIsTheChildFixture(bin) {}
+};
+}  // namespace
+
+// The server counts a child that ended by a signal, also when it sees the end of
+// the socket first. That is the normal order, because the supervisor looks each 60 s.
+BOOST_FIXTURE_TEST_CASE(ACrashOfAChildIsCounted, CrashingChildFixture) {
+  uint64_t pid = 0;
+  {
+    ChildSocket child;
+    pid = launch(child);
+    siginfo_t end{};
+    BOOST_REQUIRE_EQUAL(::waitid(P_PID, server->computeHandler()->testInstanceOsPid(pid), &end,
+                                 WEXITED | WNOWAIT), 0);
+  }
+  BOOST_REQUIRE(waitInstanceGone(*server, pid));
+  BOOST_CHECK_EQUAL(server->computeHandler()->crashedCount(), 1u);
 }
 
 // The day field of an asset has 12 bits. A mint with more days fills the field,
