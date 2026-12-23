@@ -1810,4 +1810,30 @@ BOOST_AUTO_TEST_CASE(AClosedDirectoryHidesNoStoreFromTheRent) {
   BOOST_CHECK(!exec(r).found);
 }
 
+// A store in /s/ belongs to the key that the server has now, as a flat file there
+// does. So an extension keeps its data when the operator changes the key.
+BOOST_AUTO_TEST_CASE(AStoreOfTheServerFollowsANewServerKey) {
+  const std::string name = "/s/ext.kv";
+  const auto asServer = [&](uint8_t verb, const std::string& value = "") {
+    FileExecReq r = req(verb, name);
+    r.ownerPubkey = toArr(server->_serverKeyPair().getPublicKeyAsHash());
+    r.key = b_("k");
+    r.value = b_(value);
+    return r;
+  };
+  CES_REQUIRE_OK(exec(asServer(KV_CREATE)).status);
+  CES_REQUIRE_OK(exec(asServer(KV_PUT, "old")).status);
+  const FileExecReq withOldKey = asServer(KV_PUT, "stranger");
+
+  serverPriv.fill(0xEF);
+  restartServer();
+
+  const auto kept = exec(asServer(KV_GET));
+  CES_CHECK_OK(kept.status);
+  BOOST_CHECK_EQUAL(s_(kept.value), "old");
+  CES_CHECK_OK(exec(asServer(KV_PUT, "new")).status);
+  CES_CHECK_RC_EQ(exec(withOldKey).status, CES_ERROR_NOT_OWNER);
+  BOOST_CHECK_EQUAL(s_(exec(asServer(KV_GET)).value), "new");
+}
+
 BOOST_AUTO_TEST_SUITE_END()

@@ -7128,8 +7128,17 @@ void FileHandler::startupReconcile() {
   std::unordered_map<std::string, std::string> pathToOwner;
   std::unordered_map<std::string, std::map<std::string, ServiceMeta>> svcByOwner;
   std::unordered_set<std::string> preserveBakPrefixes;
+  std::array<uint8_t, 32> serverPk{};
+  std::memcpy(serverPk.data(),
+              server->_serverKeyPair().getPublicKeyAsHash().data(), 32);
   walkFileStore(dir, [&](const std::filesystem::path& sp,
                          const std::filesystem::path& cp, Sidecar& s) {
+    // /s/ belongs to the server. After a change of its key, the stores and the
+    // services there follow, as the flat files do.
+    if (isServerZone(s.name) && s.owner_pubkey != serverPk) {
+      s.owner_pubkey = serverPk;
+      writeSidecar(sp, s);
+    }
     // A service from an older version does not say whose code it follows. Write
     // down whose code it is now.
     if (s.type == kFileTypeService && s.service_allow_foreign_unpinned &&
