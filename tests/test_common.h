@@ -14,6 +14,7 @@
 #include <netinet/in.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -107,12 +108,36 @@ inline uint16_t findFreeUdpPortRange(uint16_t count, uint16_t regionLo = 16384,
 }
 
 
-/// Create a fresh unique temp directory with the given prefix.
-/// Caller is responsible for cleanup (use fs::remove_all).
+/// The place for the files of the tests: a RAM disk that can hold them and run
+/// programs, when the machine has one. There an fsync costs nothing, and each
+/// server syncs its logs when it starts and when it stops.
+inline const fs::path& testFilesDir() {
+  static const fs::path dir = [] {
+#ifdef __linux__
+    struct statvfs st{};
+    if (::statvfs("/dev/shm", &st) == 0 && !(st.f_flag & ST_NOEXEC) &&
+        uint64_t{st.f_bavail} * st.f_frsize >= (uint64_t{8} << 30) &&
+        ::access("/dev/shm", W_OK) == 0)
+      return fs::path("/dev/shm");
+#endif
+    return fs::temp_directory_path();
+  }();
+  return dir;
+}
+
+/// Create a fresh unique temp directory with the given prefix. The caller removes it.
+/// What a case leaves goes at the end of the program.
 inline fs::path makeUniqueTempDir(const std::string& prefix) {
-  auto dir = fs::temp_directory_path() /
-             fs::unique_path(prefix + "_%%%%-%%%%");
+  struct Dirs : std::vector<fs::path> {
+    ~Dirs() {
+      boost::system::error_code ec;
+      for (const auto& d : *this) fs::remove_all(d, ec);
+    }
+  };
+  static Dirs made;
+  auto dir = testFilesDir() / fs::unique_path(prefix + "_%%%%-%%%%");
   fs::create_directories(dir);
+  made.push_back(dir);
   return dir;
 }
 
