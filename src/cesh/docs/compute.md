@@ -36,11 +36,15 @@ read its source. Put no password into it.
 
 - The source file's balance pays each second the program runs: a slot fee,
   CPU time and memory.
-- `launch` needs 15 minutes of that cost in the balance, else it fails with
+- `launch` takes 15 minutes of the slot fee from the balance, and `kill` does
+  not give them back. With less in the balance, `launch` fails with
   `CES_ERROR_COMPUTE_FUND_TOO_LOW`. Use `cesh file deposit <path> <raw>`.
+- The memory costs far more than the slot, and `launch` does not look at it.
+  Deposit more than `launch` needs, and look at the balance after a minute.
 - The source can have at most 2 MiB less 4 KiB.
 - When the balance cannot pay the running cost, the server stops the program
-  and deletes its file. When the source file is deleted, its instances stop.
+  and deletes its file. Keep a copy on your disk. When the source file is
+  deleted, its instances stop.
 - A call that the balance cannot pay fails with
   `CES_ERROR_INSUFFICIENT_BALANCE`, and the program goes on.
 - A program ends itself with `ces.exit()`.

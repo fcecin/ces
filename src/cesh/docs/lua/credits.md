@@ -14,8 +14,8 @@ the file is the account of that key on this server. It gets:
 - any credit that anyone sends to the program key.
 
 It pays for each second that the program runs, for its file calls, and for
-its transfers. When it is gone, the program stops. No call can spend the
-credit of another account.
+its transfers. When it cannot pay the running cost, the server stops the
+program and deletes its file. No call can spend the credit of another account.
 
 | Call | Returns |
 | --- | --- |
