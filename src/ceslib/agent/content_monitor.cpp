@@ -814,6 +814,14 @@ ContentMonitor::Retry ContentMonitor::retryFor(const std::string& err) const {
   return Retry::kLater;
 }
 
+bool ContentMonitor::noteRefusal(const ThinkCallResult& tr) {
+  if (tr.finishReason != "content_filter" &&
+      tr.error.find("http 400") == std::string::npos)
+    return false;
+  refused_ = tr.error.empty() ? tr.finishReason : tr.error;
+  return true;
+}
+
 ThinkCallResult ContentMonitor::askModel(const json::object& req) {
   ThinkCallResult tr;
   if (modelAllowed_) {
@@ -989,12 +997,14 @@ bool ContentMonitor::classifyTextPages(const std::string& labelPath,
     if (!tr.ok) {
       outComplete = false;
       outError = tr.error;
+      if (noteRefusal(tr)) continue;   // the next page can still be read
       return false;
     }
     ClassifierVerdict cv = parseClassifierVerdict(tr.content);
     if (!cv.parsed) {
       outComplete = false;
       unclear_ = true;
+      if (noteRefusal(tr)) continue;
       if (tr.content.empty() && tr.finishReason == "length") {
         logActivity("stage2 empty reply (hit max_tokens — disable model "
                     "reasoning/thinking?) on " + safeLabel);
@@ -1085,11 +1095,14 @@ bool ContentMonitor::classifyVisionImage(
   req["messages"] = std::move(msgs);
 
   ThinkCallResult tr = askModel(req);
+  // A model that takes no pictures refuses each one, so that says nothing.
+  if (seesPictures_) noteRefusal(tr);
   if (!tr.ok) {
     outError = tr.error;
     return false;
   }
   ClassifierVerdict cv = parseClassifierVerdict(tr.content);
+  seesPictures_ = seesPictures_ || cv.parsed;
   if (!cv.parsed) {
     unclear_ = true;
     outError = (tr.content.empty() && tr.finishReason == "length")
@@ -1145,6 +1158,17 @@ std::string ContentMonitor::applyAction(const ScanCtx& ctx, uint32_t score,
 }
 
 ScanRecord ContentMonitor::finishScan(ScanRecord rec) {
+  // Nobody read a part that the API refused, and it can be the worst one.
+  if (!refused_.empty() &&
+      (rec.actionTaken == "pass" || rec.actionTaken == "skip")) {
+    rec.actionTaken = "report";
+    rec.reason = "the model API refused a part of it: " + refused_;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      ++flaggedCount_;
+    }
+    logActivity("FLAGGED (report) " + rec.path + ": " + rec.reason);
+  }
   bool policyChanged = false;
   {
     std::lock_guard<std::mutex> lk(mu_);
@@ -1668,6 +1692,7 @@ ScanRecord ContentMonitor::scanFileNow(const std::string& path) {
   retry_ = Retry::kNo;
   scanTokens_ = 0;
   unclear_ = false;
+  refused_.clear();
 
   if (!detail::zoneAllowed(cfg_.zones, path)) {
     rec.stage = "skip";

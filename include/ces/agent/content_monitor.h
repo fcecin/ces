@@ -270,6 +270,9 @@ class ContentMonitor {
     kLater    // the model does not answer
   };
   Retry retryFor(const std::string& err) const;
+  // True when the API of the model refused a text or a picture under its own rules.
+  // Then finishScan tells the operator.
+  bool noteRefusal(const ThinkCallResult& tr);
   // One call of the model for the scan that runs now.
   ThinkCallResult askModel(const boost::json::object& req);
   // A file that waits for its turn is no news, so this logs only the other errors.
@@ -346,6 +349,8 @@ class ContentMonitor {
   Retry retry_ = Retry::kNo;
   uint64_t scanTokens_ = 0;
   bool unclear_ = false;       // no verdict: an unreadable file, or a reply without one
+  std::string refused_;        // why the API refused a part, "" = it read all
+  bool seesPictures_ = false;  // the model gave a verdict about a picture
   bool modelAllowed_ = true;   // false: the path or the budget rests
   bool scanAsked_ = false;     // by "Scan now"
   std::map<std::string, uint32_t> retries_;

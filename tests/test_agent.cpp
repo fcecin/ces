@@ -1433,6 +1433,65 @@ BOOST_AUTO_TEST_CASE(ContentMonitorDataAndControlPlaneSeparation) {
   fs::remove_all(dir);
 }
 
+// The API of the model refuses a page. The other pages are read, and the operator
+// gets a report.
+BOOST_AUTO_TEST_CASE(ARefusedPageIsReported) {
+  using namespace ces::agent;
+  struct Fake : AgentBackend {
+    std::string body;
+    ThinkCallResult think(const std::string& chat, uint32_t) override {
+      ThinkCallResult r;
+      if (chat.find("REFUSED_WORDS") != std::string::npos ||
+          chat.find("image_url") != std::string::npos) {
+        r.error = "llm_error_14: http 400: Content Exists Risk";
+        return r;
+      }
+      r.ok = true;
+      r.content = chat.find("PHISHING_BAIT") != std::string::npos
+                      ? R"({"score":910,"category":"phishing","reason":"bad"})"
+                      : R"({"score":10,"category":"clean","reason":"ok"})";
+      return r;
+    }
+    bool hasBackend() const override { return true; }
+    std::string serverName() const override { return "unit.test"; }
+    std::string modelName() const override { return "mock"; }
+    std::string baseUrl() const override { return ""; }
+    bool fileList(const std::vector<std::string>&, bool,
+                  std::vector<AdminFileInfo>& out) override {
+      out.clear();
+      return true;
+    }
+    bool fileRead(const std::string&, uint64_t, ces::Bytes& out,
+                  uint64_t& total, std::string& sha, uint8_t& type) override {
+      out.assign(body.begin(), body.end());
+      total = body.size();
+      sha = "sha_" + std::to_string(std::hash<std::string>{}(body));
+      type = 0;
+      return true;
+    }
+    bool fileQuarantine(const std::string&, const std::string&,
+                        const std::string&) override { return true; }
+    bool fileDelete(const std::string&) override { return true; }
+  };
+
+  Fake bk;
+  ContentMonitorConfig cfg;
+  cfg.chunkBytes = 1024;
+  ContentMonitor mon(cfg, bk);
+  mon._testSetTools(ToolCapabilities{});
+  bk.body = "REFUSED_WORDS";
+  BOOST_CHECK_EQUAL(mon.scanFileNow("/p/a.txt").actionTaken, "report");
+  bk.body = "REFUSED_WORDS" + std::string(1024, '.') + "a good second page";
+  BOOST_CHECK_EQUAL(mon.scanFileNow("/p/b.txt").actionTaken, "report");
+  bk.body = "REFUSED_WORDS" + std::string(1024, '.') + "PHISHING_BAIT";
+  BOOST_CHECK_EQUAL(mon.scanFileNow("/p/c.txt").actionTaken, "quarantine");
+  bk.body = "a good text";
+  BOOST_CHECK_EQUAL(mon.scanFileNow("/p/d.txt").actionTaken, "pass");
+  // This model takes no pictures, so its refusal says nothing about them.
+  bk.body = std::string("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR", 16);
+  BOOST_CHECK_EQUAL(mon.scanFileNow("/p/e.png").actionTaken, "skip");
+}
+
 // A bad line on a copy of a picture says nothing about the picture itself.
 BOOST_AUTO_TEST_CASE(ABadCopyDoesNotHideThePicture) {
   using namespace ces::agent;
