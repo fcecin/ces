@@ -628,6 +628,48 @@ BOOST_AUTO_TEST_CASE(CallVerb_HangUpAfterTheProgramStarts_PaysTheProgram) {
   BOOST_CHECK_GE(signerBalance(), sBefore - (int64_t)V - 10 * fee);
 }
 
+// The file of a program goes away while it works on a call: its owner deletes it, or it
+// cannot pay. Nobody has the key of its account any more, so the owner gets the payment.
+BOOST_AUTO_TEST_CASE(CallVerb_TheFileGoesDuringTheCall_PaysTheOwner) {
+  for (const bool broke : {false, true}) {
+    BOOST_TEST_CONTEXT("broke " << broke) {
+      const std::string path = "/h/" + myHex() + (broke ? "/broke.lua" : "/deleted.lua");
+      const auto progPk = deploy(path, kHoldsACall);
+      const uint64_t pid = launch(path);
+      const KeyPair payer;
+      server->_brr(payer.getPublicKeyAsHash(), 1'000'000'000);
+      Asker asker(*this, pid);
+      HangUpCall h;
+      h.start(*this, pid, "x", payer);
+      BOOST_REQUIRE(asker.becomes("started?", "yes"));
+
+      CesFileClient fc;
+      fc.setServerPubkey(server->_serverKeyPair().getPublicKeyAsHash());
+      CES_REQUIRE_OK(fc.connect("localhost", rpcPort, ownerKey));
+      const int64_t before = signerBalance();
+      uint64_t back = 0, left = 0;
+      if (broke) {
+        CesFileClient::StatInfo st{};
+        CES_REQUIRE_OK(fc.stat(path, st));
+        back = st.fileBalance;
+        CES_REQUIRE_OK(fc.withdraw(path, back, left));
+        server->_setConfigKnob("fee_compute_cpu_sec", 1'000'000'000);
+        server->computeHandler()->testForceTick();   // it owes more than it has
+      } else {
+        CES_REQUIRE_OK(fc.deleteFile(path, back));
+      }
+      h.t.join();
+      BOOST_CHECK_EQUAL(h.rc, CES_OK);
+      BOOST_CHECK(h.reply.empty());
+      // Less the fees of the owner.
+      BOOST_CHECK(waitUntil([&] {
+        return signerBalance() >= before + (int64_t)(back + V) - 100'000;
+      }));
+      BOOST_CHECK_EQUAL(balanceOf(progPk), 0);
+    }
+  }
+}
+
 // A call over a connection has no deadline, so a slow program answers. The deadline
 // of the calls of VM runs does not touch it.
 BOOST_AUTO_TEST_CASE(CallVerb_HasNoTimeLimit) {

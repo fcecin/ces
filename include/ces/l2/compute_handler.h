@@ -255,7 +255,7 @@ public:
   // as Delivered, carrying the reply to the sink (channel respond / followup).
   void l2Reply(uint64_t pid, uint64_t callId, const uint8_t* data, size_t len);
   // Resolve the L2 calls of an instance that ended, which answers no more.
-  void l2InstanceEnded(uint64_t pid);
+  void l2InstanceEnded(const Instance& inst);
   // Resolve the L2 calls whose deadline passed, and wait for the next one.
   void l2Deadlines();
 

@@ -1127,7 +1127,7 @@ void killByPid(ComputeHandler& H, uint64_t pid) {
   H.instances_.erase(it);
   // Its paid calls get no answer. A handler that stops does not settle: the
   // threads that settle are gone.
-  if (!H.stopped_.load()) H.l2InstanceEnded(pid);
+  if (!H.stopped_.load()) H.l2InstanceEnded(*inst);
   if (auto pit = H.byPrefix_.find(inst->progPrefix); pit != H.byPrefix_.end()) {
     pit->second.erase(pid);
     if (pit->second.empty()) H.byPrefix_.erase(pit);
@@ -7231,9 +7231,18 @@ void ComputeHandler::endCalls() {
   for (auto it = pendingL2_.begin(); it != pendingL2_.end();) it = l2NoAnswer(it);
 }
 
-void ComputeHandler::l2InstanceEnded(uint64_t pid) {
-  for (auto it = pendingL2_.begin(); it != pendingL2_.end();)
-    it = it->second.pid == pid ? l2NoAnswer(it) : std::next(it);
+void ComputeHandler::l2InstanceEnded(const Instance& inst) {
+  // The key of the program account goes with its file. The payment goes to the owner
+  // then, as the balance of the file does.
+  std::array<uint8_t, 32> key{};
+  const bool fileGone = !inst.runningCalls.empty() &&
+    (!fhReadProgramPubkey(server_, inst.sourceName, key) || key != inst.programPubkey);
+  for (auto it = pendingL2_.begin(); it != pendingL2_.end();) {
+    if (it->second.pid != inst.pid) { ++it; continue; }
+    if (fileGone)
+      std::memcpy(it->second.payee.data(), inst.ownerPk.data(), inst.ownerPk.size());
+    it = l2NoAnswer(it);
+  }
 }
 
 void ComputeHandler::l2Deadlines() {
