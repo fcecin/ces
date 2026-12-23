@@ -653,33 +653,23 @@ void RpcServer::tryAutoFund(int newKeyIndex) {
     return;
   }
 
-  try {
-    auto probe = ces::Resolver::probe(server.toStdString());
-    auto clientPtr = probe.makeClient(false);
-    auto& client = *clientPtr;
-    ces::KeyPair sourceKp = bridge_.keyPair(sourceIndex);
-    client.setKey(sourceKp);
-    client.start(0);
-    if (!probe.connect(client)) {
-      log("RPC: auto-fund failed (connect)");
-      client.stop();
-      return;
-    }
-    ces::KeyPair destKp = bridge_.keyPair(newKeyIndex);
-    int64_t newBal = 0;
-    uint8_t rc = client.openTransfer(destKp.getPublicKeyAsHash(), FUND_AMOUNT, newBal);
-    client.disconnect();
-    client.stop();
-    if (rc == ces::CES_OK) {
-      log(QString("RPC: auto-funded @%1 with 1.0 credit from @%2")
-        .arg(newKeyIndex).arg(sourceIndex));
-    } else {
-      log(QString("RPC: auto-fund failed: %1")
-        .arg(QString::fromUtf8(ces::errorString(rc))));
-    }
-  } catch (std::exception& e) {
-    log(QString("RPC: auto-fund error: %1").arg(e.what()));
-  }
+  const Site source{sourceIndex, bridge_.keyPair(sourceIndex), {}, server};
+  const minx::Hash dest = bridge_.keyPair(newKeyIndex).getPublicKeyAsHash();
+  // The first request of the site comes to the pool after this.
+  pool_.start([this, source, dest, newKeyIndex] {
+    const QJsonObject result = executeOnServer(source, [&](ces::CesClient& client) {
+      int64_t newBal = 0;
+      const uint8_t rc = client.openTransfer(dest, FUND_AMOUNT, newBal);
+      return rc == ces::CES_OK ? QJsonObject{{"result", "ok"}}
+                               : errorResult(-32000, ces::errorString(rc));
+    });
+    const QString error = result["error"]["message"].toString();
+    const QString text =
+        error.isEmpty() ? QString("RPC: auto-funded @%1 with 1.0 credit from @%2")
+                            .arg(newKeyIndex).arg(source.keyIndex)
+                        : "RPC: auto-fund failed: " + error;
+    QMetaObject::invokeMethod(this, [this, text] { log(text); }, Qt::QueuedConnection);
+  });
 }
 
 void RpcServer::log(const QString& msg) {

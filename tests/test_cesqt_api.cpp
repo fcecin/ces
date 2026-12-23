@@ -86,6 +86,12 @@ static pid_t startCesqt(const std::string& bin, const fs::path& dataDir, uint16_
   return static_cast<pid_t>(std::stoi(r.out));
 }
 
+// The status of a request that the window answers by itself, within 3 seconds.
+static std::string windowAnswers(uint16_t port, const std::string& origin) {
+  return run("curl -s -o /dev/null -w '%{http_code}' -m 3 -X OPTIONS http://localhost:" +
+             std::to_string(port) + "/ -H 'Origin: " + origin + "'").out;
+}
+
 // Wait until the web server of a cesqt answers a site. From the line "RPC: listening"
 // on, a request waits in the socket until the window is up.
 static bool waitServes(const fs::path& log, uint16_t port, const std::string& origin) {
@@ -678,6 +684,17 @@ BOOST_AUTO_TEST_CASE(ANewSiteGetsItsFirstCredit) {
   BOOST_CHECK_EQUAL(before - server->_balanceOf(fundedKey.getPublicKeyAsHash()), 100'000'000);
 }
 
+// The first credit does not stop the window when the server is away.
+BOOST_AUTO_TEST_CASE(AFirstCreditDoesNotStopTheWindow) {
+  BOOST_REQUIRE(waitLog(cesqtLog(), "Wallet total: "));
+  server->stop();
+  server.reset();
+  OpenRequest page(rpcPort, "https://late.example", "ping");
+  BOOST_REQUIRE(waitLog(cesqtLog(), "RPC: approved origin https://late.example"));
+  BOOST_CHECK_EQUAL(windowAnswers(rpcPort, testOrigin), "204");
+  BOOST_CHECK(!page.answered());
+}
+
 // A page that waits for its server does not stop the window.
 BOOST_AUTO_TEST_CASE(AServerThatIsAwayDoesNotStopTheWindow) {
   namespace ip = boost::asio::ip;
@@ -695,8 +712,7 @@ BOOST_AUTO_TEST_CASE(AServerThatIsAwayDoesNotStopTheWindow) {
   BOOST_CHECK_MESSAGE(waitServes(log, port, testOrigin), logOf(log));
 
   OpenRequest page(port, testOrigin, "queryBalance");
-  const std::string code = run("curl -s -o /dev/null -w '%{http_code}' -m 3 -X OPTIONS http://localhost:" +
-                               std::to_string(port) + "/ -H 'Origin: " + testOrigin + "'").out;
+  const std::string code = windowAnswers(port, testOrigin);
   const bool waits = !page.answered();
   kill(pid, SIGKILL);
   BOOST_CHECK(waits);
