@@ -546,7 +546,7 @@ KvStore* kvStoreOpenLocked(CesServer* server, const std::string& dir,
     // drop it (closes logkv's file handles) and fail. The op's sidecar read
     // reports FILE_NOT_FOUND. This lazy check lets delete paths just
     // remove_all the dir without taking the kv mutex (avoids a lock-order
-    // inversion with gcReclaim, which deletes under the store-meta mutex).
+    // inversion with gcTurn, which deletes under the store-meta mutex).
     if (std::filesystem::is_directory(cPath, ec)) {
       kv.touchLocked(key);
       return it->second.get();
@@ -1157,7 +1157,7 @@ bool readSidecar(const std::filesystem::path& path, Sidecar& s) {
 struct StoreMeta {
   uint64_t total_files = 0;
   uint64_t total_bytes = 0;
-  // Microseconds-since-epoch of the last gcReclaim run. Used to
+  // Microseconds-since-epoch of the start of the last GC pass. Used to
   // debounce JIT GC on CREATE so a flood of over-cap requests can't
   // force a full-store scan on every failed CREATE.
   uint64_t last_gc_us = 0;
@@ -1170,7 +1170,7 @@ struct StoreMeta {
   int64_t rent_fee = -1;       // FileHandler::rentFee_
 };
 
-// Debounce window for JIT GC on CREATE. If the last gcReclaim ran
+// Debounce window for JIT GC on CREATE. If the last GC pass started
 // less than this long ago, a CREATE that can't fit in the cap fails
 // with STORE_FULL without rescanning - the just-completed GC already
 // reflects the best we can do.
@@ -1745,20 +1745,15 @@ void dispatchResize (std::shared_ptr<ReqCtx> ctx, ces::Bytes pre);
 void dispatchSeal   (std::shared_ptr<ReqCtx> ctx, ces::Bytes pre);
 void dispatchHeadPut(std::shared_ptr<ReqCtx> ctx, ces::Bytes pre);
 
-// JIT rent GC - forward decl so dispatchers that grow total_bytes
-// (CREATE, APPEND, RESIZE-grow) can call it below. Removes each file that
-// cannot pay its rent, because the next run is kGcDebounceUs away. Returns the
-// bytes. Caller must hold the store-meta mutex.
-uint64_t gcReclaim(CesServer* server, const std::string& dir, int64_t feeRent);
-
 // Cap-and-GC helper. Returns CES_OK if `addBytes` fits under `cap`
-// (possibly after a debounced GC), CES_ERROR_STORE_FULL otherwise.
+// (possibly after the first turn of a debounced GC), CES_ERROR_STORE_FULL
+// otherwise. In a store with many files the GC goes on after the answer, so a
+// later request can fit.
 // Caller must hold the store-meta mutex. Does not bump total_bytes -
 // caller commits after the op's disk work succeeds.
 uint8_t checkCapAndMaybeGc(CesServer* server,
                            const std::string& dir,
                            uint64_t cap,
-                           int64_t feeRent,
                            uint64_t addBytes);
 void dispatchWrite  (std::shared_ptr<ReqCtx> ctx, ces::Bytes pre);
 void dispatchRead   (std::shared_ptr<ReqCtx> ctx, ces::Bytes pre);
@@ -2034,7 +2029,7 @@ CreateOutcome createCore(CesServer* server, const std::string& name,
   if (!serverZone) {
     std::lock_guard lk(server->fileHandler()->storeMetaMutex_);
     uint8_t capRc = checkCapAndMaybeGc(server, cfg.cesFileStoreDir, cfg.cesFileStoreMaxBytes,
-                                       cfg.feeFileRent, storeBytes);
+                                       storeBytes);
     if (capRc != CES_OK) return { capRc, 0, 0 };
   }
   uint64_t upfrontBurn = 0;
@@ -2999,7 +2994,7 @@ AppendOutcome appendCore(CesServer* server, const std::string& name,
   if (!serverZone) {
     std::lock_guard lk(server->fileHandler()->storeMetaMutex_);
     uint8_t capRc = checkCapAndMaybeGc(server, cfg.cesFileStoreDir, cfg.cesFileStoreMaxBytes,
-                                       cfg.feeFileRent, length);
+                                       length);
     if (capRc != CES_OK) return { capRc, 0, 0 };
   }
   uint64_t writeCost = serverZone ? 0 : kbCeil(length) * uint64_t(cfg.feeFileWrite);
@@ -3139,7 +3134,7 @@ ResizeOutcome resizeCore(CesServer* server, const std::string& name,
   if (bytesDelta > 0 && !serverZone) {
     { std::lock_guard lk(server->fileHandler()->storeMetaMutex_);
       uint8_t capRc = checkCapAndMaybeGc(server, cfg.cesFileStoreDir, cfg.cesFileStoreMaxBytes,
-                                         cfg.feeFileRent, static_cast<uint64_t>(bytesDelta));
+                                         static_cast<uint64_t>(bytesDelta));
       if (capRc != CES_OK) return { capRc, 0, 0 }; }
     upfront = computeOwedRent(static_cast<uint64_t>(bytesDelta), cfg.feeFileRent, 0,
                               kGcDebounceUs,
@@ -3382,7 +3377,7 @@ KvPutOutcome kvPutCore(CesServer* server, const std::string& name,
     if (grow > 0 && !serverZone) {
       std::lock_guard<std::mutex> mlk(server->fileHandler()->storeMetaMutex_);
       uint8_t capRc = checkCapAndMaybeGc(server, cfg.cesFileStoreDir, cfg.cesFileStoreMaxBytes,
-                                         cfg.feeFileRent, grow);
+                                         grow);
       if (capRc != CES_OK) return { capRc, 0, 0 };
     }
     uint64_t writeCost = serverZone ? 0 : kbCeil(value.size()) * uint64_t(cfg.feeFileWrite);
@@ -3711,46 +3706,75 @@ void dispatchKvDeposit(std::shared_ptr<ReqCtx> ctx, ces::Bytes pre) {
 // Rent + reconciliation (called from CesServer)
 // ---------------------------------------------------------------------------
 
+}  // namespace
+
+struct StoreWalk {
+  std::error_code ec;
+  std::filesystem::recursive_directory_iterator it;
+  uint64_t freed = 0;   // bytes, by the GC pass
+
+  // A directory that the server may not open, such as the `lost+found` of a
+  // volume, must not end the walk.
+  explicit StoreWalk(const std::filesystem::path& root)
+      : it(root, std::filesystem::directory_options::skip_permission_denied, ec) {}
+
+  bool done() const {
+    return ec || it == std::filesystem::recursive_directory_iterator();
+  }
+
+  // Visit the next entries until the time is over, and one at least. `visit` gets
+  // the paths of the sidecar and of the content, and the sidecar. It, and the work
+  // between two calls, can remove files and directories.
+  template <class Visit>
+  void step(std::chrono::steady_clock::time_point until, Visit&& visit) {
+    const std::string suffix = kSidecarSuffix;
+    while (!done()) {
+      const std::filesystem::path p = it->path();
+      const std::string fn = p.filename().string();
+      std::error_code dec;
+      // The iterator ends when it cannot open a directory that is gone.
+      if (it->is_directory(dec) && !std::filesystem::exists(p, dec))
+        it.disable_recursion_pending();
+      Sidecar s{};
+      if (fn.size() > suffix.size() && fn.ends_with(suffix) &&
+          it->is_regular_file(dec) && readSidecar(p, s)) {
+        // Content path = sidecar path minus the ".sidecar.toml" suffix.
+        std::filesystem::path content = p;
+        content.replace_filename(fn.substr(0, fn.size() - suffix.size()));
+        visit(p, content, s);
+      }
+      it.increment(ec);
+      if (std::chrono::steady_clock::now() >= until) break;
+    }
+    if (ec) { LOGWARNING << "file store walk ended early" << SVAR(ec.message()); }
+  }
+};
+
+namespace {
+
 void walkFileStore(const std::filesystem::path& root,
                    const std::function<void(
                      const std::filesystem::path& /*sidecarPath*/,
                      const std::filesystem::path& /*contentPath*/,
                      Sidecar&)>& visitor) {
-  namespace fs = std::filesystem;
   std::error_code ec;
-  if (!fs::exists(root, ec)) return;
-  const std::string suffix = kSidecarSuffix;
-  // A directory that the server may not open, such as the `lost+found` of a
-  // volume, must not end the walk.
-  for (auto it = fs::recursive_directory_iterator(
-           root, fs::directory_options::skip_permission_denied, ec);
-       !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
-    if (!it->is_regular_file()) continue;
-    auto p = it->path();
-    std::string fn = p.filename().string();
-    if (fn.size() <= suffix.size()) continue;
-    if (fn.compare(fn.size() - suffix.size(), suffix.size(), suffix) != 0)
-      continue;
-    Sidecar s{};
-    if (!readSidecar(p, s)) continue;
-    // Content path = sidecar path minus the ".sidecar.toml" suffix.
-    auto contentPath = p;
-    contentPath.replace_filename(fn.substr(0, fn.size() - suffix.size()));
-    visitor(p, contentPath, s);
-  }
-  if (ec) {
-    LOGWARNING << "file store walk ended early" << SVAR(ec.message());
-  }
+  if (!std::filesystem::exists(root, ec)) return;
+  StoreWalk(root).step(std::chrono::steady_clock::time_point::max(), visitor);
 }
 
-uint64_t gcReclaim(CesServer* server, const std::string& dir, int64_t feeRent) {
-  uint64_t reclaimed = 0;
+// One turn of the GC pass that runs (FileHandler::gcWalk_). Removes each file that
+// cannot pay its rent. A turn that throws ends the pass. The caller holds the
+// store-meta mutex.
+void gcTurn(CesServer* server, std::chrono::milliseconds length) {
+  FileHandler* fh = server->fileHandler();
+  const std::string& dir = server->_config().cesFileStoreDir;
+  const int64_t feeRent = server->_config().feeFileRent;
+  std::unique_ptr<StoreWalk> walk = std::move(fh->gcWalk_);
   int64_t files_delta = 0;
   int64_t bytes_delta = 0;
   uint64_t now = getMicrosSinceEpoch();
-  const uint64_t indexNow = server && server->fileHandler()
-      ? server->fileHandler()->rentIndex() : RentIndex::fresh(now).index;
-  walkFileStore(std::filesystem::path(dir),
+  const uint64_t indexNow = fh->rentIndex();
+  walk->step(std::chrono::steady_clock::now() + length,
     [&](const std::filesystem::path& sp,
         const std::filesystem::path& cp, Sidecar& s) {
       // /s/ files are exempt from rent-based GC - unmetered by
@@ -3760,8 +3784,8 @@ uint64_t gcReclaim(CesServer* server, const std::string& dir, int64_t feeRent) {
       if (s.type == kFileTypeKv) return;
       // Skip paths currently locked by an active mutation or reserved-zone READ/STAT
       // and re-read sidecar under lock so GC never races with an in-flight commit or rescue.
-      SealPathGuard gcGuard(server ? server->fileHandler() : nullptr, s.name, /*acquire=*/true);
-      if (server && server->fileHandler() && !gcGuard.locked) return;
+      SealPathGuard gcGuard(fh, s.name, /*acquire=*/true);
+      if (!gcGuard.locked) return;
       if (!readSidecar(sp, s)) return;
       // The same price as the rent charge (owedRentOf), and the credits
       // that a call in flight holds for the account count as its own.
@@ -3785,7 +3809,7 @@ uint64_t gcReclaim(CesServer* server, const std::string& dir, int64_t feeRent) {
         const uint64_t freed = s.size;
         s.size = 0;
         writeSidecar(sp, s);
-        reclaimed += freed;
+        walk->freed += freed;
         bytes_delta -= static_cast<int64_t>(freed);
         return;
       }
@@ -3797,10 +3821,10 @@ uint64_t gcReclaim(CesServer* server, const std::string& dir, int64_t feeRent) {
         if (isKvBacked(s.type)) std::filesystem::remove_all(cp, ec);
         else                    std::filesystem::remove(cp, ec);
         std::filesystem::remove(sp, ec);
-        unindexFile(server ? server->fileHandler() : nullptr, s.name);
-        if (server && server->fileHandler()) {
-          std::lock_guard qlk(server->fileHandler()->quarantineIndexMutex_);
-          server->fileHandler()->quarantinedFiles_.erase(s.name);
+        unindexFile(fh, s.name);
+        {
+          std::lock_guard qlk(fh->quarantineIndexMutex_);
+          fh->quarantinedFiles_.erase(s.name);
         }
         std::filesystem::path p = cp.parent_path();
         std::filesystem::path base = dir;
@@ -3809,7 +3833,7 @@ uint64_t gcReclaim(CesServer* server, const std::string& dir, int64_t feeRent) {
           if (!std::filesystem::remove(p, rmec)) break;
           p = p.parent_path();
         }
-        reclaimed += s.size;
+        walk->freed += s.size;
         files_delta -= 1;
         bytes_delta -= static_cast<int64_t>(s.size);
         notifyDeletion(server, s.name);
@@ -3819,29 +3843,35 @@ uint64_t gcReclaim(CesServer* server, const std::string& dir, int64_t feeRent) {
       // Live files: leave alone. Their rent advances on next touch.
     });
   if (files_delta != 0 || bytes_delta != 0)
-    adjustStoreMeta(server->fileHandler(), dir, files_delta, bytes_delta);
-  return reclaimed;
+    adjustStoreMeta(fh, dir, files_delta, bytes_delta);
+  if (walk->done())
+    LOGINFO << "file-store: GC done" << VAR(walk->freed);
+  else
+    fh->gcWalk_ = std::move(walk);
 }
 
 uint8_t checkCapAndMaybeGc(CesServer* server,
                            const std::string& dir,
                            uint64_t cap,
-                           int64_t feeRent,
                            uint64_t addBytes) {
   StoreMeta m;
   auto metaP = storeMetaPath(dir);
   readStoreMeta(metaP, m);
   if (m.total_bytes + addBytes <= cap) return CES_OK;
+  FileHandler* fh = server->fileHandler();
+  if (fh->gcWalk_) return CES_ERROR_STORE_FULL;   // a pass runs already
   uint64_t now = getMicrosSinceEpoch();
   if (m.last_gc_us != 0 && now - m.last_gc_us < kGcDebounceUs) {
     return CES_ERROR_STORE_FULL;
   }
   uint64_t need = (m.total_bytes + addBytes) - cap;
-  uint64_t reclaimed = gcReclaim(server, dir, feeRent);
+  LOGINFO << "file-store: JIT GC" << VAR(need);
+  fh->gcWalk_ = std::make_unique<StoreWalk>(dir);
+  gcTurn(server, fh->gcFirstTurn_);
   readStoreMeta(metaP, m);
   m.last_gc_us = now;
-  writeStoreMeta(server->fileHandler(), metaP, m);
-  LOGINFO << "file-store: JIT GC" << VAR(need) << VAR(reclaimed);
+  writeStoreMeta(fh, metaP, m);
+  if (fh->gcWalk_) fh->postGcTurn();
   if (m.total_bytes + addBytes > cap) return CES_ERROR_STORE_FULL;
   return CES_OK;
 }
@@ -4415,7 +4445,7 @@ SealOutcome sealCasCore(CesServer* server, const std::string& sourceName,
   // Create fresh ownerless CAS entry with a brand-new program account (never
   // share program_pubkey with the staging file!). Persist and fsync the sidecar
   // BEFORE transferring balance so a crash never strands funds in an unpersisted
-  // key; `dstGuard` keeps gcReclaim away from the path until return.
+  // key; `dstGuard` keeps the GC away from the path until return.
   ces::KeyPair kp = ces::KeyPair::generate();
   minx::Hash dstProg = kp.getPublicKeyAsHash();
   minx::Hash dstPriv = kp.getPrivateKey();
@@ -4706,7 +4736,7 @@ HeadPutOutcome headPutCore(CesServer* server, const std::string& name,
     std::lock_guard lk(fh->storeMetaMutex_);
     uint8_t capRc = checkCapAndMaybeGc(
         server, cfg.cesFileStoreDir, cfg.cesFileStoreMaxBytes,
-        cfg.feeFileRent, static_cast<uint64_t>(sizeDelta));
+        static_cast<uint64_t>(sizeDelta));
     if (capRc != CES_OK) {
       billQueryOnly();
       return { capRc, false, 0, 0 };
@@ -4961,6 +4991,23 @@ void FileHandler::stop() {
   // mutation already flushed, so the flush here is belt-and-braces.
   std::lock_guard<std::mutex> lk(kv_->mutex);
   kv_->clearAllLocked();
+}
+
+void FileHandler::postGcTurn() {
+  CesServer* server = server_;
+  if (auto ex = server->_rpcTaskIOExecutor())
+    boost::asio::post(ex, [server]() {
+      FileHandler* fh = server->fileHandler();
+      if (!fh || fh->stopped_.load()) return;
+      std::lock_guard lk(fh->storeMetaMutex_);
+      if (!fh->gcWalk_) return;
+      try {
+        gcTurn(server, fh->gcTurn_);
+      } catch (const std::exception& e) {
+        LOGWARNING << "file-store: GC pass ended" << SVAR(e.what());
+      }
+      if (fh->gcWalk_) fh->postGcTurn();
+    });
 }
 
 void FileHandler::cesplexInfo(
@@ -5402,7 +5449,7 @@ bool FileHandler::debitBalance(const std::string& name, uint64_t amount,
   }
 
   // A service stays, and the compute supervisor ends its Activation only.
-  // Its shell rent removes it later (chargeRentOrDelete, gcReclaim).
+  // Its shell rent removes it later (chargeRentOrDelete, gcTurn).
   if (sc.type == kFileTypeService) {
     const ServiceDebit d = debitServiceWallet(
         server, sc, amount, serviceComputeReserve(), collectPartial);
@@ -6385,7 +6432,7 @@ size_t FileHandler::sweepQuarantine() {
     }
     if (!ttlDead && !rentDead) continue;
 
-    // A ban under /p/cas/ or /p/key/ stays until the TTL, as in gcReclaim. When
+    // A ban under /p/cas/ or /p/key/ stays until the TTL, as in gcTurn. When
     // only its rent ran out, the content goes and the sidecar stays.
     if (!ttlDead && isReservedPublicPath(name)) {
       std::error_code rmec;

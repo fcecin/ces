@@ -18,6 +18,7 @@
 #include <ces/l2/file_client.h>
 #include <ces/l2/file_handler.h>
 #include <ces/util/rent_index.h>
+#include <ces/util/sync_call.h>
 
 #include <boost/test/unit_test.hpp>
 #include <toml++/toml.hpp>
@@ -25,7 +26,9 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <string>
+#include <vector>
 
 #include <sys/stat.h>
 
@@ -552,6 +555,73 @@ BOOST_AUTO_TEST_CASE(Gc_RemovesAllBrokeFiles) {
   CES_CHECK_OK(create(home + "big", big, upfrontAt(big, 10000) + 1000));
   CesFileClient::StatInfo info;
   CES_CHECK_OK(stat(home + "d", info));   // it can pay, so it stays
+}
+
+// The GC of a store with many files works in turns, and the other work of the rpc
+// thread goes on between them. In the end each file that cannot pay is gone.
+BOOST_AUTO_TEST_CASE(Gc_WorksInTurns) {
+  fh()->_testPinRentBp(10000);
+  const std::string home = "/h/" + ownerKey.getPublicKeyHexStr() + "/";
+  const uint64_t hour = rentFor(kMiB, 10000, kHourUs);
+  std::vector<std::string> broke;
+  for (int i = 0; i < 6; ++i) {
+    broke.push_back(home + "f" + std::to_string(i));
+    CES_REQUIRE_OK(create(broke.back(), kMiB, upfrontAt(kMiB, 10000) + hour));
+    ageFile(broke.back(), 2 * kHourUs, 10000);   // it can pay one hour of two
+  }
+  auto left = [&] {
+    size_t n = 0;
+    for (const auto& f : broke) n += fs::exists(sidecarOf(f)) ? 1 : 0;
+    return n;
+  };
+  // A turn takes one entry of the directory.
+  fh()->gcFirstTurn_ = fh()->gcTurn_ = std::chrono::milliseconds(0);
+
+  FileExecReq r;   // a CREATE larger than the cap
+  std::memcpy(r.ownerPubkey.data(), ownerKey.getPublicKeyAsHash().data(), 32);
+  r.sourceName = "/s/x.lua";
+  r.verb = 0x01;
+  r.name = home + "big";
+  r.size = 64 * kMiB;
+  auto ex = server->_rpcTaskIOExecutor();
+  std::promise<uint8_t> answer;
+  std::promise<size_t> between;
+  boost::asio::post(ex, [&] {
+    fh()->exec(r, [&](FileExecResp out) { answer.set_value(out.status); }, ex);
+    boost::asio::post(ex, [&] { between.set_value(left()); });
+  });
+  BOOST_CHECK_EQUAL(answer.get_future().get(), CES_ERROR_STORE_FULL);
+  BOOST_CHECK_GT(between.get_future().get(), 0u);
+  while (runSync(ex, [&] { return fh()->gcWalk_ != nullptr; })) {}
+  BOOST_CHECK_EQUAL(left(), 0u);
+}
+
+// The directory of a service that the GC removes can be in the listing of its walk
+// already. The walk goes on after it.
+BOOST_AUTO_TEST_CASE(Gc_GoesOnAfterARemovedService) {
+  const std::string home = "/h/" + ownerKey.getPublicKeyHexStr() + "/";
+  const std::string code = home + "code.lua";
+  CES_REQUIRE_OK(create(code, 1, 1'000'000));
+  std::vector<std::string> broke;
+  auto ex = server->_rpcTaskIOExecutor();
+  for (int i = 0; i < 12; ++i) {
+    FileHandler::ServiceCreateReq r;
+    r.path = home + "s" + std::to_string(i);
+    r.codePath = code;
+    r.initialDeposit = 1000;
+    r.signer = ces::PublicKey(ownerKey.getPublicKeyAsHash());
+    r.reqSigHash = 1 + i;
+    std::promise<uint8_t> made;
+    fh()->createService(
+        r, [&](FileHandler::ServiceCreateResp out) { made.set_value(out.status); }, ex);
+    CES_REQUIRE_OK(made.get_future().get());
+    broke.push_back(r.path);
+  }
+  for (const auto& f : broke) ageFile(f, 24 * kHourUs, 10000);   // 4096 raw
+
+  BOOST_CHECK_EQUAL(create(home + "big", 64 * kMiB, 0), CES_ERROR_STORE_FULL);
+  while (runSync(ex, [&] { return fh()->gcWalk_ != nullptr; })) {}
+  for (const auto& f : broke) BOOST_CHECK(!fs::exists(sidecarOf(f)));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

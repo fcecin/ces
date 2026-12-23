@@ -21,6 +21,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -217,6 +218,8 @@ struct AdminFileInfo {
 // where the logkv store type is visible; the handler holds it by pointer so
 // this header stays free of logkv.
 struct FileKvCache;
+// A walk over the sidecars of the store that can stop and go on later.
+struct StoreWalk;
 
 class FileHandler : public CesPlexHandler {
 public:
@@ -559,6 +562,14 @@ public:
   // a new price in the config settles at the start. -1: none saved. Written under
   // storeMetaMutex_.
   int64_t rentFee_ = -1;
+  // The GC pass that runs now, or null. It works in turns, with the other work of
+  // rpcTaskIO_ between them. The first turn is in the request that found the store
+  // full. Under storeMetaMutex_.
+  std::unique_ptr<StoreWalk> gcWalk_;
+  std::chrono::milliseconds gcFirstTurn_{500};
+  std::chrono::milliseconds gcTurn_{20};
+  // Post the next turn. The caller holds storeMetaMutex_.
+  void postGcTurn();
 
 private:
   // The price of a kv sweep at `nowUs`. The next sweep counts from there.
