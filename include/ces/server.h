@@ -1424,6 +1424,12 @@ public:
       if (p.ckey == ckey) { p.verified = v; return true; }
     return false;
   }
+  // Test hook: the ban of `ckey` is over, and its entry is still in the table.
+  void _testEndBan(const minx::Hash& ckey) {
+    std::lock_guard<std::mutex> lock(peerTableMutex_);
+    for (auto& p : peerTable_)
+      if (p.ckey == ckey && p.bannedUntil != 0) p.bannedUntil = 1;
+  }
   // Test hook: count one packet of `addr` in the spam filter of the main port, as
   // MINX does. True when the block of `addr` has no budget left.
   bool _testCountSpam(const boost::asio::ip::address& addr) {

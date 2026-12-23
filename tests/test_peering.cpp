@@ -2587,6 +2587,28 @@ BOOST_AUTO_TEST_CASE(ABannedPeerIsNotAddedAgain) {
   bfs::remove_all(dir, ec);
 }
 
+// A ban that is over counts as none, also while its entry is still in the table.
+BOOST_AUTO_TEST_CASE(ANewBanHoldsAfterTheOldOneEnded) {
+  bfs::path dir = makeUniqueTempDir("ces_ban_twice");
+  minx::Hash priv; priv.fill(0xD9);
+  {
+    CesServer srv(makePeeringConfig(dir, priv));   // no miner runs and removes the entry
+    minx::Hash bad; bad.fill(0x53);
+    srv._upsertPeerForTest(bad, "10.0.2.3:5000", 100);
+    const auto banned = [&] {
+      return srv._peerSnapshot().at(0).bannedUntil > minx::getSecsSinceEpoch();
+    };
+    srv.banPeer(bad);
+    BOOST_REQUIRE(banned());
+    srv._testEndBan(bad);
+    BOOST_REQUIRE(!banned());
+    srv.banPeer(bad);
+    BOOST_CHECK(banned());
+  }
+  boost::system::error_code ec;
+  bfs::remove_all(dir, ec);
+}
+
 // A key that the operator removed stays refused over a restart, until he takes it back.
 BOOST_AUTO_TEST_CASE(ARemovedPeerStaysRefused) {
   bfs::path dir = makeUniqueTempDir("ces_refused");

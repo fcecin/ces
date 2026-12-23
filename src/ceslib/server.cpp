@@ -7951,8 +7951,11 @@ void CesServer::banPeer(const minx::Hash& ckey) {
     std::lock_guard lock(peerTableMutex_);
     for (auto& p : peerTable_) {
       if (p.ckey != ckey) continue;
-      if (p.bannedUntil == 0) {
-        p.bannedUntil = minx::getSecsSinceEpoch() + cfg_.peerBanSecs;
+      // A ban that is over counts as none. Its entry stays here until the next
+      // round of the peer miner.
+      const uint64_t now = minx::getSecsSinceEpoch();
+      if (now >= p.bannedUntil) {
+        p.bannedUntil = now + cfg_.peerBanSecs;
         banned = true;
       }
       break;
