@@ -440,6 +440,112 @@ BOOST_AUTO_TEST_CASE(ForeignCodeAutoPinRejectsTampering) {
   cc.disconnect();
 }
 
+// A service with --unpin follows the code of one author. A file that somebody else puts
+// at the path later does not run.
+BOOST_AUTO_TEST_CASE(AnUnpinnedServiceFollowsOneAuthor) {
+  auto text = [](const std::string& word) {
+    return "function on_l2call() return '" + word + "' end\nces.run()\n";
+  };
+  const std::string code = "/p/follow.lua";
+  uploadFile(bob, code, text("one"));
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", rpcPort, alice));
+  CesComputeClient::ServiceCreateParams p;
+  p.path = "follower@alice";
+  p.codePath = code;
+  p.unpinCode = true;
+  p.initialDeposit = 20'000'000;
+  CesComputeClient::ServiceCreateResult cr;
+  CES_REQUIRE_OK(cc.serviceCreate(p, cr));
+  BOOST_CHECK(!isNonZero(cr.codeSha256));
+  auto call = [&](std::string& said) {
+    ces::Bytes rep;
+    const uint8_t rc = cc.callByName(p.path, 0, {}, rep);
+    said = strOf(rep);
+    return rc;
+  };
+  std::string said;
+  CES_CHECK_OK(call(said));
+  BOOST_CHECK_EQUAL(said, "one");
+
+  // The next version of the author runs at the next start.
+  overwriteFile(bob, code, text("two"));
+  stopService(cc, p.path);
+  CES_CHECK_OK(call(said));
+  BOOST_CHECK_EQUAL(said, "two");
+  stopService(cc, p.path);
+
+  // The author removes the file, and a stranger takes the path.
+  CesFileClient fc;
+  CES_REQUIRE_OK(fc.connect("127.0.0.1", rpcPort, bob));
+  uint64_t refunded = 0;
+  CES_REQUIRE_OK(fc.deleteFile(code, refunded));
+  fc.disconnect();
+  uploadFile(visitor, code, text("stranger"));
+  CES_CHECK_RC_EQ(call(said), CES_ERROR_COMPUTE_CODE_MISMATCH);
+
+  // Only the owner of the service can choose the new author.
+  CesComputeClient::ServiceUpdateParams up;
+  up.target = p.path;
+  up.unpinCode = true;
+  CesComputeClient::ServiceUpdateResult ur;
+  CES_REQUIRE_OK(cc.serviceUpdate(up, ur));
+  CES_CHECK_OK(call(said));
+  BOOST_CHECK_EQUAL(said, "stranger");
+  cc.disconnect();
+}
+
+// The sidecar of a service from an older version has no author of the code. The first
+// start of this version writes it.
+BOOST_AUTO_TEST_CASE(AnOlderServiceFollowsTheAuthorThatItHasAtTheStart) {
+  const std::string code = "/p/older.lua", target = "older@alice";
+  uploadFile(bob, code, "function on_l2call() return 'bob' end\nces.run()\n");
+  auto connect = [&](CesComputeClient& cc) {
+    CES_REQUIRE_OK(cc.connect("127.0.0.1", rpcPort, alice));
+  };
+  {
+    CesComputeClient cc;
+    connect(cc);
+    CesComputeClient::ServiceCreateParams p;
+    p.path = target;
+    p.codePath = code;
+    p.unpinCode = true;
+    p.initialDeposit = 20'000'000;
+    CesComputeClient::ServiceCreateResult cr;
+    CES_REQUIRE_OK(cc.serviceCreate(p, cr));
+    cc.disconnect();
+  }
+  restart([&] {
+    const fs::path file = sidecarOf(home(alice) + "older");
+    std::string text, line;
+    size_t gone = 0;
+    std::ifstream in(file);
+    while (std::getline(in, line)) {
+      if (line.rfind("service_code_author", 0) == 0) ++gone;
+      else text += line + "\n";
+    }
+    in.close();
+    BOOST_REQUIRE_EQUAL(gone, 1u);
+    std::ofstream(file) << text;
+  });
+
+  CesComputeClient cc;
+  connect(cc);
+  ces::Bytes rep;
+  CES_CHECK_OK(cc.callByName(target, 0, {}, rep));
+  BOOST_CHECK_EQUAL(strOf(rep), "bob");
+  stopService(cc, target);
+
+  CesFileClient fc;
+  CES_REQUIRE_OK(fc.connect("127.0.0.1", rpcPort, bob));
+  uint64_t refunded = 0;
+  CES_REQUIRE_OK(fc.deleteFile(code, refunded));
+  fc.disconnect();
+  uploadFile(visitor, code, "function on_l2call() return 'stranger' end\nces.run()\n");
+  CES_CHECK_RC_EQ(cc.callByName(target, 0, {}, rep), CES_ERROR_COMPUTE_CODE_MISMATCH);
+  cc.disconnect();
+}
+
 BOOST_AUTO_TEST_CASE(UpgradePreservesKvAndWalletAndGlobalName) {
   const std::string v1 = R"lua(
 function on_l2call()

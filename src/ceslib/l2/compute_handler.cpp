@@ -6777,8 +6777,11 @@ void ComputeHandler::ensureServiceRunning(
     if (done) done(CES_ERROR_COMPUTE_CODE_MISMATCH, 0);
     return;
   }
-  if (!meta.hasCodePin && codeOwner != meta.ownerPubkey &&
-      !meta.allowForeignUnpinned) {
+  // A service with --unpin follows one author. A new file of somebody else at the same
+  // path is not that code. An older sidecar names no author.
+  const bool follows = meta.allowForeignUnpinned &&
+      (meta.codeAuthor == codeOwner || meta.codeAuthor == std::array<uint8_t, 32>{});
+  if (!meta.hasCodePin && codeOwner != meta.ownerPubkey && !follows) {
     if (done) done(CES_ERROR_COMPUTE_CODE_MISMATCH, 0);
     return;
   }

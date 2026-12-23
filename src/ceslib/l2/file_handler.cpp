@@ -763,6 +763,7 @@ struct Sidecar {
   std::string service_code_path;
   std::array<uint8_t, 32> service_code_sha256{}; // all-zero = unpinned
   bool service_allow_foreign_unpinned = false;
+  std::array<uint8_t, 32> service_code_author{}; // whose code that is
   uint8_t service_wake_policy =
       static_cast<uint8_t>(ServiceWakePolicy::WakeOnCall);
   uint32_t service_idle_sleep_s = kDefaultServiceIdleSleepS;
@@ -1001,6 +1002,7 @@ ServiceMeta sidecarToServiceMeta(const Sidecar& s) {
   m.isService = (s.type == kFileTypeService);
   m.hasCodePin = isNonZero32(s.service_code_sha256);
   m.allowForeignUnpinned = s.service_allow_foreign_unpinned;
+  m.codeAuthor = s.service_code_author;
   m.started = s.service_started;
   return m;
 }
@@ -1076,6 +1078,8 @@ bool writeSidecar(const std::filesystem::path& path, const Sidecar& s) {
     }
     if (s.service_allow_foreign_unpinned) {
       tbl.insert_or_assign("service_allow_foreign_unpinned", true);
+      tbl.insert_or_assign("service_code_author",
+                           hexOf(s.service_code_author.data(), s.service_code_author.size()));
     }
     tbl.insert_or_assign("service_wake_policy",
                          static_cast<int64_t>(s.service_wake_policy));
@@ -1210,6 +1214,10 @@ bool readSidecar(const std::filesystem::path& path, Sidecar& s) {
     }
     s.service_allow_foreign_unpinned =
         tbl["service_allow_foreign_unpinned"].value_or<bool>(false);
+    std::string authorHex;
+    if (getStr("service_code_author", authorHex) &&
+        !hexTo(authorHex, s.service_code_author.data(), s.service_code_author.size()))
+      return false;
     uint64_t wp = 0, idleS = kDefaultServiceIdleSleepS, tier = 0, memMax = 0;
     if (getU64("service_wake_policy", wp))
       s.service_wake_policy = static_cast<uint8_t>(wp);
@@ -2156,6 +2164,7 @@ struct ServiceSidecarInit {
   std::string codePath;
   std::array<uint8_t, 32> codeSha256{};
   bool allowForeignUnpinned = false;
+  std::array<uint8_t, 32> codeAuthor{};
   uint8_t wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::WakeOnCall);
   uint32_t idleSleepS = kDefaultServiceIdleSleepS;
   uint8_t tier = static_cast<uint8_t>(ServiceTier::Micro);
@@ -2256,6 +2265,7 @@ CreateOutcome createCore(CesServer* server, const std::string& name,
     s.service_code_path = svcInit->codePath;
     s.service_code_sha256 = svcInit->codeSha256;
     s.service_allow_foreign_unpinned = svcInit->allowForeignUnpinned;
+    s.service_code_author = svcInit->codeAuthor;
     s.service_wake_policy = svcInit->wakePolicy;
     s.service_idle_sleep_s = svcInit->idleSleepS;
     s.service_tier = svcInit->tier;
@@ -7120,6 +7130,17 @@ void FileHandler::startupReconcile() {
   std::unordered_set<std::string> preserveBakPrefixes;
   walkFileStore(dir, [&](const std::filesystem::path& sp,
                          const std::filesystem::path& cp, Sidecar& s) {
+    // A service from an older version does not say whose code it follows. Write
+    // down whose code it is now.
+    if (s.type == kFileTypeService && s.service_allow_foreign_unpinned &&
+        !isNonZero32(s.service_code_author)) {
+      Sidecar code{};
+      if (readSidecar(resolveSidecarPath(dir, s.service_code_path), code) &&
+          isNonZero32(code.owner_pubkey)) {
+        s.service_code_author = code.owner_pubkey;
+        writeSidecar(sp, s);
+      }
+    }
     // Evict any pre-upgrade squatted/unsealed files under /p/cas/ or /p/key/
     // on startup (refunding owner balance) while keeping quarantined evidence.
     if (!s.quarantined && isReservedPublicPath(s.name)) {
@@ -7668,6 +7689,7 @@ void FileHandler::createService(ServiceCreateReq req,
         init.codeSha256 = effectivePin;
         init.allowForeignUnpinned =
             (!isNonZero32(effectivePin) && codeOwner != callerArr && req.unpinCode);
+        init.codeAuthor = codeOwner;
         init.wakePolicy = req.wakePolicy;
         init.idleSleepS = req.idleSleepS;
         init.tier = req.tier;
@@ -7736,11 +7758,13 @@ FileHandler::ServiceUpdateResp FileHandler::updateService(
   }
   std::array<uint8_t, 32> newCodeSha = sc.service_code_sha256;
   bool newAllowForeignUnpinned = sc.service_allow_foreign_unpinned;
+  std::array<uint8_t, 32> newCodeAuthor = sc.service_code_author;
   if (req.updateCode || req.updateCodeSha256 || req.pinCode || req.unpinCode) {
     std::array<uint8_t, 32> actualSha{};
     std::array<uint8_t, 32> codeOwner{};
     uint8_t codeRc = codeSha256(newCodePath, sc.owner_pubkey, actualSha, &codeOwner);
     if (codeRc != CES_OK) { resp.status = codeRc; return resp; }
+    newCodeAuthor = codeOwner;
     if (req.updateCodeSha256 && isNonZero32(req.codeSha256)) {
       if (req.codeSha256 != actualSha) {
         resp.status = CES_ERROR_COMPUTE_CODE_MISMATCH;
@@ -7781,6 +7805,7 @@ FileHandler::ServiceUpdateResp FileHandler::updateService(
     sc.service_code_path = newCodePath;
     sc.service_code_sha256 = newCodeSha;
     sc.service_allow_foreign_unpinned = newAllowForeignUnpinned;
+    sc.service_code_author = newCodeAuthor;
     if (req.updateWakePolicy) sc.service_wake_policy = req.wakePolicy;
     if (sc.service_wake_policy != static_cast<uint8_t>(ServiceWakePolicy::Manual))
       sc.service_started = false;

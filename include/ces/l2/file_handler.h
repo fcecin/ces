@@ -109,6 +109,7 @@ struct ServiceMeta {
   bool isService = false;                // true iff sidecar type == kFileTypeService
   bool hasCodePin = false;               // true iff codeSha256 is non-zero
   bool allowForeignUnpinned = false;     // true iff owner explicitly unpinned foreign codePath
+  std::array<uint8_t, 32> codeAuthor{};  // whose code that is
   bool started = false;                  // see FileHandler::setServiceStarted
 };
 
