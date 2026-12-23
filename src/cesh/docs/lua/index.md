@@ -71,6 +71,7 @@ second that the program runs, and for what the program does.
 - [Buckets](buckets.md): `ces.bucket_new`, a cache that forgets after a time.
 - [Credits](credits.md): the program's balance, `ces.transfer`, and credit to other servers.
 - [Other servers](servers.md): files, programs and accounts on other servers, as the program's key.
+- [Gossip](gossip.md): `ces.gossip.send` and `on_gossip`, short messages to the programs of many servers.
 - [Language model](think.md): `ces.think` and `ces.think_client`.
 - [Signatures and randomness](crypto.md): `ces.sign`, `ces.verify`, `ces.sha256` and `ces.random_bytes`.
 - [Keys and server facts](info.md): the program's keys, key names and facts about the server.

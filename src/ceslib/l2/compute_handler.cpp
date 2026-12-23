@@ -7076,16 +7076,14 @@ void ComputeHandler::routePeerMsg(const std::string& service, const minx::Hash& 
                                          body.data(), body.size()));
 }
 
-void ComputeHandler::deliverGossip(const minx::Hash& author,
-                                 const minx::Hash& sender,
+void ComputeHandler::deliverGossip(const minx::Hash& sender,
                                  const minx::Hash& msgId,
                                  const minx::Hash& dest,
                                  const uint8_t* msg, std::size_t len) {
   if (instances_.empty()) return;
-  // Body: [32 author][32 sender][32 msgId][32 dest][u32 BE len][len bytes].
+  // Body: [32 sender][32 msgId][32 dest][u32 BE len][len bytes].
   ces::Bytes body;
-  body.reserve(4 * sizeof(minx::Hash) + sizeof(uint32_t) + len);
-  body.insert(body.end(), author.begin(), author.end());
+  body.reserve(3 * sizeof(minx::Hash) + sizeof(uint32_t) + len);
   body.insert(body.end(), sender.begin(), sender.end());
   body.insert(body.end(), msgId.begin(), msgId.end());
   body.insert(body.end(), dest.begin(), dest.end());

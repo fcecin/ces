@@ -3632,13 +3632,13 @@ void drain_conn_advance(Isolate* iso, StepBudget& step) {
 }
 
 void drain_gossip(Isolate* iso) {
-  constexpr size_t H = 4 * WIRE_KEY_LEN + 4;
+  constexpr size_t H = 3 * WIRE_KEY_LEN + 4;
   // The messages above the limit of tasks wait in the queue, which drops when full.
   while (iso->gossip_ready() && !iso->dead) {
     Frame f = std::move(iso->gossip_q.front());
     iso->gossip_q.pop_front();
     if (f.body.size() < H) continue;
-    uint32_t mlen = get_u32(f.body.data() + 4 * WIRE_KEY_LEN);
+    uint32_t mlen = get_u32(f.body.data() + 3 * WIRE_KEY_LEN);
     if (f.body.size() < H + mlen) continue;
     protected_run(iso, [&](lua_State* mainL) {
       rawget_global(mainL, "on_gossip");
@@ -3649,14 +3649,12 @@ void drain_gossip(Isolate* iso) {
       lua_xmove(mainL, co, 1);
       const uint8_t* b = f.body.data();
       lua_pushlstring(co, reinterpret_cast<const char*>(b + H), mlen);
-      lua_createtable(co, 0, 4);
+      lua_createtable(co, 0, 3);
       lua_pushlstring(co, reinterpret_cast<const char*>(b + 0 * WIRE_KEY_LEN), WIRE_KEY_LEN);
-      lua_setfield(co, -2, "author");
-      lua_pushlstring(co, reinterpret_cast<const char*>(b + 1 * WIRE_KEY_LEN), WIRE_KEY_LEN);
       lua_setfield(co, -2, "sender");
-      lua_pushlstring(co, reinterpret_cast<const char*>(b + 2 * WIRE_KEY_LEN), WIRE_KEY_LEN);
+      lua_pushlstring(co, reinterpret_cast<const char*>(b + 1 * WIRE_KEY_LEN), WIRE_KEY_LEN);
       lua_setfield(co, -2, "msgid");
-      lua_pushlstring(co, reinterpret_cast<const char*>(b + 3 * WIRE_KEY_LEN), WIRE_KEY_LEN);
+      lua_pushlstring(co, reinterpret_cast<const char*>(b + 2 * WIRE_KEY_LEN), WIRE_KEY_LEN);
       lua_setfield(co, -2, "dest");
       iso->ready.push_back({co, 2, true});
     });

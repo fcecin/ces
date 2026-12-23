@@ -972,9 +972,10 @@ void install_ces_api(lua_State* L) {
 
   // ces.gossip — flood/route messaging over the server mesh. send(msg, budget
   // [, dest]) originates a flood; inbound is delivered by calling the program's
-  // global on_gossip(msg, {author,sender,msgid,dest}) if it defined one. A node
+  // global on_gossip(msg, {sender,msgid,dest}) if it defined one. A node
   // delivers its own originated gossip to its own programs too, so local
-  // extensions stay in step with the swarm.
+  // extensions stay in step with the swarm. `sender` is the last hop, not the
+  // writer: a program that must know the writer looks for a signature in the message.
   lua_newtable(L);
   lua_pushcfunction(L, guarded<lua_ces_gossip_send>);
   lua_setfield(L, -2, "send");

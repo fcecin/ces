@@ -401,17 +401,17 @@ static void resume_coro(lua_State* mainL, lua_State* co, int nargs) {
 
 // Dispatch each pending inbound gossip as its own handler coroutine (like
 // ces.spawn), if the program defined a global on_gossip. Frame body:
-//   [32 author][32 sender][32 msgId][32 dest][u32 len][msg]
-// The handler runs on_gossip(msg, {author, sender, msgid, dest}); frames are
+//   [32 sender][32 msgId][32 dest][u32 len][msg]
+// The handler runs on_gossip(msg, {sender, msgid, dest}); frames are
 // independent, so unlike conn there is no per-key ordering to preserve. No
 // on_gossip => the program just doesn't receive gossip.
 static void drain_gossip(lua_State* mainL) {
-  constexpr size_t H = 4 * WIRE_KEY_LEN + sizeof(uint32_t);
+  constexpr size_t H = 3 * WIRE_KEY_LEN + sizeof(uint32_t);
   while (gossip_ready()) {
     Frame f = std::move(g_gossip_q.front());
     g_gossip_q.pop_front();
     if (f.body.size() < H) continue;
-    uint32_t mlen = get_u32(f.body.data() + 4 * WIRE_KEY_LEN);
+    uint32_t mlen = get_u32(f.body.data() + 3 * WIRE_KEY_LEN);
     if (f.body.size() < H + mlen) continue;
 
     lua_getglobal(mainL, "on_gossip");
@@ -425,14 +425,12 @@ static void drain_gossip(lua_State* mainL) {
 
     const uint8_t* b = f.body.data();
     lua_pushlstring(co, reinterpret_cast<const char*>(b + H), mlen);  // arg1: msg
-    lua_createtable(co, 0, 4);                                        // arg2: meta
+    lua_createtable(co, 0, 3);                                        // arg2: meta
     lua_pushlstring(co, reinterpret_cast<const char*>(b + 0 * WIRE_KEY_LEN),
-                    WIRE_KEY_LEN); lua_setfield(co, -2, "author");
-    lua_pushlstring(co, reinterpret_cast<const char*>(b + 1 * WIRE_KEY_LEN),
                     WIRE_KEY_LEN); lua_setfield(co, -2, "sender");
-    lua_pushlstring(co, reinterpret_cast<const char*>(b + 2 * WIRE_KEY_LEN),
+    lua_pushlstring(co, reinterpret_cast<const char*>(b + 1 * WIRE_KEY_LEN),
                     WIRE_KEY_LEN); lua_setfield(co, -2, "msgid");
-    lua_pushlstring(co, reinterpret_cast<const char*>(b + 3 * WIRE_KEY_LEN),
+    lua_pushlstring(co, reinterpret_cast<const char*>(b + 2 * WIRE_KEY_LEN),
                     WIRE_KEY_LEN); lua_setfield(co, -2, "dest");
     g_ready.push_back({co, 2});
   }

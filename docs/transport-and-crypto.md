@@ -124,7 +124,7 @@ The server looks up the account by the first 8 bytes of the key, then checks the
 
 **Application datagrams.** A client can send an unsigned datagram to a program on the main port (`CES_APP_COMPUTE_MSG`). It needs no ticket. The server tells the program a sender: the key whose presence is at that address and port. A program can send an unsigned datagram to the presence address of a key (`ces.client_send`), and the client accepts it by its source address only. So this sender is a claim about an address only, and a program must not give a right to it.
 
-**Gossip.** Servers pass `CES_GOSSIP` messages along. Each hop signs again, so a message proves its last sender only, and its author field has no signature. A message id in a bounded cache stops repeats. The receiver also checks `serverId`, the time, and the signatures that it charged, as for the other `CES_NONCELESS` requests. The cutoff after a restart does not cover gossip (section 13).
+**Gossip.** Servers pass `CES_GOSSIP` messages along. Each hop signs again, so a message proves its last sender only, and its author field has no signature. A program gets the last sender and no author, so a program that must know the author looks for a signature in the message. A message id in a bounded cache stops repeats. The receiver also checks `serverId`, the time, and the signatures that it charged, as for the other `CES_NONCELESS` requests. The cutoff after a restart does not cover gossip (section 13).
 
 **Autoexec.** A server can keep a signed `CES_RUN_ASSET` request and run it at each boot, with no nonce and no time check. This is a deliberate exception to rule 3. The request is public. `cesh` signs it with a time of the day before, so the main port refuses a copy of it.
 
@@ -285,7 +285,7 @@ These effects reach past one channel:
 - A MINX ticket is not tied to an address in the reference implementation. A CES server ties its own tickets (section 3). Another MINX node does not.
 - Forged first contacts can fill the spam budget of an address block (section 11).
 - The spent proofs of work are in memory, and the default `pow_delay` is 0, so a spent solution is good again after a restart.
-- The author field of a gossip has no signature (section 5).
+- The author field of a gossip has no signature. The servers pass it on, and nothing uses it (section 5).
 - After a restart, a copy of a signed hop that is less than one hour old debits its sender one more time (section 5).
 - Autoexec runs a stored signed request at each boot, with no nonce and no time check (section 5).
 - `HDATA` is not compared with the data of a `PROVE_WORK`, so a party on the path can change a peer advertisement (section 3).

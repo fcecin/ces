@@ -12,7 +12,8 @@ order: 11
 | `ces.random_bytes(n)` | `n` random bytes (1 to 256) for keys, dice and draws |
 
 Anyone can check what a program signs with `ces.program_pubkey()`, also
-other programs and people who are not on the server.
+other programs and people who are not on the server. [Gossip](gossip.md) has
+an example with a signed message to the programs of other servers.
 
 Never sign bytes that another person chose alone. The key of `ces.sign` is
 the key of the program's account, and a payment is a signature over the bytes

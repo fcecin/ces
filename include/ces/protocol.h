@@ -231,8 +231,9 @@ struct CesCrossTransferResult {
 // Re-signed each hop: originId is the immediate sender (the client at hop 0,
 // the relaying server after), serverId binds this copy to its next-hop
 // recipient. authorId and msgId are the original broadcaster and a dedup id,
-// carried unchanged across hops; budget decrements per hop. dest all-zero =
-// broadcast to everyone, otherwise a targeted route.
+// carried unchanged across hops. No signature covers the author: it is a claim
+// of the first sender, and programs do not get it. budget decrements per hop.
+// dest all-zero = broadcast to everyone, otherwise a targeted route.
 struct CesGossip {
   Hash originId;
   HashPrefix serverId{};

@@ -2055,9 +2055,10 @@ private:
   // Deliver a gossip to local compute programs (on_gossip). Hops onto
   // rpcTaskIO_ (the compute supervisor thread). Called for received and
   // self-originated gossip, so local programs see this node's own messages.
-  void deliverGossipLocal(const Hash& author, const Hash& sender,
-                          const Hash& msgId, const Hash& dest,
-                          const ces::Bytes& msg);
+  // `sender` is the last hop. Programs do not get the author, a claim that no
+  // signature covers.
+  void deliverGossipLocal(const Hash& sender, const Hash& msgId,
+                          const Hash& dest, const ces::Bytes& msg);
 
   // NONCELESS resolution, shared by the two time-boxed escape-hatch ops
   // (CES_OPEN_TRANSFER and CES_RUN_ASSET). Validates the dedup time window +

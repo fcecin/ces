@@ -232,9 +232,8 @@ public:
   // Deliver a flooded gossip message to EVERY local compute instance (each
   // child calls its program's on_gossip handler if defined). Must run on the
   // compute supervisor thread (rpcTaskIO_).
-  void deliverGossip(const minx::Hash& author, const minx::Hash& sender,
-                     const minx::Hash& msgId, const minx::Hash& dest,
-                     const uint8_t* msg, std::size_t len);
+  void deliverGossip(const minx::Hash& sender, const minx::Hash& msgId,
+                     const minx::Hash& dest, const uint8_t* msg, std::size_t len);
 
   // SYS_L2_CALL delivery: route the paid call into the target live instance
   // (blob = [u64 pid BE][payload]) via TAG_L2_CALL_IN. The child asks to start it

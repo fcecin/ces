@@ -7337,8 +7337,7 @@ void CesServer::handleGossip(const CesGossip& req, const SockAddr& addr,
                 << VAR(toSelf);
         gossipSeen_.put(mid, GossipCharge{senderPfx, skim});
         recordDedup(sigHash);
-        deliverGossipLocal(req.authorId, req.originId, req.msgId, req.dest,
-                           req.msg);
+        deliverGossipLocal(req.originId, req.msgId, req.dest, req.msg);
         reply(CES_OK, skim);  // leg 1: sender mirrors only our skim
         return;
       }
@@ -7386,7 +7385,7 @@ void CesServer::handleGossip(const CesGossip& req, const SockAddr& addr,
     reply(CES_OK, charge);                       // leg 1
     LOGDEBUG << "gossip recv" << SVAR(minx::hashToString(req.msgId))
             << VAR(collectable) << VAR(skim) << VAR(plan.fanned) << VAR(charge);
-    deliverGossipLocal(req.authorId, req.originId, req.msgId, req.dest, req.msg);
+    deliverGossipLocal(req.originId, req.msgId, req.dest, req.msg);
     dispatchGossipFanout(req.authorId, req.msgId, req.dest, req.msg, plan);
   });
 }
@@ -7418,7 +7417,7 @@ uint64_t CesServer::originateGossip(const ces::Bytes& msg, uint64_t budget,
       return true;
     });
     if (sunk) {
-      deliverGossipLocal(authorId, authorId, msgId, dest, msg);
+      deliverGossipLocal(authorId, msgId, dest, msg);
       return budget;
     }
   }
@@ -7429,26 +7428,24 @@ uint64_t CesServer::originateGossip(const ces::Bytes& msg, uint64_t budget,
   FanoutPlan plan = computeGossipFanout(budget, /*excludeKey=*/Hash{});
   LOGDEBUG << "gossip originate" << SVAR(minx::hashToString(msgId))
           << VAR(budget) << VAR(plan.fanned);
-  deliverGossipLocal(authorId, authorId, msgId, dest, msg);
+  deliverGossipLocal(authorId, msgId, dest, msg);
   postLogic([this, authorId, msgId, dest, msg, plan]() {
     dispatchGossipFanout(authorId, msgId, dest, msg, plan);
   });
   return plan.fanned;
 }
 
-void CesServer::deliverGossipLocal(const Hash& author, const Hash& sender,
-                                   const Hash& msgId, const Hash& dest,
-                                   const ces::Bytes& msg) {
+void CesServer::deliverGossipLocal(const Hash& sender, const Hash& msgId,
+                                   const Hash& dest, const ces::Bytes& msg) {
   // The compute instance map lives on rpcTaskIO_; hop onto it. Copy the bytes
   // into a shared_ptr the closure owns. No-op when the rpc port (and thus
   // compute) is off.
   auto io = _rpcTaskIOExecutor();
   if (!io) return;
   auto m = std::make_shared<ces::Bytes>(msg);
-  boost::asio::post(io, [this, author, sender, msgId, dest, m]() {
+  boost::asio::post(io, [this, sender, msgId, dest, m]() {
     if (computeHandler_)
-      computeHandler_->deliverGossip(author, sender, msgId, dest,
-                                     m->data(), m->size());
+      computeHandler_->deliverGossip(sender, msgId, dest, m->data(), m->size());
   });
 }
 

@@ -1132,7 +1132,7 @@ BOOST_AUTO_TEST_CASE(GossipFloodIsBounded) {
   const ces::Bytes msg(1024, 'x');
   runSync(server->_rpcTaskIOExecutor(), [&] {
     for (int i = 0; i < 5000; ++i)
-      h->deliverGossip(key, key, key, key, msg.data(), msg.size());
+      h->deliverGossip(key, key, key, msg.data(), msg.size());
   });
   const size_t depth = h->testFloodDeliver(instId, 0);
   BOOST_CHECK_MESSAGE(depth > 0 && depth < 2000,
@@ -1255,7 +1255,7 @@ ces.run()
   for (int batch = 0; batch < 10; ++batch) {
     runSync(server->_rpcTaskIOExecutor(), [&] {
       for (int i = 0; i < 500; ++i)
-        h->deliverGossip(key, key, key, key, msg.data(), msg.size());
+        h->deliverGossip(key, key, key, msg.data(), msg.size());
     });
     // The program takes each batch before the next one (0 sends nothing).
     BOOST_REQUIRE(waitUntil([&] { return h->testFloodDeliver(pid, 0) == 0; }));
@@ -1350,7 +1350,7 @@ BOOST_AUTO_TEST_CASE(UnreadGossipDoesNotGrowTheProgram) {
   for (int i = 0; i < 15; ++i) {      // 15 MB
     runSync(server->_rpcTaskIOExecutor(), [&] {
       for (int j = 0; j < 1000; ++j)
-        h->deliverGossip(key, key, key, key, msg.data(), msg.size());
+        h->deliverGossip(key, key, key, msg.data(), msg.size());
     });
     // The server sheds nothing when each batch finds an empty queue.
     BOOST_REQUIRE(waitUntil([&] { return h->testOutboxBytes(instId) == 0; }));

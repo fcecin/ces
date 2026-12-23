@@ -628,7 +628,7 @@ ces.run()
       }));
       runSync(env.server->_rpcTaskIOExecutor(), [&] {
         const minx::Hash key{};
-        h->deliverGossip(key, key, key, key, nullptr, 0);
+        h->deliverGossip(key, key, key, nullptr, 0);
       });
       for (auto& t : threads) t.join();
       BOOST_TEST_MESSAGE("served " << served << ", busy " << busy);
@@ -1946,7 +1946,7 @@ ces.run()
     h->testMakeIdle(r.pid);
     runSync(env.server->_rpcTaskIOExecutor(), [&] {
       const minx::Hash key{};
-      h->deliverGossip(key, key, key, key, nullptr, 0);
+      h->deliverGossip(key, key, key, nullptr, 0);
     });
     BOOST_CHECK(waitUntil([&] { return running() == 0; }));
     h->testForceIdleCheck();
@@ -2131,7 +2131,7 @@ ces.run()
     runSync(env.server->_rpcTaskIOExecutor(), [&] {
       for (int i = 0; i < 100; ++i, ++n) {
         std::memcpy(msg.data(), &n, sizeof n);
-        h->deliverGossip(key, key, key, key, msg.data(), msg.size());
+        h->deliverGossip(key, key, key, msg.data(), msg.size());
       }
     });
     // The answer comes after the worker took them.

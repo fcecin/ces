@@ -568,10 +568,10 @@ BOOST_FIXTURE_TEST_CASE(AGossipOfAProgramPaysTheFee, LuaRpcFixture) {
   BOOST_CHECK_LT(cost, 1'000'000);
 }
 
-// Metadata integrity: on_gossip transfers ONLY when meta.author equals this
-// server's key (a server-originated gossip), the payload matches, and msgid/dest
-// are 32-byte strings. A pass means the {author,sender,msgid,dest} table arrived
-// intact, not just that the handler fired.
+// Metadata integrity: on_gossip transfers ONLY when meta.sender equals this
+// server's key (a server-originated gossip), the payload matches, msgid/dest
+// are 32-byte strings, and there is no author. A pass means the
+// {sender,msgid,dest} table arrived intact, not just that the handler fired.
 BOOST_FIXTURE_TEST_CASE(GossipMetadataDelivered, LuaRpcFixture) {
   KeyPair beacon;
   const auto beaconPk = beacon.getPublicKeyAsHash();
@@ -582,10 +582,10 @@ BOOST_FIXTURE_TEST_CASE(GossipMetadataDelivered, LuaRpcFixture) {
   const std::string path = "/h/" + ownerHex + "/gmeta.bin";
   const std::string src =
     "function on_gossip(msg, meta)\n"
-    "  if msg == 'tag' and meta.author == '"
+    "  if msg == 'tag' and meta.sender == '"
       + luaBytes(serverKey.data(), 32) + "'\n"
     "     and #meta.msgid == 32 and #meta.dest == 32\n"
-    "     and #meta.sender == 32 then\n"
+    "     and meta.author == nil then\n"
     "    ces.transfer('" + luaBytes(beaconPk.data(), 32) + "', 7)\n"
     "  end\n"
     "end\n"

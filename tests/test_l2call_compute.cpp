@@ -961,6 +961,63 @@ BOOST_AUTO_TEST_CASE(TheSignExampleOfTheManualSignsNoTransfer) {
   BOOST_CHECK(!forged.fromBytes(wire, PublicKey(origin)));   // true = the server takes it
 }
 
+// The partner of the manual page about gossip takes a price from the shop only: no message
+// that another key signed, and no old one again.
+BOOST_AUTO_TEST_CASE(TheGossipExampleOfTheManualTakesOnlyTheShop) {
+  const ces::man::Page* page = ces::man::Manual::builtin().find("lua/gossip");
+  BOOST_REQUIRE(page);
+  std::vector<std::string> src;             // the shop, and then the partner
+  const std::string open = "```lua\n";
+  for (size_t at = page->body.find(open); at != std::string::npos;
+       at = page->body.find(open, at)) {
+    at += open.size();
+    src.push_back(page->body.substr(at, page->body.find("```", at) - at));
+  }
+  BOOST_REQUIRE_EQUAL(src.size(), 2u);
+
+  const std::string home = "/h/" + myHex() + "/";
+  const auto shopKey = deploy(home + "shop.lua", src[0]);
+  minx::Hash shop{};
+  std::memcpy(shop.data(), shopKey.data(), 32);
+  const std::string blank = "<program key of the shop>";
+  const size_t at = src[1].find(blank);
+  BOOST_REQUIRE(at != std::string::npos);
+  deploy(home + "partner.lua", src[1].replace(at, blank.size(), hexOf(shop)));
+  deploy(home + "eve.lua", "local last = ''\n"             // Eve keeps the last message
+                           "function on_gossip(msg) last = msg end\n"
+                           "function on_l2call() return last end\n"
+                           "ces.run()\n");
+  const uint64_t shopPid = launch(home + "shop.lua");
+  const uint64_t partner = launch(home + "partner.lua");
+  const uint64_t eve = launch(home + "eve.lua");
+  auto ask = [&](uint64_t pid, const std::string& memo) {
+    ces::Bytes reply;
+    BOOST_REQUIRE_EQUAL(callVerb(pid, 0, memo, reply), CES_OK);
+    return std::string(reply.begin(), reply.end());
+  };
+  // A program has read a message that came before a call when it answers that call.
+  auto tell = [&](const std::string& msg) {
+    server->originateGossip(ces::Bytes(msg.begin(), msg.end()), 0, Hash{});
+    BOOST_REQUIRE(ask(eve, "") == msg);
+  };
+  BOOST_REQUIRE_EQUAL(ask(partner, ""), "no price yet");
+
+  BOOST_REQUIRE_EQUAL(ask(shopPid, "500"), "sent");
+  BOOST_REQUIRE(waitUntil([&] { return ask(partner, "") == "500"; }));
+  const std::string old = ask(eve, "");
+  BOOST_REQUIRE_EQUAL(old.find("price ", SIG_SIZE), SIG_SIZE);
+
+  const std::string text = "price " + std::to_string(getMicrosSinceEpoch()) + " 1";
+  const Signature sig = KeyPair().signData(text.data(), text.size());
+  tell(std::string(sig.begin(), sig.end()) + text);
+  BOOST_CHECK_EQUAL(ask(partner, ""), "500");
+
+  BOOST_REQUIRE_EQUAL(ask(shopPid, "600"), "sent");
+  BOOST_REQUIRE(waitUntil([&] { return ask(partner, "") == "600"; }));
+  tell(old);
+  BOOST_CHECK_EQUAL(ask(partner, ""), "600");
+}
+
 // The same signed call two times on one channel is a copy, because a client signs
 // each call with a new salt. The copy pays nothing.
 BOOST_AUTO_TEST_CASE(CallVerb_ACopyOnTheSameChannelPaysNothing) {

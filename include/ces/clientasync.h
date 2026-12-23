@@ -43,8 +43,8 @@ public:
   void openTransfer(const Hash& destKey, uint64_t amount, Callback cb);
 
   // Queue a CES_GOSSIP op to this peer. Re-signs as the local server (originId);
-  // authorId/msgId are carried unchanged for provenance and dedup, budget is
-  // per-hop. Reuses the same ticketed-channel machinery as openTransfer.
+  // authorId (an unproven claim) and msgId (for dedup) are carried unchanged,
+  // budget is per-hop. Reuses the same ticketed-channel machinery as openTransfer.
   void gossip(const Hash& authorId, const Hash& msgId, const Hash& dest,
               uint64_t budget, const ces::Bytes& msg, GossipCallback cb);
 

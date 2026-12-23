@@ -1772,6 +1772,56 @@ ces.run()
   cc.disconnect();
 }
 
+// A program gets the last sender of a gossip, its id and its target, on both tiers. It gets
+// no author, because the first sender can write any key there.
+BOOST_AUTO_TEST_CASE(AGossipNamesItsSenderAndNoAuthor) {
+  uploadFile(alice, "/p/ears.lua", R"lua(
+local seen = ""
+local function hex(s)
+  return (s:gsub(".", function(c) return string.format("%02x", c:byte()) end))
+end
+function on_gossip(msg, info)
+  local facts = {}
+  for k, v in pairs(info) do
+    facts[#facts + 1] = k .. "=" .. (k == "msgid" and #v or hex(v))
+  end
+  table.sort(facts)
+  seen = msg .. " " .. table.concat(facts, " ")
+end
+function on_l2call() return seen end
+ces.run()
+)lua");
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", rpcPort, alice));
+  minx::Hash dest{};                        // 16 zero bytes: not a key, so no server is the end
+  std::fill(dest.begin() + 16, dest.end(), 0x2A);
+  const std::string want = "news dest=" + hex32(dest) + " msgid=32 sender=" +
+                           hex32(server->_serverKeyPair().getPublicKeyAsHash());
+  for (const ServiceTier tier : {ServiceTier::Micro, ServiceTier::Dedicated}) {
+    CesComputeClient::ServiceCreateParams p;
+    p.path = tier == ServiceTier::Micro ? "earsm@alice" : "earsd@alice";
+    p.codePath = "/p/ears.lua";
+    p.initialDeposit = 20'000'000;
+    p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::Manual);
+    p.tier = static_cast<uint8_t>(tier);
+    p.autoStart = true;
+    CesComputeClient::ServiceCreateResult cr;
+    CES_REQUIRE_OK(cc.serviceCreate(p, cr));
+    BOOST_REQUIRE_EQUAL(server->computeHandler()->testInstanceOnWorker(cr.pid),
+                        tier == ServiceTier::Micro);
+    ces::Bytes rep;
+    CES_REQUIRE_OK(cc.callByName(p.path, 0, {}, rep));      // the program runs
+    BOOST_REQUIRE_EQUAL(strOf(rep), "");
+
+    server->originateGossip(bytesOf("news"), 0, dest);
+    BOOST_REQUIRE(waitUntil([&] {
+      return cc.callByName(p.path, 0, {}, rep) == CES_OK && !rep.empty();
+    }));
+    BOOST_CHECK_EQUAL(strOf(rep), want);
+  }
+  cc.disconnect();
+}
+
 // A stop bills the Activation the fees that are pending. That debit leaves
 // the reserve also.
 BOOST_FIXTURE_TEST_CASE(AStopBillLeavesTheReserve, ServiceBillFixture) {
