@@ -200,11 +200,14 @@ struct MineResult {
 // chunkIters-sized nonce windows and progressCallback(hashesTried) fires after
 // each unsolved window, so a long solve can report live progress. With either
 // unset the search is a single unbounded call (the default; no progress).
+//
+// An `untrusted` server cannot hold the call. The search ends when the server raises
+// its difficulty, and a solution that it calls unspent is not sent without end.
 MineResult mineOnce(CesClient& client, int extraDifficulty = 1,
                     const std::map<std::string, std::string>& appData = {},
                     int numThreads = 1,
                     std::function<void(int)> statusCallback = nullptr,
                     std::function<void(uint64_t)> progressCallback = nullptr,
-                    uint64_t chunkIters = 0);
+                    uint64_t chunkIters = 0, bool untrusted = false);
 
 } // namespace ces

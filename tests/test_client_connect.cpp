@@ -530,4 +530,55 @@ BOOST_FIXTURE_TEST_CASE(ACallTakesItsAnswerAtOnce, CesFixture) {
   BOOST_CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(1));
 }
 
+// The peer miner works for servers that nobody trusts. None of them holds it: with a
+// difficulty that goes up during the search, or with an answer that never changes.
+BOOST_AUTO_TEST_CASE(AnUntrustedServerDoesNotHoldTheMiner) {
+  blog::init();
+  blog::set_level(blog::fatal);
+  // It gives no ticket, so each window of the search begins with a handshake.
+  struct NoTickets : StrictServer {
+    NoTickets() : StrictServer(/*diff=*/1) {}
+    void incomingGetInfo(const minx::SockAddr& addr,
+                         const minx::MinxGetInfo& msg) override {
+      minx::Bytes data(8);
+      data[7] = 1;   // there is a PoW engine
+      minx->sendInfo(addr, minx::MinxInfo{msg.version, /*gpassword=*/0, msg.gpassword,
+                                          difficulty, kp.getPublicKeyAsHash(),
+                                          std::move(data)});
+    }
+  } rising;
+  {
+    CesClient c(testServerEp(rising.port), /*useDataset=*/false);
+    BOOST_REQUIRE(c.start(0));
+    c.setKey(KeyPair());
+    BOOST_REQUIRE(c.connect());
+    rising.difficulty = 200;   // no hash has it
+    struct Window {};
+    bool searched = false;
+    MineResult r;
+    try {
+      r = mineOnce(c, 0, {}, 1, nullptr, [&](uint64_t) { searched = true; throw Window{}; },
+                   /*chunkIters=*/1, /*untrusted=*/true);
+    } catch (const Window&) {}
+    BOOST_CHECK(!searched);
+    BOOST_CHECK(!r.success);
+    BOOST_CHECK_EQUAL(r.status, -1);
+    c.stop();
+  }
+
+  StrictServer unspent(/*diff=*/0);   // each hash is a solution
+  CesClient c(testServerEp(unspent.port), /*useDataset=*/false);
+  BOOST_REQUIRE(c.start(0));
+  c.setKey(KeyPair());
+  c.setRetryIntervalMs(50);
+  BOOST_REQUIRE(c.connect());
+  int asked = 0;
+  const MineResult r = mineOnce(c, 0, {}, 1, [&](int) {
+    if (++asked > 4) throw std::runtime_error("the server holds the miner");
+  }, nullptr, 0, /*untrusted=*/true);
+  BOOST_CHECK(!r.success);
+  BOOST_CHECK_EQUAL(r.status, static_cast<int>(minx::MINX_SOLUTION_UNSPENT));
+  c.stop();
+}
+
 BOOST_AUTO_TEST_SUITE_END()

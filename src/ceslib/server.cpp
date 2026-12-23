@@ -9185,7 +9185,7 @@ void CesServer::peerMinerLoop() {
                   std::lock_guard<std::mutex> lk(peerMinerActivityMutex_);
                   peerMinerHashesTried_ = tried;
                 },
-                chunkIters);
+                chunkIters, /*untrusted=*/true);
             double mineSecs = std::chrono::duration<double>(
                 std::chrono::steady_clock::now() - mineT0).count();
             {

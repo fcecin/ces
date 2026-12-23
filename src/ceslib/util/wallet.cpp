@@ -20,10 +20,6 @@ LOG_MODULE("ceslib");
 
 namespace ces {
 
-// mineOnce polling knobs. Kept local to this TU; the blocking client uses its
-// own configurable retry interval (CesClient::setRetryIntervalMs) for network
-// retries.
-static constexpr int MINE_POLL_INTERVAL_MS = 3000;
 static constexpr int MINE_UNKNOWN_RESPONSE_RETRIES = 3;
 
 
@@ -448,7 +444,7 @@ MineResult mineOnce(CesClient& client, int extraDifficulty,
                     int numThreads,
                     std::function<void(int)> statusCallback,
                     std::function<void(uint64_t)> progressCallback,
-                    uint64_t chunkIters) {
+                    uint64_t chunkIters, bool untrusted) {
   std::optional<minx::MinxProveWork> w;
   if (progressCallback && chunkIters > 0) {
     // Bounded-window search so a long solve reports live progress. mine()
@@ -460,11 +456,15 @@ MineResult mineOnce(CesClient& client, int extraDifficulty,
     // so populate the optional with emplace (construction), never assignment.
     uint64_t nonce = 0;
     int instantFails = 0;
+    const uint8_t firstDifficulty = client.getMinDifficulty();
     while (ces::notInterrupted()) {
       if (!client.ensureServerTicket()) {
         if (ces::interrupted()) break;
         return {false, 0, -1};
       }
+      // Each INFO can bring a higher one, and then the search has no end.
+      if (untrusted && client.getMinDifficulty() > firstDifficulty)
+        return {false, 0, -1};
       auto t0 = std::chrono::steady_clock::now();
       auto found = client.mine(extraDifficulty, appData, numThreads, nonce,
                                chunkIters);
@@ -510,12 +510,12 @@ MineResult mineOnce(CesClient& client, int extraDifficulty,
         (client.getServerPowEngine() == 0 || found < client.getMinDifficulty()))
       return {false, 0, minx::MINX_SOLUTION_UNKNOWN, found};
 
-    if (r == minx::MINX_SOLUTION_UNKNOWN) {
+    if (r == minx::MINX_SOLUTION_UNKNOWN || untrusted) {
       if (++attempts > MINE_UNKNOWN_RESPONSE_RETRIES)
         return {false, 0, r, found};
     }
 
-    ces::sleep(MINE_POLL_INTERVAL_MS);
+    ces::sleep(client.getRetryIntervalMs());
   }
 
   return {false, 0, 0, found};
