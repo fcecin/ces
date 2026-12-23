@@ -951,6 +951,24 @@ BOOST_AUTO_TEST_CASE(EventsLogStaysBoundedAndReloads) {
     BOOST_CHECK_EQUAL(s_(rp.value), big); }
 }
 
+// Each run writes less than a compaction needs, so the count of the log must go on
+// over a restart.
+BOOST_AUTO_TEST_CASE(EventsLogStaysBoundedOverRestarts) {
+  const std::string name = home() + "reopen.kv";
+  createStore(name);
+  const std::string val(1024, 'x');
+  for (int run = 0; run < 3; ++run) {
+    for (int i = 0; i < 50; ++i)
+      CES_REQUIRE_OK(put(name, "k", val, 1'000'000'000'000ull));
+    BOOST_CHECK_GE(sidecarSize(name) + 8u * 1024, fileBytes(name));
+    restartServer();
+  }
+  CES_REQUIRE_OK(put(name, "k", val, 0));
+  BOOST_CHECK_LT(fileBytes(name), 80u * 1024);
+  auto r = req(KV_GET, name); r.key = b_("k");
+  BOOST_CHECK(s_(exec(r).value) == val);
+}
+
 // The sidecar `size` is the store's estimated disk use (live data + events on
 // disk, floored), updated lazily and decoupled from STAT, which reports the
 // live data.
