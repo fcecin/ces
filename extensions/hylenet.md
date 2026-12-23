@@ -264,7 +264,9 @@ state hash, identical across honest validators at a given height.
 
 All state is in RAM and is not persisted: stopping the extension, or the process
 dying, drops this node's copy; it rejoins by restarting against the same genesis.
-Catch-up is automatic: a restarted or lagging node pulls the blocks it lacks from
+Restart one server, wait until its `height` is that of the others, and then restart
+the next one. A chain of two or three validators makes no block while one of them is
+away. Catch-up is automatic: a restarted or lagging node pulls the blocks it lacks from
 its peers (certificate-verified), and a node behind every peer's retained window
 adopts a snapshot on an attestation quorum, then replays the tail. A follower not
 in the genesis set syncs the same way once voted in.
