@@ -1385,6 +1385,12 @@ BOOST_AUTO_TEST_CASE(ContentMonitorDataAndControlPlaneSeparation) {
         "\x02\x02" "D\x01\x00;", 43);
     bk.files["/p/gif.html"] = {gif + "<html>PHISHING_BAIT</html>", 0};
     BOOST_CHECK_EQUAL(pMon.scanFileNow("/p/gif.html").actionTaken, "quarantine");
+    // The bytes had a picture name first. That verdict is about the picture only.
+    const std::string page = gif + "<html>PHISHING_BAIT, second name</html>";
+    bk.files["/p/first.gif"] = {page, 0};
+    bk.files["/p/second.html"] = {page, 0};
+    BOOST_CHECK_EQUAL(pMon.scanFileNow("/p/first.gif").actionTaken, "pass");
+    BOOST_CHECK_EQUAL(pMon.scanFileNow("/p/second.html").actionTaken, "quarantine");
 
     // A picture with its own name is still only a picture.
     int before = bk.thinkCalls;

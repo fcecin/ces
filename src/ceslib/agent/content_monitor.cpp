@@ -1834,9 +1834,15 @@ ScanRecord ContentMonitor::scanFileNow(const std::string& path) {
     }
   }
 
+  // A picture, a video, a PDF or an archive under a text name.
+  const bool textName =
+      s0.decision != Stage0Result::kEscalate && hasTextExtension(path);
+
   // SHA-256 LRU verdict cache check before spending any LLM tokens.
+  // A clean verdict from a picture name says nothing about the text of the bytes.
   CachedVerdict cached;
-  if (stage0_.lookupCache(ctx.sha, cached)) {
+  if (stage0_.lookupCache(ctx.sha, cached) &&
+      (!textName || cached.score >= ctx.threshold)) {
     {
       std::lock_guard<std::mutex> lk(mu_);
       ++stage0FilteredCount_;
@@ -1857,7 +1863,7 @@ ScanRecord ContentMonitor::scanFileNow(const std::string& path) {
   // small valid picture. So read its text first. A clean text does not end the
   // scan: the picture can be the bad part.
   bool textDone = false;
-  if (s0.decision != Stage0Result::kEscalate && hasTextExtension(path)) {
+  if (textName) {
     scanTextPayload(ctx, s0.fileKind, text, rec);
     if (rec.score >= ctx.threshold || rec.stage == "error")
       return finishScan(std::move(rec));
