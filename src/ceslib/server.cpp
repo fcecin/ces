@@ -3021,7 +3021,7 @@ uint8_t CesServer::createAsset(const minx::Hash& originKey,
                                const minx::Hash& assetId,
                                const AssetData& content, uint16_t balance,
                                uint32_t providedNonce, int64_t rentFee,
-                               int64_t errFee) {
+                               int64_t errFee, uint32_t price) {
   rentFee = resolveFee(rentFee, cfg_.feeAsset);  // raw per-day rate
   errFee = discountedFlatFee(errFee, cfg_.getFeeError(), FeeKind::Query);
 
@@ -3068,6 +3068,7 @@ uint8_t CesServer::createAsset(const minx::Hash& originKey,
                               /*aowned=*/false, immut,
                               isAssetOwnerPays(balance)), 0);
   newAsset.setForeign(ownerId != originId);
+  newAsset.setPrice(price);
   Asset::SerModeGuard guard(Asset::SerMode::Full);
   assets_->update(assetId, newAsset);
 
@@ -4052,7 +4053,8 @@ void CesServer::incomingMessage(const SockAddr& addr, const MinxMessage& msg) {
                const SockAddr& addr, const MinxMessage& msg) {
           uint8_t rc = createAsset(req.ownerId, Account::getMapKey(req.ownerId),
                                    req.assetId, req.content,
-                                   req.amount, req.reqNonce);
+                                   req.amount, req.reqNonce,
+                                   /*rentFee=*/-1, /*errFee=*/-1, req.price);
 
           CesCreateAssetResult res;
           res.ownerId = ownerPrefix;

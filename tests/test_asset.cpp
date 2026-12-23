@@ -283,6 +283,31 @@ BOOST_AUTO_TEST_CASE(Test15_BuyValidation) {
   CES_CHECK_RC_EQ(rc, CES_ERROR_NOT_FOR_SALE);
 }
 
+// The price in a create request is the price of the asset. One that does not fit
+// becomes the largest price, and not a small one.
+BOOST_AUTO_TEST_CASE(ACreateRequestSetsThePrice) {
+  const minx::Hash me = clientKey.getPublicKeyAsHash();
+  const auto priceAfter = [&](const std::string& name, uint32_t price) {
+    CesCreateAsset req;
+    req.ownerId = me;
+    req.serverId = Account::getMapKey(server->_serverKeyPair().getPublicKeyAsHash());
+    req.reqNonce = server->_nonceOf(me) + 1;
+    req.assetId = makeHash(name);
+    req.amount = 5;
+    req.price = price;
+    server->incomingMessage(
+      minx::SockAddr(boost::asio::ip::address_v6::loopback(), 40000),
+      minx::MinxMessage{0, 0, 0, req.toBytes(clientKey)});
+    server->_drainLogic();
+    const auto asset = server->_adminQueryAsset(req.assetId);
+    BOOST_REQUIRE(asset.exists);
+    return asset.price;
+  };
+  BOOST_CHECK_EQUAL(priceAfter("CREATE_PRICE_7", 7), 7u);
+  BOOST_CHECK_EQUAL(priceAfter("CREATE_NO_PRICE", 0), 0u);
+  BOOST_CHECK_EQUAL(priceAfter("CREATE_PRICE_BIG", ASSET_FOREIGN + 7), ASSET_PRICE_MAX);
+}
+
 BOOST_AUTO_TEST_CASE(Test20_UnsignedAssetQuery) {
   LOGINFO << "TEST: Starting UnsignedAssetQuery";
   minx::Hash aid = makeHash("UNSIGNED_TEST");

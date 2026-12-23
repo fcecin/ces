@@ -961,7 +961,8 @@ public:
   uint8_t createAsset(const minx::Hash& originKey, const HashPrefix& ownerId,
                       const minx::Hash& assetId, const AssetData& content,
                       uint16_t balance, uint32_t providedNonce,
-                      int64_t rentFee = -1, int64_t errFee = -1);
+                      int64_t rentFee = -1, int64_t errFee = -1,
+                      uint32_t price = 0);
 
   // Atomically create `count` account-owned cells at firstKey||0..count-1
   // (firstKey is prefix||0). Rejects the whole batch if any key exists.
