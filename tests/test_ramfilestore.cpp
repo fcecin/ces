@@ -722,6 +722,22 @@ BOOST_FIXTURE_TEST_CASE(PutOnATakenNamePaysNothing, CesFixture) {
   BOOST_CHECK_EQUAL(after, before);
 }
 
+// The progress function is called after each chunk, and after the head.
+BOOST_FIXTURE_TEST_CASE(PutTellsItsProgress, CesFixture) {
+  minx::Hash key; key.fill(0); key[0] = 0xDF;
+  ces::Bytes data(500, 0x11);   // 3 chunks
+  std::vector<std::pair<size_t, size_t>> seen;
+  const uint8_t rc =
+    ramfilePut(*client, key, data.data(), data.size(), 2, nullptr, 0,
+               [&](size_t done, size_t total) { seen.emplace_back(done, total); });
+  CES_REQUIRE_OK(rc);
+  BOOST_REQUIRE_EQUAL(seen.size(), 4u);
+  for (size_t i = 0; i < seen.size(); ++i) {
+    BOOST_CHECK_EQUAL(seen[i].first, i + 1);
+    BOOST_CHECK_EQUAL(seen[i].second, 4u);
+  }
+}
+
 // A client on a network with a gap: two answers in a row do not arrive, after some
 // chunks are paid.
 struct GapClient : CesClient {

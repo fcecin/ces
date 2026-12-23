@@ -234,12 +234,16 @@ static uint8_t createChunk(CesClient& client, const minx::Hash& key,
 // A chain that the account cannot finish is lost, with all that was paid. So it
 // ends after two chunks when the credits do not reach for the chain and for the
 // `assetsAfter` that the caller creates next.
+//
+// `progress` (can be empty) is called after each chunk. Its total has the
+// `assetsAfter` too.
 static uint8_t createChunkChain(CesClient& client,
                                 const uint8_t* data, size_t totalLen,
                                 uint16_t days,
                                 const minx::Hash& terminalNextKey,
                                 std::vector<minx::Hash>& outKeys,
-                                size_t assetsAfter) {
+                                size_t assetsAfter,
+                                const std::function<void(size_t, size_t)>& progress = {}) {
   const size_t count =
     (totalLen + RAMFILE_CHUNK_DATA_SIZE - 1) / RAMFILE_CHUNK_DATA_SIZE;
   if (count == 0) return CES_OK;
@@ -275,6 +279,7 @@ static uint8_t createChunkChain(CesClient& client,
 
     nextKey = chunkKey;
     outKeys.push_back(chunkKey);
+    if (progress) progress(ri + 1, count + assetsAfter);
 
     int64_t left = 0;
     if (look && ri < 2 &&
@@ -308,12 +313,10 @@ uint8_t ramfilePut(CesClient& client, const minx::Hash& headKey,
   // Create the chunk chain (backward, so each chunk knows its successor).
   std::vector<minx::Hash> chunkKeys;
   rc = createChunkChain(client, data, dataLen, days, minx::Hash{}, chunkKeys,
-                        /*assetsAfter=*/1);
+                        /*assetsAfter=*/1, progress);
   if (rc != CES_OK) return rc;
 
   const size_t numChunks = chunkKeys.size();
-  if (progress)
-    progress(numChunks, numChunks + 1); // +1 for head
 
   // Build and create head asset
   minx::Hash firstChunkKey = numChunks > 0 ? chunkKeys[0] : minx::Hash{};

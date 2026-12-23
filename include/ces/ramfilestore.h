@@ -92,7 +92,8 @@ minx::Hash sha256(const uint8_t* data, size_t len);
  * @param days Days to fund each asset
  * @param metadata Optional metadata (up to 121 bytes, zero-padded)
  * @param metaLen Length of metadata
- * @param progress Optional callback(chunksCreated, totalChunks)
+ * @param progress Optional callback(done, total) after each asset. The total is
+ *   the chunks and the head.
  * @return CES_OK on success, error code on failure
  */
 uint8_t ramfilePut(CesClient& client, const minx::Hash& headKey,

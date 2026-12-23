@@ -963,6 +963,9 @@ BOOST_AUTO_TEST_CASE(FilePutGetWithData) {
   auto r = run(cmd("ramfile put testfile1 --in HelloWorld --days 10"));
   BOOST_CHECK_EQUAL(r.exitCode, 0);
   assertContains(r.out, "File Uploaded");
+  // A pipe gets the last count of the progress only.
+  assertContains(r.out, "2/2 chunks");
+  BOOST_CHECK(r.out.find("1/2 chunks") == std::string::npos);
 
   auto r2 = run(cmd("ramfile get testfile1 got1.bin"));
   BOOST_CHECK_EQUAL(r2.exitCode, 0);

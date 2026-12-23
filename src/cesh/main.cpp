@@ -2443,6 +2443,8 @@ int ceshRun(int argc, char* argv[]) {
                             reinterpret_cast<const uint8_t*>(file_meta_arg.data()),
                             file_meta_arg.size(),
                             [&](size_t done, size_t total) {
+                              // A file, a pipe and the chat get the last count only.
+                              if (done < total && !ces::platform::isStdoutTty()) return;
                               std::cout << "\r  " << done << "/" << total
                                         << " chunks" << std::flush;
                             });
