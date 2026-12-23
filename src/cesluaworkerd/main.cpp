@@ -232,6 +232,9 @@ constexpr uint32_t kMaxFullCpuStreak      = 10u;
 constexpr size_t   kMaxResumesPerStep     = 32u;
 // One turn of the loop reads at most this much from the host.
 constexpr size_t   kMaxReadPerTurn        = 256u * 1024u;
+// The host calls of one isolate that are at the server at one time. A reply can have
+// 2 MB, and all isolates get their frames over one socket.
+constexpr size_t   kMaxCallsOut           = 16u;
 
 constexpr const char* kRegListenerTable = "ces.conn.listener";
 constexpr const char* kRegConnsTable    = "ces.conn.relay.live";
@@ -478,6 +481,8 @@ struct Isolate {
   std::set<lua_State*> parked;
   std::map<uint16_t, IoWaiter> io_waiters;
   std::deque<Frame> io_ready;
+  size_t calls_out = 0;                      // the calls at the server, without ces.think
+  std::deque<std::vector<uint8_t>> call_q;   // the frames of the next ones
   std::map<uint16_t, ThinkCall> think_calls;
   std::deque<Frame> think_q;
 
@@ -602,6 +607,14 @@ struct Worker {
     put_u16(wire, corr_id);
     if (body_len > 0) wire.insert(wire.end(), body, body + body_len);
     if (iso) iso->tx_queued_bytes += wire.size();
+    // ces.think takes no place, because it can take minutes.
+    if (iso && tag == TAG_API_CALL && get_u16(body) != METHOD_THINK) {
+      if (iso->calls_out >= kMaxCallsOut) {
+        iso->call_q.push_back(std::move(wire));
+        return true;
+      }
+      ++iso->calls_out;
+    }
     tx_q.push_back(TxEntry{inst_id, std::move(wire)});
     return true;
   }
@@ -4139,6 +4152,15 @@ void dispatch_isolate_frame(Worker& w, uint64_t inst_id, Frame f) {
   Isolate* iso = it->second.get();
   if (iso->dead) return;
   if (f.tag == TAG_API_REPLY) {
+    if (!iso->think_calls.count(f.corr_id)) {
+      // The next call takes the place of this one.
+      if (!iso->call_q.empty()) {
+        w.tx_q.push_back({inst_id, std::move(iso->call_q.front())});
+        iso->call_q.pop_front();
+      } else if (iso->calls_out > 0) {
+        --iso->calls_out;
+      }
+    }
     if (iso->io_waiters.count(f.corr_id)) {
       iso->io_ready.push_back(std::move(f));
     }

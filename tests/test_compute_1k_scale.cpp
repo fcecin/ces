@@ -2484,4 +2484,68 @@ ces.run()
   cc.disconnect();
 }
 
+// A service that waits for many large replies does not stop the other services of its
+// worker, and the server does not take the worker for dead.
+BOOST_AUTO_TEST_CASE(ManyLargeRepliesDoNotStopTheOtherServices) {
+  ScaleServer env([](CesConfig& cfg) { cfg.computeWorkerCount = 1; });
+  env.uploadFile(env.alice, "/p/calm.lua",
+                 "function on_l2call() return 'ok' end\nces.run()\n");
+  env.uploadFile(env.alice, "/p/greedy.lua", R"lua(
+local got, all = 0, ces.chan()
+function on_l2call(memo)
+  if memo == "all" then return tostring(all:recv(600000)) end
+  ces.kv:put("k", string.rep("x", 1048576), 1000)
+  for _ = 1, 200 do
+    ces.spawn(function()
+      if #(ces.kv:get("k") or "") == 1048576 then got = got + 1 end
+      if got == 200 then all:send(got) end
+    end)
+  end
+  -- 8 ms of work in each turn of the worker.
+  ces.every(1, function()
+    local t = ces.now()
+    while ces.now() - t < 8000 do end
+  end)
+  return "started"
+end
+ces.run()
+)lua");
+  CesComputeClient cc, asker;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", env.rpcPort, env.alice));
+  CES_REQUIRE_OK(asker.connect("127.0.0.1", env.rpcPort, env.visitor));
+  ComputeHandler* h = env.server->computeHandler();
+  h->testSetIdleCheckEvery(std::chrono::milliseconds(50));
+  auto start = [&](const std::string& name) {
+    CesComputeClient::ServiceCreateParams p;
+    p.path = name + "@alice";
+    p.codePath = "/p/" + name + ".lua";
+    p.initialDeposit = 1'000'000'000;
+    p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::Manual);
+    p.autoStart = true;
+    CesComputeClient::ServiceCreateResult r;
+    CES_REQUIRE_OK(cc.serviceCreate(p, r));
+    BOOST_REQUIRE(h->testInstanceOnWorker(r.pid));
+    return r.pid;
+  };
+  const uint64_t calm = start("calm");
+  start("greedy");
+  auto ex = env.server->_rpcTaskIOExecutor();
+  runSync(ex, [&] { h->testSetWorkerStatsTimeout(std::chrono::seconds(2)); });
+
+  ces::Bytes rep;
+  CES_REQUIRE_OK(cc.callByName("greedy@alice", 0, {'g', 'o'}, rep));
+  auto all = std::async(std::launch::async, [&] {
+    ces::Bytes r;
+    asker.callByName("greedy@alice", 0, {'a', 'l', 'l'}, r);
+    return std::string(r.begin(), r.end());
+  });
+  CES_CHECK_OK(cc.callByName("calm@alice", 0, {}, rep));
+  // It answers while the other service still waits for most of its replies.
+  BOOST_CHECK(all.wait_for(std::chrono::seconds(0)) == std::future_status::timeout);
+  BOOST_CHECK_EQUAL(all.get(), "200");
+  BOOST_CHECK(runSync(ex, [&] { return h->instanceExists(calm); }));
+  BOOST_CHECK_EQUAL(h->workerProcessCount(), 1u);
+  cc.disconnect();
+}
+
 BOOST_AUTO_TEST_SUITE_END()
