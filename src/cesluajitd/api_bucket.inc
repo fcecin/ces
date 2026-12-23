@@ -270,8 +270,10 @@ int lua_ces_file_create(lua_State* L) {
   lua_Number sz_n = luaL_checknumber(L, 2);
   lua_Number ppk_n = luaL_optnumber(L, 3, 0);
   lua_Number dep_n = luaL_optnumber(L, 4, 0);
-  if (sz_n <= 0 || ppk_n < 0 || dep_n < 0 || sz_n > 9.2233720368547e18 ||
-      ppk_n > 9.2233720368547e18 || dep_n > 9.2233720368547e18) {
+  // A number of 2^64 or more can become 0 in uint64_t(). NaN fails too.
+  if (!(sz_n > 0 && sz_n <= 9.2233720368547e18) ||
+      !(ppk_n >= 0 && ppk_n <= 9.2233720368547e18) ||
+      !(dep_n >= 0 && dep_n <= 9.2233720368547e18)) {
     lua_pushnil(L); lua_pushstring(L, "bad args"); return 2;
   }
   std::vector<uint8_t> args;
@@ -295,7 +297,7 @@ int lua_ces_file_deposit(lua_State* L) {
   size_t nlen = 0;
   const char* name = luaL_checklstring(L, 1, &nlen);
   lua_Number amt_n = luaL_checknumber(L, 2);
-  if (amt_n < 0 || amt_n > 9.2233720368547e18) {
+  if (!(amt_n >= 0 && amt_n <= 9.2233720368547e18)) {
     lua_pushnil(L); lua_pushstring(L, "bad args"); return 2;
   }
   std::vector<uint8_t> args;
@@ -317,7 +319,7 @@ int lua_ces_file_withdraw(lua_State* L) {
   size_t nlen = 0;
   const char* name = luaL_checklstring(L, 1, &nlen);
   lua_Number amt_n = luaL_checknumber(L, 2);
-  if (amt_n < 0 || amt_n > 9.2233720368547e18) {
+  if (!(amt_n >= 0 && amt_n <= 9.2233720368547e18)) {
     lua_pushnil(L); lua_pushstring(L, "bad args"); return 2;
   }
   std::vector<uint8_t> args;

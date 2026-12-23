@@ -1261,6 +1261,54 @@ ces.run()
   cc.disconnect();
 }
 
+// A number that does not fit in 64 bits is refused on both tiers. It must not become
+// 0, which makes a file free, or a deposit that pays nothing.
+BOOST_AUTO_TEST_CASE(AHugeAmountDoesNotBecomeZero) {
+  uploadFile(alice, "/p/huge.lua", R"lua(
+function on_l2call(name)
+  local file, taken = "/p/" .. name .. ".txt", {}
+  local function refused(what, n, _, err)
+    if err ~= "bad args" then taken[#taken + 1] = what .. " " .. n end
+  end
+  for _, n in ipairs({math.huge, 1e30, 0/0}) do
+    refused("size", n, ces.file_create(file, n, 0, 1000000))
+    refused("price", n, ces.file_create(file, 100, n, 1000000))
+    refused("first deposit", n, ces.file_create(file, 100, 0, n))
+    refused("deposit", n, ces.file_deposit("/p/huge.lua", n))
+    refused("withdraw", n, ces.file_withdraw("/p/huge.lua", n))
+  end
+  if #taken > 0 then return "taken: " .. table.concat(taken, ", ") end
+  -- None of them made the file, and a normal number works.
+  return tostring(ces.file_create(file, 100, 7, 1000000) and ces.file_deposit(file, 500) and
+                  ces.file_withdraw(file, 500) and ces.file_stat(file).price_per_kb == 7)
+end
+ces.run()
+)lua");
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", rpcPort, alice));
+  for (const ServiceTier tier : {ServiceTier::Micro, ServiceTier::Dedicated}) {
+    BOOST_TEST_CONTEXT("tier " << int(tier)) {
+      const std::string name = "huge" + std::to_string(int(tier));
+      CesComputeClient::ServiceCreateParams p;
+      p.path = name + "@alice";
+      p.codePath = "/p/huge.lua";
+      p.initialDeposit = 20'000'000;
+      p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::Manual);
+      p.tier = static_cast<uint8_t>(tier);
+      p.autoStart = true;
+      CesComputeClient::ServiceCreateResult cr;
+      CES_REQUIRE_OK(cc.serviceCreate(p, cr));
+      // Each tier has a runtime of its own, so make sure that both ran.
+      BOOST_REQUIRE_EQUAL(server->computeHandler()->testInstanceOnWorker(cr.pid),
+                          tier == ServiceTier::Micro);
+      ces::Bytes rep;
+      CES_REQUIRE_OK(cc.callByName(p.path, 0, bytesOf(name), rep));
+      BOOST_CHECK_EQUAL(strOf(rep), "true");
+    }
+  }
+  cc.disconnect();
+}
+
 // A service that names no wake policy wakes on a call, from the client
 // library and from cesh.
 BOOST_AUTO_TEST_CASE(ANewServiceWakesOnCallByDefault) {
