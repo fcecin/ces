@@ -594,7 +594,7 @@ struct CesUnsignedQueryAccount {
 #define CES_UNSIGNED_QUERY_ACCOUNT_RESULT_FIELDS(X)                            \
   X(HashPrefix, queryId) X(int64_t, bal) X(uint32_t, nonce)                    \
   X(HashPrefix, lastXferDest) X(uint64_t, lastXferAmount)                      \
-  X(uint32_t, lastXferTime) X(uint32_t, aliasId)
+  X(uint32_t, lastXferTime) X(uint32_t, aliasId) X(HashTail, keyTail)
 struct CesUnsignedQueryAccountResult {
   CES_DECLARE_FIELDS(CES_UNSIGNED_QUERY_ACCOUNT_RESULT_FIELDS)
   CES_INJECT_FIXED_UNSIGNED_PAYLOAD(CES_UNSIGNED_QUERY_ACCOUNT_RESULT_FIELDS)

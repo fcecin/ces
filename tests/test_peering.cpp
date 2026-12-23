@@ -1558,6 +1558,7 @@ struct MinedPeer : TicketCheckingPeer {
   const uint8_t delayMinutes;   // until it takes a proof of work
   std::atomic<int> infos{0};
   std::atomic<int64_t> balance{0};   // of the account that is asked for
+  minx::Hash asker{};                // the key of that account
   MinedPeer(uint8_t diff, int engine, uint8_t delay = 0)
     : difficulty(diff), engineAnswers(engine), delayMinutes(delay) {}
 
@@ -1577,6 +1578,7 @@ struct MinedPeer : TicketCheckingPeer {
     CesUnsignedQueryAccountResult res{};
     res.queryId = req.accountMapKey;
     res.bal = balance;
+    res.keyTail = getHashTail(asker);
     minx->sendMessage(addr, minx::MinxMessage{msg.version, minx->generatePassword(),
                                               msg.gpassword, res.toBytes()});
   }
@@ -1592,6 +1594,7 @@ BOOST_AUTO_TEST_CASE(ABillAtAPeerDoesNotStopTheMiner) {
   cfg.peerMinerIntervalSecs = 3600;   // one cycle
   MinedPeer peer(1, 1);
   peer.balance = -1;
+  peer.asker = ces::KeyPair(priv).getPublicKeyAsHash();
   auto srv = std::make_unique<CesServer>(cfg);
   srv->_addOutboundPeer(peer.kp.getPublicKeyAsHash(),
                         "127.0.0.1:" + std::to_string(peer.port));
@@ -2110,11 +2113,59 @@ BOOST_AUTO_TEST_CASE(ACrossTransferOverTheReserveTakesNothing) {
   bfs::remove_all(dir, ec);
 }
 
+// A transfer can name any 32 bytes, so an account at the peer can have the first 8 bytes
+// of our key and belong to nobody. It is no reserve: the peer drops what we sign.
+BOOST_AUTO_TEST_CASE(AMadeUpAccountAtThePeerIsNoReserve) {
+  bfs::path dirA = makeUniqueTempDir("ces_madeup_a");
+  bfs::path dirB = makeUniqueTempDir("ces_madeup_b");
+  minx::Hash privA, privB;
+  privA.fill(0xA9);
+  privB.fill(0xB9);
+  const minx::Hash keyB = ces::KeyPair(privB).getPublicKeyAsHash();
+  minx::Hash madeUp = ces::KeyPair(privA).getPublicKeyAsHash();
+  madeUp[31] ^= 0x01;
+  CesConfig cfgA = makePeeringConfig(dirA, privA);
+  cfgA.peerTarget = 0;
+  cfgA.peerMinerIntervalSecs = 3600;   // one cycle
+  auto serverA = std::make_unique<CesServer>(cfgA);
+  auto serverB = std::make_unique<CesServer>(makePeeringConfig(dirB, privB));
+  BOOST_REQUIRE(serverA->start(0) > 0);
+  const uint16_t portB = serverB->start(0);
+  BOOST_REQUIRE(portB > 0);
+  serverB->_brr(madeUp, 50'000);
+  serverB->_drainLogic();
+  ces::KeyPair alice, bob;
+  const minx::Hash ak = alice.getPublicKeyAsHash();
+  serverA->_brr(ak, 10'000);
+  serverA->_drainLogic();
+
+  const std::string addrB = "127.0.0.1:" + std::to_string(portB);
+  serverA->_testSetPeerRetryMs(200);
+  BOOST_REQUIRE(serverA->_addOutboundPeer(keyB, addrB));   // the miner starts
+  BOOST_REQUIRE(minerRan(serverA));
+  BOOST_CHECK(serverA->_isPeerReachable(keyB));
+  BOOST_CHECK_EQUAL(serverA->_peerSnapshot().at(0).ourBalanceThere, 0);
+  int64_t left = 0;
+  CES_CHECK_RC_EQ(
+    serverA->crossTransfer(ak, bob.getPublicKeyAsHash(), 1000, addrB, 0, left),
+    CES_ERROR_QUEUE_FULL);
+  BOOST_CHECK_EQUAL(left, 10'000);
+  BOOST_CHECK_EQUAL(serverA->_balanceOf(keyB), 0);
+  serverA->stop();
+  serverB->stop();
+  serverA.reset();
+  serverB.reset();
+  boost::system::error_code ec;
+  bfs::remove_all(dirA, ec);
+  bfs::remove_all(dirB, ec);
+}
+
 // A peer that just restarted says that it refuses settlements. A cross-transfer to it
 // takes nothing until it takes them again.
 BOOST_AUTO_TEST_CASE(NoCrossTransferToAPeerThatJustRestarted) {
   struct Restarted : TicketCheckingPeer {
     std::atomic<uint8_t> flags{2};
+    minx::Hash asker{};
     void incomingGetInfo(const minx::SockAddr& addr,
                          const minx::MinxGetInfo& msg) override {
       minx::Bytes data(8);
@@ -2130,12 +2181,14 @@ BOOST_AUTO_TEST_CASE(NoCrossTransferToAPeerThatJustRestarted) {
       CesUnsignedQueryAccountResult res{};
       res.queryId = req.accountMapKey;
       res.bal = 1'000'000;   // the reserve is there
+      res.keyTail = getHashTail(asker);
       minx->sendMessage(addr, minx::MinxMessage{msg.version, minx->generatePassword(),
                                                 msg.gpassword, res.toBytes()});
     }
   } peer;
   bfs::path dir = makeUniqueTempDir("ces_peer_restarted");
   minx::Hash priv; priv.fill(0xE9);
+  peer.asker = ces::KeyPair(priv).getPublicKeyAsHash();
   CesConfig cfg = makePeeringConfig(dir, priv);
   cfg.peerTarget = 0;
   cfg.peerMinerIntervalSecs = 0;
@@ -2729,7 +2782,7 @@ BOOST_AUTO_TEST_CASE(ASignalDuringAProbeEndsTheMiner) {
 // server in its handshake, and then tells its own key and signs with that one.
 BOOST_AUTO_TEST_CASE(AnImpostorIsNotVerified) {
   struct Impostor : TicketCheckingPeer {
-    minx::Hash shown{};
+    minx::Hash shown{}, asker{};
     std::atomic<int> signedAsks{0};
     void tellKey(const minx::SockAddr& addr, uint8_t version, uint64_t ticket,
                  const minx::Hash& key) {
@@ -2756,6 +2809,7 @@ BOOST_AUTO_TEST_CASE(AnImpostorIsNotVerified) {
         CesUnsignedQueryAccountResult res{};
         res.queryId = req.accountMapKey;
         res.bal = 1'000'000;
+        res.keyTail = getHashTail(asker);
         answer(addr, msg, res.toBytes());
       } else if (op == CES_QUERY_NONCE) {
         if (signedAsks.fetch_add(1) == 0) {
@@ -2775,6 +2829,7 @@ BOOST_AUTO_TEST_CASE(AnImpostorIsNotVerified) {
 
   bfs::path dir = makeUniqueTempDir("ces_impostor");
   minx::Hash priv; priv.fill(0xD8);
+  peer.asker = ces::KeyPair(priv).getPublicKeyAsHash();
   CesConfig cfg = makePeeringConfig(dir, priv);
   cfg.peerTarget = 0;
   cfg.peerMinerIntervalSecs = 3600;   // one cycle

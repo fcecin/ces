@@ -4468,6 +4468,8 @@ void CesServer::incomingMessage(const SockAddr& addr, const MinxMessage& msg) {
         CesUnsignedQueryAccountResult res{req.accountMapKey, bal, nonce,
                                           lastXferDest, lastXferAmount,
                                           lastXferTime, aliasId};
+        if (auto acc = accounts_.get(req.accountMapKey); acc.exists())
+          res.keyTail = acc.data().getKeyTail();
         sendUnsignedReply(addr, msg, std::move(res));
       });
       break;
@@ -9049,6 +9051,10 @@ void CesServer::peerMinerLoop() {
         uint32_t nonce = 0;
         uint8_t rc = client.queryAccount(serverMapKey, balance, nonce);
         if (!peerMinerRunning_ || ces::interrupted()) break;
+        // An account with our first 8 bytes and another key is not ours. The peer
+        // drops each settlement that we sign.
+        if (client.getLastQueryAccountKeyTail() != getHashTail(serverPubKey))
+          balance = 0;
         // A balance below 0 is a bill that somebody opened on our key. It holds no
         // credits, and our next solution ends it. -1 is no reading.
         peer.ourBalanceThere = (rc == CES_OK) ? std::max<int64_t>(balance, 0) : -1;

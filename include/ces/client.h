@@ -223,6 +223,9 @@ public:
   // Alias id linked to the account in the most recent queryAccount() reply
   // (0 = none).
   uint32_t getLastQueryAccountAliasId() const { return accQueryAliasId_; }
+  // The rest of the key of that account (zeros = no account). The question has only the
+  // first 8 bytes, and an account with these bytes can have another key.
+  const HashTail& getLastQueryAccountKeyTail() const { return accQueryKeyTail_; }
 
   // Originate a gossip from this client. The home server floods the message
   // across the peer mesh and charges this client's account the first-hop relay
@@ -434,6 +437,7 @@ private:
   uint64_t accQueryLastXferAmount_ = 0;
   uint32_t accQueryLastXferTime_ = 0;
   uint32_t accQueryAliasId_ = 0;
+  HashTail accQueryKeyTail_{};
   std::atomic<uint64_t> accQueryGen_ = 0;
 
   std::mutex nonceMutex_;   // the caller reads one whole answer

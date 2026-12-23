@@ -1572,6 +1572,7 @@ void CesClient::incomingMessage(const minx::SockAddr& addr,
         accQueryLastXferAmount_ = r.lastXferAmount;
         accQueryLastXferTime_ = r.lastXferTime;
         accQueryAliasId_ = r.aliasId;
+        accQueryKeyTail_ = r.keyTail;
       });
       break;
 

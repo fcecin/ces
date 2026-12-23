@@ -424,6 +424,10 @@ BOOST_AUTO_TEST_CASE(UnsignedAccountQueryThroughProxy) {
   BOOST_CHECK_EQUAL(resp[0], minx::MINX_MESSAGE);
   BOOST_REQUIRE(resp.size() > 18);
   BOOST_CHECK_EQUAL(resp[18], ces::CES_UNSIGNED_QUERY_ACCOUNT_RESULT);
+  // The whole answer comes, also the key of the account at its end.
+  ces::CesUnsignedQueryAccountResult res;
+  res.fromBytes(minx::Bytes(resp.begin() + 18, resp.end()));
+  BOOST_CHECK(ces::getHash(mapKey, res.keyTail) == fundedKey.getPublicKeyAsHash());
 
   client.close();
 }
@@ -833,6 +837,9 @@ BOOST_AUTO_TEST_CASE(AliasRangeAndPeerOpsThroughProxy) {
 
   ces::CesUnsignedQueryPeerInfo peer{0};
   BOOST_CHECK_EQUAL(ask(peer.toBytes()), int(ces::CES_QUERY_PEER_INFO_RESULT));
+
+  ces::CesQueryNonce number{Account::getMapKey(me), 7};
+  BOOST_CHECK_EQUAL(ask(number.toBytes()), int(ces::CES_QUERY_NONCE_RESULT));
 }
 
 // The proxy does not build the 2 GB dataset of RandomX to check a solution.
