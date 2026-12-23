@@ -628,7 +628,11 @@ int main(int argc, char** argv) {
   }, host));
   } // doSys
 
+  // All sections show their cost relative to ADD, so measure it also when the
+  // opcodes were not asked for.
   double baseline = 0;
+  if (!doOps)
+    baseline = runBench("ADD reg", N, {OP_ADD, sv(16), sv(17)}, host).nsPerIter;
   if (doOps || doSys) {
   // ---- REPORT ----
   std::cout << "\n" << std::string(72, '=') << "\n";
