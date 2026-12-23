@@ -279,6 +279,8 @@ inline uint64_t get_u64(const uint8_t* p) {
   return v;
 }
 
+// The time of the day, for ces.now() only. It can jump, so the timers and the waits
+// use ces::getMonotonicMicros().
 inline uint64_t wall_now_us() {
   return static_cast<uint64_t>(
       std::chrono::duration_cast<std::chrono::microseconds>(
@@ -2922,7 +2924,7 @@ int lua_ces_every(lua_State* L) {
   lua_pushvalue(L, 2);
   int ref = luaL_ref(L, LUA_REGISTRYINDEX);
   uint64_t iv = lua_ms_to_us(ms);
-  iso->timers.push_back({wall_now_us() + iv, iv, ref, nullptr, true, nullptr});
+  iso->timers.push_back({ces::getMonotonicMicros() + iv, iv, ref, nullptr, true, nullptr});
   lua_pushinteger(L, ref);
   return 1;
 }
@@ -2964,7 +2966,7 @@ int lua_ces_sleep(lua_State* L) {
   if (activeSleeps >= kMaxSleepTimersPerIsolate)
     return luaL_error(L, "ces.sleep: concurrent sleep limit exceeded");
   const uint64_t iv = lua_ms_to_us(luaL_checknumber(L, 1));
-  iso->timers.push_back({wall_now_us() + iv, 0, LUA_NOREF, L, true, nullptr});
+  iso->timers.push_back({ces::getMonotonicMicros() + iv, 0, LUA_NOREF, L, true, nullptr});
   return lua_yield(L, 0);
 }
 
@@ -3045,7 +3047,7 @@ int lua_chan_recv(lua_State* L) {
   iso->parked.insert(L);
   ch->recvers.push_back(L);
   iso->chan_waiters[L] = ChanWaiter{
-      ch, wall_now_us() + waitUs};
+      ch, ces::getMonotonicMicros() + waitUs};
   // Yield the channel, so that it stays on the stack of the task, and the
   // collector does not free it under its waiter.
   lua_settop(L, 1);
@@ -3871,7 +3873,7 @@ void step_isolate(Isolate* iso) {
   if (!iso || iso->dead) return;
   const uint64_t start_ns = thread_cpu_ns();
   StepBudget step{start_ns + iso->quantum_ns, 0};
-  uint64_t now = wall_now_us();
+  uint64_t now = ces::getMonotonicMicros();
   // A main chunk that still sleeps after the slow start, as a loop with no ces.run
   // does, counts as ready. One that waits for the server still loads its data.
   if (!iso->spawn_ack_sent && iso->main_sleeps() && mono_now_ns() - iso->born_ns >= iso->worker->slow_start_ns)
@@ -4114,7 +4116,7 @@ void handle_kill(Worker& w, const uint8_t* body, size_t len) {
     sleep_co = lua_newthread(L);
     iso->coro_refs[sleep_co] = luaL_ref(L, LUA_REGISTRYINDEX);
     iso->sleep_co = sleep_co;
-    iso->sleep_deadline_us = wall_now_us() + kGracefulSleepUs;
+    iso->sleep_deadline_us = ces::getMonotonicMicros() + kGracefulSleepUs;
     lua_xmove(L, sleep_co, 1);
   });
   if (ok && sleep_co && !iso->dead) {
@@ -4264,7 +4266,7 @@ int compute_poll_timeout_ms(const Worker& w) {
                               ? 0
                               : (w.stats_interval_ns - (now_ns - w.last_stats_ns)) / 1'000'000ULL + 1;
   uint64_t best_ms = std::min<uint64_t>(stats_rem_ms, 500);
-  uint64_t now_us = wall_now_us();
+  uint64_t now_us = ces::getMonotonicMicros();
 
   for (const auto& [id, iso] : w.isolates) {
     if (iso->dead) return 0;

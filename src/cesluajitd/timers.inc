@@ -44,11 +44,9 @@ static void chan_remove_recver(Channel* ch, lua_State* co) {
     if (*it == co) { ch->recvers.erase(it); return; }
 }
 
-static uint64_t timer_now_us() {
-  return static_cast<uint64_t>(
-    std::chrono::duration_cast<std::chrono::microseconds>(
-      std::chrono::system_clock::now().time_since_epoch()).count());
-}
+// The clock of the timers and the waits. The time of the day (ces.now) can jump, and
+// a jump must not stop or end them.
+static uint64_t timer_now_us() { return ces::getMonotonicMicros(); }
 
 // A time in ms from Lua, in us. A time too long for the clock (math.huge) is
 // 300 years, not 0. A negative one, or NaN, is 0.
