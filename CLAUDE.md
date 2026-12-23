@@ -367,7 +367,7 @@ Created via `CES_CREATE_PAYMENT`. Cost = `feeTx + (2 + days) * feeAccount`; the 
 - Assets: decrement balance by 1; delete if balance <= 1.
 - KeyNames: charge each name's key account the derived key_name rent (`feeAccount` x 2); reclaim the cell if the account is gone or cannot pay. A reclaim rebuilds the reverse index.
 
-Logs a per-pass summary and triggers an auto-snapshot. Flat files pay no rent here, because their rent is lazy (every non-DEPOSIT op rolls it forward). This pass only removes the flat files and services that cannot pay it. KV cells (of kv files and of services) pay on this pass: `sweepKvRent` charges each cell its per-byte rent and erases zero-balance keys (between two passes a put on a key and an erase charge the rent of its old value: the balance of the key pays first, then the caller; no other kv verb rolls rent). The same pass removes a kv file that is empty and had no activity for a day. Compute instances are billed on the supervisor tick, not maintenance.
+Logs a per-pass summary and triggers an auto-snapshot. Flat files pay no rent here, because their rent is lazy (every non-DEPOSIT op rolls it forward). This pass only removes the flat files and services that cannot pay it. KV cells (of kv files and of services) pay on this pass: `sweepKvRent` charges each cell its per-byte rent and erases zero-balance keys (between two passes a put on a key and an erase charge the rent of its old value, and a delete of the store charges the rent of all its keys: the balance of the key pays first, then the caller; no other kv verb rolls rent). The same pass removes a kv file that is empty and had no activity for a day. Compute instances are billed on the supervisor tick, not maintenance.
 
 ## Inter-server settlement
 

@@ -3023,6 +3023,9 @@ void dispatchStat(std::shared_ptr<ReqCtx> ctx, ces::Bytes pre) {
 
 struct DeleteOutcome { uint8_t status; uint64_t refunded; };
 
+// The rent that the keys of a store owe now and that their balances do not cover.
+uint64_t unpaidKeyRent(CesServer* server, const std::string& name);
+
 // DELETE core: owner removes a file. Fee + drain-refund (program account ->
 // creditDest) are one atomic transaction; the disk removal happens off-strand
 // after a non-duplicate commit. A replay returns refund 0 (already gone).
@@ -3048,11 +3051,14 @@ DeleteOutcome deleteCore(CesServer* server, const std::string& name,
     return { CES_ERROR_NOT_OWNER, 0 };
 
   minx::Hash prog{};  std::memcpy(prog.data(), sc.program_pubkey.data(), 32);
+  // The keys of a store go with it, and pay as at an erase.
+  const uint64_t cost = addAmounts(
+      cfg.feeQuery, isKvBacked(sc.type) ? unpaidKeyRent(server, name) : 0);
   uint8_t status = CES_ERROR_INTERNAL;
   uint64_t refund = 0;
   bool mutated = false;
   server->_l2Transact([&](ces::LedgerTxn& t) {
-    L2ChargeResult c = bill(t, cfg.feeQuery);
+    L2ChargeResult c = bill(t, cost);
     if (c.rc != CES_OK)  { status = c.rc; return; }
     if (c.duplicate)     { status = CES_OK; return; }       // already deleted
     int64_t bal = t.balance(prog);                          // drain to dest
@@ -3412,8 +3418,8 @@ void dispatchResize(std::shared_ptr<ReqCtx> ctx, ces::Bytes pre) {
 // ---------------------------------------------------------------------------
 // kv-file cores. Billing differs from the flat cores: the daily sweep
 // (sweepKvRent, run from CesServer::dailyTaskTick) charges every cell its
-// per-byte rent and erases zero-balance keys. Between two sweeps only a PUT on a
-// cell and an ERASE charge it, for the old value (settleCellRent). A PUT pays the
+// per-byte rent and erases zero-balance keys. Between two sweeps a PUT on a cell, an
+// ERASE and a DELETE of the store charge it (settleCellRent). A PUT pays the
 // per-KB write cost (feeFileWrite; 0 in the /s/ zone) and its deposit. Both are
 // burned, and the cell header records the deposit. On growth it runs the cap/GC
 // check (checkCapAndMaybeGc) -- there is no 15-min upfront rent on kv puts. Each
@@ -3562,6 +3568,22 @@ KvRent settleCellRent(CesServer* server, const std::string& name,
   if (owed == 0) return { c.balance, c.lastChargedUs, 0 };
   const uint64_t paid = std::min(owed, c.balance);
   return { c.balance - paid, nowUs, owed - paid };
+}
+
+uint64_t unpaidKeyRent(CesServer* server, const std::string& name) {
+  if (isServerZone(name)) return 0;
+  std::lock_guard<std::mutex> kvLk(server->fileHandler()->kv_->mutex);
+  KvStore* st = kvStoreOpenLocked(server, server->_config().cesFileStoreDir, name);
+  if (!st) return 0;   // a store that does not open can still be deleted
+  const uint64_t now = getMicrosSinceEpoch();
+  uint64_t unpaid = 0;
+  for (auto& [key, stored] : st->getObjects()) {
+    KvCell c{};
+    if (kvCellParse(stored, c))
+      unpaid = addAmounts(unpaid, settleCellRent(server, name, c,
+                                                 key.size() + stored.size(), now).unpaid);
+  }
+  return unpaid;
 }
 
 // Store (or overwrite) a key's record, adding `deposit` to the cell's prepaid

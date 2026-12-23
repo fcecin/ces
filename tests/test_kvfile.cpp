@@ -53,6 +53,7 @@ constexpr uint8_t KV_DEPOSIT = 0x10;
 constexpr uint8_t KV_RANGE   = 0x11;
 constexpr uint8_t KV_STAT    = 0x12;
 constexpr uint8_t FLAT_STAT  = 0x04;
+constexpr uint8_t FLAT_DELETE = 0x08;
 
 // Per-cell billing header overhead (matches kKvHeaderLen in file_handler.cpp).
 constexpr uint64_t HDR = 16;
@@ -715,6 +716,28 @@ BOOST_AUTO_TEST_CASE(AKeyPaysItsRentBeforeItGoes) {
   BOOST_CHECK_LT(left, kMuch);
   BOOST_CHECK_GE(left, kMuch - rent(kept.to - rich.from));
   BOOST_CHECK_EQUAL(run(KV_ERASE, 0).cost, 0u);
+}
+
+// A store that its owner deletes pays the rent of its keys, as an erase of each key
+// does. Else a new store each day keeps the same data for almost nothing.
+BOOST_AUTO_TEST_CASE(ADeletedStorePaysTheRentOfItsKeys) {
+  const std::string name = home() + "daily.kv";
+  server->fileHandler()->_testPinRentBp(10000);
+  const minx::Hash payer = ownerKey.getPublicKeyAsHash();
+  const uint64_t queryFee = server->_config().feeQuery;
+  // What it costs to delete a store with one key that has this deposit.
+  const auto deleteCost = [&](uint64_t deposit) {
+    createStore(name);
+    CES_REQUIRE_OK(put(name, "k", std::string(1000, 'x'), deposit));
+    auto r = req(FLAT_DELETE, name);
+    r.payByAccount = true;
+    r.payerAccount = toArr(payer);
+    const int64_t before = server->_l2ProgramAccountBalanceSync(payer);
+    CES_REQUIRE_OK(exec(r).status);
+    return static_cast<uint64_t>(before - server->_l2ProgramAccountBalanceSync(payer));
+  };
+  BOOST_CHECK_GT(deleteCost(1), queryFee);
+  BOOST_CHECK_EQUAL(deleteCost(50'000'000'000ull), queryFee);   // this key can pay
 }
 
 // A deposit tops up a cell's balance so it survives a sweep it would otherwise
