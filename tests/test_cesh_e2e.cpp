@@ -2969,4 +2969,23 @@ BOOST_AUTO_TEST_CASE(TheExportKeepsHowTheServerWasStarted) {
   fs::remove_all(dir, ec);
 }
 
+// The offline commands say what moved, and not what was asked.
+BOOST_AUTO_TEST_CASE(CreditAndDebitSayWhatMoved) {
+  fs::path dir = makeUniqueTempDir("ces_moved");
+  const std::string key(64, 'a'), other(64, 'b');
+  const auto ces = [&](const std::string& args) {
+    return runShell("\"" + findCesBinary() + "\" --threads 1 --minacc 100 --minasset 100 "
+                    "--minalias 100 --datadir \"" + dir.string() + "\" " + args,
+                    /*timeoutSecs=*/30).out;
+  };
+  assertContains(ces("credit 500 " + key), "Credited 500 to " + key);
+  assertContains(ces("debit 200 " + other), "Debited 0 from " + other);
+  assertContains(ces("debit 200 " + key), "Debited 200 from " + key);
+  const std::string rest = ces("debit 1000 " + key);
+  assertContains(rest, "Debited 300 from " + key);
+  assertContains(rest, "1000 was asked");
+  boost::system::error_code ec;
+  fs::remove_all(dir, ec);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

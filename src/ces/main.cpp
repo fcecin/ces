@@ -1924,24 +1924,35 @@ int main(int argc, char* argv[]) {
 
   // -- Handle credit/debit commands (no networking needed) --
   if (cmd_credit->parsed() || cmd_debit->parsed()) {
+    // Report what moved: a debit takes at most the balance, and an account
+    // holds at most BALANCE_MAX. A balance below 0 is a bill, not credits.
+    const auto report = [&](const char* verb, const char* prep, int64_t moved,
+                            int64_t asked, const std::string& account) {
+      LOGINFO << verb << " " << moved << " " << prep << " " << account;
+      std::cout << verb << " " << moved << " " << prep << " " << account << "\n";
+      if (moved != asked)
+        std::cerr << "Warning: " << asked << " was asked. "
+                  << "Look at the key and at the balance of the account.\n";
+    };
+    const auto held = [&](const minx::Hash& key) {
+      return std::max<int64_t>(0, server->_balanceOf(key));
+    };
     if (cmd_credit->parsed()) {
       if (optCreditAmount <= 0) {
         std::cerr << "Error: amount must be a positive number.\n";
         return 1;
       }
+      const int64_t before = held(cliAccount);
       server->_brr(cliAccount, optCreditAmount);
-      LOGINFO << "credited " << optCreditAmount << " to " << optCreditAccount;
-      std::cout << "Credited " << optCreditAmount << " to "
-                << optCreditAccount << "\n";
+      report("Credited", "to", held(cliAccount) - before, optCreditAmount, optCreditAccount);
     } else {
       if (optDebitAmount <= 0) {
         std::cerr << "Error: amount must be a positive number.\n";
         return 1;
       }
+      const int64_t before = held(cliAccount);
       server->_burn(cliAccount, optDebitAmount);
-      LOGINFO << "debited " << optDebitAmount << " from " << optDebitAccount;
-      std::cout << "Debited " << optDebitAmount << " from "
-                << optDebitAccount << "\n";
+      report("Debited", "from", before - held(cliAccount), optDebitAmount, optDebitAccount);
     }
 
     server->_save();
