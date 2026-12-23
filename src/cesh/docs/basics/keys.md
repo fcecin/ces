@@ -8,6 +8,11 @@ A key pair is an identity. Its public key (64 hex characters) is the account
 address on every server. The private key signs operations. cesh never sends a
 private key to a server.
 
+To get credits, give your public key to the person who pays.
+`cesh keys list -p` shows it in parentheses at the end of the line. The number
+before it, which starts with `00` or `01`, is the private key, and cesh shows
+only its start and its end.
+
 ## The wallet
 
 cesh loads its keys from one place. It takes the first of these:
@@ -33,7 +38,7 @@ key of the wallet to the first.
 
 | Command | What it does |
 | --- | --- |
-| `cesh keys list` | List the keys of the wallet (private keys masked) |
+| `cesh keys list -p` | List the keys of the wallet with their public keys (private keys masked) |
 | `cesh keys gen N -w PATH` | Make N new keys and save them to the wallet file |
 | `cesh keys add <privkey> -w PATH` | Add an existing private key to the wallet file |
 | `cesh keys export` | Print a `CESH_WALLET=...` line with all keys |

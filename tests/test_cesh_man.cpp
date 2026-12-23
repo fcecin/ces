@@ -380,4 +380,11 @@ BOOST_AUTO_TEST_CASE(TheComputePageTellsWhatARestartDoes) {
   BOOST_CHECK(contains(compute->body, "A restart of the server ends each launched program"));
 }
 
+// The page about keys says how a person sees their own address.
+BOOST_AUTO_TEST_CASE(TheKeysPageSaysHowToSeeThePublicKey) {
+  const Page* keys = Manual::builtin().find("basics/keys");
+  BOOST_REQUIRE(keys);
+  BOOST_CHECK(contains(keys->body, "cesh keys list -p"));
+}
+
 BOOST_AUTO_TEST_SUITE_END()

@@ -1467,8 +1467,11 @@ int ceshRun(int argc, char* argv[]) {
                                        : "")
                   << "\n";
       }
-      if (!keys_show_secrets && wallet.size() > 0)
+      if (!keys_show_secrets && wallet.size() > 0) {
+        if (!keys_show_public)
+          std::cerr << "(-p shows the public keys. Give only a public key to others)\n";
         std::cerr << "(private keys masked; --secrets prints them)\n";
+      }
     }
 
     if (cmd_keys->get_subcommand("export")->parsed()) {

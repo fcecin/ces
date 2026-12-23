@@ -354,6 +354,15 @@ BOOST_AUTO_TEST_CASE(KeysListMasksPrivateKeys) {
   assertContains(r2.out, fundedWalletHex);
 }
 
+// A person who looks for their address finds the public key, and not only --secrets.
+BOOST_AUTO_TEST_CASE(KeysListNamesTheOptionForThePublicKey) {
+  const std::string hint = "-p shows the public keys";
+  assertContains(run(cmd("keys list")).out, hint);
+  auto pub = run(cmd("keys list -p"));
+  assertContains(pub.out, fundedPubHex());
+  assertNotContains(pub.out, hint);
+}
+
 // ===========================================================================
 // Keyname registry
 // ===========================================================================
