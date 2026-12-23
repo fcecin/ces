@@ -1238,10 +1238,16 @@ void WebAdminSession::route(const std::string& method, const std::string& path,
         respondJson("{\"error\":\"pubkey must be 64 hex chars\"}");
         return;
       }
-      bool ok = server_._walletSend(dest, amount);
-      respondJson(ok ? std::string("{\"ok\":true,\"message\":\"sent ") +
-                         std::to_string(amount) + "\"}"
-                     : "{\"ok\":false,\"error\":\"server balance can't cover it\"}");
+      const uint8_t rc = server_._walletSend(dest, amount);
+      const char* err =
+        rc == CES_ERROR_INSUFFICIENT_BALANCE ? "server balance can't cover it"
+        : rc == CES_ERROR_WRONG_PAYMENT_AMOUNT
+            ? "this is a payment account: it takes its exact amount only"
+            : errorString(rc);
+      respondJson(rc == CES_OK
+                    ? std::string("{\"ok\":true,\"message\":\"sent ") +
+                        std::to_string(amount) + "\"}"
+                    : std::string("{\"ok\":false,\"error\":") + jstr(err) + "}");
       return;
     }
 

@@ -818,4 +818,27 @@ BOOST_AUTO_TEST_CASE(ThePageShowsCredits) {
   BOOST_CHECK(has(page, "toast('sent '+fmtCredits(raw)"));
 }
 
+// The Transfer of the dashboard follows the rules of a payment account: another
+// amount moves nothing, and the exact one settles it.
+BOOST_AUTO_TEST_CASE(WalletTransferSettlesAPaymentAccount) {
+  KeyPair bill;
+  const minx::Hash bk = bill.getPublicKeyAsHash();
+  server->_drainLogic();   // the credits of the client
+  int64_t left = 0;
+  CES_REQUIRE_OK(server->transfer(clientKey.getPublicKeyAsHash(), bk, 1000,
+                                  CesServer::TransferMode::Payment, 5, 0, left));
+  server->_drainLogic();
+  BOOST_REQUIRE_EQUAL(server->_balanceOf(bk), -1000);
+
+  const auto send = [&](const char* amount) {
+    return httpReq(port, "POST", "/api/transfer",
+                   form({{"pubkey", bill.getPublicKeyHexStr()}, {"amount", amount}})).body;
+  };
+  BOOST_CHECK(has(send("400"), "\"ok\":false"));
+  BOOST_CHECK_EQUAL(server->_balanceOf(bk), -1000);
+  BOOST_CHECK(has(send("1000"), "\"ok\":true"));
+  BOOST_CHECK_EQUAL(server->_balanceOf(bk), 1000);
+  BOOST_CHECK_EQUAL(server->_nonceOf(bk), 0u);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

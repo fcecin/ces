@@ -1083,9 +1083,10 @@ public:
   bool _registerKeyName(const minx::Hash& key, const std::string& name);
   // Operator wallet send: transfer `amount` from the server's own (bottomless)
   // account to `destKey`, creating dest if missing. Debits the server exactly
-  // and credits dest — net totalCredits unchanged. Returns false if the server
-  // balance can't cover it (a guard against driving its account negative).
-  bool _walletSend(const minx::Hash& destKey, uint64_t amount);
+  // and credits dest — net totalCredits unchanged. The destination follows the
+  // rules of a signed transfer: a payment account takes its own amount only,
+  // which settles it. On an error nothing moves.
+  uint8_t _walletSend(const minx::Hash& destKey, uint64_t amount);
   void _save();
 
   // Credits in circulation: the raw account tally minus the server's own

@@ -6506,22 +6506,31 @@ void CesServer::_burn(const minx::Hash& accountKey, int64_t amount) {
   }
 }
 
-bool CesServer::_walletSend(const minx::Hash& destKey, uint64_t amount) {
-  bool ok = false;
-  logicSync([&]() {
+uint8_t CesServer::_walletSend(const minx::Hash& destKey, uint64_t amount) {
+  return logicSync([&]() -> uint8_t {
     // One strand task so the balance check and the two ledger moves are atomic.
     ActiveAccount sacc = accounts_.get(serverKeyPair_.getPublicKeyAsHash());
-    if (amount > 0 && sacc.exists() && sacc.balance() >= 0 &&
-        static_cast<uint64_t>(sacc.balance()) >= amount) {
-      // balance >= amount, so _burnInner debits exactly `amount` (its min() is
-      // a no-op here); _brrInner credits/creates dest. Tally nets to zero.
-      _burnInner(serverKeyPair_.getPublicKeyAsHash(), static_cast<int64_t>(amount));
+    if (amount == 0 || !sacc.exists() || !balanceCovers(sacc.balance(), amount))
+      return CES_ERROR_INSUFFICIENT_BALANCE;
+    const HashPrefix destId = Account::getMapKey(destKey);
+    ActiveAccount dest = accounts_.get(destId);
+    if (dest.exists() && dest.data().getKey(destId) != destKey)
+      return CES_ERROR_WRONG_TARGET_ACCOUNT;
+    const bool bill = dest.balance() < 0;
+    if (bill && amount != static_cast<uint64_t>(-dest.balance()))
+      return CES_ERROR_WRONG_PAYMENT_AMOUNT;
+    if (creditWouldOverflow(dest.balance(), amount))
+      return CES_ERROR_BALANCE_OVERFLOW;
+    // balance >= amount, so _burnInner debits exactly `amount` (its min() is
+    // a no-op here); _brrInner credits/creates dest. Tally nets to zero.
+    _burnInner(serverKeyPair_.getPublicKeyAsHash(), static_cast<int64_t>(amount));
+    if (bill)
+      accounts_.get(destId).settlePayment(amount);
+    else
       _brrInner(destKey, static_cast<int64_t>(amount));
-      ok = true;
-      LOGINFO << "wallet send from server account" << VAR(amount);
-    }
+    LOGINFO << "wallet send from server account" << VAR(amount);
+    return CES_OK;
   });
-  return ok;
 }
 
 void CesServer::_burnInner(const minx::Hash& accountKey, int64_t amount) {
