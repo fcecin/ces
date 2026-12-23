@@ -4164,6 +4164,61 @@ BOOST_AUTO_TEST_CASE(Hardening_R12_L1_AgentPublicExecutableFlagFires) {
 
   fx.server->setContentMonitor(nullptr);
 }
+
+// A player with the name "MZ" is the first key of a store. That does not make the
+// store a Windows program, whole or cut.
+BOOST_AUTO_TEST_CASE(AKvStoreIsNoProgramForAnAudit) {
+  AuditFixture fx([](CesConfig& cfg) { cfg.audit.enableLlm = false; });
+  agent::ContentMonitor mon(*fx.server);
+  mon.stage0().setFlagPublicExecutables(true);
+  fx.server->setContentMonitor(&mon);
+
+  const std::string program = "MZ" + std::string(80, '\0');
+  const std::string store = "/p/game/players";
+  FileExecReq r;
+  const minx::Hash alice = fx.aliceKey.getPublicKeyAsHash();
+  std::memcpy(r.ownerPubkey.data(), alice.data(), alice.size());
+  r.sourceName = "/s/helper.lua";   // a source in /s/ pays nothing
+  r.name = store;
+  const auto exec = [&] {
+    const auto ex = fx.server->_rpcTaskIOExecutor();
+    auto done = std::make_shared<std::promise<uint8_t>>();
+    auto fut = done->get_future();
+    boost::asio::post(ex, [&fx, &r, ex, done] {
+      fx.server->fileHandler()->exec(
+          r, [done](FileExecResp out) { done->set_value(out.status); }, ex);
+    });
+    return fut.get();
+  };
+  r.verb = 0x0b;  // KV_CREATE
+  CES_REQUIRE_OK(exec());
+  r.payByAccount = true;
+  r.payerAccount = r.ownerPubkey;
+  r.verb = 0x0c;  // KV_PUT
+  r.key = {'M', 'Z'};
+  r.value.assign(program.begin(), program.end());
+  CES_REQUIRE_OK(exec());
+
+  const auto audit = [&](const std::string& args) {
+    const auto rep =
+        fx.runViaWire(fx.bobKey, "audit.submit(audit.read(" + args + "))");
+    BOOST_CHECK_MESSAGE(rep.ok, rep.error);
+    return rep;
+  };
+  BOOST_CHECK_EQUAL(audit("'" + store + "'").verdict, "clean");
+  BOOST_CHECK(!fx.isQuarantined(store));
+  BOOST_CHECK_EQUAL(audit("'" + store + "', 0, 70").verdict, "clean");
+
+  // The value alone is a program, as before.
+  const auto value = audit("'" + store + "', 4");
+  BOOST_CHECK_EQUAL(value.verdict, "flagged");
+  BOOST_CHECK_EQUAL(value.action, "report");
+
+  // So is a flat file with the bytes of the store.
+  fx.putFile(fx.aliceKey, "/p/game/setup", "MZ: " + program + "\n");
+  BOOST_CHECK_EQUAL(audit("'/p/game/setup'").filesActed, 1u);
+  fx.server->setContentMonitor(nullptr);
+}
 #endif
 
 BOOST_AUTO_TEST_CASE(Hardening_R13_H1_L4_AsciiMagicPrefixStaysTextAndReselect) {

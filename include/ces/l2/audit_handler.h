@@ -137,8 +137,10 @@ class AuditHandler : public CesPlexHandler {
 
   void reapLocked();
   bool isAllowedZone(const std::string& path) const;
+  // `startsWithAKey`: the artifact is the text of a kv store from its start on.
   bool checkStage0(const ces::Bytes& artifact, const std::string& artifactSha,
-                   uint32_t scoreThreshold, std::string& outFileKind,
+                   uint32_t scoreThreshold, bool startsWithAKey,
+                   std::string& outFileKind,
                    bool& outFlagged, bool& outAllowed, uint32_t& outScore,
                    std::string& outCategory, std::string& outReason,
                    std::string& outMatchKind, bool& outHighEntropyMatch,

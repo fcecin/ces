@@ -1096,7 +1096,7 @@ std::string AuditHandler::rulesFingerprint() const {
 
 bool AuditHandler::checkStage0(const ces::Bytes& artifact,
                                const std::string& artifactSha,
-                               uint32_t scoreThreshold,
+                               uint32_t scoreThreshold, bool startsWithAKey,
                                std::string& outFileKind, bool& outFlagged,
                                bool& outAllowed, uint32_t& outScore,
                                std::string& outCategory,
@@ -1105,6 +1105,8 @@ bool AuditHandler::checkStage0(const ces::Bytes& artifact,
                                bool& outHighEntropyMatch,
                                bool& outAutoAddedRule) const {
   outFileKind = detectArtifactKind(artifact);
+  // The first bytes of a key say nothing about a file type.
+  if (startsWithAKey && outFileKind != "text") outFileKind = "kv_store";
   outFlagged = false;
   outAllowed = false;
   outScore = 0;
@@ -1140,7 +1142,7 @@ bool AuditHandler::checkStage0(const ces::Bytes& artifact,
     // valid ASCII text into a fake image/pdf/video or upgrade corrupt binary.
     const std::string detected =
         agent::detectFileKind("<audit-artifact>", artifact);
-    if (!detected.empty()) {
+    if (!detected.empty() && !startsWithAKey) {
       if (outFileKind == "text" && isTextArtifactKind(detected)) {
         outFileKind = detected;
       } else if (outFileKind == "binary" && !isTextArtifactKind(detected) &&
@@ -1851,8 +1853,9 @@ AuditDslRunResult AuditHandler::runScript(const minx::Hash& payer,
       bool s0HighEntropy = false;
       bool s0AutoAddedRule = false;
       h_.checkStage0(sub.artifact, sub.artifactSha256Hex, acfg.scoreThreshold,
-                     fileKind, s0Flagged, s0Allowed, s0Score, s0Category,
-                     s0Reason, s0MatchKind, s0HighEntropy, s0AutoAddedRule);
+                     startsWithAKey(sub), fileKind, s0Flagged, s0Allowed,
+                     s0Score, s0Category, s0Reason, s0MatchKind, s0HighEntropy,
+                     s0AutoAddedRule);
       // Honor operator Release (sha256_allow on on-disk source hashes, both in
       // CES_AGENT ContentMonitor and local AuditHandler release allowlist)
       // across single- and multi-shard submissions when every source is
@@ -2072,6 +2075,14 @@ AuditDslRunResult AuditHandler::runScript(const minx::Hash& payer,
       const auto it = sources.empty() ? metaCache_.end()
                                       : metaCache_.find(sources[0].path);
       return it != metaCache_.end() && it->second.store;
+    }
+
+    // The text of a kv store starts with a key.
+    bool startsWithAKey(const AuditSubmission& sub) const {
+      if (sub.sources.size() != 1 || sub.pieces.empty()) return false;
+      const AuditPiece& first = sub.pieces.front();
+      return !first.decoded && !first.reversed && first.offset == 0 &&
+             isStore(sub.sources);
     }
 
     // True when the artifact is a whole text of the server: the file as it is
