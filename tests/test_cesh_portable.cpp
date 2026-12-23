@@ -457,4 +457,17 @@ BOOST_AUTO_TEST_CASE(AssetContent_ATextComesBackAsItWasWritten) {
     BOOST_CHECK_EQUAL(shown(bad).size(), 420u);
 }
 
+// `cesh -a @0` on a new machine: the error names the command that makes a key.
+BOOST_AUTO_TEST_CASE(Wallet_AnEmptyWalletSaysHowToMakeAKey) {
+  const ces::Wallet w;
+  for (const char* actor : {"@0", ""}) {
+    try {
+      w.resolveActor(actor);
+      BOOST_ERROR("an empty wallet gave a key");
+    } catch (const std::runtime_error& e) {
+      BOOST_CHECK_MESSAGE(std::string(e.what()).find("keys gen -w") != std::string::npos, e.what());
+    }
+  }
+}
+
 BOOST_AUTO_TEST_SUITE_END()

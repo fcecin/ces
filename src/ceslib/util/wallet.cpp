@@ -176,12 +176,16 @@ void Wallet::removeKey(int index) {
 // Wallet — key resolution
 // =============================================================================
 
+static constexpr const char* kNoKeys = "No keys in wallet. Use 'keys gen -w' first";
+
 std::string Wallet::resolveKey(const std::string& input) const {
   if (input.empty())
     return "";
   if (input[0] == '@') {
     if (input.size() == 1)
       throw std::runtime_error("Invalid wallet index: @");
+    if (keys_.empty())
+      throw std::runtime_error(kNoKeys);
     try {
       int index = std::stoi(input.substr(1));
       if (index < 0 || index >= size())
@@ -209,7 +213,7 @@ KeyPair Wallet::resolveActor(const std::string& actorArg) const {
   }
   if (!keys_.empty())
     return loadKey(keys_[0]);
-  throw std::runtime_error("No keys in wallet. Use 'keys gen' first");
+  throw std::runtime_error(kNoKeys);
 }
 
 // The file has one key on each line, with its label behind it.

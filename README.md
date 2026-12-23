@@ -23,7 +23,7 @@ CES is a client-server system, and each CES server is responsible for maintainin
 
 Servers can peer with each other for inter-server token transfers via bilateral settlement.
 
-On top of the token economy, the CES system implements fully-featured compute, storage, and networking services for users and applications. Detailed documentation on all features is pending at the moment.
+On top of the token economy, the CES system implements fully-featured compute, storage, and networking services for users and applications. The manual of the client, `cesh man`, describes how to use them.
 
 A definition of public computing, and more on the rationale behind the design of CES can be found at the https://pubcom.org website.
 
@@ -97,9 +97,17 @@ with `ces --genkeypair` if you want one outside a config.)
 ## Using the shell client
 
 ```bash
-./run cesh --server myserver:53830 query <pubkey>
-./run cesh --server myserver:53830 -a @0 mine
-./run cesh --server myserver:53830 -a @0 transfer <dest> 1000 --open
+./run cesh bootstrap        # make a wallet, then mine on ces.pubcom.org until Ctrl+C
+./run cesh man              # the manual
+```
+
+With another server, make a key first. Amounts are in raw units, and 1 credit is 100000000.
+
+```bash
+./run cesh keys gen 1 -w    # a new key in ~/.cesh/CESH_WALLET
+./run cesh --server myserver:53830 mine
+./run cesh --server myserver:53830 query @0
+./run cesh --server myserver:53830 transfer <dest> 100000000 --open
 ```
 
 ## Network simulator
@@ -136,7 +144,9 @@ All contributions welcome, especially bug fixes, documentation, and other clear 
 
 ## Documentation
 
-There's an AI-generated `CLAUDE.md` dump with a good amount of technical details, but accuracy is not guaranteed. Proper documentation is pending.
+`./run cesh man` is the manual for users: credits, keys, files, programs in Lua and errors. `./run cesh man --serve 8000` shows it in a browser.
+
+For developers there's an AI-generated `CLAUDE.md` dump with a good amount of technical details, but accuracy is not guaranteed. Proper documentation for them is pending.
 
 ## AI status note
 
