@@ -254,6 +254,11 @@ or owned by the setter, checked on every patch that results in a pointer
 hook op (see 3.1). Inline hooks need no such check: the code is in the cell
 and only the owner (or a deliberately granted editor) can put it there.
 
+The trigger asset needs rent. When it ends, the daily pass writes zeros over
+its key in the cell, because anyone could make a new asset at that key. A gate
+then rejects each deposit, and a watch does nothing. Make the trigger again and
+patch its key into the cell. `cesh asset owner-pays` keeps a trigger alive.
+
 ## 5. The identity model: three principals per run
 
 Every VM run carries three typed identities, each with an honest all-zero

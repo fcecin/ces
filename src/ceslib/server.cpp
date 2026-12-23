@@ -5997,6 +5997,15 @@ void CesServer::dailyTaskTick(const boost::system::error_code& ec) {
         }
         owner.data().setBalance(bal - static_cast<int64_t>(dailyAliasFee));
         aliasCreditsDelta -= static_cast<int64_t>(dailyAliasFee);
+        // The program of a pointer hook can have ended in the asset pass above,
+        // and then anyone can make other code at its key. So the hook gets the
+        // zero key, which no asset has: a gate rejects and a watch does nothing.
+        if (aliasOpIsHook(pair.second.getOp())) {
+          minx::Hash trigger{};
+          std::memcpy(trigger.data(), pair.second.getContent().data(), KEY_SIZE);
+          if (!assets_.get(trigger).exists())
+            std::memset(pair.second.accessContent().data(), 0, KEY_SIZE);
+        }
         return false;
       });
       accounts_.adjustTotalCredits(aliasCreditsDelta);

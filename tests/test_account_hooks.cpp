@@ -378,6 +378,43 @@ BOOST_AUTO_TEST_CASE(RefillCappedByCeiling) {
   BOOST_CHECK_GE(after, before + 1'000'000 - static_cast<int64_t>(ceiling));
 }
 
+// The key of a trigger is free when its rent ends. The hook does not run what
+// somebody else puts there later.
+BOOST_AUTO_TEST_CASE(AHookDoesNotRunNewCodeAtADeadTrigger) {
+  const minx::Hash key = installHookOn(recv, gateAccept(), ALIAS_OP_HOOK_WATCH,
+                                       /*ceiling=*/20'000'000, 0x5D);
+  for (int i = 0; i < 5; ++i) {   // the trigger has 3 days
+    server->_runDailyMaintenance();
+    server->_drainLogic();
+  }
+  BOOST_REQUIRE(!server->_adminQueryAsset(key).exists);
+
+  // `send` makes a program that burns gas at the same key.
+  const minx::Hash sendKey = send.getPublicKeyAsHash();
+  CES_REQUIRE_OK(server->createAsset(sendKey, Account::getMapKey(sendKey), key,
+                                     burnHook(2000, 10'000'000, false), 5, 0));
+  server->_drainLogic();
+
+  const int64_t before = bal(recv);
+  BOOST_CHECK_EQUAL(sendToRecv(kAbove), static_cast<int>(CES_OK));
+  BOOST_CHECK_EQUAL(bal(recv), before + static_cast<int64_t>(kAbove));
+}
+
+// A gate whose trigger died rejects, also when somebody puts a program there.
+BOOST_AUTO_TEST_CASE(AGateWithADeadTriggerRejects) {
+  const minx::Hash key = installHookOn(recv, gateReject(), ALIAS_OP_HOOK_GATE, 0, 0x5E);
+  for (int i = 0; i < 5; ++i) {
+    server->_runDailyMaintenance();
+    server->_drainLogic();
+  }
+  BOOST_REQUIRE(!server->_adminQueryAsset(key).exists);
+  const minx::Hash sendKey = send.getPublicKeyAsHash();
+  CES_REQUIRE_OK(server->createAsset(sendKey, Account::getMapKey(sendKey), key,
+                                     gateAccept(), 5, 0));
+  server->_drainLogic();
+  BOOST_CHECK_EQUAL(sendToRecv(kAbove), static_cast<int>(CES_ERROR_HOOK_REJECTED));
+}
+
 // An OUTBOUND gate lets an account veto its own sends. A reject gate on the
 // sender fails the transfer; the money stays with the sender.
 BOOST_AUTO_TEST_CASE(OutboundGateVetoesOwnSend) {
