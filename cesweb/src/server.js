@@ -8,6 +8,7 @@ import { WebSocketServer } from 'ws';
 import { generateConfigToml, loadConfig, usageText } from './config.js';
 import { FileCache } from './file_cache.js';
 import { NodeResolver } from './resolver.js';
+import { OpenAnswers } from './open_answers.js';
 import { renderError, renderPortal, sendHtml, sendJson } from './pages.js';
 import { buildWsHandshake, ProgWsManager } from './progws.js';
 import { TokenBucketPool } from './ratelimit.js';
@@ -192,11 +193,16 @@ export function createGateway(config, deps = {}) {
     rpc,
     log,
   });
+  const openAnswers = new OpenAnswers({
+    maxOpen: config.max_open_requests,
+    maxBytes: config.max_unread_mb * 1024 * 1024,
+  });
   const serviceProxy = deps.serviceProxy || new ServiceProxy({
     config,
     resolver,
     rpc,
     missLimiter,
+    openAnswers,
     log,
   });
   const progWs = deps.progWs || new ProgWsManager({
@@ -251,6 +257,7 @@ export function createGateway(config, deps = {}) {
   };
 
   const server = http.createServer(async (req, res) => {
+    openAnswers.add(res);
     const method = (req.method || 'GET').toUpperCase();
     const clientIp = extractClientIp(req);
     try {

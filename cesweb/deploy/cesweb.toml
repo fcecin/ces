@@ -20,6 +20,11 @@ page_sandbox = "allow-downloads allow-popups allow-popups-to-escape-sandbox"
 max_body_bytes = 4194304
 max_response_bytes = 8388608
 
+# Over one of these limits, the answer that is open for the longest time ends (a visitor can
+# ask for pages and not read them). 0 = no limit.
+max_unread_mb = 128
+max_open_requests = 2000
+
 # The time for a whole upload to a Compute Service, in seconds. 0 is no limit. With 180, a
 # line that sends 190 kbit/s can upload 4 MB.
 max_body_seconds = 180

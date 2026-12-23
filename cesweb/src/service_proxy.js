@@ -539,6 +539,7 @@ export class ServiceProxy {
     this.resolver = opts.resolver;
     this.rpc = opts.rpc;
     this.missLimiter = opts.missLimiter || null;
+    this.openAnswers = opts.openAnswers || null;
     this.now = opts.now || (() => Date.now());
     this.log = opts.log || (() => {});
     this.upstreamTimeoutMs = opts.upstreamTimeoutMs || 15000;
@@ -886,6 +887,7 @@ export class ServiceProxy {
     }
     res.writeHead(parsed.status, parsed.headers);
     if (method === 'HEAD' || parsed.status === 204 || parsed.status === 304) return res.end();
+    this.openAnswers?.hold(res, parsed.body.length);
     res.end(parsed.body);
   }
 

@@ -19,6 +19,8 @@ export const DEFAULT_CONFIG = Object.freeze({
   page_sandbox: 'allow-downloads allow-popups allow-popups-to-escape-sandbox',
   max_body_bytes: 4194304,
   max_response_bytes: 8388608,
+  max_unread_mb: 128,
+  max_open_requests: 2000,
   max_body_seconds: 180,
   legacy_pid: false,
   service_domain: '',
@@ -279,6 +281,8 @@ export function validateConfig(raw) {
     ['max_body_bytes', 0, MAX_BODY_BYTES_CAP],
     ['max_body_seconds', 0, 86400],
     ['max_response_bytes', 1024, MAX_RESPONSE_BYTES_CAP],
+    ['max_unread_mb', 0, 65536],
+    ['max_open_requests', 0, 1000000],
     ['visitor_lookup_burst', 0, 1000000],
     ['visitor_lookup_rate', 0, 1000000],
     ['total_lookup_burst', 0, 1000000],
@@ -341,6 +345,12 @@ page_sandbox = "allow-downloads allow-popups allow-popups-to-escape-sandbox"
 # Hard ceilings: max_body_bytes <= 8323072, max_response_bytes <= 12578816.
 max_body_bytes = 4194304
 max_response_bytes = 8388608
+
+# A visitor can ask for pages and not read them. Each one keeps a connection, and an open file
+# or the page in memory. Over one of these limits, the answer that is open for the longest time
+# ends. 0 = no limit.
+max_unread_mb = 128
+max_open_requests = 2000
 
 # The time for a whole upload to a Compute Service, in seconds. 0 is no limit. With 180, a
 # line that sends 190 kbit/s can upload 4 MB.

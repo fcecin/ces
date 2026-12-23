@@ -30,6 +30,8 @@ src/service_proxy.js  Zero-fork Compute Service HTTP proxy: pre-dial truth gate,
                       strict 413 body limit, 408 after `max_body_seconds`,
                       Content-Length verification, and browser security header
                       allowlist.
+src/open_answers.js   The answers that their visitors did not read yet. Over
+                      `max_open_requests` or `max_unread_mb`, the oldest ends.
 src/file_cache.js     Instant zero-price static file cache: hard pricePerKb === 0
                       gate (STAT + atomic max_price_per_kb: 0), inline singleflight
                       cold fetches, bounded RAM+disk LRU, ETag/304/Range/If-Range,
