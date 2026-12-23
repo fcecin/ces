@@ -246,6 +246,12 @@ test('WS pre-resolves, wake-coalesces once, enforces maxPayload, and preserves t
     await received(cSub, 1);
     assert.equal(cSub.msgs[0].data.toString('utf8'), 'hs:GET /live HTTP/1.1');
 
+    // An address with no last slash. A WebSocket does not follow a redirect.
+    const cNoSlash = await openClient('/service/blog');
+    await received(cNoSlash, 1);
+    assert.equal(cNoSlash.msgs[0].data.toString('utf8'), 'hs:GET / HTTP/1.1');
+    cNoSlash.ws.close();
+
     // 5. A page that asks for "binary" also gets the bytes that look like text as binary.
     const looksLikeText = Buffer.from([0x08, 0x01]);
     const cBin = await openClient('/service/blog/game', {}, ['binary']);

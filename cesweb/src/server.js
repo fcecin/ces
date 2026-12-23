@@ -287,7 +287,9 @@ export function createGateway(config, deps = {}) {
         );
       }
       if (route.kind === 'redirect') {
-        res.writeHead(301, { location: route.location, 'content-length': '0' });
+        // After a 301 a browser turns a POST into a GET with no body. A 308 keeps both.
+        const status = method === 'GET' || method === 'HEAD' ? 301 : 308;
+        res.writeHead(status, { location: route.location, 'content-length': '0' });
         return res.end();
       }
       if (route.kind === 'favicon') {
@@ -421,7 +423,10 @@ export function createGateway(config, deps = {}) {
     let prep = null;
     let handedOff = false;
     try {
-      const route = parseUrl(req.url || '/', req.headers.host || '', config);
+      const host = req.headers.host || '';
+      let route = parseUrl(req.url || '/', host, config);
+      // A WebSocket does not follow a redirect, so take the address with the last slash here.
+      if (route.kind === 'redirect') route = parseUrl(route.location, host, config);
       if (route.kind === 'gone') return rejectUpgrade(socket, 410, 'Gone');
       if (route.kind === 'bad_request') return rejectUpgrade(socket, 400, 'Bad Request');
       if (route.kind !== 'service' && route.kind !== 'user_service' && route.kind !== 'pid') {

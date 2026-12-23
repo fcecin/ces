@@ -1276,3 +1276,21 @@ test('a page from the cache says its age', async () => {
     cleanup();
   }
 });
+
+test('an address with no last slash keeps the method and the data of a form', async () => {
+  const { cfg, cleanup } = makeTempConfig();
+  const gw = createGateway(cfg, { rpc: { async close() {} }, log: () => {} });
+  const { port } = await gw.listen();
+  try {
+    const page = await rawHttpRequest(port, { path: '/service/book?x=1' });
+    assert.equal(page.status, 301);
+    const form = await rawHttpRequest(port, {
+      method: 'POST', path: '/service/book?x=1', headers: { 'Content-Length': '2' }, body: 'hi',
+    });
+    assert.equal(form.status, 308);
+    assert.equal(form.headers.location, '/service/book/?x=1');
+  } finally {
+    await gw.close();
+    cleanup();
+  }
+});
