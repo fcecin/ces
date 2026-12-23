@@ -240,8 +240,7 @@ int main(int argc, char* argv[]) {
   KeyPair receiver(algo);
   minx::Hash receiverPub = receiver.getPublicKeyAsHash();
   server->_brr(receiverPub, 1);
-
-  std::this_thread::sleep_for(std::chrono::milliseconds(5000));
+  server->_drainLogic();
 
   std::cout << "Pre-signing " << optTxCount << " transfer packets..." << std::endl;
   std::vector<minx::Bytes> packets;
@@ -329,8 +328,14 @@ int main(int argc, char* argv[]) {
   // the rest during the wait below, and these do not count.
   const uint64_t benchTxs = server->getTxCount();
 
-  std::cout << "\nWaiting 10s for straggler replies...\n";
-  std::this_thread::sleep_for(std::chrono::seconds(10));
+  std::cout << "\nWaiting for straggler replies...\n";
+  uint64_t replies = client.getSuccess() + client.getFail();
+  for (int i = 0; i < 20 && replies < optTxCount; ++i) {   // until 500 ms bring none
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    const uint64_t now = client.getSuccess() + client.getFail();
+    if (now == replies) break;
+    replies = now;
+  }
 
   client.stop();
   server->pause();
