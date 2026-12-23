@@ -1356,7 +1356,10 @@ void fundingWorker(std::shared_ptr<Instance> inst, uint16_t corr,
     ccfg.trustLoopback = true;
     ces::CesClient client(ep, /*useDataset=*/false, ccfg);
     client.setKey(serverKey);
-    if (client.start(0) && client.connect()) {
+    // The payment is good at the server whose key we are shown. A stranger who shows
+    // the key of a peer would pass it on, and use up our account there.
+    if (client.start(0) && client.connect() &&
+        !server->_isPeerElsewhere(client.getServerKey(), ep)) {
       int64_t newBal = 0;
       // Open-transfer, not a safe transfer: the program's account almost never
       // exists at the remote on the first grant, and a safe transfer rejects a

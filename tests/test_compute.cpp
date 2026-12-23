@@ -272,6 +272,64 @@ BOOST_FIXTURE_TEST_CASE(OperatorCallsOfAUserProgramAreDenied, TestIsTheChildFixt
     BOOST_CHECK_MESSAGE(child.call(++corr, c.method, c.args) == denied, c.name);
 }
 
+// The server signs a payment for the key that it is shown. A stranger who shows the key
+// of a peer could pass the payment on to that peer, so the server pays nothing there.
+BOOST_FIXTURE_TEST_CASE(NoFundsForTheKeyOfAPeerAtAnotherAddress, TestIsTheChildFixture) {
+  const fs::path dir = makeUniqueTempDir("funds_peer");
+  minx::Hash priv; priv.fill(0xE7);
+  CesServer peer(makeTestConfig(dir, priv, std::numeric_limits<uint64_t>::max()));
+  const uint16_t port = peer.start(0);
+  BOOST_REQUIRE(port > 0);
+  const minx::Hash us = server->_serverKeyPair().getPublicKeyAsHash();
+  const int64_t reserve = 1'000'000'000;
+  peer._brr(us, reserve);
+  peer._drainLogic();
+
+  // The program is one of the server, and the test is its process.
+  BOOST_REQUIRE(server->fileHandler()->writeServerFile("/s/crawl.lua", "-- x"));
+  auto* compute = server->computeHandler();
+  const uint64_t pid = runSync(server->_rpcTaskIOExecutor(), [&] {
+    const uint64_t next = compute->nextPid_;
+    compute->launchInternal("/s/crawl.lua");
+    return next;
+  });
+  const std::string path = (tempDir / "cescompute" / (std::to_string(pid) + ".sock")).string();
+  ChildSocket child;
+  BOOST_REQUIRE(waitUntil([&] { return child.connect(path); }));
+
+  const std::string address = "127.0.0.1:" + std::to_string(port);
+  const auto ask = [&](uint16_t corr) {
+    constexpr uint16_t kRequestFunds = 0x0235;
+    ces::Bytes args;
+    ces::Buffer::put<uint64_t>(args, 1000);
+    ces::Buffer::put<uint8_t>(args, static_cast<uint8_t>(address.size()));
+    args.insert(args.end(), address.begin(), address.end());
+    const ces::Bytes reply = child.call(corr, kRequestFunds, args);   // status, granted
+    BOOST_REQUIRE_EQUAL(reply.size(), 9u);
+    return ces::Buffer::peek<uint64_t>(reply.data() + 1);
+  };
+
+  // A payment names its server by the first 8 bytes of the key, so the rest of the key
+  // of the peer does not matter.
+  const minx::Hash key = peer._serverKeyPair().getPublicKeyAsHash();
+  minx::Hash sameStart = key;
+  sameStart[31] ^= 1;
+  server->_testAddPeerWithRpc(sameStart, "10.0.4.1:5000",
+                              boost::asio::ip::make_address("10.0.4.1"), 0);
+  BOOST_CHECK_EQUAL(ask(1), 0u);
+  peer._drainLogic();
+  BOOST_CHECK_EQUAL(peer._balanceOf(us), reserve);
+
+  // At its own address the peer takes the payment.
+  BOOST_REQUIRE(server->_removePeer(sameStart));
+  server->_testAddPeerWithRpc(key, address, boost::asio::ip::make_address("127.0.0.1"), 0);
+  BOOST_CHECK_EQUAL(ask(2), 1000u);
+
+  peer.stop();
+  boost::system::error_code ec;
+  fs::remove_all(dir, ec);
+}
+
 // Only the instance that has a paid call can answer it. The answers of another
 // instance do not settle it, and the caller gets the reply of its own.
 BOOST_FIXTURE_TEST_CASE(AnswersOfAnotherInstanceAreIgnored, TestIsTheChildFixture) {

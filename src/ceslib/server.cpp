@@ -7637,6 +7637,16 @@ bool CesServer::_isPeerByKey(const minx::Hash& ckey) {
   return false;
 }
 
+bool CesServer::_isPeerElsewhere(const minx::Hash& ckey,
+                                 const boost::asio::ip::udp::endpoint& ep) {
+  std::lock_guard lock(peerTableMutex_);
+  for (const auto& p : peerTable_)
+    if (getHashPrefix(p.ckey) == getHashPrefix(ckey) &&
+        p.resolvedEndpointValid && p.resolvedEndpoint != ep)
+      return true;
+  return false;
+}
+
 std::vector<PeerLinkTarget> CesServer::_peerLinkTargets() {
   std::vector<PeerLinkTarget> out;
   std::lock_guard lock(peerTableMutex_);

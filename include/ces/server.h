@@ -1122,6 +1122,12 @@ public:
   // reachability). The /ces/peer/1 bind gate uses it.
   bool _isPeerByKey(const minx::Hash& ckey);
 
+  // True when a peer at another address than `ep` has the key `ckey`, so what shows
+  // that key at `ep` is not this peer. A signed request names its server by the first
+  // 8 bytes of the key, so only those count.
+  bool _isPeerElsewhere(const minx::Hash& ckey,
+                        const boost::asio::ip::udp::endpoint& ep);
+
   // Reachable peers flattened into mesh targets for the /ces/peer/1
   // reconcile. dialable = resolved IP known and plex port advertised.
   // Unreachable peers are omitted (the reconcile drops their links).
