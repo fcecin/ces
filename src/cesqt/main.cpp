@@ -1511,6 +1511,7 @@ signals:
 
 private slots:
   void toggleMining() {
+    autoMineOnce_ = false;  // from now on the user says when it stops
     if (wantMining_) {
       // Intent: stop. Button switches immediately.
       wantMining_ = false;
