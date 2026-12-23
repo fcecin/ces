@@ -1915,7 +1915,10 @@ public slots:
       statuses_[i] = "Pinging...";
       auto* worker = new PingWorker(config_.servers[i], i, pingGeneration_, this);
       connect(worker, &PingWorker::pingResult,
-        this, &ServerManagerWidget::onPingResult);
+        this, [this, addr = config_.servers[i]](int, int generation, QString status) {
+          // A row can be gone or have another number by now.
+          onPingResult(config_.servers.indexOf(addr), generation, status);
+        });
       connect(worker, &QThread::finished,
         worker, &QObject::deleteLater);
       worker->start();
@@ -2961,9 +2964,12 @@ private slots:
 
     auto* worker = new AssetUnsignedQueryWorker(a.server, a.assetKey, this);
     connect(worker, &AssetUnsignedQueryWorker::queryResult,
-      this, [this, idx](bool ok, QString owner, QString contentHex,
+      this, [this, key = a.assetKey, server = a.server](
+                         bool ok, QString owner, QString contentHex,
                          uint16_t days, uint32_t storedPrice, QString error) {
-        onQueryResult(idx, ok, owner, contentHex, days, storedPrice, error);
+        // The asset can be gone or have another number by now.
+        onQueryResult(config_.findTrackedAsset(key, server), ok, owner,
+                      contentHex, days, storedPrice, error);
       });
     connect(worker, &QThread::finished, worker, &QObject::deleteLater);
     worker->start();
@@ -3771,6 +3777,11 @@ private slots:
     if (input.isEmpty()) { setStatus("Enter asset ID.", "#f44747"); return; }
 
     parseAssetId(input);
+    // The data is of the last asset. Track must not give it to this one.
+    lastOwner_.clear();
+    lastContentHex_.clear();
+    lastDays_ = 0;
+    lastStoredPrice_ = 0;
     if (lastServer_.isEmpty()) {
       setStatus("No server specified and no default set.", "#f44747");
       return;
