@@ -214,6 +214,37 @@ struct TestIsTheChildFixture : ComputeE2EFixture {
 
 BOOST_FIXTURE_TEST_SUITE(ComputeTests, ComputeE2EFixture)
 
+// A datagram of ces.client_send pays the network rate at the next tick.
+BOOST_FIXTURE_TEST_CASE(AClientSendPaysForItsBytes, TestIsTheChildFixture) {
+  ChildSocket child;
+  launch(child);
+  const HashPrefix target = Account::getMapKey(otherKey.getPublicKeyAsHash());
+  server->_primePresence(target, minx::SockAddr(
+    boost::asio::ip::make_address("::1"), 9));
+
+  ces::Bytes args(target.begin(), target.end());
+  ces::Buffer::put<uint16_t>(args, 1024);
+  args.insert(args.end(), 1024, 'x');
+  CesPlexUsage one{};
+  one.bytesSent = 11 + 1024;   // the header of the message and the payload
+  const uint64_t price = server->priceNetUsage(one);
+  BOOST_REQUIRE_GT(price, 0u);
+
+  CesFileClient fc;
+  fc.setServerPubkey(server->_serverKeyPair().getPublicKeyAsHash());
+  CES_REQUIRE_OK(fc.connect("localhost", rpcPort, ownerKey));
+  CesFileClient::StatInfo before, after;
+  CES_REQUIRE_OK(fc.stat(ownerPath, before));
+  constexpr uint16_t kClientSend = 0x0001;
+  const ces::Bytes ok{0};
+  for (uint16_t i = 1; i <= 100; ++i)
+    BOOST_REQUIRE(child.call(i, kClientSend, args) == ok);
+  server->computeHandler()->testForceTick();
+  CES_REQUIRE_OK(fc.stat(ownerPath, after));
+  fc.disconnect();
+  BOOST_CHECK_GE(before.fileBalance - after.fileBalance, 100 * price);
+}
+
 // cesluajitd gives the operator calls only to /s/ programs. The server checks
 // the zone of the instance again, so a program with no sandbox gets nothing
 // from them. Here the test is such a program: it sends each one that has a

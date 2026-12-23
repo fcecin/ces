@@ -1997,6 +1997,13 @@ void handleChildApiCall(std::shared_ptr<Instance> inst,
                reinterpret_cast<const char*>(payload) + plen);
     CesServer* server = inst->owner->server_;
     bool ok = server && server->send(target, CES_APP_COMPUTE_MSG, pkt);
+    if (ok) {
+      // It pays the network rate, as the bytes of a channel do. The next tick
+      // takes it.
+      ces::CesPlexUsage sent{};
+      sent.bytesSent = pkt.size();
+      inst->pendingDebit += server->priceNetUsage(sent);
+    }
     sendApiReply(inst, corr_id,
                  ok ? kApiStatusOk : kApiStatusNotConnected);
     return;
