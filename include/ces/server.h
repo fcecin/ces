@@ -2645,6 +2645,12 @@ private:
     return static_cast<int64_t>(discountFee(k, static_cast<uint64_t>(f)));
   }
 
+  // The fee of a refused request. Nothing stops a copy of a refused CES_NONCELESS
+  // request, so that one is free, as a wrong number is.
+  int64_t errorFee(uint32_t reqNonce) const {
+    return reqNonce == CES_NONCELESS ? 0 : static_cast<int64_t>(cfg_.getFeeError());
+  }
+
   // What a peer can take from this server's account there for one settlement,
   // above the amount: its transfer fee, and three days of rent for a receiver that
   // is new there. This server cannot see if it is new, so the sender of each

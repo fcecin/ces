@@ -3963,7 +3963,8 @@ void CesServer::incomingMessage(const SockAddr& addr, const MinxMessage& msg) {
 
           int64_t newBal = 0;
           uint8_t rc = transfer(req.originId, req.destKey, req.amount,
-                                TransferMode::Open, 0, effectiveNonce, newBal);
+                                TransferMode::Open, 0, effectiveNonce, newBal,
+                                /*txFee=*/-1, /*rentFee=*/-1, errorFee(req.reqNonce));
           // SETTLE_IN watch: money landed on the dest via an open-transfer
           // (the wire form of an incoming cross settlement). transfer() in Open
           // mode is hook-exempt (a gate rejecting a committed cross would break
@@ -5298,7 +5299,7 @@ void CesServer::handleRunAsset(const CesRunAsset& req,
   {
     auto origin = accounts_.get(originPrefix);
     uint8_t rc = origin.validateSpend(req.budget, place, effectiveNonce,
-                                      resolveFee(-1, cfg_.getFeeError()));
+                                      errorFee(req.reqNonce));
     if (rc != CES_OK) {
       // No gas debited — nothing committed. Leave the dedup unrecorded so a
       // NONCELESS run that couldn't afford the budget stays retryable.
@@ -5423,7 +5424,7 @@ void CesServer::handleRunAlias(const CesRunAlias& req,
   {
     auto origin = accounts_.get(originPrefix);
     uint8_t rc = origin.validateSpend(req.budget, place, effectiveNonce,
-                                      resolveFee(-1, cfg_.getFeeError()));
+                                      errorFee(req.reqNonce));
     if (rc != CES_OK) {
       res.rcode = rc;
       sendSignedReply(addr, msg, std::move(res));

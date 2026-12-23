@@ -955,4 +955,50 @@ BOOST_AUTO_TEST_CASE(ARequestWithTheNumberZeroNeverRuns) {
   BOOST_CHECK_EQUAL(server->_balanceOf(sk), 10000);
 }
 
+// The server does not keep the signature of a refused CES_NONCELESS request, so each copy
+// of it is refused again. None of them costs a fee.
+BOOST_AUTO_TEST_CASE(ARefusedRequestWithNoNumberIsFree) {
+  KeyPair alice(KeyAlgo::ED25519), shop(KeyAlgo::ED25519);
+  const minx::Hash ak = alice.getPublicKeyAsHash(), sk = shop.getPublicKeyAsHash();
+  server->_brr(ak, 1'000'000);
+  server->_brr(sk, 5000);
+  server->_drainLogic();
+  const HashPrefix srv = Account::getMapKey(server->_serverKeyPair().getPublicKeyAsHash());
+  const minx::SockAddr addr(boost::asio::ip::address_v6::loopback(), 40000);
+  const auto afterTenCopies = [&](const minx::Bytes& packet) {
+    for (int i = 0; i < 10; ++i)
+      server->incomingMessage(addr, minx::MinxMessage{0, 0, 0, packet});
+    server->_drainLogic();
+    return server->_balanceOf(ak);
+  };
+
+  CesRunAsset run;
+  run.originId = ak;
+  run.serverId = srv;
+  run.reqNonce = CES_NONCELESS;
+  run.assetId = makeHash("NOT_THERE");
+  run.budget = 5'000'000;   // more than she has
+  run.time = getMicrosSinceEpoch();
+  BOOST_CHECK_EQUAL(afterTenCopies(run.toBytes(alice)), 1'000'000);
+
+  CesRunAlias alias;
+  alias.originId = ak;
+  alias.serverId = srv;
+  alias.reqNonce = CES_NONCELESS;
+  alias.aliasId = 1;
+  alias.budget = 5'000'000;
+  alias.time = getMicrosSinceEpoch();
+  BOOST_CHECK_EQUAL(afterTenCopies(alias.toBytes(alice)), 1'000'000);
+
+  CesOpenTransfer pay;
+  pay.originId = ak;
+  pay.serverId = srv;
+  pay.reqNonce = CES_NONCELESS;
+  pay.destKey = sk;
+  pay.amount = 5'000'000;
+  pay.time = getMicrosSinceEpoch();
+  BOOST_CHECK_EQUAL(afterTenCopies(pay.toBytes(alice)), 1'000'000);
+  BOOST_CHECK_EQUAL(server->_balanceOf(sk), 5000);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
