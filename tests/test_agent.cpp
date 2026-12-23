@@ -1408,27 +1408,20 @@ BOOST_AUTO_TEST_CASE(AFileThatTheModelDidNotSeeStaysInTheBag) {
     }
     bool fileDelete(const std::string&) override { return true; }
   };
-  auto until = [](auto&& cond) {
-    for (int i = 0; i < 100; ++i) {
-      if (cond()) return true;
-      std::this_thread::sleep_for(std::chrono::milliseconds(30));
-    }
-    return cond();
-  };
 
   Fake bk;
   ContentMonitor mon(ContentMonitorConfig{}, bk);
   mon._testSetTools(ToolCapabilities{});
   mon.enqueueFile("/p/bad.html", /*debounceMs=*/0);
   mon.start();
-  BOOST_REQUIRE(until([&] { return bk.calls.load() == 1; }));
-  BOOST_CHECK(until([&] { return mon.pendingCount() == 1; }));
+  BOOST_REQUIRE(waitUntil([&] { return bk.calls.load() == 1; }));
+  BOOST_CHECK(waitUntil([&] { return mon.pendingCount() == 1; }));
   BOOST_CHECK_EQUAL(bk.hidden.load(), 0);
 
   // The model is back, and "Scan now" does not wait for the 10 minutes.
   bk.up = true;
   mon.enqueueBacklog();
-  BOOST_CHECK(until([&] { return bk.hidden.load() == 1; }));
+  BOOST_CHECK(waitUntil([&] { return bk.hidden.load() == 1; }));
   mon.stop();
 }
 
@@ -1549,6 +1542,7 @@ BOOST_AUTO_TEST_CASE(InProcessContentMonitorEndToEndWithWebAdmin) {
   BOOST_CHECK(srv.thinkHandler() == nullptr);
   auto backend = std::make_shared<MockAgentBackend>();
   monitor._testSetThinkBackend(backend);
+  monitor._testSetDebounce(0);
   srv.setContentMonitor(&monitor);
   monitor.start();
 
@@ -1597,18 +1591,14 @@ BOOST_AUTO_TEST_CASE(InProcessContentMonitorEndToEndWithWebAdmin) {
   putUserFile(srv, cb.io, user, homeBad, "<html>PHISHING_BAIT home phishing page</html>");
   putUserKvEntry(srv, cb.io, user, "/p/kv/chat", "msg1", "PHISHING_BAIT in kv store");
 
-  // Wait for in-process ContentMonitor to quarantine all 3 malicious files
-  // (/p/ flat, /h/ flat, and /p/ KV store).
-  bool allQuarantined = false;
-  for (int i = 0; i < 120; ++i) {
-    auto q = srv.fileHandler()->listFiles({}, /*onlyQuarantined=*/true, 20);
-    if (q.size() == 3) {
-      allQuarantined = true;
-      break;
-    }
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-  }
-  BOOST_REQUIRE(allQuarantined);
+  // The in-process ContentMonitor looks at the 4 files, and quarantines the 3
+  // malicious ones (/p/ flat, /h/ flat, and /p/ KV store).
+  BOOST_REQUIRE(waitUntil([&] {
+    auto state = monitor.stateJson();
+    return state["stats"].as_object()["scanned"].to_number<uint64_t>() == 4;
+  }));
+  BOOST_REQUIRE_EQUAL(
+      srv.fileHandler()->listFiles({}, /*onlyQuarantined=*/true, 20).size(), 3u);
 
   // Benign file stays readable; quarantined files are hidden from wire reads.
   CES_CHECK_OK(readUserFile(srv, cb.io, user, "/p/docs/readme.txt", 10).status);
@@ -1704,6 +1694,8 @@ BOOST_AUTO_TEST_CASE(ASealedFileIsChecked) {
     ces::agent::ContentMonitor monitor(srv);
     monitor._testSetTools(ces::agent::ToolCapabilities{});
     monitor._testSetThinkBackend(std::make_shared<MockAgentBackend>());
+    monitor._testSetDebounce(0);
+    monitor.handleCommand("pause", "");   // the monitor looks after the seal
     monitor.start();
 
     IoRunner cb;
@@ -1722,13 +1714,12 @@ BOOST_AUTO_TEST_CASE(ASealedFileIsChecked) {
     CES_REQUIRE_OK(fc.sealCas(stage, casPath, sha, bal, dedup));
     fc.disconnect();
 
-    bool hidden = false;
-    for (int i = 0; i < 120 && !hidden; ++i) {
+    monitor.handleCommand("resume", "");
+    BOOST_CHECK(waitUntil([&] {
       for (const auto& f : srv.fileHandler()->listFiles({}, /*onlyQuarantined=*/true))
-        if (f.name == casPath) hidden = true;
-      if (!hidden) std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    }
-    BOOST_CHECK(hidden);
+        if (f.name == casPath) return true;
+      return false;
+    }));
 
     monitor.stop();
     cb.stop();
@@ -1853,8 +1844,7 @@ BOOST_AUTO_TEST_CASE(AReleaseIsForTheReleasedBytesOnly) {
                      const std::function<bool(std::string_view)>& onText)
         override {
       inside = true;
-      while (!open && !stop)
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      waitUntil([&] { return open.load() || stop.load(); });
       onText(R"({"score":10,"category":"clean","reason":"ok"})");
       ThinkOutcome o;
       o.status = CES_OK;
@@ -1871,6 +1861,7 @@ BOOST_AUTO_TEST_CASE(AReleaseIsForTheReleasedBytesOnly) {
   ces::agent::ContentMonitor monitor(srv);
   monitor._testSetTools(ces::agent::ToolCapabilities{});
   monitor._testSetThinkBackend(gate);
+  monitor._testSetDebounce(0);
   srv.setContentMonitor(&monitor);
   monitor.start();
   boost::asio::io_context webIO;
@@ -1886,22 +1877,15 @@ BOOST_AUTO_TEST_CASE(AReleaseIsForTheReleasedBytesOnly) {
       if (f.name == path) return true;
     return false;
   };
-  auto until = [](auto&& cond) {
-    for (int i = 0; i < 200; ++i) {
-      if (cond()) return true;
-      std::this_thread::sleep_for(std::chrono::milliseconds(30));
-    }
-    return cond();
-  };
 
   const std::string eicar =
       "X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*";
   putUserFile(srv, cb.io, user, "/p/tool.txt", eicar + "A");
-  BOOST_CHECK(until([&] { return held("/p/tool.txt"); }));
+  BOOST_CHECK(waitUntil([&] { return held("/p/tool.txt"); }));
 
   // The worker waits in a call for another file.
   putUserFile(srv, cb.io, user, "/p/slow.txt", "a text that takes long");
-  BOOST_CHECK(until([&] { return gate->inside.load(); }));
+  BOOST_CHECK(waitUntil([&] { return gate->inside.load(); }));
 
   auto rel = localHttp(web.boundPort(), "POST", "/api/file_quarantine_action",
                        "name=%2Fp%2Ftool.txt&action=release");
@@ -1924,7 +1908,7 @@ BOOST_AUTO_TEST_CASE(AReleaseIsForTheReleasedBytesOnly) {
 
   // The new bytes are checked like any others, and hidden.
   gate->open = true;
-  BOOST_CHECK(until([&] { return held("/p/tool.txt"); }));
+  BOOST_CHECK(waitUntil([&] { return held("/p/tool.txt"); }));
 
   web.stop();
   webIO.stop();

@@ -153,7 +153,7 @@ class ContentMonitor {
 
   // Add/refresh one path in the deduplicated pending audit bag with a short
   // write debounce (capped so continuous trickle writes cannot starve auditing).
-  void enqueueFile(const std::string& path, uint32_t debounceMs = 400);
+  void enqueueFile(const std::string& path, uint32_t debounceMs);
   // Scan one file synchronously (used by worker thread & unit tests).
   ScanRecord scanFileNow(const std::string& path);
   // Add every non-quarantined file in configured zones to the pending bag.
@@ -192,6 +192,8 @@ class ContentMonitor {
       std::shared_ptr<std::atomic<bool>> cancelFlag = nullptr);
   void _testSetTools(ToolCapabilities t) { tools_ = std::move(t); }
   void _testSetThinkBackend(std::shared_ptr<ThinkBackend> backend);
+  // Test hook, before start(): the debounce of a write in the file store.
+  void _testSetDebounce(uint32_t ms) { debounceMs_ = ms; }
   // Test helper: pop one ready path uniformly at random from the pending bag.
   std::string _testPickNextPending();
   std::string _testControlSystemPrompt() const { return buildControlSystemPrompt(); }
@@ -275,6 +277,7 @@ class ContentMonitor {
   Stage0Filter stage0_;
   ToolCapabilities tools_;
   uint64_t fileHookId_ = 0;
+  uint32_t debounceMs_ = 400;   // of a write in the file store
 
   mutable std::mutex changeMu_;
   std::function<void()> changeCb_;

@@ -596,7 +596,7 @@ void ContentMonitor::start() {
         // Each operation that gives a path new bytes.
         if (ev.op == "write" || ev.op == "append" || ev.op == "resize" ||
             ev.op == "kv_put" || ev.op == "seal" || ev.op == "head_put") {
-          enqueueFile(ev.name);
+          enqueueFile(ev.name, debounceMs_);
         } else if (ev.op == "quarantine" || ev.op == "unquarantine" ||
                    ev.op == "delete") {
           notifyChanged();
