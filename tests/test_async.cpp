@@ -382,6 +382,25 @@ BOOST_AUTO_TEST_CASE(AReplyThatABlockingCallReadWakesItsTask) {
   BOOST_CHECK_EQUAL(runAndCollect("stashed", src), "info:table");
 }
 
+// Each call that waits has a number of its own, and there are 65535. One more call
+// fails, and the program goes on.
+BOOST_AUTO_TEST_CASE(ACallWithNoFreeNumberFails) {
+  // The memory of so many tasks costs nothing here.
+  BOOST_REQUIRE(server->_setConfigKnob("fee_compute_rss_byte_day", 0));
+  const std::string src = R"LUA(
+    local pfx = ces.client_recv()
+    local N, ok, failed = 65536, 0, 0
+    for _ = 1, N do
+      ces.spawn(function()
+        if ces.random_bytes(1) then ok = ok + 1 else failed = failed + 1 end
+        if ok + failed == N then ces.client_send(pfx, ok .. ":" .. failed) end
+      end)
+    end
+    ces.run()
+  )LUA";
+  BOOST_CHECK_EQUAL(runAndCollect("full", src, std::chrono::minutes(5)), "65535:1");
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 // ===========================================================================

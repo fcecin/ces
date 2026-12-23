@@ -50,10 +50,13 @@ uint64_t get_u64(const uint8_t* p) {
   return v;
 }
 
-// Build + send a TAG_API_CALL; returns its corr_id, or 0 on write failure.
+// Build + send a TAG_API_CALL; returns its corr_id, or 0 on write failure and
+// when each id has a call in flight.
 // corr_id 0 is reserved for one-way frames, so the counter skips it on wrap.
 // It also skips the ids of calls in flight (corr_in_use).
 uint16_t send_api_call(uint16_t method, const std::vector<uint8_t>& args) {
+  if (g_io_waiters.size() + g_think_calls.size() >= std::numeric_limits<uint16_t>::max())
+    return 0;
   std::vector<uint8_t> body;
   body.reserve(sizeof(uint16_t) + args.size());
   put_u16(body, method);
