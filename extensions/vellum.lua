@@ -112,7 +112,9 @@ end
 -- path + method + caller identity -> a rendered page or a command reply.
 local function route(req)
   local m, path = req.method, req.path or "/"
+  -- Each link of a page has this address. A host name and a port have at most 259 bytes.
   local host = (req.headers and req.headers.host) or ""
+  if #host > 259 then host = "" end
   if m == "GET" then
     if path == "/" or path == "" or path == "/index.html" then
       local feed, pruned = state.prune_dead(state.load_feed())

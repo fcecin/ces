@@ -317,4 +317,17 @@ BOOST_AUTO_TEST_CASE(AnAuthorWithAnAccentHasAShelf) {
   }
 }
 
+// The address of the server is in each link. A Host header that is no host name is not.
+BOOST_AUTO_TEST_CASE(ALongHostHeaderIsNotInThePage) {
+  VellumNode v;
+  const std::string path = v.home("one");
+  v.makeStories({path});
+  BOOST_REQUIRE(v.publish(path, "Hi"));
+  auto p = v.dial();
+  v.send(*p, "GET / HTTP/1.1\r\nHost: " + std::string(60000, 'x') + "\r\n\r\n");
+  const std::string page = v.reply(*p);
+  BOOST_CHECK(page.find(">Hi</a>") != std::string::npos);
+  BOOST_CHECK_LT(page.size(), 10'000u);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
