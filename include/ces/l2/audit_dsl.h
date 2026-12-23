@@ -68,6 +68,16 @@ struct AuditSourceRef {
   uint64_t totalSize = 0;
 };
 
+// A run of bytes of an artifact, and the place that it comes from: the file as
+// it is stored, or the output of the last decoder. rot and xor_key keep the
+// place, so the bytes there can differ.
+struct AuditPiece {
+  const ces::Bytes* decoded = nullptr;  // null = the file
+  uint64_t offset = 0;
+  uint64_t length = 0;
+  bool reversed = false;
+};
+
 struct AuditSubmission {
   std::string mode;  // "auto" | "stage0" | "llm"
   ces::Bytes artifact;
@@ -89,6 +99,9 @@ struct AuditSubmission {
   // deinterleave, or zip_entry) ran on a multi-source handle without pruning
   // sources. The model reads it, to name the culprit_files.
   bool hasOpaqueMultiSourceSubset = false;
+  // The pieces of the artifact, in its order. Empty when there are too many, or when a
+  // decoder read several.
+  std::vector<AuditPiece> pieces;
 };
 
 struct AuditVerdict {

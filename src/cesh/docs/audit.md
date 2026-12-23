@@ -51,6 +51,16 @@ and a clean verdict has the detail `llm_clean_partly_read`. To have all of a lon
 text read, audit it in pieces, one run for each piece:
 `audit.submit(audit.read(path, 0, 32768))`, then offset 32768, and so on.
 
+The model can be wrong, and the caller chooses which part it sees. So before the
+server acts on a file for an answer of the model, it asks the model again about
+its own blocks of the text: up to 32 KB each, at fixed places around the flagged
+part. One bad block is enough, and the action is for the full file. With no bad
+block, the action is `report`, with the detail
+`llm_flagged_not_confirmed_report_only`. A script can also join several parts of a
+file and decode them, or open one part with a key. The server has no block of its own
+for such a text, so the action is `report`. The server keeps its answer for a clean
+block. The caller does not pay for this question.
+
 ## Billing and caching
 
 - Each non-cached `audit.submit()` burns `flat_fee + byte_fee * artifact_bytes`

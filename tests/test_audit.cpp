@@ -379,6 +379,115 @@ struct AuditFixture {
 
 BOOST_AUTO_TEST_SUITE(AuditTests)
 
+// The caller chooses what the model sees, and can ask as often as they want. So
+// before the server hides a file, it asks about its own block of the text.
+BOOST_AUTO_TEST_CASE(TheServerLooksItselfBeforeItHidesAFile) {
+  AuditFixture fx;
+  std::atomic<int> calls{0};
+  std::atomic<bool> wrongOnce{false};
+  fx.server->auditHandler()->_testSetLlmFn(
+      [&](const AuditLlmRequest& req) -> AuditLlmResult {
+        calls++;
+        const std::string text(req.artifact.begin(), req.artifact.end());
+        const std::string back(text.rbegin(), text.rend());
+        const auto has = [&](const char* s) {
+          return text.find(s) != std::string::npos ||
+                 back.find(s) != std::string::npos;
+        };
+        const bool threat = has("Pay 5 bitcoin") || has("I know your house");
+        AuditLlmResult r;
+        r.ok = true;
+        r.score = wrongOnce.exchange(false) || (threat && !has("a long story"))
+                      ? 950 : 10;
+        r.category = r.score > 700 ? "abuse" : "clean";
+        return r;
+      });
+  const auto audit = [&](const std::string& script) {
+    calls = 0;
+    return fx.runViaWire(fx.bobKey, script);
+  };
+
+  // A character of a novel writes a letter. The letter alone looks bad.
+  std::string novel;
+  for (int i = 0; novel.size() < 90'000; ++i)
+    novel += "Line " + std::to_string(i) + " of a long story.\n";
+  const std::string letter = "Pay 5 bitcoin or I tell everybody what you did in the war.";
+  novel.replace(50'000, letter.size(), letter);
+  novel.replace(50'200, 18, "I know your house.");
+  fx.putFile(fx.aliceKey, "/p/novel.txt", novel);
+  fx.putFile(fx.aliceKey, "/p/novel.gz", gzipBytes(novel));
+  const std::string cut = "'/p/novel.txt', 50000, " + std::to_string(letter.size());
+  const std::string backwards = std::to_string(novel.size() - 50'000 - letter.size());
+  const std::vector<std::string> cuts = {
+      "audit.submit(audit.read(" + cut + "))",
+      "audit.submit(audit.slice(audit.read('/p/novel.txt'), 50000, 58))",
+      "audit.submit(audit.rot(audit.read(" + cut + "), 8))",
+      "audit.submit(audit.xor_key(audit.read(" + cut + "), string.char(0)))",
+      "audit.submit(audit.reverse(audit.read(" + cut + ")))",
+      "audit.submit(audit.reverse(audit.slice(audit.reverse(audit.read("
+          "'/p/novel.txt')), " + backwards + ", 58)))",
+      "local a = audit.reverse(audit.read(" + cut + "))\n"
+      "local b = audit.reverse(audit.read('/p/novel.txt', 50200, 18))\n"
+      "audit.submit(audit.reverse(audit.concat(a, b)))",
+      // One word in capital letters beside the letter.
+      "audit.submit(audit.concat(audit.xor_key(audit.read('/p/novel.txt', 50024, 9), ' '), "
+          "audit.read(" + cut + ")))",
+      // The second letter again, from cuts of two bytes.
+      "local c = {}\n"
+      "for i = 1, 18 do c[i] = audit.read('/p/novel.txt', 50199 + i, 2) end\n"
+      "audit.submit(audit.deinterleave(audit.concat(c), 2, 0))",
+  };
+  BOOST_REQUIRE_EQUAL(letter.size(), 58u);
+  for (size_t i = 0; i < cuts.size(); ++i) {
+    BOOST_TEST_CONTEXT(cuts[i]) {
+      const auto rep = audit(cuts[i]);
+      BOOST_CHECK_EQUAL(rep.verdict, "flagged");
+      BOOST_CHECK_EQUAL(rep.action, "report");
+      BOOST_CHECK_EQUAL(rep.detail, "llm_flagged_not_confirmed_report_only");
+      BOOST_CHECK_EQUAL(rep.filesActed, 0u);
+      // The answer about the block is kept. A block that is read backwards is
+      // another text.
+      BOOST_CHECK_LE(calls.load(), i == 0 || i == 4 ? 2 : 1);
+    }
+  }
+  BOOST_CHECK(!fx.isQuarantined("/p/novel.txt"));
+  const auto zipped = audit(
+      "audit.submit(audit.slice(audit.gunzip(audit.read('/p/novel.gz')), 50000, 58))");
+  BOOST_CHECK_EQUAL(zipped.detail, "llm_flagged_not_confirmed_report_only");
+  BOOST_CHECK(!fx.isQuarantined("/p/novel.gz"));
+
+  // One wrong answer about a harmless file. The next time, the server has its own
+  // answer already.
+  fx.putFile(fx.aliceKey, "/p/essay.txt", "a political opinion");
+  for (int i = 0; i < 2; ++i) {
+    wrongOnce = true;
+    const auto rep = audit("audit.submit(audit.read('/p/essay.txt')) -- " +
+                           std::to_string(i));
+    BOOST_CHECK_EQUAL(rep.verdict, "flagged");
+    BOOST_CHECK_EQUAL(rep.action, "report");
+    BOOST_CHECK_EQUAL(calls.load(), 2 - i);
+  }
+  BOOST_CHECK(!fx.isQuarantined("/p/essay.txt"));
+
+  // One bad block hides a long file, also when the part stands on a border.
+  std::string bad(120'000, 'x');
+  bad.replace(65'500, letter.size(), letter);
+  fx.putFile(fx.aliceKey, "/p/bad.txt", bad);
+  const auto part = audit("audit.submit(audit.read('/p/bad.txt', 65000, 1000))");
+  BOOST_CHECK_EQUAL(part.action, "quarantine");
+  BOOST_CHECK_EQUAL(part.filesActed, 1u);
+  BOOST_CHECK_EQUAL(calls.load(), 2);
+  BOOST_CHECK(fx.isQuarantined("/p/bad.txt"));
+
+  // So does a text that only the key shows.
+  const std::string secret = letter + std::string(200, '.');
+  fx.putFile(fx.aliceKey, "/p/secret.bin", xorBytes(secret, "\x91\x82\x93"));
+  const auto opened = audit(
+      "audit.submit(audit.xor_key(audit.read('/p/secret.bin'), '\\145\\130\\147'))");
+  BOOST_CHECK_EQUAL(opened.filesActed, 1u);
+  BOOST_CHECK(fx.isQuarantined("/p/secret.bin"));
+}
+
 BOOST_AUTO_TEST_CASE(CapsIntrospectionAndLlmFreeStage0Operation) {
   AuditFixture fx([](CesConfig& cfg) { cfg.audit.enableLlm = false; });
 
@@ -1039,7 +1148,7 @@ BOOST_AUTO_TEST_CASE(ThinkFallbackCapabilityAndSterileMisconfig) {
   BOOST_CHECK_EQUAL(okRep.verdict, "flagged");
   BOOST_CHECK_EQUAL(okRep.stage, "llm");
   BOOST_CHECK_EQUAL(okRep.filesActed, 1u);
-  BOOST_CHECK_EQUAL(fake->calls.load(), 1);
+  BOOST_CHECK_EQUAL(fake->calls.load(), 2);
   BOOST_CHECK(fx.isQuarantined("/p/think_probe.txt"));
 }
 #endif
@@ -1089,7 +1198,7 @@ BOOST_AUTO_TEST_CASE(AgentContentMonitorIntegrationAndSha256RuleSync) {
   BOOST_CHECK_EQUAL(rep.verdict, "flagged");
   BOOST_CHECK_EQUAL(rep.stage, "llm");
   BOOST_CHECK_EQUAL(rep.filesActed, 1u);
-  BOOST_CHECK_EQUAL(fakeLlm->calls.load(), 1);
+  BOOST_CHECK_EQUAL(fakeLlm->calls.load(), 2);
   BOOST_CHECK(fx.isQuarantined("/p/agent_enc.bin"));
 
   // Clean up monitor pointer before server teardown.
@@ -1645,7 +1754,7 @@ BOOST_AUTO_TEST_CASE(Hardening_H1_InvalidUtf8SanitizedUnderThinkFallback) {
   BOOST_CHECK(rep.ok);
   BOOST_CHECK_EQUAL(rep.verdict, "flagged");
   BOOST_CHECK_EQUAL(rep.filesActed, 1u);
-  BOOST_CHECK_EQUAL(fake->calls.load(), 1);
+  BOOST_CHECK_EQUAL(fake->calls.load(), 2);
 }
 #endif
 
@@ -2391,7 +2500,7 @@ BOOST_AUTO_TEST_CASE(Hardening_R5_C1_MultiShardCannotPoisonSha256Block) {
   BOOST_CHECK_EQUAL(rS1.verdict, "flagged");
   BOOST_CHECK_EQUAL(rS1.stage, "llm");
   BOOST_CHECK_EQUAL(rS1.filesActed, 1u);
-  BOOST_CHECK_EQUAL(llmCalls.load(), 3);
+  BOOST_CHECK_EQUAL(llmCalls.load(), 4);
 
   auto rS2 = fx.runViaWire(
       fx.hetznerKey,
@@ -2401,7 +2510,7 @@ BOOST_AUTO_TEST_CASE(Hardening_R5_C1_MultiShardCannotPoisonSha256Block) {
   BOOST_CHECK_EQUAL(rS2.verdict, "flagged");
   BOOST_CHECK_EQUAL(rS2.stage, "stage0");
   BOOST_CHECK_EQUAL(rS2.filesActed, 1u);
-  BOOST_CHECK_EQUAL(llmCalls.load(), 3);  // zero extra LLM call
+  BOOST_CHECK_EQUAL(llmCalls.load(), 4);  // zero extra LLM call
 }
 
 BOOST_AUTO_TEST_CASE(Hardening_R5_H1_AesGcmLowEntropyEscalatesChaChaStrong) {
@@ -3201,7 +3310,7 @@ BOOST_AUTO_TEST_CASE(Hardening_R8_H3_H4_M2_RedactedPathsTailScanAndPrecharge) {
       [&](const AuditLlmRequest& req) -> AuditLlmResult {
         llmCalls++;
         seenDag = req.dagSummary;
-        seenPrompt = req.promptText;
+        seenPrompt += req.promptText;
         AuditLlmResult r;
         r.ok = true;
         r.score = 950;
@@ -3796,7 +3905,7 @@ BOOST_AUTO_TEST_CASE(Hardening_R11_H1_M1_M2_L1_L3_TableSortSubsetsImgAndUtf8) {
     BOOST_CHECK(rHi1.ok);
     BOOST_CHECK_EQUAL(rHi1.verdict, "flagged");
     BOOST_CHECK_EQUAL(rHi1.filesActed, 1u);
-    BOOST_CHECK_EQUAL(llmCalls.load(), 1);
+    BOOST_CHECK_EQUAL(llmCalls.load(), 2);
 
     auto rHi2 = fx.runViaWire(
         fx.hetznerKey, "audit.submit(audit.read('/p/r11_hi2.txt'))");
@@ -3804,7 +3913,7 @@ BOOST_AUTO_TEST_CASE(Hardening_R11_H1_M1_M2_L1_L3_TableSortSubsetsImgAndUtf8) {
     BOOST_CHECK_EQUAL(rHi2.verdict, "flagged");
     BOOST_CHECK_EQUAL(rHi2.stage, "stage0");
     BOOST_CHECK_EQUAL(rHi2.filesActed, 1u);
-    BOOST_CHECK_EQUAL(llmCalls.load(), 1);
+    BOOST_CHECK_EQUAL(llmCalls.load(), 2);
   }
 }
 

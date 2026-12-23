@@ -26,11 +26,15 @@
 #include <cctype>
 #include <cmath>
 #include <cstring>
+#include <functional>
 #include <limits>
+#include <numeric>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -54,6 +58,10 @@ constexpr size_t kMaxInlineImageBytes = 4u * 1024 * 1024;
 // The most text of an artifact in one question to the model. Of a longer text
 // the model gets the start, the middle and the end.
 constexpr size_t kMaxPromptText = 32768;
+// The server's own blocks of a text start at each multiple of this. So one block
+// holds a part of up to 16 KB, and more of the text on each side of it.
+constexpr uint64_t kOwnBlockStep = kMaxPromptText / 2;
+constexpr size_t kMaxOwnBlocks = 4;
 #ifdef CES_AGENT
 constexpr const char* kEicarSignature =
     "X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*";
@@ -437,6 +445,17 @@ std::string zonePrefixOf(const std::string& path) {
   return "/";
 }
 
+// The parts (start, length) that the model reads of a text of `total` bytes.
+std::vector<std::pair<size_t, size_t>> promptExcerpts(size_t total) {
+  if (total <= kMaxPromptText) return {{0, total}};
+  constexpr size_t kHead = 16384;
+  constexpr size_t kMid = 8192;
+  constexpr size_t kTail = 8192;
+  return {{0, kHead},
+          {std::max<size_t>(kHead, (total - kMid) / 2), kMid},
+          {total - kTail, kTail}};
+}
+
 std::string buildAuditUserPrompt(const AuditSubmission& sub,
                                  const std::string& fileKind) {
   std::ostringstream oss;
@@ -468,29 +487,12 @@ std::string buildAuditUserPrompt(const AuditSubmission& sub,
   }
   oss << "\n--- BEGIN UNTRUSTED RECONSTRUCTED ARTIFACT ---\n";
   if (isTextArtifactKind(fileKind)) {
-    if (sub.artifact.size() <= kMaxPromptText) {
-      oss << sanitizeUtf8Bytes(sub.artifact.data(), sub.artifact.size(),
-                               kMaxPromptText, false);
-    } else {
-      constexpr size_t kHead = 16384;
-      constexpr size_t kMid = 8192;
-      constexpr size_t kTail = 8192;
-      const size_t total = sub.artifact.size();
-      const size_t midStart =
-          std::max<size_t>(kHead, (total - kMid) / 2);
-      const size_t tailStart = total - kTail;
-      oss << sanitizeUtf8Bytes(sub.artifact.data(), kHead, kHead, false);
-      if (midStart > kHead) {
-        oss << "\n[... omitted " << (midStart - kHead) << " bytes ...]\n";
-      }
-      if (midStart + kMid < tailStart) {
-        oss << sanitizeUtf8Bytes(sub.artifact.data() + midStart, kMid, kMid,
-                                 false);
-        oss << "\n[... omitted " << (tailStart - (midStart + kMid))
-            << " bytes ...]\n";
-      }
-      oss << sanitizeUtf8Bytes(sub.artifact.data() + tailStart, kTail, kTail,
-                               false);
+    size_t at = 0;
+    for (const auto& [start, len] : promptExcerpts(sub.artifact.size())) {
+      if (start > at)
+        oss << "\n[... omitted " << (start - at) << " bytes ...]\n";
+      oss << sanitizeUtf8Bytes(sub.artifact.data() + start, len, len, false);
+      at = start + len;
     }
   } else {
     oss << "[binary artifact kind=" << fileKind
@@ -1939,16 +1941,7 @@ AuditDslRunResult AuditHandler::runScript(const minx::Hash& payer,
         return v;
       }
 
-      AuditLlmRequest lreq;
-      lreq.policyText = policyText_;
-      lreq.promptText = buildAuditUserPrompt(sub, fileKind);
-      lreq.dagSummary = sub.dagSummary;
-      lreq.sources = sub.sources;
-      lreq.artifact = sub.artifact;
-      lreq.fileKind = fileKind;
-      lreq.isImage = isImage;
-
-      AuditLlmResult lres = h_.invokeLlm(lreq);
+      AuditLlmResult lres = askModel(sub, fileKind, isImage);
       if (!lres.ok) {
         // Sterile / misconfigured backend error: never evict innocent files,
         // do not cache transient errors, and refund when no model inference
@@ -1987,6 +1980,12 @@ AuditDslRunResult AuditHandler::runScript(const minx::Hash& payer,
           v.detail = sub.hasMultiOwner
                          ? "llm_flagged_multi_owner_report_only"
                          : "llm_flagged_several_files_report_only";
+        } else if (acfg.action != "report" &&
+                   !ownLookAgrees(sub, fileKind, isImage, acfg.scoreThreshold,
+                                  lres)) {
+          v.action = "report";
+          v.filesActed = 0;
+          v.detail = "llm_flagged_not_confirmed_report_only";
         } else {
           v.action = acfg.action;
           v.filesActed = h_.applyFlagAction(
@@ -2013,6 +2012,135 @@ AuditDslRunResult AuditHandler::runScript(const minx::Hash& payer,
     }
 
    private:
+    AuditLlmResult askModel(const AuditSubmission& sub,
+                            const std::string& fileKind, bool isImage) const {
+      AuditLlmRequest req;
+      req.policyText = policyText_;
+      req.promptText = buildAuditUserPrompt(sub, fileKind);
+      req.dagSummary = sub.dagSummary;
+      req.sources = sub.sources;
+      req.artifact = sub.artifact;
+      req.fileKind = fileKind;
+      req.isImage = isImage;
+      return h_.invokeLlm(req);
+    }
+
+    // The model can be wrong, and the caller chose what it saw and can ask as
+    // often as they want. So before the server acts, it asks about its own
+    // blocks of the text around the flagged part. True when one is bad, with
+    // the reason in `res`. The answer for a clean block is kept.
+    bool ownLookAgrees(const AuditSubmission& sub, const std::string& fileKind,
+                       bool isImage, uint32_t threshold, AuditLlmResult& res) {
+      std::vector<OwnBlock> blocks;
+      if (isImage) blocks.push_back({sub.artifact, 0});
+      else blocks = ownBlocks(sub);
+      for (OwnBlock& block : blocks) {
+        AuditSubmission own;
+        own.mode = "llm";
+        own.artifactSha256Hex =
+            sha256HexBytes(block.bytes.data(), block.bytes.size());
+        own.dagSummary = "none (the server cut this block)";
+        own.sources = sub.sources;
+        own.sources[0].offset = block.offset;
+        own.sources[0].length = block.bytes.size();
+        own.artifact = std::move(block.bytes);
+        std::string key;
+        for (const std::string& part :
+             {std::string("own_block"), own.artifactSha256Hex, policySha_,
+              std::to_string(threshold)})
+          appendLenPrefixed(key, part);
+        AuditVerdict kept;
+        if (h_.lookupCache(key, kept)) continue;
+        const AuditLlmResult again =
+            askModel(own, isImage ? fileKind : "text", isImage);
+        if (!again.ok) continue;
+        if (again.genuineExtraction && again.score >= threshold) {
+          res.category = again.category;
+          res.reason = again.reason;
+          return true;
+        }
+        kept.verdict = "clean";
+        h_.storeCache(key, kept);
+      }
+      return false;
+    }
+
+    struct OwnBlock {
+      ces::Bytes bytes;
+      uint64_t offset = 0;
+    };
+
+    // `len` bytes of a text from `offset` on, backwards when `reversed`. Null =
+    // the file. Empty when the file cannot be read again.
+    ces::Bytes textAt(const AuditSubmission& sub, const ces::Bytes* text,
+                      uint64_t offset, uint64_t len, bool reversed) {
+      ces::Bytes b;
+      if (!text) {
+        uint64_t total = 0;
+        std::string sha, owner;
+        if (!readPublicFile(sub.sources[0].path, offset, len, b, total, sha,
+                            owner))
+          b.clear();
+      } else if (offset < text->size()) {
+        len = std::min<uint64_t>(len, text->size() - offset);
+        const auto from = text->begin() + static_cast<ptrdiff_t>(offset);
+        b.assign(from, from + static_cast<ptrdiff_t>(len));
+      }
+      if (reversed) std::reverse(b.begin(), b.end());
+      return b;
+    }
+
+    // The blocks around what the model read, cut from the file as it is stored
+    // or from the output of the last decoder.
+    std::vector<OwnBlock> ownBlocks(const AuditSubmission& sub) {
+      std::vector<OwnBlock> out;
+      std::set<std::tuple<const ces::Bytes*, uint64_t, bool>> seen;
+      for (const auto& [start, len] : promptExcerpts(sub.artifact.size())) {
+        uint64_t end = 0;
+        for (const AuditPiece& p : sub.pieces) {
+          const uint64_t at = end;
+          end += p.length;
+          const uint64_t lo = std::max<uint64_t>(at, start);
+          const uint64_t hi = std::min<uint64_t>(end, start + len);
+          if (lo >= hi) continue;
+          const ces::Bytes* text = p.decoded;
+          bool reversed = p.reversed;
+          uint64_t from = p.offset + (reversed ? end - hi : lo - at);
+          const ces::Bytes there = textAt(sub, text, from, hi - lo, reversed);
+          if (there.size() != hi - lo) continue;
+          // After rot or xor_key the artifact shows another text than the one
+          // at its place. A key with zero bytes leaves a part of it.
+          const auto shown = sub.artifact.begin() + static_cast<ptrdiff_t>(lo);
+          const uint64_t same = std::inner_product(
+              there.begin(), there.end(), shown, uint64_t{0},
+              std::plus<>{}, std::equal_to<>{});
+          if (same < (hi - lo + 7) / 8) {
+            // The caller cuts the parts and joins them. So what a key shows
+            // counts only for one whole text.
+            const uint64_t whole = text ? text->size() : sub.sources[0].totalSize;
+            if (sub.pieces.size() != 1 || p.length != whole) continue;
+            text = &sub.artifact;
+            from = lo;
+            reversed = false;
+          }
+          // The first block is the one whose middle is nearest to the part.
+          const uint64_t mid = from + (hi - lo) / 2;
+          uint64_t block = std::min(from, mid - std::min(mid, kOwnBlockStep / 2)) /
+                           kOwnBlockStep * kOwnBlockStep;
+          for (;; block += kOwnBlockStep) {
+            if (out.size() == kMaxOwnBlocks) return out;
+            if (seen.emplace(text, block, reversed).second) {
+              OwnBlock b{textAt(sub, text, block, kMaxPromptText, reversed),
+                         block};
+              if (!b.bytes.empty()) out.push_back(std::move(b));
+            }
+            if (block + kMaxPromptText >= from + (hi - lo)) break;
+          }
+        }
+      }
+      return out;
+    }
+
     // The file handler logs each file that it quarantines or deletes. A flagged
     // audit that acts on no file has only this line for the operator. The
     // script holds the keys that open the files.

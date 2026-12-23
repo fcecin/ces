@@ -179,13 +179,40 @@ uint64_t totalSpanBytes(const SourceSpanMap& spans) {
   return sum;
 }
 
+constexpr int kFromFile = -1;
+constexpr int kFromThisHandle = -2;   // storeHandle puts the id in
+
 struct ByteSeg {
   std::string path;
   uint64_t fileOffset = 0;
   uint64_t len = 0;
+  // Only in BufEntry::origin. Not kFromFile: the handle of a decoder, and
+  // fileOffset is a place in its output.
+  int from = kFromFile;
+  bool reversed = false;
 };
 
 constexpr size_t kMaxExactSegments = 256;
+
+// The part [lo, hi) of a row of segments.
+std::vector<ByteSeg> cutSegments(const std::vector<ByteSeg>& in, uint64_t lo,
+                                 uint64_t hi) {
+  std::vector<ByteSeg> out;
+  uint64_t cur = 0;
+  for (const auto& seg : in) {
+    const uint64_t end = cur + seg.len;
+    const uint64_t a = std::max(cur, lo);
+    const uint64_t b = std::min(end, hi);
+    if (a < b) {
+      ByteSeg part = seg;
+      part.fileOffset += seg.reversed ? end - b : a - cur;
+      part.len = b - a;
+      out.push_back(std::move(part));
+    }
+    cur = end;
+  }
+  return out;
+}
 
 struct BufEntry {
   ces::Bytes data;
@@ -200,6 +227,9 @@ struct BufEntry {
   std::set<std::string> opaqueRawPaths;
   std::vector<ByteSeg> segments;
   bool hasExactSegments = false;
+  // Where the bytes come from, also after reverse, rot and xor_key. Empty when
+  // the segments are too many.
+  std::vector<ByteSeg> origin;
   bool isTransformed = false;
   bool usedAuthenticatedTransform = false;
   bool usedStrongAead = false;
@@ -491,6 +521,8 @@ bool storeHandle(DslCtx* ctx, BufEntry entry, uint32_t& outId) {
   entry.dagExpr = clipDag(entry.dagExpr);
   ctx->poolBytes += entry.data.size();
   outId = static_cast<uint32_t>(ctx->pool.size());
+  for (auto& seg : entry.origin)
+    if (seg.from == kFromThisHandle) seg.from = static_cast<int>(outId);
   ctx->pool.push_back(std::move(entry));
   return true;
 }
@@ -579,6 +611,10 @@ BufEntry derivedEntry(const BufEntry& in, ces::Bytes outData,
   e.rawReadSpans = in.rawReadSpans;
   e.opaqueRawPaths = in.opaqueRawPaths;
   e.hasExactSegments = false;
+  // The output of a decoder is a text of its own, but not when the caller put its
+  // input together: some cuts of one letter can give any text.
+  if (in.origin.size() == 1)
+    e.origin.push_back(ByteSeg{"", 0, e.data.size(), kFromThisHandle});
   e.isTransformed = in.isTransformed || isTransform;
   if (authPolicy == AuthPolicy::kSetStrongAeadIfPure) {
     e.usedAuthenticatedTransform = in.pureForAead;
@@ -1046,6 +1082,7 @@ int l_read(lua_State* L) {
                 entry.hasExactSegments = true;
                 entry.segments.push_back(ByteSeg{
                     path, static_cast<uint64_t>(offset), entry.data.size()});
+                entry.origin = entry.segments;
                 addInterval(entry.sourceSpans[path],
                             static_cast<uint64_t>(offset),
                             static_cast<uint64_t>(offset) + entry.data.size());
@@ -1114,28 +1151,18 @@ int l_slice(lua_State* L) {
                                std::to_string(len) + ")";
             BufEntry derived = derivedEntry(in, std::move(out), expr, true,
                                             AuthPolicy::kClear, false, true);
+            const uint64_t sliceLo = static_cast<uint64_t>(offset);
+            const uint64_t sliceHi = sliceLo + static_cast<uint64_t>(len);
+            derived.origin = cutSegments(in.origin, sliceLo, sliceHi);
             if (in.hasExactSegments) {
               // Slice exact ordered byte segments so sourceSpans and sources
               // reflect only files that actually contributed bytes to [offset,
               // offset + len).
-              const uint64_t sliceLo = static_cast<uint64_t>(offset);
-              const uint64_t sliceHi = sliceLo + static_cast<uint64_t>(len);
-              uint64_t cur = 0;
-              derived.segments.clear();
+              derived.segments = cutSegments(in.segments, sliceLo, sliceHi);
               derived.sourceSpans.clear();
-              for (const auto& seg : in.segments) {
-                uint64_t segLo = cur;
-                uint64_t segHi = cur + seg.len;
-                cur = segHi;
-                if (segHi <= sliceLo || segLo >= sliceHi) continue;
-                uint64_t ovLo = std::max(segLo, sliceLo);
-                uint64_t ovHi = std::min(segHi, sliceHi);
-                uint64_t fileLo = seg.fileOffset + (ovLo - segLo);
-                uint64_t fileLen = ovHi - ovLo;
-                derived.segments.push_back(ByteSeg{seg.path, fileLo, fileLen});
-                addInterval(derived.sourceSpans[seg.path], fileLo,
-                            fileLo + fileLen);
-              }
+              for (const auto& seg : derived.segments)
+                addInterval(derived.sourceSpans[seg.path], seg.fileOffset,
+                            seg.fileOffset + seg.len);
               derived.hasExactSegments = true;
               derived.rawReadSpans = derived.sourceSpans;
               derived.opaqueRawPaths.clear();
@@ -1225,6 +1252,7 @@ int l_concat(lua_State* L) {
             bool anyTransformed = false;
             bool allPure = !ids.empty();
             bool allExact = !ids.empty();
+            bool allPlaced = !ids.empty();
             bool anyXorSub = (ids.size() > 1);
             bool anyUnauthIv = false;
             bool anyOpaqueSubset = false;
@@ -1257,6 +1285,12 @@ int l_concat(lua_State* L) {
                                       part.segments.end());
                 }
               }
+              if (part.origin.empty() ||
+                  out.origin.size() + part.origin.size() > kMaxExactSegments)
+                allPlaced = false;
+              if (allPlaced)
+                out.origin.insert(out.origin.end(), part.origin.begin(),
+                                  part.origin.end());
               anyTransformed = anyTransformed || part.isTransformed;
               allPure = allPure && part.pureForAead;
               anyXorSub = anyXorSub || part.hasXorOrSubsetting;
@@ -1288,6 +1322,7 @@ int l_concat(lua_State* L) {
             }
             dag.push_back(')');
             out.hasExactSegments = allExact;
+            if (!allPlaced) out.origin.clear();
             out.isTransformed = anyTransformed || (ids.size() > 1);
             // Multi-handle concat never stays authenticated (prevents post-AEAD
             // splicing or duplication).
@@ -1359,11 +1394,12 @@ int l_reverse(lua_State* L) {
               "reverse not permitted after unauthenticated IV cipher (anti-otp)";
         } else {
           ces::Bytes out(in.data.rbegin(), in.data.rend());
-          storeHandle(
-              ctx,
+          BufEntry derived =
               derivedEntry(in, std::move(out), "reverse(" + in.dagExpr + ")",
-                           true, AuthPolicy::kClear, false, false),
-              newId);
+                           true, AuthPolicy::kClear, false, false);
+          derived.origin.assign(in.origin.rbegin(), in.origin.rend());
+          for (auto& seg : derived.origin) seg.reversed = !seg.reversed;
+          storeHandle(ctx, std::move(derived), newId);
         }
       }
     } catch (const std::exception& e) {
@@ -1453,12 +1489,12 @@ int l_rot(lua_State* L) {
             out[i] =
                 r == 0 ? b : static_cast<uint8_t>((b << r) | (b >> (8 - r)));
           }
-          storeHandle(
-              ctx,
-              derivedEntry(in, std::move(out),
-                           "rot(" + in.dagExpr + "," + std::to_string(bits) + ")",
-                           true, AuthPolicy::kClear, false, false),
-              newId);
+          BufEntry derived = derivedEntry(
+              in, std::move(out),
+              "rot(" + in.dagExpr + "," + std::to_string(bits) + ")", true,
+              AuthPolicy::kClear, false, false);
+          derived.origin = in.origin;
+          storeHandle(ctx, std::move(derived), newId);
         }
       }
     } catch (const std::exception& e) {
@@ -1507,11 +1543,11 @@ int l_xor_key(lua_State* L) {
             }
             std::string expr = "xor_key(" + in.dagExpr + ",key=" +
                                std::to_string(key.size()) + "B)";
-            storeHandle(
-                ctx,
+            BufEntry derived =
                 derivedEntry(in, std::move(out), expr, true, AuthPolicy::kClear,
-                             false, true, key.size()),
-                newId);
+                             false, true, key.size());
+            derived.origin = in.origin;
+            storeHandle(ctx, std::move(derived), newId);
           }
         }
       }
@@ -2264,6 +2300,11 @@ int l_submit(lua_State* L) {
                 sub.hasOpaqueMultiSourceSubset =
                     in.hasOpaqueMultiSourceSubset ||
                     in.needsUnifyingMultiSourceTransform;
+                for (const auto& seg : in.origin)
+                  sub.pieces.push_back(AuditPiece{
+                      seg.from == kFromFile ? nullptr
+                                            : &ctx->pool[seg.from].data,
+                      seg.fileOffset, seg.len, seg.reversed});
                 // Exclude remote LLM inference latency from Lua script CPU
                 // timeout; backend HTTP timeouts and stopFlag bound host calls.
                 const auto evalStart = ctx->host->now();
