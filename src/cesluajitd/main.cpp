@@ -112,6 +112,7 @@ extern "C" {
 #include <ces/protocol.h>
 #include <ces/types.h>
 #include <ces/util/resolver.h>
+#include <ces/util/sync_call.h>
 
 #include <minx/blog.h>
 

@@ -1125,6 +1125,34 @@ BOOST_FIXTURE_TEST_CASE(AClientChannelIsBilledHere, LuaRpcFixture) {
   }
 }
 
+// A program that ends hangs up on its client handles, so that the server does not keep
+// their channels until its idle timeout.
+BOOST_FIXTURE_TEST_CASE(TheEndOfAProgramEndsItsClients, LuaRpcFixture) {
+  const std::string rpc = std::to_string(rpcPort);
+  const std::string dir = "/h/" + ownerKey.getPublicKeyHexStr();
+  int n = 0;
+  for (const char* end : {"", "ces.exit()\n"}) {
+    KeyPair beacon;
+    const auto beaconPk = beacon.getPublicKeyAsHash();
+    server->_brr(beaconPk, 1);
+    const std::string path = dir + "/hangup" + std::to_string(++n) + ".lua";
+    const auto progPk = deploy(path,
+      "local fc = ces.file_client('127.0.0.1:" + rpc + "')\n"
+      "local cc = ces.compute_client('127.0.0.1:" + rpc + "')\n"
+      "if fc:stat('" + path + "') and cc:list() then\n"
+      "  ces.transfer('" + luaBytes(beaconPk.data(), 32) + "', 7)\n"
+      "end\n" + end);
+    server->_brr(progPk, 100'000'000'000ull);
+    launch(path);
+    BOOST_CHECK(waitUntil([&] { return balanceOf(beaconPk) == 8; }));
+    BOOST_CHECK(waitUntil([&] {
+      for (const auto& row : server->_channelMeter()->snapshot())
+        if (row.payerPfx == Account::getMapKey(progPk)) return false;
+      return true;
+    }));
+  }
+}
+
 // A port that is busy for a moment does not cut a program off for ever.
 BOOST_FIXTURE_TEST_CASE(ABusyPortIsTriedAgain, LuaRpcFixture) {
   const std::string path = "/h/" + ownerKey.getPublicKeyHexStr() + "/busyport.bin";

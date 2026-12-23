@@ -613,11 +613,19 @@ void luarpc_end_conns(bool clean) {
   }
 }
 
-// The end of the program: end the direct conns, and report what each channel that is
-// still open used since its last report.
+// The end of the program: end the direct conns, report what each channel that is still
+// open used since its last report, and hang up on it. Those are the client handles, and
+// their server would keep the channel, and bill it, until its idle timeout.
 void luarpc_end(bool clean) {
   luarpc_end_conns(clean);
-  if (g_luarpc_meter) g_luarpc_meter->reportNow();
+  if (!g_luarpc_meter) return;
+  g_luarpc_meter->reportNow();
+  const auto open = g_luarpc_meter->snapshot();
+  if (open.empty()) return;
+  ces::runSync(g_luarpc_io->get_executor(), [&open] {
+    for (const auto& c : open) g_luarpc_rudp->closeChannel(c.peer, c.channelId);
+  });
+  std::this_thread::sleep_for(std::chrono::milliseconds(10));   // as luarpc_end_conns
 }
 }  // namespace
 uint16_t g_next_corr_id = 1;
