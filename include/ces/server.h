@@ -2901,6 +2901,8 @@ private:
   void rotateDedupLocked(uint64_t epochNow);  // caller holds dedupMutex_
 
   // Async cross-transfer settlement
+  // The settlements that have no end yet. A clean stop waits for them.
+  std::atomic<size_t> settling_{0};
   IOContext settlementIO_;
   std::unique_ptr<boost::asio::executor_work_guard<IOContext::executor_type>>
     settlementWorkGuard_;

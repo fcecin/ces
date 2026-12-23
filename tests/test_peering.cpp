@@ -1725,6 +1725,51 @@ BOOST_AUTO_TEST_CASE(SettlementFollowsTheEndpointOfThePeer) {
   CES_CHECK_OK(f.get());
 }
 
+// A clean stop ends the settlements first. Their senders read "OK", and nobody signs a
+// settlement again.
+BOOST_AUTO_TEST_CASE(AStopWaitsForTheLastSettlement) {
+  // It answers no handshake before answer().
+  struct LatePeer : TicketCheckingPeer {
+    std::mutex m;
+    bool open = false;
+    std::vector<std::pair<minx::SockAddr, minx::MinxGetInfo>> asked;
+    void incomingGetInfo(const minx::SockAddr& addr,
+                         const minx::MinxGetInfo& msg) override {
+      std::lock_guard lock(m);
+      if (open) TicketCheckingPeer::incomingGetInfo(addr, msg);
+      else asked.emplace_back(addr, msg);
+    }
+    void answer() {
+      std::lock_guard lock(m);
+      open = true;
+      for (const auto& [addr, msg] : asked)
+        TicketCheckingPeer::incomingGetInfo(addr, msg);
+    }
+  } peer;
+  bfs::path dir = makeUniqueTempDir("ces_stop_settles");
+  minx::Hash priv; priv.fill(0xAC);
+  auto srv = std::make_unique<CesServer>(makePeeringConfig(dir, priv));
+  const uint16_t port = srv->start(0);
+  BOOST_REQUIRE(port > 0);
+  ces::KeyPair alice, bob;
+  const minx::Hash ak = alice.getPublicKeyAsHash();
+  srv->_brr(ak, 10'000);
+  srv->_drainLogic();
+  const std::string addr = "127.0.0.1:" + std::to_string(peer.port);
+  srv->_markPeerReachable(peer.kp.getPublicKeyAsHash(), addr);
+  int64_t left = 0;
+  CES_REQUIRE_OK(srv->crossTransfer(ak, bob.getPublicKeyAsHash(), 1000, addr, 0, left));
+
+  auto stopped = std::async(std::launch::async, [&] { srv->stop(); });
+  BOOST_CHECK(waitUntil([&] { return udpPortFree(port); }));   // it takes nothing more
+  peer.answer();
+  stopped.get();
+  BOOST_CHECK_EQUAL(peer.ops.load(), 1);
+  srv.reset();
+  boost::system::error_code ec;
+  bfs::remove_all(dir, ec);
+}
+
 // An outbound peer of the operator stays in the peer file when more than
 // max_peers inbound miners have more PoW.
 BOOST_AUTO_TEST_CASE(OutboundPeersAreKeptBeforeInboundMiners) {
@@ -1875,7 +1920,7 @@ BOOST_AUTO_TEST_CASE(ACrossTransferPaysForTheReserve) {
   const int64_t price = 2 * BASE_FEE_TRANSACTION + 3 * BASE_FEE_ACCOUNT;
   BOOST_CHECK_EQUAL(left, 1'000'000'000 - 1000 - price);
   BOOST_CHECK_EQUAL(srv->_balanceOf(peer.getPublicKeyAsHash()), 1000);
-  srv->stop();
+  srv->stop(false);
   srv.reset();
   boost::system::error_code ec;
   bfs::remove_all(dir, ec);
@@ -1929,7 +1974,7 @@ BOOST_AUTO_TEST_CASE(ACrossTransferEndsABillOnThePeer) {
   BOOST_CHECK_EQUAL(srv->_balanceOf(ok), 2'000);
   BOOST_CHECK_EQUAL(srv->_getTotalCredits(),
                     srv->_balanceOf(ak) + srv->_balanceOf(pk) + srv->_balanceOf(ok));
-  srv->stop();
+  srv->stop(false);
   srv.reset();
   boost::system::error_code ec;
   bfs::remove_all(dir, ec);
@@ -2006,7 +2051,7 @@ BOOST_AUTO_TEST_CASE(TheOperatorsPeerGoesBeforeAnotherClaim) {
   CES_CHECK_OK(srv->_onLogic([&] { return srv->crossTransfer(ak, bob.getPublicKeyAsHash(), 1000, addr, 0, left); }));
   BOOST_CHECK_EQUAL(srv->_balanceOf(claim), 0);
   BOOST_CHECK_EQUAL(srv->_balanceOf(pk), 1000);
-  srv->stop();
+  srv->stop(false);
   srv.reset();
   boost::system::error_code ec;
   bfs::remove_all(dir, ec);
@@ -2059,7 +2104,7 @@ BOOST_AUTO_TEST_CASE(ACrossTransferOverTheReserveTakesNothing) {
   CES_CHECK_OK(srv->_onLogic([&] { return srv->crossTransfer(ak, bk, 5'000, addr, 0, left); }));
   BOOST_CHECK_EQUAL(left, 2'000);
   BOOST_CHECK_EQUAL(srv->_balanceOf(pk), 5'000);
-  srv->stop();
+  srv->stop(false);
   srv.reset();
   boost::system::error_code ec;
   bfs::remove_all(dir, ec);
@@ -2172,7 +2217,7 @@ BOOST_AUTO_TEST_CASE(NoCrossTransferToAPeerThatJustRestarted) {
   rounds(2);
   CES_CHECK_OK(srv->_onLogic([&] { return srv->crossTransfer(ak, bob.getPublicKeyAsHash(), 1000, addr, 0, left); }));
   BOOST_CHECK_EQUAL(left, 9'000);
-  srv->stop();
+  srv->stop(false);
   srv.reset();
   boost::system::error_code ec;
   bfs::remove_all(dir, ec);
@@ -3061,7 +3106,7 @@ BOOST_AUTO_TEST_CASE(TheReserveAlsoPaysTheFeesOfThePeer) {
   CES_CHECK_RC_EQ(srv->_onLogic([&] { return srv->crossTransfer(ak, bk, rest + 1, addr, 0, left); }),
                   CES_ERROR_QUEUE_FULL);
   CES_CHECK_OK(srv->_onLogic([&] { return srv->crossTransfer(ak, bk, rest, addr, 0, left); }));
-  srv->stop();
+  srv->stop(false);
   srv.reset();
   boost::system::error_code ec;
   bfs::remove_all(dir, ec);

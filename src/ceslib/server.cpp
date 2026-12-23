@@ -2053,6 +2053,11 @@ void CesServer::stop(bool flushEvents) {
     verifyPoWThread_.join();
   }
   LOGDEBUG << "stopping settlement worker";
+  // The main port is closed. The settlements of the cross-transfers that it took go out
+  // first: their senders read "OK", and nobody signs a settlement again. A signal ends
+  // each wait of a WaitPoint, so this is a plain sleep.
+  for (int i = 0; flushEvents && i < 500 && settling_.load() > 0; ++i)
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
   // Stop and join settlementThread_ BEFORE closing the clients. close()
   // mutates per-channel state, the queue and the socket — all of which
   // otherwise live solely on settlementThread_ — so closing while that thread
@@ -3008,8 +3013,10 @@ uint8_t CesServer::crossTransfer(const minx::Hash& originKey,
   // give-up is not true. Log every detail at INFO. The local debit + vostro
   // credit already stand: on a give-up, the amount stays in the vostro.
   moveReserve(peerKey, -static_cast<int64_t>(amount + crossPeerCost()));
+  ++settling_;
   settlementClient->openTransfer(destKey, amount,
-    [originKey, destKey, peerKey, destServer, amount](uint8_t rc) {
+    [this, originKey, destKey, peerKey, destServer, amount](uint8_t rc) {
+      --settling_;
       if (rc != CES_OK) {
         LOGINFO << "cross-transfer settlement GAVE UP (the peer refused it "
                    "or did not confirm it; expected after a peer restart)"
@@ -4978,9 +4985,11 @@ CesServer::VmRunResult CesServer::executeVmRun(const VmRunRequest& req) {
         // the peer refused the settlement or did not confirm it. That is
         // expected after a peer restart; log it all at INFO.
         moveReserve(cx.peerKey, -static_cast<int64_t>(cx.amount + crossPeerCost()));
+        ++settling_;
         client->openTransfer(cx.dest, cx.amount,
-          [server = cx.server, peerKey = cx.peerKey,
+          [this, server = cx.server, peerKey = cx.peerKey,
            dest = cx.dest, amount = cx.amount](uint8_t rc) {
+            --settling_;
             if (rc != CES_OK) {
               LOGINFO << "VM cross-transfer settlement GAVE UP (the peer "
                          "refused it or did not confirm it; expected after a "
