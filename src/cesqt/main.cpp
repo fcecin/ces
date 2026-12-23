@@ -686,6 +686,7 @@ public:
       statusLabel_->setText("Account does not exist on server yet.");
       statusLabel_->setStyleSheet("color: #888; font-style: italic;");
       log("Account not found on server.");
+      emit balanceUpdated(selectedAccountIndex(), 0);
       return;
     }
 
