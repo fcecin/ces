@@ -2701,6 +2701,43 @@ BOOST_FIXTURE_TEST_CASE(AutoexecThatIsOffStaysOff, CesFixture) {
   BOOST_CHECK_EQUAL(start(), 1);
 }
 
+// A boot program of the signer has no limit. When it gets another owner, it takes
+// nothing more from the signer, and a limit that the signer chose still holds.
+BOOST_FIXTURE_TEST_CASE(ASoldBootProgramTakesNothing, CesFixture) {
+  KeyPair dest;
+  const minx::Hash dk = dest.getPublicKeyAsHash();
+  server->_brr(dk, 1000);
+  server->_drainLogic();
+
+  VmProgram pay;
+  const Region to = pay.allocHash();
+  pay.copyFromInput(to, 0);
+  pay.sysTransfer({to, Imm(1)});
+  pay.term();
+  minx::Hash sold{}, limited{};
+  sold[0] = 0xF0; sold[1] = 0xE1;
+  limited[0] = 0xF0; limited[1] = 0xE2;
+  for (const auto& [program, allowance] :
+       {std::pair{sold, std::numeric_limits<uint64_t>::max()},
+        std::pair{limited, uint64_t{1'000'000'000}}}) {
+    CES_REQUIRE_OK(client->createAsset(program, pay.buildBootBlock(), 30));
+    const auto packet = buildAutoexecContent(
+      program, 10'000'000, ces::Bytes(dk.begin(), dk.end()), clientKey,
+      client->getServerId(), allowance);
+    BOOST_REQUIRE(packet);
+    CES_REQUIRE_OK(client->createAsset(buildAutoexecKey(getMyId()), *packet, 30));
+  }
+  server->_runAutoexecSync();
+  BOOST_REQUIRE_EQUAL(server->_balanceOf(dk), 1002);
+
+  KeyPair other;
+  const HashPrefix them = Account::getMapKey(other.getPublicKeyAsHash());
+  CES_REQUIRE_OK(client->giveAsset(sold, them));
+  CES_REQUIRE_OK(client->giveAsset(limited, them));
+  server->_runAutoexecSync();
+  BOOST_CHECK_EQUAL(server->_balanceOf(dk), 1003);
+}
+
 BOOST_AUTO_TEST_CASE(AutoexecContentInputCap) {
   // The whole signed run-request lives in one 210-byte asset cell, so input
   // that overflows it must be rejected, not silently truncated.

@@ -10131,16 +10131,20 @@ void CesServer::runAutoexec() {
         continue;
       }
 
-      // Execute as a scheduled run (no nonce check, no time check).
-      // Allowance comes from the signed wire packet stored in the asset
-      // content — defaults to UINT64_MAX (no enforcement) for the typical
-      // operator-installed autoexec, but a signer can opt into a cap.
+      // Execute as a scheduled run (no nonce check, no time check). "No limit" in the
+      // packet holds while the signer owns the program. When the program is sold, or
+      // its key goes to another account, the signer did not choose the new code.
       HashPrefix callerPrefix = Account::getMapKey(req.originId);
+      const auto program = assets_->find(req.assetId);
+      const bool ownProgram =
+        program != assets_->end() && program->second.getOwnerId() == callerPrefix;
       ScheduledRun run;
       run.callerPrefix = callerPrefix;
       run.assetId = req.assetId;
       run.budget = req.budget;
-      run.allowance = req.allowance;
+      run.allowance =
+        ownProgram || req.allowance != std::numeric_limits<uint64_t>::max()
+          ? req.allowance : 0;
       run.input = req.input;
       if (executeScheduledRun(run)) {
         executed++;

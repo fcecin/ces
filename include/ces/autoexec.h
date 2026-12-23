@@ -38,7 +38,8 @@ inline minx::Hash buildAutoexecKey(const HashPrefix& accountPrefix) {
 /// Build autoexec asset content from a program asset key and budget.
 /// Signs a nonceless CesRunAsset packet with the given key pair. Returns
 /// nullopt when the signed packet does not fit the asset content slot. `allowance`
-/// is the most that the program can take from the signer at each start.
+/// is the most that the program can take from the signer at each start. The default,
+/// no limit, holds only while the signer owns the program.
 inline std::optional<AssetData> buildAutoexecContent(
     const minx::Hash& programAssetId, uint64_t budget, const ces::Bytes& input,
     KeyPair& keyPair, const HashPrefix& serverId,
