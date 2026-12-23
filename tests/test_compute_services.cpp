@@ -3106,6 +3106,51 @@ ces.run()
   }
 }
 
+// A program that owes more than it has ends at the next check of each second, and not
+// at the next bill. One that can pay sees no difference.
+BOOST_FIXTURE_TEST_CASE(AProgramThatCannotPayEndsAtTheNextCheck, ServiceBillFixture) {
+  uploadFile(alice, "/p/on.lua", "ces.run()\n");
+  auto* compute = server->computeHandler();
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", rpcPort, alice));
+  for (const ServiceTier tier : {ServiceTier::Micro, ServiceTier::Dedicated}) {
+    BOOST_TEST_CONTEXT("tier " << int(tier)) {
+      CesComputeClient::ServiceCreateParams p;
+      p.path = "svc" + std::to_string(int(tier)) + "@alice";
+      p.codePath = "/p/on.lua";
+      p.initialDeposit = 5'000'000'000;
+      p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::Manual);
+      p.autoStart = true;
+      p.tier = static_cast<uint8_t>(tier);
+      CesComputeClient::ServiceCreateResult cr;
+      CES_REQUIRE_OK(cc.serviceCreate(p, cr));
+      const uint64_t before = wallet(cr.programPubkey);
+      compute->testForceIdleCheck();
+      BOOST_CHECK(running(cr.pid));
+      BOOST_CHECK_EQUAL(wallet(cr.programPubkey), before);
+      lowerWallet(cr.programPubkey, reserve());
+      compute->testForceIdleCheck();
+      BOOST_CHECK(!running(cr.pid));
+    }
+  }
+  uploadFile(alice, "/p/flat.lua", "ces.run()\n", 5'000'000'000);
+  uint64_t pid = 0, at = 0, left = 0;
+  CES_REQUIRE_OK(cc.launch("/p/flat.lua", pid, at));
+  compute->testForceIdleCheck();
+  BOOST_CHECK(running(pid));
+  CesFileClient fc;
+  CesFileClient::StatInfo st;
+  CES_REQUIRE_OK(fc.connect("127.0.0.1", rpcPort, alice));
+  CES_REQUIRE_OK(fc.stat("/p/flat.lua", st));
+  CES_REQUIRE_OK(fc.withdraw("/p/flat.lua", st.fileBalance - 100, left));
+  BOOST_CHECK(waitUntil([&] {
+    compute->testForceIdleCheck();
+    return !running(pid);
+  }, std::chrono::seconds(5)));
+  fc.disconnect();
+  cc.disconnect();
+}
+
 // The programs pay at each tick, also after a tick that threw. Here the end of a
 // program that cannot pay throws.
 struct FastTickFixture : ServiceFixture {
@@ -3193,6 +3238,36 @@ BOOST_AUTO_TEST_CASE(ALaunchDoesNotShowAPrivateFile) {
   CES_CHECK_RC_EQ(cc.launch(box + "there.txt", pid, at), CES_ERROR_NOT_OWNER);
   CES_CHECK_RC_EQ(cc.launch(box + "not-there.txt", pid, at), CES_ERROR_NOT_OWNER);
   cc.disconnect();
+}
+
+// A server where a program of 8 MB costs some 800 credits a second for its memory.
+struct CostlyMemoryFixture : ServiceFixture {
+  CostlyMemoryFixture()
+      : ServiceFixture([](CesConfig& c) { c.feeComputeRssByteDay = 864'000'000; }) {}
+};
+
+// The owner or the program can move the credits away before the tick. So the check of
+// each second takes a large bill.
+BOOST_FIXTURE_TEST_CASE(ALargeBillDoesNotWaitForTheTick, CostlyMemoryFixture) {
+  server->_brr(alice.getPublicKeyAsHash(), 20'000'000'000'000);
+  server->_drainLogic();
+  const std::string path = home(alice) + "big.lua";
+  uploadFile(alice, path, "ces.run()\n", 10'000'000'000'000);
+  CesFileClient fc;
+  CES_REQUIRE_OK(fc.connect("127.0.0.1", rpcPort, alice));
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", rpcPort, alice));
+  uint64_t pid = 0, at = 0;
+  CES_REQUIRE_OK(cc.launch(path, pid, at));
+  CesFileClient::StatInfo before{}, after{};
+  CES_REQUIRE_OK(fc.stat(path, before));
+  BOOST_CHECK(waitUntil([&] {
+    server->computeHandler()->testForceIdleCheck();
+    CES_REQUIRE_OK(fc.stat(path, after));
+    return before.fileBalance - after.fileBalance >= 5 * PRICE_UNIT;
+  }, std::chrono::seconds(10)));
+  cc.disconnect();
+  fc.disconnect();
 }
 
 BOOST_AUTO_TEST_SUITE_END()

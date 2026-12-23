@@ -647,6 +647,8 @@ std::shared_ptr<ces::Bytes> makeWorkerFrame(uint64_t instId, uint8_t tag,
                                             uint16_t corrId,
                                             const uint8_t* body, size_t bodyLen);
 void refreshPoolMemUsedBytes(ComputeHandler& H);
+uint64_t feesSinceLastBill(const CesServer& server, const Instance& inst, uint64_t now,
+                           uint32_t cpuBp);
 bool accrueFees(const CesServer& server, Instance& inst, uint64_t now);
 void applyChildProcessContainment(const ComputeHandler& H, pid_t ospid);
 
@@ -1019,6 +1021,16 @@ void noteInstanceCrash(ComputeHandler& H, const Instance& inst, int status) {
 // Kill an instance by pid, remove from registries, clean up resources.
 // No fee refund on kill: the upfront slot-fee paid for a commitment the
 // host already honored by running.
+// Add the fees of a program up to now to its pending debit.
+void accrueUntilNow(ComputeHandler& H, Instance& inst) {
+  if (isServerZone(inst.sourceName)) return;
+  const uint64_t now = monoMicros();
+  const uint64_t lastRss = inst.rssBytes;
+  if (!inst.worker) sampleInstanceProc(inst, now);
+  if (inst.rssBytes == 0) inst.rssBytes = lastRss;   // it ended, its pages are gone
+  accrueFees(*H.server_, inst, now);
+}
+
 void killByPid(ComputeHandler& H, uint64_t pid) {
   auto it = H.instances_.find(pid);
   if (it == H.instances_.end()) return;
@@ -1043,13 +1055,7 @@ void killByPid(ComputeHandler& H, uint64_t pid) {
   }
   // Bill the time since the last tick, or a program that ends before each tick
   // runs for nothing.
-  if (!H.stopped_.load() && !isServerZone(inst->sourceName)) {
-    const uint64_t now = monoMicros();
-    const uint64_t lastRss = inst->rssBytes;
-    if (!inst->worker) sampleInstanceProc(*inst, now);
-    if (inst->rssBytes == 0) inst->rssBytes = lastRss;   // it ended, its pages are gone
-    accrueFees(*H.server_, *inst, now);
-  }
+  if (!H.stopped_.load()) accrueUntilNow(H, *inst);
   // Flush any coalesced pending debit before teardown (unless handler stopping).
   if (!H.stopped_.load() && inst->pendingDebit > 0) {
     uint64_t pd = inst->pendingDebit;
@@ -4800,12 +4806,53 @@ void hibernateInstance(ComputeHandler& H, std::shared_ptr<Instance> inst) {
   }
 }
 
+// A bill of this size does not wait for the tick. Until it is paid, the owner or the
+// program can move the credits away.
+constexpr uint64_t kLargeBill = 5 * PRICE_UNIT;
+
+// The tick bills each 60 s. Between two ticks, take the large bills, and end each program
+// that owes more than it has. Else somebody computes for nothing until the tick.
+void endUnpaidPrograms(ComputeHandler& H) {
+  const uint64_t now = monoMicros();
+  struct Due { std::shared_ptr<Instance> inst; __uint128_t most = 0; uint64_t has = 0; };
+  std::vector<Due> due;
+  for (auto& [pid, inst] : H.instances_) {
+    if (isServerZone(inst->sourceName)) continue;
+    // For the last bill of a child that ends by itself: its pages are gone then.
+    if (uint64_t rss = 0; !inst->worker && readRssBytes(inst->ospid, rss) && rss > 0)
+      inst->rssBytes = rss;
+    // The caller that waits for a start can bring the credits.
+    if (inst->hibernating || H.pendingWakes_.count(inst->sourceName)) continue;
+    const __uint128_t most = static_cast<__uint128_t>(inst->pendingDebit) +
+      feesSinceLastBill(*H.server_, *inst, now, /*cpuBp=*/10000);
+    if (most > 0) due.push_back({inst, most});
+  }
+  if (due.empty()) return;
+  H.server_->_l2Transact([&](ces::LedgerTxn& t) {
+    for (auto& d : due) {
+      minx::Hash key;
+      std::copy(d.inst->programPubkey.begin(), d.inst->programPubkey.end(), key.begin());
+      d.has = static_cast<uint64_t>(std::max<int64_t>(t.balance(key), 0));
+    }
+  });
+  for (auto& [inst, most, has] : due) {
+    if (!H.instances_.count(inst->pid)) continue;   // it ended with another one of its file
+    const uint64_t keep = purchaseReserve(*inst);
+    const uint64_t canPay = has > keep ? has - keep : 0;
+    if (most <= canPay && most < kLargeBill) continue;
+    accrueUntilNow(H, *inst);
+    if (inst->pendingDebit <= canPay && inst->pendingDebit < kLargeBill) continue;
+    if (!flushInstanceDebit(H, *inst, now)) killByPid(H, inst->pid);
+  }
+}
+
 void idleCheckTick(ComputeHandler& H) {
   if (!H.server_ || H.stopped_.load()) return;
   uint64_t now = getMicrosSinceEpoch();
   checkWorkerWatchdog(H);
   collectLateChildren(H);
   if (H.instances_.empty()) return;
+  endUnpaidPrograms(H);
 
   // Never hibernate an Activation with an in-flight paid L2 call, or one that
   // still works on a call whose caller is gone (runningCalls).
@@ -4816,10 +4863,6 @@ void idleCheckTick(ComputeHandler& H) {
   std::vector<std::shared_ptr<Instance>> lruCandidates;
 
   for (auto& [pid, inst] : H.instances_) {
-    // For the last bill of a child that ends by itself: its pages are gone then.
-    if (uint64_t rss = 0; !inst->worker && !isServerZone(inst->sourceName) &&
-                          readRssBytes(inst->ospid, rss) && rss > 0)
-      inst->rssBytes = rss;
     if (!inst->isService || inst->hibernating) continue;
     if (inst->wakePolicy != static_cast<uint8_t>(ServiceWakePolicy::WakeOnCall)) continue;
     if (!inst->activeConns.empty() || inst->directConns > 0 ||
@@ -4897,10 +4940,11 @@ void onFileBlocked(ComputeHandler& H, const std::string& name) {
   });
 }
 
-// Add the fees of an instance since its last bill to its pending debit, at the
-// prices of now. False when they are less than one unit: then the time stays open.
-bool accrueFees(const CesServer& server, Instance& inst, uint64_t now) {
-  if (now <= inst.lastTickUs) return false;
+// The fees of an instance since its last bill, at the prices of now. `cpuBp` is the
+// CPU of a dedicated child in that time.
+uint64_t feesSinceLastBill(const CesServer& server, const Instance& inst, uint64_t now,
+                           uint32_t cpuBp) {
+  if (now <= inst.lastTickUs) return 0;
   // The metrics pulse refreshes the FeeKind multipliers from l2cpu (slot/cpu)
   // and l2mem (rss/bucket).
   const auto& cfg = server._config();
@@ -4917,15 +4961,22 @@ bool accrueFees(const CesServer& server, Instance& inst, uint64_t now) {
   for (const auto& [_bid, lb] : inst.buckets) bucketBytes += lb.committedBytes;
   const __uint128_t cpuDebit = inst.worker
     ? std::min<uint64_t>(inst.cpuNsUnbilled, elapsedUs * 1000) * cpuRate / 1'000'000'000
-    : inst.cpuBasisPoints * cpuRate * elapsedUs / (10000ull * 1'000'000);
+    : cpuBp * cpuRate * elapsedUs / (10000ull * 1'000'000);
   const __uint128_t total =
     slotRate * elapsedUs / 1'000'000 +
     inst.rssBytes * rssRate * elapsedUs / (86400ull * 1'000'000) +
     cpuDebit +
     bucketBytes * bucketRate * elapsedUs / 1'000'000;
+  return static_cast<uint64_t>(std::min<__uint128_t>(total, UINT64_MAX));
+}
+
+// Add the fees of an instance since its last bill to its pending debit. False when
+// they are less than one unit: then the time stays open.
+bool accrueFees(const CesServer& server, Instance& inst, uint64_t now) {
+  const uint64_t total = feesSinceLastBill(server, inst, now, inst.cpuBasisPoints);
   if (total == 0) return false;
-  inst.pendingDebit = static_cast<uint64_t>(
-    std::min<__uint128_t>(inst.pendingDebit + total, UINT64_MAX));
+  inst.pendingDebit = static_cast<uint64_t>(std::min<__uint128_t>(
+    static_cast<__uint128_t>(inst.pendingDebit) + total, UINT64_MAX));
   inst.lastTickUs = now;
   inst.cpuNsUnbilled = 0;
   return true;
