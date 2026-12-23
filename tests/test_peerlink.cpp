@@ -2,17 +2,15 @@
 // builtin:peer / /ces/peer/1 server-to-server mesh tests
 // ===========================================================================
 //
-// Two layers:
-//   PeerLinkLogic  - the pure reconcile decision (computePeerLinkActions):
-//                    dial only higher-key dialable peers, drop links whose
-//                    peer left the table. No I/O.
-//   PeerLinkServer - the inbound path against a live rpc-enabled server via
-//                    CesPlexClient: the bind gate (peers only) and the
-//                    metering opt-out (peer channels are never metered).
-//
-// The full outbound mesh (one server dialing another) needs two
-// rpc-enabled servers in one process, which the handler-singleton model
-// does not support; that path is covered by the multi-process E2E harness.
+// Three layers:
+//   PeerLinkLogic     - the pure reconcile decision (computePeerLinkActions):
+//                       dial only higher-key dialable peers, drop links whose
+//                       peer left the table. No I/O.
+//   PeerLinkServer    - the inbound path against a live rpc-enabled server via
+//                       CesPlexClient: the bind gate (peers only) and the
+//                       metering opt-out (peer channels are never metered).
+//   PeerLinkKeepalive - two servers in one process: the link while it is idle,
+//                       after a restart of each side, and after its dead time.
 
 #define BOOST_TEST_DYN_LINK
 #include "test_common.h"
@@ -357,230 +355,160 @@ CesConfig makeKeepaliveServerConfig(const fs::path& dir, const minx::Hash& priv,
   return cfg;
 }
 
+// Both channels of the link to `k` end when its dead time passes. A last packet can come
+// late and make a channel fresh again, so the time passes more than once.
+bool endsBySilence(CesServer& s, const minx::Hash& k) {
+  PeerHandler& h = *s.peerHandler();
+  return h._testAgeLink(k).up == 2 &&
+         waitUntil([&] { return h._testAgeLink(k, kDead).up == 0; }) && !h.isLinked(k);
+}
+
+// Two servers that are peers. The one with the lower key dials. One that starts again
+// has its old ports.
+struct LinkPair {
+  struct Node {
+    fs::path dir = makeUniqueTempDir("peerka");
+    minx::Hash priv{}, pub{};
+    uint16_t mainPort = 0, rpcPort = 0;
+    std::unique_ptr<CesServer> server;
+
+    std::string address() const { return "127.0.0.1:" + std::to_string(mainPort); }
+  };
+  Node dialer, acceptor;
+
+  LinkPair() {
+    blog::init();
+    blog::set_level(blog::fatal);
+    blog::set_level("plex", blog::fatal);
+    dialer.priv.fill(0x31);
+    acceptor.priv.fill(0x32);
+    for (Node* n : {&dialer, &acceptor}) n->pub = KeyPair(n->priv).getPublicKeyAsHash();
+    if (acceptor.pub < dialer.pub) {
+      std::swap(acceptor.priv, dialer.priv);
+      std::swap(acceptor.pub, dialer.pub);
+    }
+    start(dialer);
+    start(acceptor);
+    addPeer(dialer, acceptor);
+    addPeer(acceptor, dialer);
+  }
+
+  ~LinkPair() {
+    for (Node* n : {&dialer, &acceptor}) {
+      stop(*n);
+      boost::system::error_code ec;
+      fs::remove_all(n->dir, ec);
+    }
+  }
+
+  static void start(Node& n) {
+    n.server = std::make_unique<CesServer>(
+        makeKeepaliveServerConfig(n.dir, n.priv, n.rpcPort));
+    const uint16_t mainPort = n.server->start(n.mainPort);
+    const uint16_t rpcPort = n.server->_rpcBoundPort();
+    BOOST_REQUIRE(mainPort != 0 && rpcPort != 0);
+    BOOST_REQUIRE(n.mainPort == 0 || (n.mainPort == mainPort && n.rpcPort == rpcPort));
+    n.mainPort = mainPort;
+    n.rpcPort = rpcPort;
+    n.server->peerHandler()->_testSetTimings(kPing, kDead, kRec);
+  }
+
+  static void stop(Node& n) {
+    if (n.server) n.server->stop(false);
+    n.server.reset();
+  }
+
+  static void addPeer(Node& n, const Node& peer) {
+    n.server->_testAddPeerWithRpc(peer.pub, peer.address(),
+                                  boost::asio::ip::address_v6::loopback(), peer.rpcPort);
+  }
+
+  // Both sides have both channels, and each one got a byte not long ago.
+  bool linked() {
+    return waitFresh(*dialer.server, acceptor.pub) && waitFresh(*acceptor.server, dialer.pub);
+  }
+};
+
 } // namespace
 
-BOOST_AUTO_TEST_SUITE(PeerLinkKeepalive)
+BOOST_FIXTURE_TEST_SUITE(PeerLinkKeepalive, LinkPair)
 
-// An idle peer link stays alive past the dead timeout via ping/pong, detects
-// an acceptor stop/restart automatically with zero traffic and no manual
-// reconcile, heals on its own, and allows a cross-server transfer to succeed.
+// An idle peer link stays alive past the dead timeout via ping/pong, finds an acceptor
+// restart with zero traffic, a manual reconcile or the dead time, heals on its own, and
+// allows a cross-server transfer to succeed.
 BOOST_AUTO_TEST_CASE(IdleLinkHealsAfterAcceptorRestart) {
-  blog::init();
-  blog::set_level(blog::fatal);
-  blog::set_level("plex", blog::fatal);
+  BOOST_REQUIRE(linked());
 
-  fs::path dirA = makeUniqueTempDir("peerka_a");
-  fs::path dirB = makeUniqueTempDir("peerka_b");
-
-  // Pick two server keys so dialer < acceptor deterministically.
-  minx::Hash priv1, priv2;
-  priv1.fill(0x31);
-  priv2.fill(0x32);
-  KeyPair kp1(priv1), kp2(priv2);
-  const bool k1Lower = kp1.getPublicKeyAsHash() < kp2.getPublicKeyAsHash();
-  const minx::Hash dialerPriv   = k1Lower ? priv1 : priv2;
-  const minx::Hash acceptorPriv = k1Lower ? priv2 : priv1;
-
-  auto dialer = std::make_unique<CesServer>(
-      makeKeepaliveServerConfig(dirA, dialerPriv, 0));
-  const uint16_t dialerMainPort = dialer->start(0);
-  const uint16_t dialerRpcPort  = dialer->_rpcBoundPort();
-  BOOST_REQUIRE(dialerMainPort > 0 && dialerRpcPort > 0);
-  const minx::Hash dialerPub = dialer->_serverKeyPair().getPublicKeyAsHash();
-
-  auto acceptor = std::make_unique<CesServer>(
-      makeKeepaliveServerConfig(dirB, acceptorPriv, 0));
-  const uint16_t acceptorMainPort = acceptor->start(0);
-  const uint16_t acceptorRpcPort  = acceptor->_rpcBoundPort();
-  BOOST_REQUIRE(acceptorMainPort > 0 && acceptorRpcPort > 0);
-  const minx::Hash acceptorPub = acceptor->_serverKeyPair().getPublicKeyAsHash();
-  BOOST_REQUIRE(dialerPub < acceptorPub);
-
-  const auto v6lo = boost::asio::ip::address(
-      boost::asio::ip::address_v6::loopback());
-  const std::string acceptorMainAddr =
-      "127.0.0.1:" + std::to_string(acceptorMainPort);
-  const std::string dialerMainAddr =
-      "127.0.0.1:" + std::to_string(dialerMainPort);
-
-  auto wirePeers = [&](CesServer* d, CesServer* a) {
-    d->_testAddPeerWithRpc(acceptorPub, acceptorMainAddr, v6lo, acceptorRpcPort);
-    a->_testAddPeerWithRpc(dialerPub, dialerMainAddr, v6lo, dialerRpcPort);
-  };
-  wirePeers(dialer.get(), acceptor.get());
-
-  dialer->peerHandler()->_testSetTimings(kPing, kDead, kRec);
-  acceptor->peerHandler()->_testSetTimings(kPing, kDead, kRec);
-  dialer->peerHandler()->reconcileNow();
-
-  BOOST_REQUIRE(waitFresh(*dialer, acceptorPub));
-  BOOST_REQUIRE(waitFresh(*acceptor, dialerPub));
-
-  // Idle link stays alive well past kDead: each time that most of it passes, a
-  // ping/pong on each channel makes both sides fresh again.
+  // Each time that most of the dead time passes, a ping/pong on each channel makes both
+  // sides fresh again.
   for (int i = 0; i < 3; ++i) {
     BOOST_REQUIRE_EQUAL(
-        dialer->peerHandler()->_testAgeLink(acceptorPub, kDead * 2 / 3).up, 2);
+        dialer.server->peerHandler()->_testAgeLink(acceptor.pub, kDead * 2 / 3).up, 2);
     BOOST_REQUIRE_EQUAL(
-        acceptor->peerHandler()->_testAgeLink(dialerPub, kDead * 2 / 3).up, 2);
-    BOOST_REQUIRE(waitFresh(*dialer, acceptorPub));
-    BOOST_REQUIRE(waitFresh(*acceptor, dialerPub));
+        acceptor.server->peerHandler()->_testAgeLink(dialer.pub, kDead * 2 / 3).up, 2);
+    BOOST_REQUIRE(linked());
   }
-  BOOST_CHECK(dialer->peerHandler()->isLinked(acceptorPub));
-  BOOST_CHECK(acceptor->peerHandler()->isLinked(dialerPub));
+  BOOST_CHECK(dialer.server->peerHandler()->isLinked(acceptor.pub));
+  BOOST_CHECK(acceptor.server->peerHandler()->isLinked(dialer.pub));
 
-  // Immediate acceptor restart on the exact same ports while the link is idle:
-  // new acceptor starts with no link; dialer must detect dead channels via
-  // missed keepalives, tear them down, and reconnect automatically.
-  acceptor->stop(false);
-  acceptor.reset();
-  acceptor = std::make_unique<CesServer>(
-      makeKeepaliveServerConfig(dirB, acceptorPriv, acceptorRpcPort));
-  BOOST_REQUIRE_EQUAL(acceptor->start(acceptorMainPort), acceptorMainPort);
-  BOOST_REQUIRE_EQUAL(acceptor->_rpcBoundPort(), acceptorRpcPort);
-  acceptor->peerHandler()->_testSetTimings(kPing, kDead, kRec);
-  acceptor->_testAddPeerWithRpc(dialerPub, dialerMainAddr, v6lo, dialerRpcPort);
-  BOOST_REQUIRE(!acceptor->peerHandler()->isLinked(dialerPub));
+  // The new acceptor does not know the channels of the dialer, and says so to a probe.
+  stop(acceptor);
+  start(acceptor);
+  addPeer(acceptor, dialer);
+  BOOST_REQUIRE_MESSAGE(linked(), "the link did not heal after a restart of the acceptor");
 
-  // The dialer still has its two dead channels. Now their dead time passes.
-  BOOST_REQUIRE_EQUAL(
-      dialer->peerHandler()->_testAgeLink(acceptorPub, kDead).up, 2);
-
-  // No reconcileNow(), no app traffic on dialer: keepalive alone heals the link.
-  // Poll both sides: the acceptor establishes on bind msg 3 before msg 4 lands
-  // back on the dialer.
-  BOOST_REQUIRE_MESSAGE(
-      waitFresh(*acceptor, dialerPub),
-      "idle peer link did not self-heal on acceptor after restart");
-  BOOST_REQUIRE_MESSAGE(
-      waitFresh(*dialer, acceptorPub),
-      "idle peer link did not self-heal on dialer after restart");
-
-  // Verify a cross-server transfer from dialer to restarted acceptor succeeds.
+  // A cross-server transfer from the dialer to the new acceptor succeeds.
   KeyPair alice, bob;
-  dialer->_brr(alice.getPublicKeyAsHash(), 10000);
-  dialer->_drainLogic();
-  acceptor->_brr(dialerPub, 50000);
-  acceptor->_drainLogic();
-  dialer->_markPeerReachable(acceptorPub, acceptorMainAddr);
+  dialer.server->_brr(alice.getPublicKeyAsHash(), 10000);
+  dialer.server->_drainLogic();
+  acceptor.server->_brr(dialer.pub, 50000);
+  acceptor.server->_drainLogic();
+  dialer.server->_markPeerReachable(acceptor.pub, acceptor.address());
 
   {
     boost::asio::ip::udp::endpoint ep(
-        boost::asio::ip::address_v6::loopback(), dialerMainPort);
+        boost::asio::ip::address_v6::loopback(), dialer.mainPort);
     CesClient client(ep, false);
     client.setKey(alice);
     client.start(0);
     BOOST_REQUIRE(client.connect());
     int64_t newBal = 0;
     CES_REQUIRE_OK(client.crossTransfer(
-        bob.getPublicKeyAsHash(), 4000, acceptorMainAddr, newBal));
+        bob.getPublicKeyAsHash(), 4000, acceptor.address(), newBal));
     BOOST_CHECK_EQUAL(newBal, 6000);
     client.disconnect();
     client.stop();
   }
 
-  BOOST_REQUIRE(waitUntilSettled(std::array{dialer.get(), acceptor.get()}));
-  acceptor->_drainLogic();
-  BOOST_CHECK_EQUAL(acceptor->_balanceOf(bob.getPublicKeyAsHash()), 4000);
-
-  // Stop acceptor and leave it down: dialer drops isLinked to false cleanly.
-  acceptor->stop(false);
-  acceptor.reset();
-  dialer->peerHandler()->_testAgeLink(acceptorPub, kDead);
-  BOOST_CHECK_MESSAGE(
-      pollLinked(dialer.get(), acceptorPub, false),
-      "dialer did not drop dead link after acceptor stopped");
-
-  dialer->stop(false);
-  dialer.reset();
-  boost::system::error_code ec;
-  fs::remove_all(dirA, ec);
-  fs::remove_all(dirB, ec);
+  BOOST_REQUIRE(waitUntilSettled(std::array{dialer.server.get(), acceptor.server.get()}));
+  acceptor.server->_drainLogic();
+  BOOST_CHECK_EQUAL(acceptor.server->_balanceOf(bob.getPublicKeyAsHash()), 4000);
 }
 
-// Dialer restarts on the exact same rpcPort, and acceptor has no room beside the
-// dead inbound channels: its keepalive clears them so the new dialer reconnects
-// automatically.
+// The dead channels of the old dialer take all the places that the acceptor has for its
+// address. The first dials can get a refusal, until a probe of the acceptor tells it
+// that the new dialer does not know them.
 BOOST_AUTO_TEST_CASE(IdleLinkHealsAfterDialerRestartOnSamePort) {
-  blog::init();
-  blog::set_level(blog::fatal);
-  blog::set_level("plex", blog::fatal);
+  BOOST_REQUIRE(linked());
+  stop(dialer);
+  start(dialer);
+  addPeer(dialer, acceptor);
+  BOOST_REQUIRE_MESSAGE(linked(), "the link did not heal after a restart of the dialer");
+}
 
-  fs::path dirA = makeUniqueTempDir("peerka_da");
-  fs::path dirB = makeUniqueTempDir("peerka_db");
+// Nobody answers the probes for a server that is gone. The dead time ends its channels
+// on each side, and their places are free when it comes back.
+BOOST_AUTO_TEST_CASE(TheDeadTimeEndsTheChannelsOfAPeerThatIsGone) {
+  BOOST_REQUIRE(linked());
+  stop(dialer);
+  BOOST_REQUIRE(endsBySilence(*acceptor.server, dialer.pub));
+  BOOST_REQUIRE(waitUntil([&] { return rudpPeers(*acceptor.server) == 0; }));
 
-  minx::Hash priv1, priv2;
-  priv1.fill(0x41);
-  priv2.fill(0x42);
-  KeyPair kp1(priv1), kp2(priv2);
-  const bool k1Lower = kp1.getPublicKeyAsHash() < kp2.getPublicKeyAsHash();
-  const minx::Hash dialerPriv   = k1Lower ? priv1 : priv2;
-  const minx::Hash acceptorPriv = k1Lower ? priv2 : priv1;
-
-  auto dialer = std::make_unique<CesServer>(
-      makeKeepaliveServerConfig(dirA, dialerPriv, 0));
-  const uint16_t dialerMainPort = dialer->start(0);
-  const uint16_t dialerRpcPort  = dialer->_rpcBoundPort();
-  BOOST_REQUIRE(dialerMainPort > 0 && dialerRpcPort > 0);
-  const minx::Hash dialerPub = dialer->_serverKeyPair().getPublicKeyAsHash();
-
-  auto acceptor = std::make_unique<CesServer>(
-      makeKeepaliveServerConfig(dirB, acceptorPriv, 0));
-  const uint16_t acceptorMainPort = acceptor->start(0);
-  const uint16_t acceptorRpcPort  = acceptor->_rpcBoundPort();
-  BOOST_REQUIRE(acceptorMainPort > 0 && acceptorRpcPort > 0);
-  const minx::Hash acceptorPub = acceptor->_serverKeyPair().getPublicKeyAsHash();
-  BOOST_REQUIRE(dialerPub < acceptorPub);
-
-  const auto v6lo = boost::asio::ip::address(
-      boost::asio::ip::address_v6::loopback());
-  const std::string acceptorMainAddr =
-      "127.0.0.1:" + std::to_string(acceptorMainPort);
-  const std::string dialerMainAddr =
-      "127.0.0.1:" + std::to_string(dialerMainPort);
-
-  dialer->_testAddPeerWithRpc(acceptorPub, acceptorMainAddr, v6lo, acceptorRpcPort);
-  acceptor->_testAddPeerWithRpc(dialerPub, dialerMainAddr, v6lo, dialerRpcPort);
-
-  dialer->peerHandler()->_testSetTimings(kPing, kDead, kRec);
-  acceptor->peerHandler()->_testSetTimings(kPing, kDead, kRec);
-  dialer->peerHandler()->reconcileNow();
-
-  BOOST_REQUIRE(waitFresh(*dialer, acceptorPub));
-  BOOST_REQUIRE(waitFresh(*acceptor, dialerPub));
-
-  // Restart dialer on the exact same ports.
-  dialer->stop(false);
-  dialer.reset();
-  dialer = std::make_unique<CesServer>(
-      makeKeepaliveServerConfig(dirA, dialerPriv, dialerRpcPort));
-  BOOST_REQUIRE_EQUAL(dialer->start(dialerMainPort), dialerMainPort);
-  BOOST_REQUIRE_EQUAL(dialer->_rpcBoundPort(), dialerRpcPort);
-  dialer->_testAddPeerWithRpc(acceptorPub, acceptorMainAddr, v6lo, acceptorRpcPort);
-
-  // The dead channels have both places at acceptor, so a dial is refused.
-  dialer->peerHandler()->reconcileNow();
-  BOOST_REQUIRE(waitUntil([&] { return rudpPeers(*dialer) == 0; }));
-  BOOST_REQUIRE(!dialer->peerHandler()->isLinked(acceptorPub));
-
-  // Their dead time passes. Acceptor closes them, and a later dial gets in.
-  dialer->peerHandler()->_testSetTimings(kPing, kDead, kRec);
-  BOOST_REQUIRE_EQUAL(
-      acceptor->peerHandler()->_testAgeLink(dialerPub, kDead).up, 2);
-  BOOST_REQUIRE_MESSAGE(
-      waitFresh(*dialer, acceptorPub),
-      "dialer did not reconnect after restarting on the same rpcPort");
-  BOOST_REQUIRE_MESSAGE(
-      waitFresh(*acceptor, dialerPub),
-      "acceptor did not link after dialer restarted on the same rpcPort");
-
-  dialer->stop(false);
-  acceptor->stop(false);
-  dialer.reset();
-  acceptor.reset();
-  boost::system::error_code ec;
-  fs::remove_all(dirA, ec);
-  fs::remove_all(dirB, ec);
+  start(dialer);
+  addPeer(dialer, acceptor);
+  BOOST_REQUIRE(linked());
+  stop(acceptor);
+  BOOST_REQUIRE(endsBySilence(*dialer.server, acceptor.pub));
 }
 
 BOOST_AUTO_TEST_SUITE_END()
