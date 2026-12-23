@@ -46,7 +46,7 @@ These are the common codes.
 | `CES_ERROR_UNREACHABLE` | No server answered at that address | Check the address and the port, then try again |
 | `CES_ERROR_CONNECTION_LOST` | The connection to the server closed during the command. The server can have done it | After a command that pays (a deposit, a call), look at the balance first. Else try again |
 | `CES_ERROR_TIMEOUT` | No reply in time. The server can have done the command, because the reply can be lost | Look at your balance there with `query`. After a payment, send it again only if the balance did not go down by the amount (a fee alone is no payment). Else try again |
-| `CES_ERROR_UNKNOWN_PEER` | The destination server is not a peer of this server | Use a server that peers with it |
+| `CES_ERROR_UNKNOWN_PEER` | This server has no peer at that address that answers now: the other server is no peer, it is down for a moment, or its address is written in another way | Look at the address with `cesh peer-info <id> <server>`, or try later. Else use a server that peers with it |
 | `CES_ERROR_KEYNAME_TAKEN` | Another key has that name | Choose another name |
 | `CES_ERROR_KEYNAME_NOT_FOUND` | The signing key has no name on this server | Nothing to clear; look with `cesh keyname query <key>` |
 | `CES_ERROR_INTERNAL` | A fault in the server, a reply that cesh cannot read, or Ctrl+C during the wait | After a payment, look at the balance first. Else try again; tell the operator if it stays |

@@ -1706,6 +1706,16 @@ BOOST_AUTO_TEST_CASE(KeysGenSaysTheNumberInTheFile) {
   assertContains(third.out, "first new key is @3");
 }
 
+// One code stands for "no peer", "the peer is down" and "another spelling", so the hint
+// names all of them.
+BOOST_AUTO_TEST_CASE(CrossToAnUnknownAddressSaysWhatToLookAt) {
+  auto r = run(cmd("cross " + secondPubHex() + " 1000 other.example:53830"));
+  BOOST_CHECK_NE(r.exitCode, 0);
+  assertContains(r.out, "CES_ERROR_UNKNOWN_PEER");
+  assertContains(r.out, "peer-info");
+  assertNotContains(r.out, "does not peer with");
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 // ============================================================================

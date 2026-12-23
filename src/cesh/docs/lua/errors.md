@@ -44,7 +44,7 @@ These come up most:
 | `BAD_NAME` | The path is in no zone, it is a bare name, or the name in `/f/<name>/` has a space |
 | `NOT_OWNER` | The key cannot do that to this file or zone |
 | `INSUFFICIENT_BALANCE` | Too few credits in the account that pays |
-| `UNKNOWN_PEER` | The other server is not a peer of this server |
+| `UNKNOWN_PEER` | This server has no peer at that address, or the peer does not answer now |
 | `DISABLED` | This server does not run that service |
 | `PROTO_REJECTED` | The other server does not run that service |
 | `UNREACHABLE` | No server answered at that address |

@@ -13,9 +13,12 @@ cesh cross <dest> <amount> <server>
 
 - `<dest>`: the public key that gets the credits on the other server.
 - `<amount>`: in raw units.
-- `<server>`: the address `host:port` of the destination server.
+- `<server>`: the address `host:port` of the destination server, written as the
+  origin server has it. `cesh peer-info 0 <origin server>` shows its first peer,
+  `1` the next one, and so on.
 - `--server` is the server that you pay from. It must be a peer of the
   destination server, else the transfer fails with `CES_ERROR_UNKNOWN_PEER`.
+  A peer that is down for a moment gives the same error.
 
 The origin server takes the credits at once and returns. The other server
 credits the destination soon after. To check, run `cesh query <dest>` with

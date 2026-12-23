@@ -3969,8 +3969,11 @@ int ceshRun(int argc, char* argv[]) {
                          " uses; a cross goes to another server, and"
                          " cesh transfer pays a key on this one\n";
           else
-            std::cerr << "this server does not peer with " << cross_server_arg
-                      << ", so the credit cannot go there directly\n";
+            std::cerr << "this server has no peer at " << cross_server_arg
+                      << " that answers now. A peer can be down for some minutes: try"
+                         " later. Or write its address as this server has it: cesh"
+                         " peer-info 0 " << server_arg << " shows its first peer, and 1"
+                         " the next one\n";
         }
         if (rc == CES_ERROR_QUEUE_FULL)
           std::cerr << "this server cannot send that much to "
