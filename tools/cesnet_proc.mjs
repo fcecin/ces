@@ -1,9 +1,10 @@
 // Process helpers that cesnet and cesnetbot share. They wait for an event (a
 // server ends, a server answers), not for a guessed time.
 
-import { spawn, spawnSync } from "node:child_process";
+import { execFile, spawn, spawnSync } from "node:child_process";
 import { readFileSync, openSync, closeSync } from "node:fs";
 import { join } from "node:path";
+import { promisify } from "node:util";
 
 // The longest wait for a server to stop or to answer. A debug build on a busy
 // machine can need many seconds. This limit only ends a wait that cannot end.
@@ -73,6 +74,14 @@ export function launchServer(cesBin, dir, idx) {
   child.unref();
   closeSync(logFd);
   return child.pid;
+}
+
+// Put credits into the ledger of a server that does not run. `credits` is a list of
+// [amount, pubkey]. The ledgers of two servers are independent, so do them side by side.
+export async function creditOffline(cesBin, dir, idx, credits) {
+  for (const [amount, pub] of credits)
+    await promisify(execFile)(cesBin, ["--config", join(dir, `server${idx}.toml`),
+                                       "credit", String(amount), pub]);
 }
 
 // Wait until the server answers a query for its own key. Returns false when

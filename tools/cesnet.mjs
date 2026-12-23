@@ -9,7 +9,8 @@ import { execSync, spawnSync } from "node:child_process";
 import { mkdirSync, writeFileSync, readFileSync, rmSync, existsSync } from "node:fs";
 import { join, resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { isAlive, launchServer, serverPids, stopServers, waitServerUp } from "./cesnet_proc.mjs";
+import { creditOffline, isAlive, launchServer, serverPids, stopServers,
+         waitServerUp } from "./cesnet_proc.mjs";
 
 const PROJECT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const MANIFEST = "cesnet.json";
@@ -132,7 +133,7 @@ ${peers}
 
 // ---- Commands ----
 
-function cmdInit(args) {
+async function cmdInit(args) {
   let n = null;
   let basePort = 54000;
 
@@ -184,30 +185,15 @@ function cmdInit(args) {
     }
   }
 
-  if (n > 1) {
-    console.log("  Minting peer liquidity...");
-    for (const s of servers) {
-      for (const peer of servers) {
-        if (peer.port === s.port) continue;
-        execSync(
-          `${cesBin()} --config ${join(dir, `server${s.index}.toml`)} credit ${PEER_LIQUIDITY} ${peer.pub}`,
-          { stdio: "ignore" }
-        );
-      }
-    }
-  }
-
   // Write wallet: @0 = user, @1..@N = server keys
   const walletLines = [user.priv, ...servers.map((s) => s.priv)];
   writeFileSync(join(dir, "wallet"), walletLines.join("\n") + "\n");
 
-  console.log("  Crediting user on all servers...");
-  for (const s of servers) {
-    execSync(
-      `${cesBin()} --config ${join(dir, `server${s.index}.toml`)} credit ${USER_CREDIT} ${user.pub}`,
-      { stdio: "ignore" }
-    );
-  }
+  console.log("  Crediting the peers and the user on all servers...");
+  await Promise.all(servers.map((s) => creditOffline(cesBin(), dir, s.index, [
+    ...servers.filter((peer) => peer !== s).map((peer) => [PEER_LIQUIDITY, peer.pub]),
+    [USER_CREDIT, user.pub],
+  ])));
 
   // Save manifest
   const manifest = {

@@ -5,11 +5,11 @@
 // Generates users, credits them, then fires parallel transfers
 // (local and cross-server). Verifies balance conservation at the end.
 
-import { execSync, spawn as nodeSpawn, spawnSync } from "node:child_process";
+import { spawn as nodeSpawn, spawnSync } from "node:child_process";
 import { readFileSync, writeFileSync, existsSync } from "node:fs";
 import { join, resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { SERVER_WAIT_LIMIT_MS, isAlive, launchServer, serverPids, sleep, stopServers,
+import { SERVER_WAIT_LIMIT_MS, creditOffline, launchServer, serverPids, stopServers,
          waitServerUp } from "./cesnet_proc.mjs";
 
 const PROJECT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -74,12 +74,14 @@ function ceshAsync(dir, args) {
   });
 }
 
-function queryBalance(dir, serverAddr, pubkey) {
-  const r = ceshSync(dir, ["--server", serverAddr, "query", pubkey]);
-  if (!r.ok) return null;
+// null when the server does not answer.
+async function queryBalance(dir, serverAddr, pubkey) {
+  const r = await ceshAsync(dir, ["--server", serverAddr, "query", pubkey]);
   const m = r.stdout.match(/Balance:\s*(-?\d+)/);
   return m ? parseInt(m[1]) : null;
 }
+
+const asleep = (ms) => new Promise((res) => setTimeout(res, ms));
 
 // ---- Help & Args ----
 
@@ -142,17 +144,12 @@ async function main() {
 
   console.log(`cesnetbot: ${opts.users} users, ${opts.rounds} rounds, ${n} servers`);
 
-  // ---- Setup: generate keys (serial, writes wallet) ----
+  // ---- Setup: generate keys (writes wallet) ----
 
   const walletBefore = ceshSync(dir, ["keys", "list"]);
   const existingKeys = (walletBefore.stdout.match(/@\d+/g) || []).length;
 
-  for (let i = 0; i < opts.users; i++) {
-    ceshSync(dir, ["keys", "gen", "-w", join(dir, "wallet")]);
-    if ((i + 1) % 10 === 0 || i + 1 === opts.users)
-      process.stdout.write(`\r  Generating keys... ${i + 1}/${opts.users}`);
-  }
-  console.log("");
+  ceshSync(dir, ["keys", "gen", String(opts.users), "-w", join(dir, "wallet")]);
 
   const walletAfter = ceshSync(dir, ["keys", "list", "-p"]);
   const keyLines = walletAfter.stdout.trim().split("\n").filter((l) => l.includes("@"));
@@ -169,48 +166,21 @@ async function main() {
     process.exit(1);
   }
 
-  // ---- Setup: credit users (serial, stops/restarts servers) ----
+  // ---- Setup: credit users (stops and restarts the servers) ----
 
   const pidFile = join(dir, "cesnet.pids");
   const pids = existsSync(pidFile) ? serverPids(JSON.parse(readFileSync(pidFile, "utf8"))) : [];
 
-  // Group credits by server to minimize stop/restart cycles
-  const creditsByServer = {};
-  for (const u of botUsers) {
-    const sIdx = u.homeServer;
-    if (!creditsByServer[sIdx]) creditsByServer[sIdx] = [];
-    creditsByServer[sIdx].push(u);
+  process.stdout.write("  Crediting...");
+  const stuck = stopServers(pids);
+  if (stuck.length) {
+    console.error(`\nThese servers did not stop: ${stuck.join(" ")}`);
+    process.exit(1);
   }
-
-  let creditsDone = 0;
-  const serverKeys = Object.keys(creditsByServer);
-  for (const sIdxStr of serverKeys) {
-    const sIdx = parseInt(sIdxStr);
-    const users = creditsByServer[sIdx];
-    const configFile = join(dir, `server${sIdx}.toml`);
-    const wasRunning = pids[sIdx] && isAlive(pids[sIdx]);
-
-    if (wasRunning) {
-      process.stdout.write(`\r  Crediting: stopping server${sIdx}...`);
-      if (stopServers([pids[sIdx]]).length) {
-        console.error(`\nserver${sIdx} did not stop.`);
-        process.exit(1);
-      }
-    }
-
-    for (const u of users) {
-      execSync(`${cesBin()} --config ${configFile} credit ${USER_CREDIT} ${u.pub}`,
-        { stdio: "ignore" });
-      creditsDone++;
-      if (creditsDone % 5 === 0 || creditsDone === botUsers.length)
-        process.stdout.write(`\r  Crediting... ${creditsDone}/${botUsers.length} (server${sIdx})   `);
-    }
-
-    if (wasRunning) {
-      process.stdout.write(`\r  Crediting: restarting server${sIdx}...          `);
-      pids[sIdx] = launchServer(cesBin(), dir, sIdx);
-    }
-  }
+  await Promise.all(servers.map((s) => creditOffline(cesBin(), dir, s.index,
+    botUsers.filter((u) => u.homeServer === s.index).map((u) => [USER_CREDIT, u.pub]))));
+  for (const s of servers)
+    if (pids[s.index]) pids[s.index] = launchServer(cesBin(), dir, s.index);
 
   if (pids.length) {
     writeFileSync(pidFile, JSON.stringify(pids));
@@ -222,7 +192,7 @@ async function main() {
       process.exit(1);
     }
   }
-  console.log(`\r  Credited ${botUsers.length} users across ${serverKeys.length} servers.       `);
+  console.log(`\r  Credited ${botUsers.length} users across ${Math.min(n, botUsers.length)} servers.       `);
 
   // ---- Run rounds (parallel within each round) ----
 
@@ -236,13 +206,12 @@ async function main() {
   // set asynchronously, and a missed probe is only retried every
   // peer_miner_interval). Send the transfer again until the probe succeeds or
   // the wait limit passes. Settlement still has to conserve credits to pass.
-  const asleep = (ms) => new Promise((res) => setTimeout(res, ms));
   const execOp = async (op) => {
     let r = await op.run();
     const end = Date.now() + SERVER_WAIT_LIMIT_MS;
     while (!r.ok && op.type === "cross" &&
            /unknown.?peer/i.test(r.err) && Date.now() < end) {
-      await asleep(500);
+      await asleep(100);
       r = await op.run();
     }
     return r;
@@ -330,25 +299,26 @@ async function main() {
   // every boot), deliberately outside "credits in circulation." The
   // same server's pubkey on OTHER servers (peer-liquidity / vostro)
   // IS counted — that's real balance held by one server with another.
-  function sumAllBalances() {
+  async function sumAllBalances() {
     let sum = 0;
-    for (const pub of pubList) {
-      for (const s of servers) {
+    // The keys of one server one after the other, and the servers side by side.
+    await Promise.all(servers.map(async (s) => {
+      for (const pub of pubList) {
         if (pub === s.pub) continue; // server's own reserve, uncounted
-        const bal = queryBalance(dir, `127.0.0.1:${s.port}`, pub);
+        const bal = await queryBalance(dir, `127.0.0.1:${s.port}`, pub);
         if (bal !== null) sum += bal;
       }
-    }
+    }));
     return sum;
   }
 
   process.stdout.write("  Verifying...");
   const verifyStart = Date.now();
-  let totalBalance = sumAllBalances();
+  let totalBalance = await sumAllBalances();
   while (totalBalance !== totalMintedAll &&
          Date.now() - verifyStart < SERVER_WAIT_LIMIT_MS) {
-    sleep(500);
-    totalBalance = sumAllBalances();
+    await asleep(100);
+    totalBalance = await sumAllBalances();
     const secs = Math.round((Date.now() - verifyStart) / 1000);
     process.stdout.write(`\r  Verifying... ${secs}s (${totalBalance}/${totalMintedAll})`);
   }
