@@ -130,7 +130,8 @@ local DEFAULTS = {
   emit_per_peer = 10000000,    -- paid to each peer per tick (0.1 credit)
   per_peer_cap  = 0,           -- skip a peer already holding >= this with us (0 = no cap)
   min_reserve   = 0,           -- keep at least this in the program account
-  require_inbound = 1,         -- only fund peers that are IN (have sent us PoW); 0 = any reachable
+  require_inbound = 1,         -- only fund verified peers that are IN (have sent us PoW);
+                               -- 0 = any reachable, also a key that is no server
 }
 
 function M.new(cfgpath)
@@ -169,15 +170,17 @@ function Peerfunder:budget()
   return (acc and acc.balance) or 0
 end
 
--- Candidate peers: reachable, identified, not blacklisted, not self, and (when
--- require_inbound is set) inbound -- have sent us PoW.
+-- Candidate peers: reachable, not blacklisted, not self, and (when require_inbound is
+-- set) inbound and verified. Whoever mines one solution writes its address, and any
+-- live server there makes the entry reachable. `verified` means that the server at
+-- this address signed with this key.
 function Peerfunder:candidates()
   local me = ces.owner_pubkey()
   local out = {}
   for _, p in ipairs(ces.peers() or {}) do
     if p.reachable and p.pubkey and #p.pubkey == 32
        and p.pubkey ~= me and not self.blacklist[p.pubkey]
-       and (not self.require_inbound or p.inbound) then
+       and (not self.require_inbound or (p.inbound and p.verified)) then
       out[#out + 1] = p
     end
   end
@@ -320,7 +323,7 @@ function Peerfunder:panel_app(apply_cfg)
               mene.field({ name = "min_reserve", kind = "number",
                            label = "min reserve", value = pf.min_reserve })),
             mene.checkbox({ name = "require_inbound",
-                            label = "only fund inbound peers (sent us PoW)",
+                            label = "only fund verified inbound peers (sent us PoW)",
                             checked = pf.require_inbound }),
             mene.submit({ kind = "primary" }, "Apply + save"))))
     end,

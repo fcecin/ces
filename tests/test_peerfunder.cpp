@@ -68,6 +68,33 @@ BOOST_AUTO_TEST_CASE(FundsReachablePeer) {
   stopExt(a);
 }
 
+// Whoever mines one solution can write the address of another live server into it. Such
+// a key is not paid. A peer whose server signed with its key is.
+BOOST_AUTO_TEST_CASE(FundsOnlyVerifiedInboundPeers) {
+  blog::init();
+  blog::set_level(blog::fatal);
+  ExtNode a;
+  startExtNode(a, 0, ces::e2e::findBinary("cesluajitd"), "peerfunder",
+               "emit_ms = 3600000\nemit_per_peer = 1000000\nrequire_inbound = 1\n");
+  KeyPair claimed, proven;
+  const minx::Hash claimedPub = claimed.getPublicKeyAsHash();
+  const minx::Hash provenPub = proven.getPublicKeyAsHash();
+  for (const auto& key : {claimedPub, provenPub}) {
+    a.server->_upsertPeerForTest(key, "127.0.0.1:1", 16'384'000);   // one solution
+    a.server->_markPeerReachable(key, "127.0.0.1:1");
+  }
+  BOOST_REQUIRE(a.server->_setPeerVerifiedForTest(provenPub, true));
+
+  const uint64_t pid = waitExtListening(a, "peerfunder");
+  {
+    Console console(a, a.server->_serverKeyPair(), pid);
+    BOOST_CHECK_EQUAL(console.ask("emit").rfind("emitted=1 ", 0), 0u);
+  }
+  BOOST_CHECK_EQUAL(balanceOnLedger(a.server.get(), provenPub), 1000000);
+  BOOST_CHECK_EQUAL(balanceOnLedger(a.server.get(), claimedPub), 0);
+  stopExt(a);
+}
+
 // The console takes a command that moves credits, or that changes who gets them,
 // from the owner only. The other commands answer everybody.
 BOOST_AUTO_TEST_CASE(OnlyTheOwnerCommandsTheFunder) {
