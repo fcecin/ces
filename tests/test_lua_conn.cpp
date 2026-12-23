@@ -12,6 +12,8 @@
 #include <ces/cesplex/meter.h>
 
 #include <cstring>
+#include <fstream>
+#include <iterator>
 
 BOOST_FIXTURE_TEST_SUITE(LuaConnTests, LuaConnFixture)
 
@@ -688,6 +690,42 @@ BOOST_FIXTURE_TEST_CASE(AVisitorWithNoCreditCannotStayOnTheDirectPort, PayoutLua
   }
   first.closeStream();        // this bill is more than 1
   BOOST_CHECK(second.ends());
+}
+
+// The output of each program goes to the file child.out, through a script that runs the
+// real binary.
+struct ProgramOutputFixture : LuaConnFixture {
+  ProgramOutputFixture() : LuaConnFixture([](CesConfig& c) {
+    c.computePortBase = findFreeUdpPortRange(8);
+    c.computePortCount = 8;
+    const fs::path child = c.dataDir / "child";
+    std::ofstream(child.string()) << "#!/bin/sh\nexec '" << c.cesComputeChildBinary
+                                  << "' \"$@\" > '" << (c.dataDir / "child.out").string()
+                                  << "' 2>&1\n";
+    fs::permissions(child, fs::owner_all);
+    c.cesComputeChildBinary = child.string();
+  }) {}
+};
+
+// The output of a program goes into the log of the server. A user program writes nothing
+// there, also when each of its dials fails.
+BOOST_FIXTURE_TEST_CASE(AUserProgramWritesNothingIntoTheServerLog, ProgramOutputFixture) {
+  const std::string path = "/h/" + ownerKey.getPublicKeyHexStr() + "/noisy.lua";
+  uploadScript(path,
+    "function on_l2call()\n"
+    "  return tostring(ces.file_client('127.0.0.1:" + std::to_string(rpcPort) +
+      "', string.rep('x', 32)))\n"      // not the key of this server
+    "end\n"
+    "ces.run()\n");
+  const uint64_t pid = launchScript(path);
+  BOOST_REQUIRE(server->computeHandler()->testInstanceRpcPort(pid) != 0);
+  BOOST_REQUIRE_EQUAL(callText(pid, ""), "nil");
+
+  const fs::path out = tempDir / "child.out";
+  BOOST_REQUIRE(fs::exists(out));
+  std::ifstream in(out.string());
+  const std::string text((std::istreambuf_iterator<char>(in)), {});
+  BOOST_CHECK_EQUAL(text, "");
 }
 
 // The endpoint of a program takes only a bind signed for that program's key:

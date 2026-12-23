@@ -522,6 +522,8 @@ Macros: `LOGTRACE`/`DEBUG`/`INFO`/`WARNING`/`ERROR`/`FATAL`. `VAR(x)` native, `S
 
 Module names: `csv` server, `ccl` client, `acc` accounts, `ast` assets, `cesvm` VM, `cesco` admin, `ceslib` wallet, `plex` CesPlex core (mux/session/endpoint/meter), `file` builtin:file, `compute` builtin:compute (incl. program `ces.log` output), `lua` builtin:lua, `cfc` CesFileClient, `ccc` CesComputeClient.
 
+A program has the stdout of the server. So `cesluajitd` turns its logger off for each program outside `/s/`, and no user can write into the log of the server. Its own messages go through `host_log`, which the server also takes from `/s/` only. Test: `LuaConnTests/AUserProgramWritesNothingIntoTheServerLog`.
+
 Production policy: INFO = lifecycle only. DEBUG = failure conditions. TRACE = per-op firehose (not for production).
 
 ## Testing

@@ -113,6 +113,8 @@ extern "C" {
 #include <ces/types.h>
 #include <ces/util/resolver.h>
 
+#include <minx/blog.h>
+
 #include "sha256.h"  // cesluajitd-local: SHA-256 for ces.sha256
 
 #include <boost/asio/buffer.hpp>
@@ -247,6 +249,9 @@ int main(int argc, char** argv) {
   g_program_port  = get_u16(bs.body.data() + kOffPort);
   g_rpc_port      = get_u16(bs.body.data() + kOffRpcPort);
   g_privileged    = bs.body[kOffPriv] != 0;
+  // The stdout of this process is the log of the server. The lines of the network
+  // code name no program, and a user program can make any number of them.
+  if (!g_privileged) blog::turn_off();
   std::memcpy(g_server_secret, bs.body.data() + kOffSrvSec, WIRE_KEY_LEN);
   for (size_t i = 0; i < WIRE_KEY_LEN; ++i)
     if (g_server_secret[i]) { g_has_server_secret = true; break; }
