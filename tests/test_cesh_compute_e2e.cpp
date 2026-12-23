@@ -256,8 +256,9 @@ BOOST_AUTO_TEST_CASE(AFailedStartTellsHowTheServiceIs) {
   assertContains(poor.out, home + "poor exists");
   assertContains(poor.out, "does not run");
 
+  const uint64_t enough = server->fileHandler()->serviceComputeReserve() + 2000;
   RunResult made = ceshCompute("service create " + home + "shop --code " + home +
-                               "v1.lua --deposit 6000 --start");
+                               "v1.lua --deposit " + std::to_string(enough) + " --start");
   BOOST_REQUIRE_MESSAGE(made.exitCode == 0, made.out);
   {
     CesFileClient fc;
