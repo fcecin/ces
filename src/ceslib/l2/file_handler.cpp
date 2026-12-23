@@ -3239,10 +3239,10 @@ void dispatchResize(std::shared_ptr<ReqCtx> ctx, ces::Bytes pre) {
 }
 
 // ---------------------------------------------------------------------------
-// kv-file cores. Billing differs from the flat cores: a kv cell's RENT is NOT
-// rolled per-op. It is charged only by the daily sweep (sweepKvRent, run from
-// CesServer::dailyTaskTick), which charges every cell its per-byte rent and
-// erases zero-balance keys. A PUT pays the per-KB write cost (feeFileWrite; 0 in
+// kv-file cores. Billing differs from the flat cores: the daily sweep
+// (sweepKvRent, run from CesServer::dailyTaskTick) charges every cell its
+// per-byte rent and erases zero-balance keys. Between two sweeps only a PUT on a
+// cell and an ERASE charge it, for the old value (settleCellRent). A PUT pays the per-KB write cost (feeFileWrite; 0 in
 // the /s/ zone) plus feeQuery from the bound signer, credits any deposit into the
 // cell balance and the file's program account, and on growth runs the cap/GC
 // check (checkCapAndMaybeGc) -- there is no 15-min upfront rent on kv puts.
@@ -3346,11 +3346,31 @@ uint64_t kvOnMutationLocked(CesServer* server, const std::string& dir,
   return live;
 }
 
+// The rent that a cell owes at `nowUs`, at the price `rate`.
+uint64_t kvOwedRent(uint64_t bytes, int64_t feeRent, const KvCell& c,
+                    uint64_t nowUs, const RentRate& rate) {
+  if (nowUs <= c.lastChargedUs) return 0;
+  return rentForIndexSpan(bytes, feeRent, rate.over(nowUs - c.lastChargedUs));
+}
+
+// The rent of a cell of `bytes` until `nowUs`, when a put or an erase ends its
+// value before the daily sweep. Its prepaid balance pays, and the caller owes
+// `unpaid`. Rent below one unit stays owed.
+struct KvRent { uint64_t balance, chargedUs, unpaid; };
+KvRent settleCellRent(CesServer* server, const std::string& name,
+                      const KvCell& c, uint64_t bytes, uint64_t nowUs) {
+  const uint64_t owed = isServerZone(name) ? 0
+    : kvOwedRent(bytes, server->_config().feeFileRent, c, nowUs,
+                 server->fileHandler()->kvRentRate(nowUs));
+  if (owed == 0) return { c.balance, c.lastChargedUs, 0 };
+  const uint64_t paid = std::min(owed, c.balance);
+  return { c.balance - paid, nowUs, owed - paid };
+}
+
 // Store (or overwrite) a key's record, adding `deposit` to the cell's prepaid
-// rent (burned to the server, recorded in the cell header). No whole-store rent
-// here; the daily sweep charges rent. The funder pays a one-time write cost. An
-// overwrite keeps the existing cell balance and last-charged stamp, so funding
-// survives content updates.
+// rent (burned to the server, recorded in the cell header). The funder pays a
+// one-time write cost. An overwrite charges the rent of the old value, and keeps
+// the rest of the cell balance, so funding survives content updates.
 KvPutOutcome kvPutCore(CesServer* server, const std::string& name,
                        const ces::Bytes& key, const ces::Bytes& value,
                        const minx::Hash& caller, uint64_t deposit,
@@ -3375,6 +3395,7 @@ KvPutOutcome kvPutCore(CesServer* server, const std::string& name,
   uint64_t now = getMicrosSinceEpoch();
 
   uint64_t cellBalance = 0, lastCharged = now, oldStored = 0, live = 0;
+  uint64_t unpaidRent = 0;
   {
     std::lock_guard<std::mutex> kvLk(server->fileHandler()->kv_->mutex);
     KvStore* st = kvStoreOpenLocked(server, cfg.cesFileStoreDir, name);
@@ -3382,9 +3403,12 @@ KvPutOutcome kvPutCore(CesServer* server, const std::string& name,
 
     { auto it = st->find(k);
       if (it != st->end()) {
-        KvCell c{};
-        if (kvCellParse(it->second, c)) { cellBalance = c.balance; lastCharged = c.lastChargedUs; }
         oldStored = key.size() + it->second.size();
+        KvCell c{};
+        if (kvCellParse(it->second, c)) {
+          const KvRent r = settleCellRent(server, name, c, oldStored, now);
+          cellBalance = r.balance; lastCharged = r.chargedUs; unpaidRent = r.unpaid;
+        }
       } }
     uint64_t newStored = key.size() + kKvHeaderLen + value.size();
     int64_t storedDelta = static_cast<int64_t>(newStored) - static_cast<int64_t>(oldStored);
@@ -3401,7 +3425,7 @@ KvPutOutcome kvPutCore(CesServer* server, const std::string& name,
     uint8_t status = CES_ERROR_INTERNAL;
     bool duplicate = false;
     server->_l2Transact([&](ces::LedgerTxn& t) {
-      L2ChargeResult c = bill(t, addAmounts(writeCost, deposit));
+      L2ChargeResult c = bill(t, addAmounts(addAmounts(writeCost, unpaidRent), deposit));
       if (c.rc != CES_OK) { status = c.rc; return; }
       if (c.duplicate) { duplicate = true; status = CES_OK; return; }
       // The deposit is burned here (charged via bill, never credited to any
@@ -3494,13 +3518,6 @@ KvDepositOutcome kvDepositCore(CesServer* server, const std::string& name,
   return { CES_OK, funded };
 }
 
-// The rent that a cell owes at `nowUs`, at the price `rate`.
-uint64_t kvOwedRent(uint64_t bytes, int64_t feeRent, const KvCell& c,
-                    uint64_t nowUs, const RentRate& rate) {
-  if (nowUs <= c.lastChargedUs) return 0;
-  return rentForIndexSpan(bytes, feeRent, rate.over(nowUs - c.lastChargedUs));
-}
-
 // Seconds that the prepaid rent of a cell lasts from now, at the multiplier of
 // now. The sweep erases a cell with no balance at any price.
 uint64_t kvCellTtlSecs(FileHandler* fh, uint64_t bytes, int64_t feeRent,
@@ -3568,7 +3585,6 @@ KvGetOutcome kvGetCore(CesServer* server, const std::string& name,
 KvEraseOutcome kvEraseCore(CesServer* server, const std::string& name,
                            const ces::Bytes& key, const minx::Hash& caller,
                            const L2Billing& bill) {
-  (void)bill;  // erase is free at the kv layer
   if (key.empty() || key.size() > kMaxKvKeyLen) return { CES_ERROR_BAD_INPUT, 0 };
   uint8_t rc = validateCesFileName(name);
   if (rc != CES_OK) return { rc, 0 };
@@ -3591,6 +3607,14 @@ KvEraseOutcome kvEraseCore(CesServer* server, const std::string& name,
     auto it = st->find(k);
     if (it != st->end()) {
       uint64_t oldStored = key.size() + it->second.size();
+      KvCell c{};
+      const uint64_t unpaid = kvCellParse(it->second, c)
+        ? settleCellRent(server, name, c, oldStored, getMicrosSinceEpoch()).unpaid : 0;
+      if (unpaid > 0) {
+        uint8_t status = CES_ERROR_INTERNAL;
+        server->_l2Transact([&](ces::LedgerTxn& t) { status = bill(t, unpaid).rc; });
+        if (status != CES_OK) return { status, 0 };
+      }
       st->erase(k); st->flush(true);
       live = kvOnMutationLocked(server, cfg.cesFileStoreDir, name, st,
                                 -static_cast<int64_t>(oldStored));

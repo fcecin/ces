@@ -417,6 +417,56 @@ BOOST_AUTO_TEST_CASE(TheMarkOfASweepSurvivesARestart) {
   BOOST_CHECK_EQUAL(server->fileHandler()->kvSweepState().atUs, mark.atUs);
 }
 
+// A key pays rent for the time that it was stored, also when a program writes it
+// again or erases it before the daily sweep. Its own balance pays first.
+BOOST_AUTO_TEST_CASE(AKeyPaysItsRentBeforeItGoes) {
+  const std::string name = home() + "trick.kv";
+  createStore(name);
+  server->fileHandler()->_testPinRentBp(10000);
+  const minx::Hash payer = ownerKey.getPublicKeyAsHash();
+  const uint64_t writeFee = server->_config().feeFileWrite;
+  // What the program pays for one verb, and the first and the last moment of it.
+  struct Paid { uint64_t cost, from, to; };
+  const auto run = [&](uint8_t verb, uint64_t deposit) {
+    auto r = req(verb, name);
+    r.key = b_("k");
+    if (verb == KV_PUT) r.value = b_(std::string(1000, 'x'));
+    r.amount = deposit;
+    r.payByAccount = true;
+    r.payerAccount = toArr(payer);
+    const int64_t before = server->_l2ProgramAccountBalanceSync(payer);
+    Paid p{0, getMicrosSinceEpoch(), 0};
+    CES_REQUIRE_OK(exec(r).status);
+    p.to = getMicrosSinceEpoch();
+    p.cost = static_cast<uint64_t>(before - server->_l2ProgramAccountBalanceSync(payer));
+    return p;
+  };
+  const auto rent = [](uint64_t us) {
+    return rentForIndexSpan(1 + HDR + 1000, kRentFee, us * 10);
+  };
+
+  const Paid first = run(KV_PUT, 1);
+  BOOST_CHECK_EQUAL(first.cost, writeFee + 1);
+  const Paid again = run(KV_PUT, 1);
+  BOOST_CHECK_GT(again.cost, writeFee + 1);
+  BOOST_CHECK_GE(again.cost + 1, writeFee + 1 + rent(again.from - first.to));
+  BOOST_CHECK_LE(again.cost, writeFee + 1 + rent(again.to - first.from));
+  const Paid gone = run(KV_ERASE, 0);
+  BOOST_CHECK_GT(gone.cost, 0u);
+  BOOST_CHECK_LE(gone.cost, rent(gone.to - again.from));
+
+  // A key that can pay takes nothing from the program.
+  constexpr uint64_t kMuch = 50'000'000'000;
+  const Paid rich = run(KV_PUT, kMuch);
+  BOOST_CHECK_EQUAL(rich.cost, writeFee + kMuch);
+  const Paid kept = run(KV_PUT, 0);
+  BOOST_CHECK_EQUAL(kept.cost, writeFee);
+  const uint64_t left = kvStat(name, "k").fileBalance;
+  BOOST_CHECK_LT(left, kMuch);
+  BOOST_CHECK_GE(left, kMuch - rent(kept.to - rich.from));
+  BOOST_CHECK_EQUAL(run(KV_ERASE, 0).cost, 0u);
+}
+
 // A deposit tops up a cell's balance so it survives a sweep it would otherwise
 // lose — funding from any source keeps an entry alive (reinforcement).
 BOOST_AUTO_TEST_CASE(DepositKeepsCellAlive) {
