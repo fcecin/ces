@@ -1611,6 +1611,25 @@ BOOST_AUTO_TEST_CASE(AnAutoexecOfAnotherAccountTakesNothingByDefault) {
   BOOST_CHECK_GE(start(), 500'000'000);
 }
 
+// The key of a range is random, so cesh must always say it: with -q, and when no
+// answer came.
+BOOST_AUTO_TEST_CASE(TheRandomKeyOfAnAssetIsAlwaysShown) {
+  auto quiet = run(cmd("-q asset range 3 --days 2"));
+  BOOST_CHECK_EQUAL(quiet.exitCode, 0);
+  std::smatch m;
+  BOOST_REQUIRE_MESSAGE(
+    std::regex_search(quiet.out, m, std::regex("\"handle\":\"([0-9a-f]{64})\"")), quiet.out);
+  BOOST_CHECK_EQUAL(run(cmd("asset query " + m[1].str())).exitCode, 0);
+
+  auto nobody = makeUnfunded();
+  for (const std::string c : {"asset range 3 --days 2", "autoexec install someprogram"}) {
+    auto lost = run(cmdW(nobody.walletHex, "--tries 1 --test-reply-ms 500 " + c));
+    BOOST_CHECK_EQUAL(lost.exitCode, 1);
+    BOOST_CHECK_MESSAGE(
+      std::regex_search(lost.out, std::regex("cesh asset query [0-9a-f]{64}")), lost.out);
+  }
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 // ============================================================================

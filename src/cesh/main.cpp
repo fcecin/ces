@@ -143,6 +143,14 @@ void printOutcomeUnknown(uint8_t rc, const std::string& signer) {
                "balance before you send it again: cesh query " << signer << "\n";
 }
 
+// The same for a new asset at a random key, which only this process knows.
+void printPlaceUnknown(uint8_t rc, const minx::Hash& key) {
+  if (rc != CES_ERROR_TIMEOUT && !(rc == CES_ERROR_INTERNAL && interrupted()))
+    return;
+  std::cerr << "Hint: no reply came, so it can be there, and paid. Look before you run "
+               "this again: cesh asset query " << minx::hashToString(key) << "\n";
+}
+
 // The server makes no new file at `path` when the name in /f/<name>/ has a space.
 void printZoneNameHint(uint8_t rc, const std::string& path) {
   if (rc == CES_ERROR_BAD_NAME && path.rfind("/f/", 0) == 0 &&
@@ -2072,12 +2080,18 @@ int ceshRun(int argc, char* argv[]) {
       uint8_t rc = cc.createAssetRange(firstKey, asset_range_count_arg,
                                        asset_days_arg);
       if (rc == CES_OK) {
+        if (g_quiet) {
+          std::cout << "{\"handle\":\"" << minx::hashToString(firstKey)
+                    << "\",\"cells\":" << asset_range_count_arg << "}\n";
+          return 0;
+        }
         print_header("Asset Range Created");
         print_field("Cells", asset_range_count_arg);
         print_field("Handle", minx::hashToString(firstKey));
         std::cout << "Success.\n";
       } else {
         std::cerr << "Create Range Failed: " << errorString(rc) << "\n";
+        printPlaceUnknown(rc, firstKey);
         return 1;
       }
 
@@ -3822,6 +3836,7 @@ int ceshRun(int argc, char* argv[]) {
         std::cout << "Success.\n";
       } else {
         std::cerr << "Install Failed: " << errorString(rc) << "\n";
+        printPlaceUnknown(rc, autoKey);
         return 1;
       }
     }
