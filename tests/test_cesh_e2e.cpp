@@ -2233,6 +2233,23 @@ BOOST_AUTO_TEST_CASE(CescoLiveSnapshot) {
   fs::remove_all(tempDir, ec2);
 }
 
+// `ces credit 0100` gives 100 credits and not 64, as cesh does.
+BOOST_AUTO_TEST_CASE(AnOfflineAmountIsDecimal) {
+  const fs::path dir = makeUniqueTempDir("offline_decimal");
+  const std::string user = ces::KeyPair().getPublicKeyHexStr();
+  const std::string base =
+    findCesBinary() + " --nopowengine --minacc 100 --minasset 100 --datadir " +
+    (dir / "data").string();
+  auto credit = run(base + " credit 0100 " + user);
+  BOOST_CHECK_EQUAL(credit.exitCode, 0);
+  assertContains(credit.out, "Credited 100 to ");
+  auto debit = run(base + " debit 010 " + user);
+  BOOST_CHECK_EQUAL(debit.exitCode, 0);
+  assertContains(debit.out, "Debited 10 from ");
+  boost::system::error_code ec;
+  fs::remove_all(dir, ec);
+}
+
 // The ledger has one writer. The offline commands and a second server refuse a
 // ledger that a server uses, and leave the files of that server alone.
 BOOST_AUTO_TEST_CASE(ALedgerInUseIsRefused) {

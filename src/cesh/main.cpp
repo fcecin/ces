@@ -35,6 +35,7 @@
 #include <ces/l2/mail_client.h>
 #include <ces/l2/think_client.h>
 #include <ces/ramfilestore.h>
+#include <ces/util/cli_numbers.h>
 #include <ces/util/ctrlc.h>
 #include <ces/util/log.h>
 #include <ces/util/hex.h>
@@ -231,25 +232,6 @@ static uint64_t defaultAssetAllowance(CesClient& cc, const Hash& program,
 
 static void setup_logger(const std::string& logLevel) {
   try { ces::setupLogger(logLevel); } catch (...) { /* tolerate */ }
-}
-
-// CLI11 reads a number as C does, so a zero in front makes it octal, and
-// `transfer bob 0100` pays 64. A number of cesh is decimal, or hex with 0x. So
-// each number option of `app` and of its subcommands drops these zeros first.
-static void readNumbersAsDecimal(CLI::App& app) {
-  for (CLI::Option* o : app.get_options()) {
-    const std::string type = o->get_type_name();
-    if (type.rfind("UINT", 0) != 0 && type.rfind("INT", 0) != 0) continue;
-    o->transform(
-      [](std::string s) {
-        if (!s.empty() && s.find_first_not_of("0123456789") == std::string::npos)
-          s.erase(0, std::min(s.find_first_not_of('0'), s.size() - 1));
-        return s;
-      },
-      "", "");
-  }
-  for (CLI::App* sub : app.get_subcommands([](CLI::App*) { return true; }))
-    readNumbersAsDecimal(*sub);
 }
 
 // CLI11 reads a word such as [10,20] as a list. It takes the brackets off, and cuts the

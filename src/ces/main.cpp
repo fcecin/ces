@@ -28,6 +28,7 @@
 #include <ces/l2/think_handler.h>
 #endif
 #include <ces/webadmin.h>
+#include <ces/util/cli_numbers.h>
 #include <ces/util/ctrlc.h>
 #include <ces/util/log.h>
 #include <ces/util/helpers.h>
@@ -1092,6 +1093,7 @@ int main(int argc, char* argv[]) {
       "be stopped)");
 
     app.require_subcommand(0, 1);
+    ces::readNumbersAsDecimal(app);
 
     app.parse(argc, argv);
   } catch (const CLI::ParseError& e) {
