@@ -32,6 +32,7 @@
 #include <deque>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 
@@ -88,6 +89,7 @@ struct CesPlexRequest : std::enable_shared_from_this<CesPlexRequest> {
   std::array<uint8_t, CES_PLEX_SIG_SIZE> sig{};
   uint64_t reqSigHash = 0;
   uint32_t reqNonce = 0;
+  std::optional<uint64_t> salt;       // set when the signature is good
   std::shared_ptr<CesPlexProtocol> proto;   // for looping to the next verb
 
   // Server-signed response for this op, then loop to the next verb.

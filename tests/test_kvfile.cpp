@@ -433,12 +433,14 @@ BOOST_AUTO_TEST_CASE(OnTheWireADepositPaysForTheLoadAndAStatLoadsNothing) {
   BOOST_CHECK_EQUAL(before - credits(), load);
 
   // The two charges are one request, with a number and without one. A copy of it pays
-  // nothing and gets no OK, when the store is open and when it is closed.
-  CesPlexClient cpc;
-  cpc.setServerPubkey(server->_serverKeyPair().getPublicKeyAsHash());
-  CES_REQUIRE_OK(cpc.connect("localhost", rpcPort, "/ces/file/1", ownerKey));
-  for (const bool numbered : {false, true}) {
-    BOOST_TEST_CONTEXT("numbered " << numbered) {
+  // nothing and gets no OK, when the store is open and when it is closed. The server
+  // ends the channel at a second copy, so each request has its own channel.
+  for (const auto& [numbered, closed] :
+       {std::pair{false, false}, {false, true}, {true, false}, {true, true}}) {
+    BOOST_TEST_CONTEXT("numbered " << numbered << ", closed " << closed) {
+      CesPlexClient cpc;
+      cpc.setServerPubkey(server->_serverKeyPair().getPublicKeyAsHash());
+      CES_REQUIRE_OK(cpc.connect("localhost", rpcPort, "/ces/file/1", ownerKey));
       closeStores();
       server->_drainLogic();
       ces::Bytes pre, resp;
@@ -458,12 +460,10 @@ BOOST_AUTO_TEST_CASE(OnTheWireADepositPaysForTheLoadAndAStatLoadsNothing) {
       cell += 5;
       BOOST_CHECK_EQUAL(ces::Buffer::peek<uint64_t>(resp.data()), cell);
       BOOST_CHECK_EQUAL(before - credits(), itself + load);
-      for (const bool closed : {false, true}) {
-        if (closed) closeStores();
-        before = credits();
-        CES_CHECK_RC_EQ(send(), CES_ERROR_WRONG_NONCE);
-        BOOST_CHECK_EQUAL(before - credits(), 0);
-      }
+      if (closed) closeStores();
+      before = credits();
+      CES_CHECK_RC_EQ(send(), CES_ERROR_WRONG_NONCE);
+      BOOST_CHECK_EQUAL(before - credits(), 0);
     }
   }
 }

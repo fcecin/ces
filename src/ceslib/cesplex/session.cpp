@@ -97,10 +97,16 @@ void plexReadEnvelope(std::shared_ptr<CesPlexRequest> req) {
                 return;
               }
               // Preamble = [8B per-op salt][4B reqNonce][verb args]. The
-              // salt is a client uniquifier folded into the sig (so a
-              // repeated op doesn't collide in dedup); the server skips it.
+              // salt is in the sig, so a repeated op doesn't collide in dedup.
               if (preBuf->size() < sizeof(uint64_t) + sizeof(uint32_t)) {
                 self->error(CES_ERROR_BAD_INPUT);
+                return;
+              }
+              self->salt = ces::Buffer::peek<uint64_t>(preBuf->data());
+              // A refused verb leaves no record of its signature. The body of a copy
+              // can be on the way, so the channel ends.
+              if (self->bound.refusedSalt && *self->salt <= *self->bound.refusedSalt) {
+                self->errorAndClose(CES_ERROR_WRONG_NONCE);
                 return;
               }
               self->reqNonce = ces::Buffer::peek<uint32_t>(
@@ -163,6 +169,7 @@ void CesPlexRequest::respond(uint8_t status, ces::Bytes preamble,
                              ces::Bytes extraBody) {
   auto str = stream;
   auto bnd = bound;
+  if (status != CES_OK && salt) bnd.refusedSalt = salt;
   auto h = host;
   auto prt = proto;
   auto out = std::make_shared<ces::Bytes>(

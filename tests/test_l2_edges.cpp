@@ -274,8 +274,44 @@ BOOST_FIXTURE_TEST_CASE(ACopyOfAHeadIsNotWritten, L2EdgeFixture) {
   CES_REQUIRE_OK(send());
   fs::remove_all(fs::path(server->_config().cesFileStoreDir) / "p/key");
   CES_CHECK_RC_EQ(send(), CES_ERROR_WRONG_NONCE);
-  CES_CHECK_RC_EQ(send(), CES_ERROR_WRONG_NONCE);   // the channel stays in step
+  CES_CHECK_RC_EQ(send(), CES_ERROR_WRONG_NONCE);
   cpc.disconnect();
+}
+
+// A verb that the server refused does not run later. Its signer read that it failed, and
+// a copy of it can come when the reason is gone.
+BOOST_FIXTURE_TEST_CASE(ACopyOfARefusedVerbNeverRuns, L2EdgeFixture) {
+  const std::string path = "/p/order-17";
+  KeyPair ana;
+  const minx::Hash ak = ana.getPublicKeyAsHash();
+  server->_brr(ak, 5'000'000'000);
+  server->_drainLogic();
+  CesPlexClient cpc;
+  cpc.setServerPubkey(server->_serverKeyPair().getPublicKeyAsHash());
+  CES_REQUIRE_OK(cpc.connect("localhost", rpcPort, "/ces/file/1", ana));
+  ces::Bytes pre;
+  ces::Buffer::put<uint32_t>(pre, CES_NONCELESS);
+  ces::Buffer::put<uint64_t>(pre, /*amount=*/1'000'000'000ull);
+  ces::Buffer::put<uint16_t>(pre, static_cast<uint16_t>(path.size()));
+  pre.insert(pre.end(), path.begin(), path.end());
+  const auto env = cpc.buildEnvelope(kVerbDeposit, pre);
+  const auto send = [&] {
+    ces::Bytes resp;
+    return cpc.driveVerb(kVerbDeposit, env, /*fixedPre=*/8, nullptr, resp);
+  };
+  CES_REQUIRE_RC_EQ(send(), CES_ERROR_FILE_NOT_FOUND);
+
+  // Another person makes the file.
+  CesFileClient fc;
+  connect(fc);
+  uint64_t fb = 0, cost = 0;
+  CES_REQUIRE_OK(fc.create(path, 64, 0, 1'000'000'000ull, fb, cost));
+
+  const int64_t before = server->_l2ProgramAccountBalanceSync(ak);
+  CES_CHECK_RC_EQ(send(), CES_ERROR_WRONG_NONCE);
+  BOOST_CHECK_EQUAL(server->_l2ProgramAccountBalanceSync(ak), before);
+  cpc.disconnect();
+  fc.disconnect();
 }
 
 // A wrong number costs nothing, and this verb writes before it charges. So it takes no

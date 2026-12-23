@@ -230,6 +230,10 @@ struct BoundChannelContext {
   // Server's wall-clock at bind (informational; useful for handler
   // logging and freshness checks).
   uint64_t   serverBoundAtUs = 0;
+
+  // The salt of the last verb that the server refused here. A client signs each verb
+  // with a larger salt, so a verb with this one or a smaller one is a copy.
+  std::optional<uint64_t> refusedSalt;
 };
 
 // ---------------------------------------------------------------------------
