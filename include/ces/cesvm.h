@@ -51,7 +51,7 @@
  *   9  SEND_UDP             DISABLED (returns S=DISABLED). Use SEND_CLIENT instead.
  *  10  HASH                 io[4]=data_ptr, io[5]=len, io[6]=out_ptr → S=ok
  *  11  VERIFY_SIG           io[4]=data_ptr, io[5]=data_len, io[6]=sig_ptr, io[7]=pubkey_ptr → R=1/0, S=ok
- *  12  CROSS_TRANSFER       io[4]=dest_key_ptr, io[5]=amount, io[6]=server_ptr → S=ok (buffered)
+ *  12  CROSS_TRANSFER       io[4]=dest_key_ptr, io[5]=amount, io[6]=server_ptr ("host:port", at most 63 bytes, with a zero byte after it) → S=ok (buffered)
  *  13  LOAD_CODE            io[4]=key_ptr → R=code_offset, S=ok/ASSET_NOT_FOUND
  *  14  CREATE_ASSET         io[4]=key_ptr, io[5]=content_ptr, io[6]=days → S=ok/ASSET_EXISTS
  *  15  SEND_CLIENT          io[4]=account_prefix_ptr, io[5]=data_ptr, io[6]=data_len → R=sent(1/0), S=ok (goes out at once, also when the run fails later)

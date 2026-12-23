@@ -1228,6 +1228,34 @@ BOOST_AUTO_TEST_CASE(SyscallCrossTransfer) {
   BOOST_CHECK(host.capturedServer.empty());
 }
 
+// The address of the peer ends at the first zero byte. A text that fills its
+// cells goes on into the next cell.
+BOOST_AUTO_TEST_CASE(CrossTransferAddressEndsAtAZeroByte) {
+  struct H : NullVmHost {
+    std::string server;
+    uint8_t crossTransfer(const minx::Hash&, uint64_t,
+                          const std::string& address) override {
+      server = address;
+      return CES_OK;
+    }
+  } host;
+  const auto addressOf = [&host](const std::string& text) {
+    VmProgram p;
+    Region address = p.alloc(3);
+    Region next = p.allocCell();
+    p.set(next, Imm(0x4142));   // "BA"
+    p.writeBytesToIo(address.cell, text);
+    p.sysCrossTransfer({.destKeyPtr = Imm(100), .amount = Imm(5), .serverPtr = address});
+    p.term();
+    CesVM vm;
+    BOOST_REQUIRE_EQUAL(vm.execute(p.buildBytes(), host, 1'000'000).error,
+                        static_cast<uint64_t>(CESVM_OK));
+    return host.server;
+  };
+  BOOST_CHECK_EQUAL(addressOf("node1.example.com:53830"), "node1.example.com:53830");
+  BOOST_CHECK_EQUAL(addressOf("node10.example.com:53830"), "node10.example.com:53830BA");
+}
+
 // --- SYS_LOAD_CODE ---
 
 BOOST_AUTO_TEST_CASE(LoadCodeBasic) {

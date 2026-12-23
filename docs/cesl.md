@@ -192,7 +192,7 @@ copy(dst, src, n);        // copy n cells (region names are pointers)
 fill(dst, v, n);          // set n cells to v
 poke(addr, v);            // store v at computed cell address
 setb(byteoff, v);         // store low byte of v at byte offset
-emit_string(region, "text");  // bake a string into region cells
+emit_string(region, "text");  // bake a string into region cells, with no zero byte after an exact fit
 ```
 
 Byte offsets address the cell array as 8192 bytes, little-endian
@@ -271,7 +271,7 @@ update of the asset (`cesh asset update`).
 | `give_asset(key, owner)` | |
 | `hash(ptr, len, out)` | SHA-256, byte length |
 | `verify_sig(ptr, len, sig, pubkey)` | yields 1/0 |
-| `cross_transfer(dest, amt, server)` | |
+| `cross_transfer(dest, amt, server)` | server: the `host:port` of a peer as text, at most 63 bytes, with a zero byte after it. Give the region one cell more than the text needs. Without the zero byte the text goes on into the next cells, and no peer has that name |
 | `load_code(key)` | append an asset's 210 bytes to the code space |
 | `send_client(id, ptr, len)` | push to a connected client. It goes out at once, also when the run fails later |
 | `schedule(key, budget, allowance, in_ptr, in_len, time_us)` | future run |

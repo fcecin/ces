@@ -756,7 +756,10 @@ public:
   struct CrossTransferArgs {
     VmVal destKeyPtr; // io[4]
     VmVal amount;     // io[5]
-    VmVal serverPtr;  // io[6] — cell index of the peer server address string
+    // io[6]: cell index of the address of the peer ("host:port", at most 63
+    // bytes), with a zero byte after it. writeBytesToIo writes none after a text
+    // that fills its cells.
+    VmVal serverPtr;
   };
   VmProgram& sysCrossTransfer(CrossTransferArgs a);
 
