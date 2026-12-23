@@ -820,83 +820,35 @@ BOOST_AUTO_TEST_CASE(DedupReplayViaWire) {
   bfs::remove_all(dir, ec);
 }
 
-BOOST_AUTO_TEST_CASE(DedupTimeRejection) {
-  // Test that the auto-nonce handler rejects stale/future timestamps.
-  // This tests the server-level logic, not just the dedup table.
-  bfs::path dirA = makeUniqueTempDir("ces_dtr_a");
-  bfs::path dirB = makeUniqueTempDir("ces_dtr_b");
-
-  minx::Hash privA; privA.fill(0xAA);
-  minx::Hash privB; privB.fill(0xBB);
-  ces::KeyPair kpA(privA);
-  ces::KeyPair kpB(privB);
-  ces::KeyPair alice;
-
-  CesConfig cfgA = makePeeringConfig(dirA, privA);
-  CesConfig cfgB = cfgA;
-  cfgB.dataDir = dirB;
-  cfgB.serverPrivKey = privB;
-
-  auto serverA = std::make_unique<CesServer>(cfgA);
-  uint16_t portA = serverA->start(0);
-  BOOST_REQUIRE(portA > 0);
-
-  auto serverB = std::make_unique<CesServer>(cfgB);
-  uint16_t portB = serverB->start(0);
-  BOOST_REQUIRE(portB > 0);
-
-  std::string addrB = "localhost:" + std::to_string(portB);
-
-  // Fund Alice on A and the reserve on B
-  serverA->_brr(alice.getPublicKeyAsHash(), 100000);
-  serverB->_brr(kpA.getPublicKeyAsHash(), 500000);
-  serverA->_drainLogic();
-  serverB->_drainLogic();
-
-  // Register B as reachable peer on A
-  serverA->_markPeerReachable(kpB.getPublicKeyAsHash(), addrB);
-
-  // Normal auto-nonce transfer should work
-  {
-    auto ep = boost::asio::ip::udp::endpoint(
-      boost::asio::ip::address_v6::loopback(), portA);
-    CesClient client(ep, false);
-    client.setKey(alice);
-    client.start(0);
-    BOOST_REQUIRE(client.connect());
-
-    int64_t newBal = 0;
-    uint8_t rc = client.crossTransfer(
-      alice.getPublicKeyAsHash(), 1000, addrB, newBal);
-    CES_CHECK_OK(rc);
-
-    client.disconnect();
-    client.stop();
-  }
-
-  // Wait for async cross-server settlement to land (polls; normally < 1s).
-  waitForBalance(serverB, Account::getMapKey(alice.getPublicKeyAsHash()), 1000);
-
-  // Verify money arrived on B
-  {
-    auto mapKey = Account::getMapKey(alice.getPublicKeyAsHash());
-    int64_t bal = 0;
-    uint32_t nonce = 0;
-    HashPrefix xd{};
-    uint64_t xa = 0;
-    uint32_t xt = 0;
-    serverB->unsignedQueryAccount(mapKey, bal, nonce, xd, xa, xt);
-    BOOST_CHECK_EQUAL(bal, 1000);
-    LOGINFO << "DedupTimeRejection: Alice on B = " << bal;
-  }
-
-  serverA->stop();
-  serverB->stop();
-  serverA.reset();
-  serverB.reset();
-  boost::system::error_code ec;
-  bfs::remove_all(dirA, ec);
-  bfs::remove_all(dirB, ec);
+// A CES_NONCELESS request is good from one future drift before its time to one window
+// after it. Later the server forgets its signature, so only this check stops a copy.
+BOOST_FIXTURE_TEST_CASE(DedupTimeRejection, CesFixture) {
+  const minx::Hash bob = ces::KeyPair().getPublicKeyAsHash();
+  server->_brr(bob, 5000);
+  server->_drainLogic();
+  const auto pays = [&](int64_t fromNow) {
+    CesOpenTransfer req;
+    req.originId = clientKey.getPublicKeyAsHash();
+    req.serverId = Account::getMapKey(server->_serverKeyPair().getPublicKeyAsHash());
+    req.reqNonce = CES_NONCELESS;
+    req.destKey = bob;
+    req.amount = 1000;
+    req.time = getMicrosSinceEpoch() + fromNow;
+    const int64_t before = server->_balanceOf(bob);
+    server->incomingMessage(
+      minx::SockAddr(boost::asio::ip::address_v6::loopback(), 40000),
+      minx::MinxMessage{0, 0, 0, req.toBytes(clientKey)});
+    server->_drainLogic();
+    return server->_balanceOf(bob) == before + 1000;
+  };
+  constexpr int64_t kMinute = 60'000'000;
+  constexpr int64_t kWindow = CES_NONCELESS_DEDUP_WINDOW_US;
+  constexpr int64_t kDrift = CES_NONCELESS_FUTURE_DRIFT_US;
+  BOOST_CHECK(pays(0));
+  BOOST_CHECK(pays(kMinute - kWindow));
+  BOOST_CHECK(!pays(-kMinute - kWindow));
+  BOOST_CHECK(pays(kDrift - kMinute));
+  BOOST_CHECK(!pays(kDrift + kMinute));
 }
 
 // ============================================================================
