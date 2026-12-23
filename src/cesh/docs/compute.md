@@ -36,8 +36,10 @@ takes a path on the server.
 - `launch` needs 15 minutes of that cost in the balance, else it fails with
   `CES_ERROR_COMPUTE_FUND_TOO_LOW`. Use `cesh file deposit <path> <raw>`.
 - The source can have at most 2 MiB less 4 KiB.
-- When the balance is gone, the server stops the program. When the source
-  file is deleted, its instances stop.
+- When the balance cannot pay the running cost, the server stops the program
+  and deletes its file. When the source file is deleted, its instances stop.
+- A call that the balance cannot pay fails with
+  `CES_ERROR_INSUFFICIENT_BALANCE`, and the program goes on.
 - A program ends itself with `ces.exit()`.
 
 ## The program account

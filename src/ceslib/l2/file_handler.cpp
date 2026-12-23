@@ -3850,10 +3850,10 @@ uint8_t checkCapAndMaybeGc(CesServer* server,
 
 // In-process (exec) adapters: the same verb cores as the session path, billed to
 // the source file's program account instead of a network signer. The source
-// charge is three parts: resolveSourceForBilling (rent-roll the source off-strand
-// -> its program pubkey), sourceBilling (debit it inside the core's transaction),
-// and deleteExhaustedSource (delete the source when it cannot pay). /s/ sources
-// are unmetered.
+// charge is two parts: resolveSourceForBilling (rent-roll the source off-strand
+// -> its program pubkey) and sourceBilling (debit it inside the core's
+// transaction). A verb that the source cannot pay fails, and the source stays:
+// only its rent and its compute fees end it. /s/ sources are unmetered.
 uint8_t resolveSourceForBilling(CesServer* server, const std::string& sourceName,
                                 minx::Hash& outProg, bool& outMetered) {
   outMetered = false;
@@ -3879,49 +3879,12 @@ bool isServiceFile(CesServer* server, const std::string& name) {
          sc.type == kFileTypeService;
 }
 
-void deleteExhaustedSource(CesServer* server, const std::string& sourceName) {
-  if (isServerZone(sourceName)) return;
-  const auto& cfg = server->_config();
-  auto sPath = resolveSidecarPath(cfg.cesFileStoreDir, sourceName);
-  auto cPath = resolveContentPath(cfg.cesFileStoreDir, sourceName);
-  Sidecar sc{};
-  const bool haveSc = readSidecar(sPath, sc);
-  // A service stays when an op finds its wallet empty. Its shell rent removes
-  // it later (chargeRentOrDelete, gcReclaim).
-  if (haveSc && sc.type == kFileTypeService) return;
-  uint64_t size = haveSc ? sc.size : 0;
-  // A call in flight holds credits of this account that come back when it
-  // ends. The source is not exhausted while it has a hold; the op fails.
-  if (haveSc && heldFor(server, sc) > 0) return;
-  std::error_code ec;
-  std::filesystem::remove(cPath, ec);
-  std::filesystem::remove(sPath, ec);
-  unindexFile(server->fileHandler(), sourceName);
-  std::filesystem::path p = cPath.parent_path();
-  std::filesystem::path base = cfg.cesFileStoreDir;
-  while (p != base) {
-    std::error_code rmec;
-    if (!std::filesystem::remove(p, rmec)) break;
-    p = p.parent_path();
-  }
-  { std::lock_guard lk(server->fileHandler()->storeMetaMutex_);
-    adjustStoreMeta(server->fileHandler(), cfg.cesFileStoreDir, -1, -static_cast<int64_t>(size)); }
-  notifyDeletion(server, sourceName);
-}
-
-// The flag is set iff the SOURCE itself could not pay (so the adapter knows to
-// delete the exhausted source). A target-side INSUFFICIENT leaves it clear, and so
-// does a hold: a call in flight gives its credits back.
-inline L2Billing sourceBilling(CesServer* server, minx::Hash sourceProg,
-                               bool metered, bool* sourceInsufficient) {
-  return [server, sourceProg, metered, sourceInsufficient]
+inline L2Billing sourceBilling(minx::Hash sourceProg, bool metered) {
+  return [sourceProg, metered]
          (ces::LedgerTxn& t, uint64_t cost) -> L2ChargeResult {
     if (!metered) return { CES_OK, false, false };     // /s/ unmetered
-    if (!t.debitAccount(sourceProg, cost)) {
-      if (sourceInsufficient)
-        *sourceInsufficient = server->accountHolds().of(sourceProg) == 0;
+    if (!t.debitAccount(sourceProg, cost))
       return { CES_ERROR_INSUFFICIENT_BALANCE, false };
-    }
     return { CES_OK, false };
   };
 }
@@ -3965,15 +3928,13 @@ L2Billing serviceAboveReserveBilling(CesServer* server,
   };
 }
 
-// Resolve source, run the verb core with source billing, delete the source on
-// exhaustion, post the FileExecResp. Returns false (already replied) if the
-// source could not be resolved.
+// Resolve source, run the verb core with source billing, post the FileExecResp.
 template <typename Fn>
 void execWithSource(CesServer* server, const FileExecReq& req,
                     std::function<void(FileExecResp)> cb,
                     boost::asio::any_io_executor cbEx, Fn&& run) {
   if (req.payByAccount) {
-    // The account pays and takes the refunds; there is no source to exhaust.
+    // The account pays and takes the refunds.
     minx::Hash payer = hashOf(req.payerAccount);
     FileExecResp r = run(accountBilling(payer), payer, true);
     boost::asio::post(cbEx, [cb = std::move(cb), r = std::move(r)]() mutable {
@@ -3987,16 +3948,9 @@ void execWithSource(CesServer* server, const FileExecReq& req,
     FileExecResp r; r.status = srcRc;
     boost::asio::post(cbEx, [cb, r]() { cb(r); }); return;
   }
-  bool sourceInsufficient = false;
   L2Billing bill = serviceAboveReserveBilling(
-    server, req.sourceName,
-    sourceBilling(server, srcProg, metered, &sourceInsufficient),
-    srcProg, metered);
+    server, req.sourceName, sourceBilling(srcProg, metered), srcProg, metered);
   FileExecResp r = run(std::move(bill), srcProg, metered);
-  // Delete the source only when the SOURCE itself ran out (not a target-side
-  // INSUFFICIENT) - mirrors the old FileHandler::debitBalance exhaustion-delete.
-  if (sourceInsufficient && metered)
-    deleteExhaustedSource(server, req.sourceName);
   boost::asio::post(cbEx, [cb = std::move(cb), r = std::move(r)]() mutable {
     cb(std::move(r));
   });
@@ -4150,15 +4104,11 @@ void execCreate(CesServer* server, FileExecReq req,
       FileExecResp r; r.status = srcRc;
       boost::asio::post(cbEx, [cb, r]() { cb(r); }); return;
     }
-    bool sourceInsufficient = false;
     L2Billing bill = serviceAboveReserveBilling(
-      server, req.sourceName,
-      sourceBilling(server, srcProg, metered, &sourceInsufficient),
-      srcProg, metered);
+      server, req.sourceName, sourceBilling(srcProg, metered), srcProg, metered);
     CreateOutcome out = createCore(
       server, req.name, req.size, req.pricePerKb, req.initialDeposit,
       hashOf(req.ownerPubkey), bill, metered ? &srcProg : nullptr);
-    if (sourceInsufficient && metered) deleteExhaustedSource(server, req.sourceName);
     FileExecResp r; r.status = out.status; r.fileBalance = out.fileBalance;
     boost::asio::post(cbEx, [cb, r]() { cb(r); });
   };
@@ -4276,15 +4226,11 @@ void execKvCreate(CesServer* server, FileExecReq req,
       FileExecResp r; r.status = srcRc;
       boost::asio::post(cbEx, [cb, r]() { cb(r); }); return;
     }
-    bool sourceInsufficient = false;
     L2Billing bill = serviceAboveReserveBilling(
-      server, req.sourceName,
-      sourceBilling(server, srcProg, metered, &sourceInsufficient),
-      srcProg, metered);
+      server, req.sourceName, sourceBilling(srcProg, metered), srcProg, metered);
     CreateOutcome out = createCore(
       server, req.name, /*size=*/0, req.pricePerKb, req.initialDeposit,
       hashOf(req.ownerPubkey), bill, metered ? &srcProg : nullptr, kFileTypeKv);
-    if (sourceInsufficient && metered) deleteExhaustedSource(server, req.sourceName);
     FileExecResp r; r.status = out.status; r.fileBalance = out.fileBalance;
     boost::asio::post(cbEx, [cb, r]() { cb(r); });
   };

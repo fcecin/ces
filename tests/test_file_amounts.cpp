@@ -138,14 +138,17 @@ BOOST_AUTO_TEST_CASE(ANameCannotWriteTheSidecar) {
 
 // A price above all that an account can hold refuses the read, for a reader on
 // the wire, for an account in the server (builtin:think) and for a program. The
-// file gets nothing.
+// file gets nothing. The owner of a file sets its price, so it must not end the
+// program that reads it.
 BOOST_AUTO_TEST_CASE(APriceNobodyCanPay) {
   const std::string name = home + "priced.txt";
   make(name);
   const std::string source = "/h/" + other.getPublicKeyHexStr() + "/prog.lua";
+  uint64_t funds = 0, cost = 0;
+  CES_REQUIRE_OK(theirs.create(source, 1, 0, 100'000'000, funds, cost));
   for (uint64_t price : {kTop - 1, kTop, kTop + 1, kTop + 2, 2 * kTop, 2 * kTop + 1, uint64_t(1) << 47}) {
     BOOST_TEST_CONTEXT(price) {
-      uint64_t set = 0, a = 0, b = 0;
+      uint64_t set = 0;
       CES_REQUIRE_OK(mine.setPrice(name, price, set));
       const uint64_t before = balanceOf(name);
       ces::Bytes out;
@@ -154,10 +157,10 @@ BOOST_AUTO_TEST_CASE(APriceNobodyCanPay) {
       FileExecReq r = req(kRead, name, other);
       r.payByAccount = true;
       BOOST_CHECK_EQUAL(exec(r), CES_ERROR_INSUFFICIENT_BALANCE);
-      CES_REQUIRE_OK(theirs.create(source, 1, 0, 100'000'000, a, b));
       r.payByAccount = false;
       r.sourceName = source;
-      BOOST_CHECK_EQUAL(exec(r), CES_ERROR_INSUFFICIENT_BALANCE);   // which ends the source
+      BOOST_CHECK_EQUAL(exec(r), CES_ERROR_INSUFFICIENT_BALANCE);
+      BOOST_CHECK_EQUAL(balanceOf(source), funds);
       BOOST_CHECK_LE(balanceOf(name), before);
     }
   }
@@ -199,6 +202,8 @@ BOOST_AUTO_TEST_CASE(ADepositNobodyCanPay) {
   r.amount = 1000;
   CES_REQUIRE_OK(exec(r));
   const uint64_t all = 2 * kTop + 1;
+  const std::string source = home + "prog.lua";
+  const uint64_t funds = make(source);
   // all + 1 - fee pays nothing when the sum wraps.
   for (uint64_t amount : {all, all - 999, all - 19'999, all - 20'000, all - 20'999, kTop, kTop + 1}) {
     BOOST_TEST_CONTEXT(amount) {
@@ -210,15 +215,14 @@ BOOST_AUTO_TEST_CASE(ADepositNobodyCanPay) {
       BOOST_CHECK_EQUAL(mine.deposit(name, amount, a), CES_ERROR_INSUFFICIENT_BALANCE);
       BOOST_CHECK_LE(balanceOf(name), before);
       BOOST_CHECK_EQUAL(mine.kvDeposit(kv, {'k'}, amount, a), CES_ERROR_INSUFFICIENT_BALANCE);
-      // A program puts a key with that deposit. The source that cannot pay ends.
-      const std::string source = home + "prog.lua";
-      make(source);
+      // A program puts a key with that deposit. It keeps its credits.
       FileExecReq put = req(kKvPut, kv, owner);
       put.sourceName = source;
       put.key = {'n'};
       put.value = {'v'};
       put.amount = amount;
       BOOST_CHECK_EQUAL(exec(put), CES_ERROR_INSUFFICIENT_BALANCE);
+      BOOST_CHECK_EQUAL(balanceOf(source), funds);
       CES_REQUIRE_OK(mine.kvDeposit(kv, {'k'}, 1, a));
       BOOST_CHECK_LE(a, 2000u);
     }

@@ -1068,10 +1068,7 @@ BOOST_FIXTURE_TEST_CASE(FileApiExecMutatorsRoundTrip, LuaComputeFixture) {
 // ---------------------------------------------------------------------------
 // Regression guard: a TARGET-side INSUFFICIENT must NOT delete the program's
 // SOURCE file. The program (well-funded source) creates a small target then
-// withdraws more than the target holds -> withdrawCore returns INSUFFICIENT
-// before bill() runs, so the source-exhaustion flag never sets. The source
-// must survive. (Before the fix, execWithSource deleted the source on any
-// INSUFFICIENT, including this target-side one.)
+// withdraws more than the target holds.
 // ---------------------------------------------------------------------------
 BOOST_FIXTURE_TEST_CASE(ExecTargetInsufficientKeepsSource, LuaComputeFixture) {
   const std::string ownerHex = ownerKey.getPublicKeyHexStr();
