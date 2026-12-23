@@ -9,6 +9,7 @@
 #include <QDateTime>
 #include <QKeyEvent>
 #include <functional>
+#include <iostream>
 #include <QMap>
 #include <QStringList>
 
@@ -247,8 +248,12 @@ public:
     }, Qt::QueuedConnection);
   }
 
+  // Test hook (--test-log): each line goes to stderr too.
+  static inline bool testLog = false;
+
 private:
   void append(const QString& msg, const QColor& color) {
+    if (testLog) std::cerr << msg.toStdString() + "\n";
     QString ts = QDateTime::currentDateTime().toString("hh:mm:ss");
     QTextCharFormat fmt;
     fmt.setForeground(color);

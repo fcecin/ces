@@ -4677,6 +4677,8 @@ int main(int argc, char* argv[]) {
       dataDirOverride = argv[++i];
     } else if (arg == "--rpcport" && i + 1 < argc) {
       rpcPortOverride = static_cast<uint16_t>(std::stoi(argv[++i]));
+    } else if (arg == "--test-log") {   // for the tests, so not in the help
+      ConsoleWidget::testLog = true;
     } else if (arg == "--help" || arg == "-h") {
       std::cout << "cesqt - CES Wallet (Qt GUI)\n\n"
                 << "Usage: cesqt [options]\n\n"

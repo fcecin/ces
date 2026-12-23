@@ -8,13 +8,18 @@
 
 #include "test_e2e_common.h"
 #include <minx/minx.h>
+#include <boost/asio/buffer.hpp>
 #include <boost/asio/executor_work_guard.hpp>
 #include <boost/asio/io_context.hpp>
+#include <boost/asio/ip/tcp.hpp>
+#include <boost/asio/write.hpp>
 
 #include <array>
 #include <csignal>
 #include <fstream>
+#include <iterator>
 #include <memory>
+#include <poll.h>
 #include <regex>
 #include <sstream>
 #include <string>
@@ -53,6 +58,78 @@ static std::string rpcCall(uint16_t port, const std::string& origin,
   auto r = run(cmd);
   return r.out;
 }
+
+// All that a cesqt wrote so far. With --test-log it has the lines of the console.
+static std::string logOf(const fs::path& log) {
+  std::ifstream in(log.string(), std::ios::binary);
+  return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+}
+
+// Wait until the log has `text`, somewhere after the text `after`.
+static bool waitLog(const fs::path& log, const std::string& text,
+                    const std::string& after = "") {
+  return waitUntil([&] {
+    const std::string lines = logOf(log);
+    const size_t at = lines.find(after);
+    return at != std::string::npos && lines.find(text, at) != std::string::npos;
+  });
+}
+
+static pid_t startCesqt(const std::string& bin, const fs::path& dataDir, uint16_t port,
+                        const fs::path& log, bool autoApprove = true) {
+  const auto r = run("QT_QPA_PLATFORM=offscreen " + bin + " --datadir " +
+                     dataDir.string() + " --rpcport " + std::to_string(port) +
+                     " --test-log" + (autoApprove ? " --autoapprove" : "") +
+                     " --no-daemon > " + log.string() + " 2>&1 & echo $!");
+  BOOST_REQUIRE_EQUAL(r.exitCode, 0);
+  return static_cast<pid_t>(std::stoi(r.out));
+}
+
+// Wait until the web server of a cesqt answers a site. From the line "RPC: listening"
+// on, a request waits in the socket until the window is up.
+static bool waitServes(const fs::path& log, uint16_t port, const std::string& origin) {
+  return waitLog(log, "RPC: listening") &&
+         rpcCall(port, origin, "ping").find("pong") != std::string::npos;
+}
+
+// The request of a page that stays open while cesqt asks the person.
+class OpenRequest {
+public:
+  OpenRequest(uint16_t port, const std::string& origin, const std::string& method)
+    : sock_(io_) {
+    const std::string body = "{\"method\":\"" + method + "\"}";
+    const std::string text = "POST / HTTP/1.1\r\nHost: localhost\r\nOrigin: " + origin +
+      "\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+    sock_.connect({boost::asio::ip::make_address("127.0.0.1"), port});
+    boost::asio::write(sock_, boost::asio::buffer(text));
+  }
+
+  // True when cesqt answered, or closed the connection.
+  bool answered() { return readable(0); }
+
+  // All that cesqt sends until it closes the connection.
+  std::string answer() {
+    const int limit =
+      static_cast<int>(std::chrono::milliseconds(kTestWaitLimit).count());
+    std::string all;
+    char buf[1024];
+    boost::system::error_code ec;
+    while (!ec && readable(limit)) {
+      const size_t n = sock_.read_some(boost::asio::buffer(buf), ec);
+      all.append(buf, n);
+    }
+    return all;
+  }
+
+private:
+  bool readable(int ms) {
+    pollfd p{sock_.native_handle(), POLLIN, 0};
+    return ::poll(&p, 1, ms) > 0;
+  }
+
+  boost::asio::io_context io_;
+  boost::asio::ip::tcp::socket sock_;
+};
 
 } // anonymous namespace
 
@@ -129,32 +206,14 @@ struct CesqtApiFixture {
     rpcPort = nextPort.fetch_add(1);
 
     // Launch cesqt
-    std::string cmd = "QT_QPA_PLATFORM=offscreen " + cesqtBin +
-      " --datadir " + dataDir.string() +
-      " --rpcport " + std::to_string(rpcPort) +
-      (autoApprove ? " --autoapprove" : "") +
-      " --no-daemon > " + (tempDir / "cesqt.log").string() + " 2>&1 & echo $!";
-    auto r = run(cmd);
-    BOOST_REQUIRE_EQUAL(r.exitCode, 0);
-    cesqtPid = std::stoi(r.out);
+    cesqtPid = startCesqt(cesqtBin, dataDir, rpcPort, cesqtLog(), autoApprove);
     BOOST_TEST_MESSAGE("cesqt pid=" + std::to_string(cesqtPid) +
                        " rpc=" + std::to_string(rpcPort));
-
-    // Wait for RPC to be responsive
-    bool ready = false;
-    for (int i = 0; i < 100 && !ready; ++i) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(200));
-      auto resp = rpcCall(rpcPort, testOrigin, "ping");
-      if (resp.find("pong") != std::string::npos)
-        ready = true;
-    }
-    if (!ready) {
-      // Dump log for debugging
-      auto logr = run("cat " + (tempDir / "cesqt.log").string());
-      BOOST_TEST_MESSAGE("cesqt log: " + logr.out);
-    }
-    BOOST_REQUIRE_MESSAGE(ready, "cesqt RPC not responsive");
+    const bool ready = waitServes(cesqtLog(), rpcPort, testOrigin);
+    BOOST_REQUIRE_MESSAGE(ready, "cesqt RPC not responsive\n" + logOf(cesqtLog()));
   }
+
+  fs::path cesqtLog() const { return tempDir / "cesqt.log"; }
 
   ~CesqtApiFixture() {
     if (cesqtPid > 0) {
@@ -184,12 +243,17 @@ BOOST_FIXTURE_TEST_SUITE(CesqtApi, CesqtApiFixture)
 
 BOOST_FIXTURE_TEST_CASE(NewOriginNeverFundedFromAnotherSandbox, PoorOwnerCesqtFixture) {
   BOOST_REQUIRE(rpcCall(rpcPort, "https://warmup.example", "ping").find("pong") != std::string::npos);
-  std::this_thread::sleep_for(std::chrono::milliseconds(2000));
+  // cesqt looks for a payer among the balances of its page, and asks for them again when
+  // the wallet has a new key.
+  BOOST_REQUIRE(waitLog(cesqtLog(), "Wallet total: ",
+                        "RPC: approved origin https://warmup.example"));
   server->_drainLogic();
   const int64_t before = server->_balanceOf(originKey.getPublicKeyAsHash());
   auto resp = rpcCall(rpcPort, "https://intruder.example", "ping");
   BOOST_TEST(resp.find("pong") != std::string::npos);
-  std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+  // It looked for a payer, and found none.
+  BOOST_TEST(waitLog(cesqtLog(), "RPC: auto-fund skipped",
+                     "RPC: approved origin https://intruder.example"));
   server->_drainLogic();
   BOOST_TEST(server->_balanceOf(originKey.getPublicKeyAsHash()) == before);
 }
@@ -352,17 +416,18 @@ BOOST_AUTO_TEST_CASE(AWalletThatDoesNotLoadIsNotWrittenOver) {
   }
 
   const uint16_t port = static_cast<uint16_t>(rpcPort + 1000);
-  auto r = run("QT_QPA_PLATFORM=offscreen " + cesqtBin + " --datadir " + dir.string() +
-               " --rpcport " + std::to_string(port) + " --autoapprove --no-daemon > " +
-               (tempDir / "badwallet.log").string() + " 2>&1 & echo $!");
-  const pid_t pid = std::stoi(r.out);
-  // A new site makes a key, and cesqt saves its wallet.
-  for (int i = 0; i < 15; ++i) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(200));
-    if (rpcCall(port, "https://new.example", "ping").find("pong") != std::string::npos)
-      break;
-  }
+  const fs::path log = tempDir / "badwallet.log";
+  const pid_t pid = startCesqt(cesqtBin, dir, port, log);
+  // cesqt refuses the file and serves nobody. One that takes the file listens. Then a new
+  // site makes a key, and cesqt saves its wallet.
+  const bool started = waitUntil([&] {
+    const std::string lines = logOf(log);
+    return lines.find("cannot read its wallet file") != std::string::npos ||
+           lines.find("RPC: listening") != std::string::npos;
+  });
+  rpcCall(port, "https://new.example", "ping");
   kill(pid, SIGKILL);
+  BOOST_CHECK_MESSAGE(started, logOf(log));
 
   std::ifstream in((dir / "wallet").string());
   const std::string now{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
@@ -372,18 +437,22 @@ BOOST_AUTO_TEST_CASE(AWalletThatDoesNotLoadIsNotWrittenOver) {
 // The page can go away while the question is open. The answer must not use its
 // connection any more.
 BOOST_FIXTURE_TEST_CASE(PageGoesAwayDuringTheQuestion, AskingCesqtFixture) {
-  // curl gives up after one second, so its connection closes under the question.
-  run("curl -s -m 1 -X POST http://localhost:" + std::to_string(rpcPort) +
-      "/ -H 'Origin: https://new.example' -d '{\"method\":\"ping\"}'");
-  std::this_thread::sleep_for(std::chrono::milliseconds(500));
+  // The question holds up no other site. When cesqt answers the second of two requests,
+  // it has handled all that came before the first one.
+  const auto twoOthers = [&] {
+    for (int i = 0; i < 2; ++i)
+      BOOST_REQUIRE(rpcCall(rpcPort, testOrigin, "ping").find("pong") != std::string::npos);
+  };
+  {
+    OpenRequest page(rpcPort, "https://new.example", "ping");
+    twoOthers();
+    BOOST_REQUIRE(!page.answered());   // the question is open
+  }
+  twoOthers();   // cesqt knows that the page is gone
 
   // SIGTERM closes the question with its No, and then ends the program.
   kill(cesqtPid, SIGTERM);
-  bool gone = false;
-  for (int i = 0; i < 100 && !gone; ++i) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    gone = kill(cesqtPid, 0) != 0;
-  }
+  const bool gone = waitUntil([&] { return kill(cesqtPid, 0) != 0; });
   BOOST_CHECK_MESSAGE(gone, "cesqt did not end on SIGTERM");
   if (gone) cesqtPid = 0;  // nothing is left for the destructor
   const std::string log = run("cat " + (tempDir / "cesqt.log").string()).out;
@@ -391,7 +460,9 @@ BOOST_FIXTURE_TEST_CASE(PageGoesAwayDuringTheQuestion, AskingCesqtFixture) {
                         log.find("AddressSanitizer") == std::string::npos, log);
 }
 
-// A server that says hello and then answers nothing, as in a network gap.
+// A server that says hello, and gives nobody the answer to a question. One about an asset
+// gets another asset, so a client uses up its tries at once. With silence it waits 3 s
+// for each try.
 struct HelloOnlyServer : minx::MinxListener {
   KeyPair kp;
   boost::asio::io_context netIO, taskIO;
@@ -425,6 +496,20 @@ struct HelloOnlyServer : minx::MinxListener {
     minx->sendInfo(addr, minx::MinxInfo{msg.version, minx->generatePassword(), msg.gpassword, 1,
                                         kp.getPublicKeyAsHash(), std::move(data)});
   }
+  std::atomic<int> questions{0};   // about an asset
+  void incomingMessage(const minx::SockAddr& addr, const minx::MinxMessage& msg) override {
+    if (msg.data.empty() ||
+        static_cast<uint8_t>(msg.data[0]) != CES_UNSIGNED_QUERY_ASSET)
+      return;
+    CesUnsignedQueryAsset question{};
+    question.fromBytes(msg.data);
+    CesUnsignedQueryAssetResult other{};
+    other.assetId = question.assetId;
+    other.assetId[0] ^= 0xFF;
+    ++questions;
+    minx->sendMessage(addr, minx::MinxMessage{msg.version, minx->generatePassword(),
+                                              msg.gpassword, other.toBytes()});
+  }
 };
 
 // A question with no answer is an error for the page. It is not an asset made of
@@ -440,18 +525,13 @@ BOOST_AUTO_TEST_CASE(AQueryWithNoAnswerIsAnError) {
     cfg << "{\"currentServer\":\"localhost:" << silent.port << "\"}";
   }
   const uint16_t port = static_cast<uint16_t>(rpcPort + 2000);
-  auto r = run("QT_QPA_PLATFORM=offscreen " + cesqtBin + " --datadir " + dir.string() +
-               " --rpcport " + std::to_string(port) + " --autoapprove --no-daemon > " +
-               (tempDir / "silent.log").string() + " 2>&1 & echo $!");
-  const pid_t pid = std::stoi(r.out);
-  bool ready = false;
-  for (int i = 0; i < 100 && !ready; ++i) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(200));
-    ready = rpcCall(port, testOrigin, "ping").find("pong") != std::string::npos;
-  }
-  BOOST_CHECK(ready);
+  const fs::path log = tempDir / "silent.log";
+  const pid_t pid = startCesqt(cesqtBin, dir, port, log);
+  const bool ready = waitServes(log, port, testOrigin);
+  BOOST_CHECK_MESSAGE(ready, logOf(log));
   const std::string resp = rpcCall(port, testOrigin, "queryAsset", "{\"key\":\"x\"}");
   kill(pid, SIGKILL);
+  BOOST_CHECK_GT(silent.questions.load(), 0);   // the error is not a failed connect
   BOOST_CHECK_MESSAGE(resp.find("\"error\"") != std::string::npos, resp);
   BOOST_CHECK_MESSAGE(resp.find("\"content\"") == std::string::npos, resp);
 }
@@ -481,18 +561,15 @@ BOOST_AUTO_TEST_CASE(AnAssetCannotMakeTheWindowOpenAFile) {
         << "\",\"days\":5}]}";
   }
   const uint16_t port = static_cast<uint16_t>(rpcPort + 3000);
-  auto r = run("QT_QPA_PLATFORM=offscreen " + cesqtBin + " --datadir " + dir.string() +
-               " --rpcport " + std::to_string(port) + " --autoapprove --no-daemon > " +
-               (tempDir / "html.log").string() + " 2>&1 & echo $!");
-  const pid_t pid = std::stoi(r.out);
+  const fs::path log = tempDir / "html.log";
+  const pid_t pid = startCesqt(cesqtBin, dir, port, log);
   // -m: a frozen window accepts the connection and never answers.
-  const std::string ask = "curl -s -m 2 -X POST http://localhost:" + std::to_string(port) +
+  const std::string ask = "curl -s -m 30 -X POST http://localhost:" + std::to_string(port) +
                           "/ -H 'Origin: " + testOrigin + "' -d '{\"method\":\"ping\"}'";
-  bool ready = false;
-  for (int i = 0; i < 10 && !ready; ++i) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  // Two answers: the window also works after it came up.
+  bool ready = waitLog(log, "RPC: listening");
+  for (int i = 0; i < 2 && ready; ++i)
     ready = run(ask).out.find("pong") != std::string::npos;
-  }
   kill(pid, SIGKILL);
   BOOST_CHECK_MESSAGE(ready, "cesqt does not come up with this asset in its list");
 }
@@ -566,19 +643,22 @@ BOOST_AUTO_TEST_CASE(ATextComesBackAsItWasSaved) {
 // A key that cannot be saved is given to nobody, and gets no credit.
 BOOST_AUTO_TEST_CASE(ASiteGetsNoKeyWhenTheWalletCannotBeSaved) {
   // Wait until the wallet knows the balances. A new site gets its credit then.
-  std::this_thread::sleep_for(std::chrono::milliseconds(2000));
+  BOOST_REQUIRE(waitLog(cesqtLog(), "Wallet total: "));
   const fs::path wallet = tempDir / "cesqtdata" / "wallet";
   fs::remove(wallet);
   fs::create_directories(wallet);
   server->_drainLogic();
   const int64_t before = server->_balanceOf(fundedKey.getPublicKeyAsHash());
 
-  // The window with the error waits for a click, so there is no answer.
-  run("curl -s -m 2 -X POST http://localhost:" + std::to_string(rpcPort) +
-      "/ -H 'Origin: https://unsaved.example' -d '{\"method\":\"getAccount\"}'");
-  // SIGTERM closes the window, and the code after it runs.
+  // The window with the error waits for a click, so there is no answer yet.
+  OpenRequest site(rpcPort, "https://unsaved.example", "getAccount");
+  BOOST_REQUIRE(waitLog(cesqtLog(), "Save error: "));
+  BOOST_CHECK(!site.answered());
+  // SIGTERM closes the window, and the code after it runs. Its last step is the answer.
   kill(cesqtPid, SIGTERM);
-  std::this_thread::sleep_for(std::chrono::milliseconds(3000));
+  const std::string answer = site.answer();
+  BOOST_CHECK_MESSAGE(answer.find("denied") != std::string::npos, answer);
+  BOOST_CHECK_MESSAGE(answer.find("publicKey") == std::string::npos, answer);
   if (kill(cesqtPid, 0) != 0) cesqtPid = 0;  // nothing is left for the destructor
   server->_drainLogic();
   BOOST_CHECK_EQUAL(server->_balanceOf(fundedKey.getPublicKeyAsHash()), before);
@@ -588,7 +668,7 @@ BOOST_AUTO_TEST_CASE(ASiteGetsNoKeyWhenTheWalletCannotBeSaved) {
 // reads the balances of the Overview page directly after it saved the key of the
 // site, so a change of the wallet must keep them.
 BOOST_AUTO_TEST_CASE(ANewSiteGetsItsFirstCredit) {
-  std::this_thread::sleep_for(std::chrono::milliseconds(2000));  // the page has the balances now
+  BOOST_REQUIRE(waitLog(cesqtLog(), "Wallet total: "));  // the page has the balances now
   server->_drainLogic();
   const int64_t before = server->_balanceOf(fundedKey.getPublicKeyAsHash());
   auto resp = rpcCall(rpcPort, "https://new.example", "ping");
