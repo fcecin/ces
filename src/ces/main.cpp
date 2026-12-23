@@ -189,6 +189,8 @@ fee_discount_enabled = )" << (DEFAULT_FEE_DISCOUNT_ENABLED ? "true" : "false") <
 # Server's public address (optional, for peer discovery)
 # If set, included in PoW submissions to peer servers. With no port, the server
 # adds its own. Write the port when the public one is another (a port forward).
+# With no name, the peers use the IP address of this server. A peer that verified it
+# keeps the old address for days after a change, so use a DNS name that follows it.
 # server_name = "myserver.example.com:53830"
 
 # Public HTTP(S) web gateway origin serving this server (optional, e.g. cesweb).
