@@ -28,6 +28,9 @@ stops.
 - Each key has a balance of its own that pays its rent. A key with a
   balance of 0 goes at the next daily rent sweep. Give each key that must
   stay a deposit, with `put` or `deposit`.
+- The server deletes a store that has no key and no write for a day. Then each
+  call on it fails with `FILE_NOT_FOUND`, until `create` makes it again. The
+  store of a service (`ces.kv`) stays.
 - Nobody can take a deposit back from a key. So do not give one with each
   `put` on the same key. Look at `ttl_s` first, and pay when the key has not
   much time left, as in the examples below.
@@ -85,10 +88,17 @@ local function hex(s)
   return (s:gsub(".", function(c) return string.format("%02x", c:byte()) end))
 end
 local path = "/h/" .. hex(ces.owner_pubkey()) .. "/scores.kv"
-local db = ces.store(path)
-if not ces.file_stat(path) then db:create() end   -- make it the first time
+
+-- The server deletes a store that is empty for a day. So look at each call, and
+-- make it when it is not there.
+local function scores()
+  local db = ces.store(path)
+  if not ces.file_stat(path) then db:create() end
+  return db
+end
 
 function on_l2call(memo)
+  local db = scores()
   local name, score = memo:match("^set (%w+) (%d+)$")
   if name then
     -- Each key pays its own rent. Give it 0.01 credit when it is new or has

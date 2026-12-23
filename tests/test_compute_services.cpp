@@ -2537,6 +2537,37 @@ ces.run()
   cc.disconnect();
 }
 
+// The program "High scores" of `cesh man store` works after a day with no score,
+// when the server has deleted its empty store.
+BOOST_AUTO_TEST_CASE(TheScoresOfTheManualComeBackAfterAnEmptyDay) {
+  std::ifstream f(std::string(CES_SOURCE_DIR) + "/src/cesh/docs/lua/store.md");
+  const std::string page((std::istreambuf_iterator<char>(f)), {});
+  const std::string open = "```lua\n";
+  const size_t from = page.find(open, page.find("## High scores")) + open.size();
+  const std::string path = "/h/" + alice.getPublicKeyHexStr() + "/scores.lua";
+  uploadFile(alice, path, page.substr(from, page.find("```", from) - from));
+
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", rpcPort, alice));
+  uint64_t pid = 0, startedAt = 0;
+  CES_REQUIRE_OK(cc.launch(path, pid, startedAt));
+  auto ask = [&](const std::string& memo) {
+    ces::Bytes rep;
+    CES_CHECK_OK(cc.call(pid, 0, bytesOf(memo), rep));
+    return strOf(rep);
+  };
+  BOOST_CHECK_EQUAL(ask("all"), "");
+  runSync(server->_rpcTaskIOExecutor(), [&] {
+    server->fileHandler()->sweepKvRent(getMicrosSinceEpoch() + 2 * 86'400'000'000ull);
+  });
+  BOOST_CHECK(!fs::exists(fs::path(server->_config().cesFileStoreDir) / "h" /
+                          alice.getPublicKeyHexStr() / "scores.kv"));
+  BOOST_CHECK_EQUAL(ask("set ana 30"), "ana has 30");
+  BOOST_CHECK_EQUAL(ask("get bob"), "bob has no score");
+  BOOST_CHECK_EQUAL(ask("all"), "ana=30");
+  cc.disconnect();
+}
+
 // The reply is the first string or number that on_l2call returns, on both tiers.
 BOOST_AUTO_TEST_CASE(TheReplyIsTheFirstValue) {
   uploadFile(alice, "/p/values.lua", R"lua(
