@@ -8,6 +8,8 @@ Each file has its own balance (`Balance` in `cesh file stat`). That balance
 pays:
 
 - the rent, per byte per day, for as long as the file exists.
+- the account fee, one time a day at 09:00 UTC, because the balance is an
+  account (see [Accounts](../transfers/accounts.md)).
 - the write fee, per KB, for each write or append.
 - for a program file, the compute of the program (see [Compute](../compute.md)).
 

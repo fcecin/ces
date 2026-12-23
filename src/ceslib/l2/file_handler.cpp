@@ -5481,7 +5481,10 @@ uint64_t FileHandler::serviceComputeReserve() const {
   if (!server_) return 0;
   const auto& cfg = server_->_config();
   if (cfg.feeFileRent <= 0) return 0;
-  return computeOwedRent(kStoreBaseBytes, cfg.feeFileRent, 0, kUsecsPerDay);
+  // The wallet is an account. The daily maintenance takes the account fee from
+  // it, and erases an account that has no more than the fee.
+  return computeOwedRent(kStoreBaseBytes, cfg.feeFileRent, 0, kUsecsPerDay) +
+         server_->discountFee(FeeKind::AccountRent, cfg.feeAccount);
 }
 
 bool FileHandler::debitBalance(const std::string& name, uint64_t amount,

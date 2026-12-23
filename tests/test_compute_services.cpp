@@ -1307,8 +1307,9 @@ ces.run()
   BOOST_CHECK_EQUAL(strOf(rep), "saved");
   const std::string svc = home(alice) + "keep";
   auto walletNow = [&] { return wallet(cr.programPubkey); };
-  // One day of rent on 4096 bytes, at fee_file_rent = 1.
-  BOOST_REQUIRE_EQUAL(reserve(), 4096u);
+  // One day of rent on 4096 bytes, at fee_file_rent = 1, and one account fee.
+  const uint64_t accountFee = server->_config().feeAccount;
+  BOOST_REQUIRE_EQUAL(reserve(), 4096u + accountFee);
   // The 60 seconds of slot fee that a wake_on_call start pays.
   const uint64_t wake = 60 * kSlotFee;
 
@@ -1361,7 +1362,13 @@ ces.run()
   ageRent(svc, 23 * kHourUs);
   CES_REQUIRE_OK(cc.resolve("keep@alice", ri));
   BOOST_REQUIRE(ri.exists);
-  BOOST_CHECK_EQUAL(walletNow(), reserve() - reserve() * 23 / 24);
+  BOOST_CHECK_EQUAL(walletNow(), reserve() - 4096u * 23 / 24);
+
+  // In these hours comes one 09:00, with the account fee. The reserve pays it too.
+  server->_runDailyMaintenance();
+  CES_REQUIRE_OK(cc.resolve("keep@alice", ri));
+  BOOST_REQUIRE(ri.exists);
+  BOOST_CHECK_LE(walletNow(), 4096u - 4096u * 23 / 24);
 
   // Two more hours fall due, which is more than the wallet has. The next
   // touch removes the service.
@@ -1398,7 +1405,6 @@ BOOST_AUTO_TEST_CASE(AServiceDebitLeavesTheReserve) {
   const std::string svc = home(alice) + "floor";
   FileHandler* fh = server->fileHandler();
   const uint64_t r = reserve();
-  BOOST_REQUIRE_EQUAL(r, 4096u);
   auto walletNow = [&] { return wallet(cr.programPubkey); };
   minx::Hash prog{};
   std::memcpy(prog.data(), cr.programPubkey.data(), 32);
@@ -1478,7 +1484,6 @@ BOOST_AUTO_TEST_CASE(AServicePurchaseTakesAllOrNothing) {
   const std::string svc = home(alice) + "shop";
   FileHandler* fh = server->fileHandler();
   const uint64_t r = reserve();
-  BOOST_REQUIRE_EQUAL(r, 4096u);
   auto walletNow = [&] { return wallet(cr.programPubkey); };
   minx::Hash prog{};
   std::memcpy(prog.data(), cr.programPubkey.data(), 32);
@@ -1732,12 +1737,13 @@ ces.run()
   exhaust(svc3, cr3.programPubkey);
   ageRent(svc3, 23 * kHourUs);
 
-  // 30 days pass for the other two. A compute bill left `gone` only its
-  // reserve.
+  // 400 days pass for the other two, which is more than the account fee in the
+  // reserve pays. A compute bill left `gone` only its reserve.
   stopService(cc, "gone@alice");
   exhaust(svc, cr.programPubkey);
-  ageRent(svc, 30 * kDayUs);
-  ageRent(svc2, 30 * kDayUs);
+  BOOST_REQUIRE_LT(reserve(), 400 * 4096u);
+  ageRent(svc, 400 * kDayUs);
+  ageRent(svc2, 400 * kDayUs);
   uint64_t files0 = 0, bytes0 = 0;
   BOOST_REQUIRE(server->fileHandler()->storeStats(files0, bytes0));
 
@@ -1767,12 +1773,12 @@ ces.run()
   BOOST_CHECK_EQUAL(wallet(cr3.programPubkey), reserve());
 
   // The GC left the service that can pay, and took no rent from it. The next
-  // touch takes the 30 days of rent on 4096 bytes, at fee_file_rent = 1.
+  // touch takes the 400 days of rent on 4096 bytes, at fee_file_rent = 1.
   BOOST_CHECK(fs::exists(sidecarOf(svc2)));
   BOOST_CHECK_EQUAL(wallet(cr2.programPubkey), 10'000'000u);
   CES_REQUIRE_OK(cc.resolve("stay@alice", ri));
   BOOST_CHECK(ri.exists);
-  BOOST_CHECK_EQUAL(wallet(cr2.programPubkey), 10'000'000u - 4096u * 30u);
+  BOOST_CHECK_EQUAL(wallet(cr2.programPubkey), 10'000'000u - 4096u * 400u);
 
   // The same path again: the new service does not see the old cells.
   CES_REQUIRE_OK(cc.serviceCreate(p, cr));
@@ -1921,7 +1927,7 @@ ces.run()
   // the hour and then takes the credits above the reserve. It records the rent
   // charge also.
   touch();
-  BOOST_REQUIRE_EQUAL(reserve(), shellRent(kDayUs));
+  BOOST_REQUIRE_EQUAL(reserve(), shellRent(kDayUs) + server->_config().feeAccount);
   BOOST_REQUIRE_GT(walletNow(), reserve() + hour + slack);
   ageRent(svc, kHourUs);
   BOOST_CHECK(!fh->debitBalance(svc, 999'999'999'999'999ull, nullptr,

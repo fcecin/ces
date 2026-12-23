@@ -327,7 +327,8 @@ public:
                     bool* deferred = nullptr, bool collectPartial = false,
                     bool purchase = false);
   // The credits that a debit leaves in the wallet of a service. They are 24
-  // hours of rent on its 4 KiB shell at the base price, or 0 with no file rent.
+  // hours of rent on its 4 KiB shell at the base price and one daily account
+  // fee, or 0 with no file rent.
   uint64_t serviceComputeReserve() const;
   // Credit `amount` into the file's program account (rolls rent first).
   bool creditBalance(const std::string& name, uint64_t amount);
