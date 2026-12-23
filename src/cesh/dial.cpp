@@ -487,7 +487,7 @@ public:
   // Drive the data pump until the channel closes (EOF) or a signal
   // arrives. Returns the exit code (0 / 129 / 130 / 143). All operations
   // run on taskIO_; the calling thread blocks on a promise.
-  int runDataPump() {
+  int runDataPump(std::chrono::milliseconds keepAlive) {
     auto exitCode = std::make_shared<std::promise<int>>();
     auto exitFut = exitCode->get_future();
     auto exitSet = std::make_shared<std::atomic<bool>>(false);
@@ -654,10 +654,20 @@ public:
           if (!out->empty() && !sendChunk(std::move(out))) break;
         }
       }
+      {
+        std::lock_guard<std::mutex> lk(ioGate->mu);
+        if (ioGate->alive && ioGate->io)
+          boost::asio::post(*ioGate->io, [strm] {
+            strm->setKeepAlive(std::chrono::microseconds(0));
+          });
+      }
       stdinDone->store(true);
     });
 
-    boost::asio::post(taskIO_, [readChan]() { (*readChan)(); });
+    boost::asio::post(taskIO_, [readChan, strm, keepAlive]() {
+      strm->setKeepAlive(keepAlive);
+      (*readChan)();
+    });
 
     int code = exitFut.get();
 
@@ -753,7 +763,9 @@ public:
           if (ec) {
             // EOF (boost::asio::error::eof) or cancel. Half-close: stop
             // reading stdin, leave the channel up so the program can
-            // drain replies. Don't close the stream here.
+            // drain replies. Don't close the stream here. With no more
+            // keepalive, a quiet channel ends at its idle time.
+            strm->setKeepAlive(std::chrono::microseconds(0));
             return;
           }
           if (n == 0) {
@@ -789,7 +801,8 @@ public:
         setExit(128 + signo);   // 129 SIGHUP, 130 SIGINT, 143 SIGTERM
       });
 
-    boost::asio::post(taskIO_, [readStdin, readChan]() {
+    boost::asio::post(taskIO_, [readStdin, readChan, strm, keepAlive]() {
+      strm->setKeepAlive(keepAlive);
       (*readStdin)();
       (*readChan)();
     });
@@ -804,6 +817,11 @@ public:
     if (stdinFlags >= 0) ::fcntl(STDIN_FILENO, F_SETFL, stdinFlags);
     return code;
 #endif
+  }
+
+  // While the channel is quiet, send a probe this often, so that neither side drops it.
+  void setKeepAlive(std::chrono::milliseconds every) {
+    boost::asio::post(taskIO_, [strm = stream_, every] { strm->setKeepAlive(every); });
   }
 
   // Synchronous line I/O over the ATTACHed stream: post to taskIO_, wait on a future.
@@ -1104,7 +1122,7 @@ int runDial(const DialArgs& args) {
     if (!greeting.empty()) {
       (void)ces::platform::writeAllStdoutRaw(greeting.data(), greeting.size());
     }
-    return dialer.runDataPump();
+    return dialer.runDataPump(args.keepAlive);
   }
 
   ServerHello hello;
@@ -1146,7 +1164,7 @@ int runDial(const DialArgs& args) {
 
   std::optional<RawTerminal> raw;
   if (args.raw) raw.emplace();
-  return dialer.runDataPump();
+  return dialer.runDataPump(args.keepAlive);
 }
 
 struct DialLineSession::Impl {
@@ -1185,6 +1203,7 @@ std::string DialLineSession::open(const DialArgs& args) {
   if (!e.empty()) return "attach: " + e;
   if (status != CES_OK) return std::string("attach: ") + attachErrorName(status);
 
+  impl_->dialer.setKeepAlive(args.keepAlive);   // the reply can take longer than the idle time
   endOnFailure.armed = false;
   impl_->opened = true;
   return "";

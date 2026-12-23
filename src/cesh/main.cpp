@@ -1022,6 +1022,8 @@ int ceshRun(int argc, char* argv[]) {
                        "writes in on_open is taken as the reply.");
   cmd_dial->add_option("--timeout", dial_timeout_arg,
                        "With --line: how long to wait for the reply, in ms (default 10000)");
+  uint64_t dial_keepalive_arg = 0;
+  cmd_dial->add_option("--test-keepalive-ms", dial_keepalive_arg)->group("");
   bool dial_extsign_arg = false;
   std::string dial_pubkey_arg;
   cmd_dial->add_flag("--extsign", dial_extsign_arg,
@@ -1785,6 +1787,7 @@ int ceshRun(int argc, char* argv[]) {
     da.signerKey   = actorKey;
     da.verbose     = dial_verbose_arg;
     da.raw         = dial_raw_arg;
+    if (dial_keepalive_arg) da.keepAlive = std::chrono::milliseconds(dial_keepalive_arg);
     if (!server_key_arg.empty()) {
       minx::Hash pk{};
       try { minx::stringToHash(pk, server_key_arg); da.expectedServerPk = pk; }

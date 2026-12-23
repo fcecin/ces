@@ -176,6 +176,8 @@ struct ExchangeState : std::enable_shared_from_this<ExchangeState> {
   void startDataExchange() {
     if (done || !stream) return;
     bytesSent = true;
+    // The answer can take longer than the idle time of the channel. `deadline` limits it.
+    stream->setKeepAlive(std::chrono::seconds(20));
     startReadLoop();
     if (request.empty()) return;
     auto self = shared_from_this();

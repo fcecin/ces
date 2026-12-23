@@ -480,8 +480,8 @@ fee_file_read  = -1   # when -1: fee_file_rent / 8       (read, per KB)
 # A Lua program of another server opens a channel for each visitor that it
 # serves at one time, all from its one port. The two reorder caps bound
 # per-channel reassembly; -1 = leave the library default (minx::RudpConfig).
-# channel_idle_secs: a channel idle this long is GC'd; raise it for long-lived
-# interactive dial terminals where a human pauses between commands.
+# channel_idle_secs: a channel with no traffic for this long ends. A quiet
+# `cesh dial` sends a probe each 20 s, so a person can pause between commands.
 [rpc_rudp]
 max_channels_per_peer = )" << DEFAULT_RPC_RUDP_MAX_CHANNELS_PER_PEER << R"(
 max_reorder_bytes_per_channel = )" << DEFAULT_RPC_RUDP_MAX_REORDER_BYTES << R"(

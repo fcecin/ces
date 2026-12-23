@@ -146,7 +146,8 @@ think_subsidy_floor_bp = 1
 max_channels_per_peer = 64
 max_reorder_bytes_per_channel = -1
 max_reorder_msgs_per_channel = -1
-# Long idle window for interactive dial terminals (humans pause between commands).
+# A client that is gone without a word keeps its channel this long. A quiet
+# `cesh dial` sends a probe each 20 s, so it does not need this.
 channel_idle_secs = 600
 
 # Autolaunched /s/ extensions (their .lua sources live in the file store's /s/ zone).

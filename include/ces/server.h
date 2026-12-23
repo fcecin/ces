@@ -376,9 +376,8 @@ struct CesConfig {
   int64_t rpcRudpMaxReorderMsgsPerChannel   = DEFAULT_RPC_RUDP_MAX_REORDER_MSGS;
 
   // rpc_port RUDP channel idle GC, in seconds: a channel with no traffic for
-  // this long is dropped. 60 suits request/reply, but is too short for a
-  // long-lived interactive channel (a `cesh dial` terminal where a human
-  // pauses between commands) — raise it on terminal-serving boxes.
+  // this long is dropped. A quiet `cesh dial` sends a probe each 20 s
+  // (DialArgs::keepAlive), so its channel stays.
   uint32_t rpcRudpChannelIdleSecs           = DEFAULT_RPC_RUDP_CHANNEL_IDLE_SECS;
 
   // --- File storage feature (CesPlex builtin:file, v2) ---

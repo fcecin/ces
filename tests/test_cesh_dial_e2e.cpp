@@ -45,6 +45,7 @@
 #include <chrono>
 #include <cstring>
 #include <fstream>
+#include <future>
 #include <span>
 #include <sstream>
 #include <string>
@@ -84,7 +85,8 @@ DialChild spawnCeshDial(const std::string& ceshBin,
                         const std::string& walletInline,
                         uint16_t rpcPort,
                         uint64_t instId,
-                        bool verbose) {
+                        bool verbose,
+                        uint64_t keepAliveMs = 0) {
   int sin[2]{-1, -1}, sout[2]{-1, -1}, serr[2]{-1, -1};
   BOOST_REQUIRE_EQUAL(::pipe(sin),  0);
   BOOST_REQUIRE_EQUAL(::pipe(sout), 0);
@@ -105,6 +107,7 @@ DialChild spawnCeshDial(const std::string& ceshBin,
 
     std::string portStr = std::to_string(rpcPort);
     std::string idStr   = std::to_string(instId);
+    std::string aliveStr = std::to_string(keepAliveMs);
     std::vector<const char*> argv;
     argv.push_back("cesh");
     argv.push_back("--server");
@@ -114,6 +117,10 @@ DialChild spawnCeshDial(const std::string& ceshBin,
     argv.push_back("-l"); argv.push_back("fatal");
     argv.push_back("dial");
     if (verbose) argv.push_back("-v");
+    if (keepAliveMs) {
+      argv.push_back("--test-keepalive-ms");
+      argv.push_back(aliveStr.c_str());
+    }
     argv.push_back(idStr.c_str());
     argv.push_back(nullptr);
 
@@ -410,6 +417,50 @@ BOOST_AUTO_TEST_CASE(EchoThenSigterm) {
   BOOST_CHECK(WIFEXITED(status));
   BOOST_CHECK_EQUAL(WEXITSTATUS(status), 143);
   ch.pid = -1; // already reaped
+}
+
+// While its input is open, a quiet dial sends probes, so neither side drops its
+// channel for the idle time. After the end of the input it sends none.
+BOOST_AUTO_TEST_CASE(AQuietDialStaysWhileItsInputIsOpen) {
+  const std::string path = "/h/" + ownerKey.getPublicKeyHexStr() + "/quiet_dial.lua";
+  uploadScript(path, "ces.conn.set_listener({\n"
+                     "  on_data = function(conn, data) conn:write(data) end,\n"
+                     "})\n"
+                     "ces.conn.run()\n");
+  const uint64_t pid = launchScript(path);
+  BOOST_REQUIRE(ces::waitInstanceListening(*server, pid));
+  DialChild ch = spawnCeshDial(ces::e2e::findCeshBinary(), ownerWalletInline(ownerKey),
+                               rpcPort, pid, /*verbose=*/false, /*keepAliveMs=*/10);
+  std::array<char, 5> got{};
+  BOOST_REQUIRE(writeAll(ch.stdinW, "ping\n", 5));
+  BOOST_REQUIRE_EQUAL(readUpTo(ch.stdoutR, got.data(), got.size(), ces::kTestWaitLimit), 5u);
+
+  const auto received = [&]() -> uint64_t {
+    for (const auto& row : server->_channelMeter()->snapshot())
+      if (row.tag == "plex:/ces/lua/1") return row.metrics.bytesReceived;
+    return 0;
+  };
+  // Nobody types, and the bytes of ten probes come.
+  const uint64_t quiet = received();
+  BOOST_REQUIRE_GT(quiet, 0u);
+  BOOST_CHECK(ces::waitUntil([&] { return received() >= quiet + 10 * 44; }));
+
+  ::close(ch.stdinW);
+  ch.stdinW = -1;
+  uint64_t last = 0;
+  auto since = std::chrono::steady_clock::now();
+  BOOST_CHECK(ces::waitUntil([&] {
+    const auto now = std::chrono::steady_clock::now();
+    if (const uint64_t bytes = received(); bytes != last) {
+      last = bytes;
+      since = now;
+    }
+    return now - since > std::chrono::milliseconds(100);   // ten pauses
+  }));
+  ::kill(ch.pid, SIGTERM);
+  int status = 0;
+  BOOST_REQUIRE(waitForExit(ch.pid, status, std::chrono::seconds(5)));
+  ch.pid = -1;
 }
 
 // Parse the HELLO line of `cesh dial --extsign`: "HELLO <keyHex> <challenge>".
@@ -989,6 +1040,38 @@ BOOST_AUTO_TEST_CASE(ALostReaderOrTerminalEndsTheChannel) {
     BOOST_CHECK(ces::waitUntil([&] { return peers() == 0; }, std::chrono::seconds(3)));
   }
   killScript(pid);
+}
+
+// The reply of `--line` can take longer than the idle time of a channel, so a dial that
+// waits for it sends probes too.
+BOOST_AUTO_TEST_CASE(ADialThatWaitsForItsLineSendsProbes) {
+  const std::string path = "/h/" + ownerKey.getPublicKeyHexStr() + "/slow_line.lua";
+  uploadScript(path, "local asked\n"
+                     "ces.conn.set_listener({\n"
+                     "  on_data = function(conn, data)\n"
+                     "    if data == 'go\\n' then asked:write('done\\n') else asked = conn end\n"
+                     "  end,\n"
+                     "})\n"
+                     "ces.conn.run()\n");
+  const uint64_t pid = launchScript(path);
+  BOOST_REQUIRE(ces::waitInstanceListening(*server, pid));
+  const auto dial = [&](const std::string& args) {
+    return ces::e2e::runShell(
+      "CESH_WALLET=" + ownerWalletInline(ownerKey) + " " + ces::e2e::findCeshBinary() +
+      " -l fatal --server localhost --rpc-port " + std::to_string(rpcPort) + " dial " +
+      std::to_string(pid) + " " + args + " < /dev/null", 60);
+  };
+  auto slow = std::async(std::launch::async, [&] {
+    return dial("--line ask --timeout 60000 --test-keepalive-ms 10");
+  });
+  // The bind, the ATTACH and the line take less than 1 KB. The rest is probes.
+  BOOST_CHECK(ces::waitUntil([&] {
+    for (const auto& row : server->_channelMeter()->snapshot())
+      if (row.tag == "plex:/ces/lua/1") return row.metrics.bytesReceived >= 3000;
+    return false;
+  }));
+  dial("--line go --timeout 50");   // the program answers the first dial
+  BOOST_CHECK_EQUAL(slow.get().out, "done\n");
 }
 
 BOOST_AUTO_TEST_SUITE_END()

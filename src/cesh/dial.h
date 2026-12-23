@@ -6,7 +6,7 @@
 //   - byte-clean, no framing, no banners on stdout.
 //   - stderr only for diagnostics; -v adds a single ATTACH-ok line.
 //   - stdin EOF = stop sending, keep reading until peer closes (TCP
-//     half-close style).
+//     half-close style), or until nothing comes for 60 s.
 //   - SIGINT/SIGTERM/SIGHUP = active stream close, exit 130/143/129.
 //   - a stdout that nobody reads any more = active stream close, exit 1.
 //
@@ -49,6 +49,9 @@ struct DialArgs {
   std::optional<minx::Hash> expectedServerPk;
   bool        verbose = false;     // -v: print "ATTACH ok conn_id=N" once
   bool        raw = false;         // --raw: a terminal on stdin sends each key at once
+  // While stdin is open, a dial with no traffic sends a probe this often. Each side
+  // drops a channel that is quiet for its idle time, 60 s or more.
+  std::chrono::milliseconds keepAlive = std::chrono::seconds(20);
 
   // External-signing mode (--extsign): no wallet/private key in this process.
   // The bind + ATTACH signatures are supplied over a tiny stdio control
