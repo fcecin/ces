@@ -27,8 +27,9 @@ Bets are serialized: `on_l2call` enqueues onto an internal channel and one
 worker coroutine plays them in arrival order, so the bankroll check and the
 payout are atomic per bet.
 
-If the house cannot cover `2*bet` from standing funds, the call is ignored (no
-payout, no refund), so the operator must keep the program account funded above
+If the house cannot cover `2*bet` from standing funds, it does not play the bet
+and pays it back with a transfer. So the operator must keep the program account
+funded above
 twice the largest accepted bet. On `/s/` the server auto-tops it at boot;
 elsewhere fund it with `cesh file deposit`.
 

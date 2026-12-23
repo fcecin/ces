@@ -1,9 +1,9 @@
 # cwb — the cwb application server
 
-The server side of the cwb browser: maintains this server's cwb entry point at
-`/s/cwb/index.html`, the directory of installed cwb applications. A cwb
-browser given a bare host lands there first, falling back to the plain
-`/s/index.html` catalog on servers without this extension.
+The server side of the cwb browser: a web server on a CesPlex channel with one
+page, `GET /`, the directory of the cwb applications that are installed and
+running here. It makes the page for each visitor from a list in memory. There
+is no file with the page.
 
 ## Enable
 
@@ -16,22 +16,25 @@ Requires the compute feature (and `builtin:file`), like every extension.
 
 ## How applications register
 
-Through the file store, not a wire protocol. The trust check is the `/s/` zone
-rule itself: only a server-authorized (`/s/`-sourced) program can append to
-`/s/cwb/registry.log`, so every line in it was written by something the
-operator installed. An application announces itself by appending
+The application dials the running instance of `/s/cwb.lua` and sends one line:
 
 ```
-R|<unix-seconds>|<name>|<entry-path>|<description>
+REGISTER|<name>|<source>|<description>|<port>
 ```
 
-at boot and every few minutes. This extension polls the log (15 s), keeps the
-freshest line per name, drops entries not re-announced within 30 min (a dead
-application delists itself), regenerates the entry page when the set changes,
-and compacts the log when it grows. Ordering-free: applications may boot
-before or after this one, and any of them may seed the log.
+- `name`: at most 64 bytes. `description`: at most 240 bytes. Neither has a `|`.
+- `source`: the path of the application, which must begin with `/s/`.
+- `port`: the application's own rpc port (`ces.rpc_port()`).
 
-User programs on `/h/` or `/f/` cannot write the log; they are reachable
-directly but are not server-authorized applications, so they are not listed.
+The answer is `OK 1800` or `ERR <reason>`, and then the dial closes. The trust
+check is the key of the dial. It must be the program key of a running instance
+of `source` that has this port, and only the operator can put a program into
+`/s/`.
+
+An entry lives for 30 minutes. An application registers at its start and again
+in each few minutes. A dead one goes from the page by itself. An application
+that starts before `cwb` gets in at its next try.
+
+User programs on `/h/` or `/f/` are reachable directly, and are not listed.
 
 See `extensions/vellum.lua` for the reference registrant.
