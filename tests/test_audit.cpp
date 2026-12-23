@@ -5087,6 +5087,68 @@ BOOST_AUTO_TEST_CASE(AnAuditLeavesThePathsThatTheOperatorAllows) {
 }
 #endif
 
+// The release of the operator is a mark in the sidecar of the file. So an audit leaves
+// the file alone also after a restart, and a store also after its next write.
+BOOST_AUTO_TEST_CASE(ARestartKeepsWhatTheOperatorReleased) {
+  AuditFixture fx;
+  const std::string essay = "/p/essay.txt", store = "/p/board.kv";
+  const auto modelSaysBad = [&] {
+    fx.server->auditHandler()->_testSetLlmFn([](const AuditLlmRequest&) {
+      AuditLlmResult r;
+      r.ok = true;
+      r.score = 900;
+      r.category = "abuse";
+      return r;
+    });
+  };
+  const auto audit = [&](const std::string& path) {
+    return fx.runViaWire(fx.bobKey, "audit.submit(audit.read('" + path + "'))");
+  };
+  const auto kv = [&](uint8_t verb, const std::string& value) {
+    FileExecReq r;
+    const minx::Hash alice = fx.aliceKey.getPublicKeyAsHash();
+    std::memcpy(r.ownerPubkey.data(), alice.data(), alice.size());
+    r.sourceName = "/s/test_helper.lua";
+    r.verb = verb;
+    r.name = store;
+    r.key = {'m', 's', 'g'};
+    r.value.assign(value.begin(), value.end());
+    auto done = std::make_shared<std::promise<uint8_t>>();
+    auto fut = done->get_future();
+    const auto ex = fx.server->_rpcTaskIOExecutor();
+    boost::asio::post(ex, [&, done, ex] {
+      fx.server->fileHandler()->exec(
+          r, [done](FileExecResp out) { done->set_value(out.status); }, ex);
+    });
+    CES_REQUIRE_OK(fut.get());
+  };
+
+  modelSaysBad();
+  fx.putFile(fx.aliceKey, essay, "a political opinion");
+  kv(0x0b, "");         // KV_CREATE
+  kv(0x0c, "post 1");   // KV_PUT
+  for (const std::string& path : {essay, store}) {
+    BOOST_CHECK_EQUAL(audit(path).filesActed, 1u);
+    BOOST_CHECK(fx.isQuarantined(path));
+    fx.server->auditHandler()->onOperatorRelease(path);   // as the dashboard does
+    BOOST_CHECK(fx.server->fileHandler()->unquarantineFile(path));
+  }
+
+  const CesConfig cfg = fx.server->_config();
+  fx.server->stop();
+  fx.server.reset();
+  fx.server = std::make_unique<CesServer>(cfg);
+  fx.mainPort = fx.server->start(0);
+  fx.rpcPort = fx.server->_rpcBoundPort();
+  fx.server->_brr(fx.bobKey.getPublicKeyAsHash(), 10'000'000'000ULL);
+  modelSaysBad();
+  kv(0x0c, "post 2");
+  for (const std::string& path : {essay, store}) {
+    BOOST_CHECK_EQUAL(audit(path).verdict, "clean");
+    BOOST_CHECK(!fx.isQuarantined(path));
+  }
+}
+
 // A payment into a file is no change of its bytes, so it does not stop the
 // action of a verdict. This one comes after the server computed the hash.
 BOOST_AUTO_TEST_CASE(APaymentDoesNotStopAQuarantine) {

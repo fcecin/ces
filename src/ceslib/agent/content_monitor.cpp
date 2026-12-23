@@ -32,6 +32,11 @@ namespace {
 constexpr uint64_t kMaxExtractorBytes = 32ULL * 1024 * 1024;
 constexpr uint64_t kMaxInlineImageBytes = 4ULL * 1024 * 1024;
 constexpr uint64_t kAuditRotateBytes = 10ULL * 1024 * 1024;
+// The rests of a path in the bag (ContentMonitor::PendingScan), before the random
+// factor of 0.5 to 1.5: after each check, and for the model after a call.
+constexpr double kRestSecs = 60.0;
+constexpr double kBudgetShareOfAPath = 1.0 / 20.0;
+constexpr double kMaxModelRestDays = 30.0;
 
 uint64_t unixNowSec() {
   return static_cast<uint64_t>(std::time(nullptr));
@@ -272,20 +277,37 @@ class CesServerAgentBackend final : public AgentBackend {
   }
 
   bool fileQuarantineIfSame(const std::string& name,
-                            const std::string& sha256Hex,
+                            const std::string& sha256Hex, bool released,
                             const std::string& reason,
                             const std::string& category) override {
     FileHandler* fh = server_.fileHandler();
-    const std::string owner = fh ? ownerHexOf(*fh, name) : std::string();
-    return !owner.empty() &&
-           fh->quarantineFileIfMatch(name, owner, sha256Hex, reason, category);
+    if (!fh) return false;
+    if (sha256Hex.empty())
+      return fh->quarantineFile(name, reason, category, released);
+    const std::string owner = ownerHexOf(*fh, name);
+    return !owner.empty() && fh->quarantineFileIfMatch(name, owner, sha256Hex,
+                                                       reason, category, released);
   }
 
-  bool fileDeleteIfSame(const std::string& name,
-                        const std::string& sha256Hex) override {
+  bool fileDeleteIfSame(const std::string& name, const std::string& sha256Hex,
+                        bool released) override {
     FileHandler* fh = server_.fileHandler();
-    const std::string owner = fh ? ownerHexOf(*fh, name) : std::string();
-    return !owner.empty() && fh->adminDeleteFileIfMatch(name, owner, sha256Hex);
+    if (!fh) return false;
+    if (sha256Hex.empty()) return fh->adminDeleteFile(name, released);
+    const std::string owner = ownerHexOf(*fh, name);
+    return !owner.empty() &&
+           fh->adminDeleteFileIfMatch(name, owner, sha256Hex, released);
+  }
+
+  bool fileReleased(const std::string& name) override {
+    FileHandler* fh = server_.fileHandler();
+    return fh && fh->isReleased(name);
+  }
+
+  void fileMarkChecked(const std::string& name,
+                       std::function<bool()> unchanged) override {
+    if (FileHandler* fh = server_.fileHandler())
+      fh->markChecked(name, std::move(unchanged));
   }
 
  private:
@@ -633,40 +655,50 @@ void ContentMonitor::stop() {
 void ContentMonitor::enqueueFile(const std::string& path, uint32_t debounceMs) {
   if (!detail::zoneAllowed(cfg_.zones, path)) return;
   constexpr auto kMaxDebounce = std::chrono::milliseconds(5000);
-  auto now = std::chrono::steady_clock::now();
-  auto desired = now + std::chrono::milliseconds(debounceMs);
+  bool readyNow = false;
   {
     std::lock_guard<std::mutex> lk(queueMu_);
-    auto it = pendingScans_.find(path);
-    if (it == pendingScans_.end()) {
-      pendingScans_.emplace(path, PendingScan{now, desired});
-    } else {
-      // Deduplicate by path and coalesce burst writes while capping max
-      // deferral so trickle writes cannot starve auditing indefinitely.
-      auto cap = it->second.firstSeen + kMaxDebounce;
-      it->second.readyAt = std::min(desired, cap);
-    }
+    const auto now = bagNow();
+    PendingScan& e = pendingScans_[path];
+    e.changed = true;
+    e.needsModel = false;   // the free checks did not see the new content
+    if (e.firstWrite == PendingScan::Time{}) e.firstWrite = now;
+    // Deduplicate by path and coalesce burst writes while capping max
+    // deferral so trickle writes cannot starve auditing indefinitely.
+    e.readyAt = std::max(e.restUntil,
+                         std::min(now + std::chrono::milliseconds(debounceMs),
+                                  e.firstWrite + kMaxDebounce));
+    readyNow = e.readyAt <= now;
   }
-  queueCv_.notify_one();
+  // The worker looks at the bag two times a second. A long bag costs time at each
+  // look, so a write that must wait does not wake it.
+  if (readyNow) queueCv_.notify_one();
 }
 
-size_t ContentMonitor::enqueueBacklog() {
+size_t ContentMonitor::enqueueStored(bool scanNow) {
   std::vector<AdminFileInfo> files;
   if (!backend_->fileList(cfg_.zones, /*onlyQuarantined=*/false, files))
     return 0;
+  if (scanNow) {
+    stage0_.setScanAskedUs(getMicrosSinceEpoch());
+    saveRulesFile();
+  }
+  const uint64_t askedUs = stage0_.scanAskedUs();
   size_t added = 0;
-  auto now = std::chrono::steady_clock::now();
   {
     std::lock_guard<std::mutex> lk(queueMu_);
+    const auto now = bagNow();
     for (const auto& f : files) {
       if (f.quarantined || !detail::zoneAllowed(cfg_.zones, f.name)) continue;
-      auto [it, fresh] =
-          pendingScans_.try_emplace(f.name, PendingScan{now, now});
-      if (fresh) {
-        ++added;
-      } else {
-        it->second.readyAt = std::min(it->second.readyAt, now);
-      }
+      if (!scanNow && f.checkedUs != 0 && f.checkedUs >= askedUs) continue;
+      PendingScan& e = pendingScans_[f.name];
+      if (e.changed && !scanNow) continue;   // its write came a moment ago
+      if (!e.changed) ++added;
+      e.changed = true;
+      // After a restart, also each file that the last "Scan now" did not reach.
+      e.asked = scanNow || f.checkedUs != 0 || f.modifiedUs < askedUs;
+      e.needsModel = false;
+      e.readyAt = now;
     }
   }
   queueCv_.notify_one();   // also for a file that was in the bag, and is ready now
@@ -679,31 +711,50 @@ size_t ContentMonitor::enqueueBacklog() {
 
 size_t ContentMonitor::pendingCount() const {
   std::lock_guard<std::mutex> lk(queueMu_);
-  return pendingScans_.size();
+  return static_cast<size_t>(
+      std::count_if(pendingScans_.begin(), pendingScans_.end(),
+                    [](const auto& kv) { return kv.second.changed; }));
+}
+
+bool ContentMonitor::isReady(const PendingScan& e, const Moment& m) {
+  return e.changed && e.readyAt <= m.now &&
+         (!e.needsModel || (e.asked ? m.budget : m.pace));
 }
 
 std::string ContentMonitor::pickReadyPendingLocked(
-    std::chrono::steady_clock::time_point now,
     std::chrono::steady_clock::time_point* nextReadyOut) {
+  const Moment m = moment();
   auto chosen = pendingScans_.end();
   size_t readyCount = 0;
   auto earliestFuture = pendingScans_.end();
-  for (auto it = pendingScans_.begin(); it != pendingScans_.end(); ++it) {
-    if (it->second.readyAt <= now) {
+  for (auto it = pendingScans_.begin(); it != pendingScans_.end();) {
+    const PendingScan& e = it->second;
+    if (!e.changed && e.restUntil <= m.now && e.modelAt <= m.now) {
+      it = pendingScans_.erase(it);
+      continue;
+    }
+    if (isReady(e, m)) {
       ++readyCount;
       // Exact uniform 1/readyCount reservoir sampling across all ready entries.
       if (std::uniform_int_distribution<size_t>(0, readyCount - 1)(rng_) == 0) {
         chosen = it;
       }
-    } else if (earliestFuture == pendingScans_.end() ||
-               it->second.readyAt < earliestFuture->second.readyAt) {
+    } else if (e.changed && e.readyAt > m.now &&
+               (earliestFuture == pendingScans_.end() ||
+                e.readyAt < earliestFuture->second.readyAt)) {
       earliestFuture = it;
     }
+    ++it;
   }
   if (chosen != pendingScans_.end()) {
-    std::string path = chosen->first;
-    pendingScans_.erase(chosen);
-    return path;
+    PendingScan& e = chosen->second;
+    // Decided one time for the full check. A text of many pages would never end when
+    // the pace could stop it after the first one.
+    modelAllowed_ = e.asked || (m.pace && e.modelAt <= m.now);
+    scanAsked_ = e.asked;
+    e.changed = e.asked = e.needsModel = false;
+    e.firstWrite = {};
+    return chosen->first;
   }
   if (nextReadyOut && earliestFuture != pendingScans_.end()) {
     *nextReadyOut = earliestFuture->second.readyAt;
@@ -713,7 +764,13 @@ std::string ContentMonitor::pickReadyPendingLocked(
 
 std::string ContentMonitor::_testPickNextPending() {
   std::lock_guard<std::mutex> lk(queueMu_);
-  return pickReadyPendingLocked(std::chrono::steady_clock::now(), nullptr);
+  return pickReadyPendingLocked(nullptr);
+}
+
+std::string ContentMonitor::_testCheckNext() {
+  const std::string path = _testPickNextPending();
+  if (!path.empty()) checkPicked(path);
+  return path;
 }
 
 void ContentMonitor::onOperatorRelease(const std::string& path) {
@@ -757,7 +814,7 @@ void ContentMonitor::allowOperatorReleasedSha256(const std::string& sha256Hex,
 ContentMonitor::Retry ContentMonitor::retryFor(const std::string& err) const {
   if (err == "budget_exceeded") {
     // A limit of 0 turns the model off.
-    return budget_->snapshot().limit > 0 ? Retry::kNextDay : Retry::kNo;
+    return budget_->snapshot().limit > 0 ? Retry::kBudget : Retry::kNo;
   }
   if (err.rfind("llm_error_", 0) != 0) return Retry::kNo;
   for (const char* refused : {"http 400", "http 413", "http 422"}) {
@@ -766,15 +823,85 @@ ContentMonitor::Retry ContentMonitor::retryFor(const std::string& err) const {
   return Retry::kLater;
 }
 
-void ContentMonitor::requeueAfter(const std::string& path,
-                                  std::chrono::seconds wait) {
-  const auto now = std::chrono::steady_clock::now();
+ThinkCallResult ContentMonitor::askModel(const json::object& req) {
+  ThinkCallResult tr;
+  if (modelAllowed_) {
+    // Data Plane invariant: ZERO tools, small bounded output.
+    tr = backend_->think(json::serialize(req), /*maxOut=*/256);
+    scanTokens_ += tr.promptTokens + tr.outputTokens;
+    std::lock_guard<std::mutex> lk(mu_);
+    ++llmCallsCount_;
+    if (!tr.ok && tr.error == "budget_exceeded") budgetExhausted_ = true;
+    else if (tr.ok) budgetExhausted_ = false;
+  } else {
+    tr.error = "budget_exceeded";
+  }
+  if (!tr.ok) retry_ = std::max(retry_, retryFor(tr.error));
+  return tr;
+}
+
+void ContentMonitor::logModelError(const std::string& msg) {
+  if (retry_ != Retry::kBudget) logActivity(msg);
+}
+
+void ContentMonitor::checkPicked(const std::string& path) {
+  const ScanRecord rec = scanFileNow(path);
+  modelAllowed_ = true;
+  const bool acted =
+      rec.actionTaken == "quarantine" || rec.actionTaken == "delete";
+  const bool done = acted || retry_ == Retry::kNo;
+  // No mark after a stop, which can end a check in the middle, after a check with no
+  // verdict, and for a bad file that the action did not hide. The next start looks at
+  // them again.
+  const bool stillOpen = rec.actionTaken == "report" && cfg_.action != "report";
+  if (done && !acted && !stillOpen && !unclear_ && !stop_.load()) {
+    backend_->fileMarkChecked(path, [this, path] {
+      std::lock_guard<std::mutex> lk(queueMu_);
+      const auto it = pendingScans_.find(path);
+      return it == pendingScans_.end() || !it->second.changed;
+    });
+  }
+
+  std::chrono::steady_clock::duration again{0};
+  if (done) {
+    retries_.erase(path);
+  } else if (retry_ == Retry::kLater) {
+    // 10 minutes, and two times longer after each failure, up to 21 hours.
+    // A page that always runs into the time limit must not hold the worker.
+    const uint32_t n = std::min<uint32_t>(retries_[path]++, 7);
+    again = std::chrono::minutes(10u << n);
+  }
+
   std::lock_guard<std::mutex> lk(queueMu_);
-  // A write that came during the scan keeps its own, earlier time.
-  pendingScans_.try_emplace(path, PendingScan{now, now + wait});
+  const auto now = bagNow();
+  const auto afterRest = [&](double secs) {
+    secs *= std::uniform_real_distribution<double>(0.5, 1.5)(rng_);
+    return now + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                     std::chrono::duration<double>(secs));
+  };
+  PendingScan& e = pendingScans_[path];
+  e.restUntil = afterRest(kRestSecs);
+  if (const uint64_t limit = budget_->snapshot().limit; limit > 0 && scanTokens_ > 0) {
+    const double days = static_cast<double>(scanTokens_) /
+                        (static_cast<double>(limit) * kBudgetShareOfAPath);
+    e.modelAt = afterRest(std::min(days, kMaxModelRestDays) * 86'400.0);
+  }
+  if (e.changed) {
+    e.readyAt = std::max(e.readyAt, e.restUntil);   // new content came meanwhile
+  } else if (!done) {
+    e.changed = true;
+    e.asked = scanAsked_;
+    e.needsModel = retry_ == Retry::kBudget;
+    e.readyAt = std::max(e.restUntil, now + again);
+    if (e.needsModel && !e.asked) e.readyAt = std::max(e.readyAt, e.modelAt);
+  }
 }
 
 void ContentMonitor::workerLoop() {
+  // The bag is only in memory. The files that waited at the last stop, and the ones
+  // that came before the hook, have no mark in the store.
+  enqueueStored(/*scanNow=*/false);
+  storeListed_ = true;
   while (!stop_.load()) {
     std::string scanPath;
     {
@@ -786,13 +913,12 @@ void ContentMonitor::workerLoop() {
       };
 
       if (!stop_.load() && !isPaused()) {
-        auto now = std::chrono::steady_clock::now();
         std::chrono::steady_clock::time_point nextReady{};
-        scanPath = pickReadyPendingLocked(now, &nextReady);
+        scanPath = pickReadyPendingLocked(&nextReady);
         if (scanPath.empty() &&
             nextReady != std::chrono::steady_clock::time_point{}) {
           auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(
-              nextReady - now);
+              nextReady - bagNow());
           if (rem < nextWait)
             nextWait = std::max(rem, std::chrono::milliseconds(10));
         }
@@ -801,30 +927,16 @@ void ContentMonitor::workerLoop() {
         queueCv_.wait_for(lk, nextWait, [&]() {
           if (stop_.load()) return true;
           if (isPaused() || pendingScans_.empty()) return false;
-          auto t = std::chrono::steady_clock::now();
+          const Moment m = moment();
           for (const auto& kv : pendingScans_) {
-            if (kv.second.readyAt <= t) return true;
+            if (isReady(kv.second, m)) return true;
           }
           return false;
         });
         continue;
       }
     }
-    const ScanRecord rec = scanFileNow(scanPath);
-    const bool acted =
-        rec.actionTaken == "quarantine" || rec.actionTaken == "delete";
-    if (acted || retry_ == Retry::kNo) {
-      retries_.erase(scanPath);
-    } else if (retry_ == Retry::kNextDay) {
-      // The budget starts again at 00:00 UTC.
-      requeueAfter(scanPath, std::chrono::seconds(
-                                 86'400 - unixNowSec() % 86'400 + 5));
-    } else {
-      // 10 minutes, and two times longer after each failure, up to 21 hours.
-      // A page that always runs into the time limit must not hold the worker.
-      const uint32_t n = std::min<uint32_t>(retries_[scanPath]++, 7);
-      requeueAfter(scanPath, std::chrono::minutes(10u << n));
-    }
+    checkPicked(scanPath);
   }
 }
 
@@ -882,23 +994,16 @@ bool ContentMonitor::classifyTextPages(const std::string& labelPath,
     json::object req;
     req["messages"] = std::move(msgs);
 
-    // Data Plane invariant: ZERO tools, small bounded output.
-    ThinkCallResult tr = backend_->think(json::serialize(req), /*maxOut=*/256);
-    {
-      std::lock_guard<std::mutex> lk(mu_);
-      ++llmCallsCount_;
-      if (!tr.ok && tr.error == "budget_exceeded") budgetExhausted_ = true;
-      else if (tr.ok) budgetExhausted_ = false;
-    }
+    ThinkCallResult tr = askModel(req);
     if (!tr.ok) {
       outComplete = false;
       outError = tr.error;
-      retry_ = std::max(retry_, retryFor(tr.error));
       return false;
     }
     ClassifierVerdict cv = parseClassifierVerdict(tr.content);
     if (!cv.parsed) {
       outComplete = false;
+      unclear_ = true;
       if (tr.content.empty() && tr.finishReason == "length") {
         logActivity("stage2 empty reply (hit max_tokens — disable model "
                     "reasoning/thinking?) on " + safeLabel);
@@ -1007,20 +1112,14 @@ bool ContentMonitor::classifyVisionImage(
   json::object req;
   req["messages"] = std::move(msgs);
 
-  ThinkCallResult tr = backend_->think(json::serialize(req), /*maxOut=*/256);
-  {
-    std::lock_guard<std::mutex> lk(mu_);
-    ++llmCallsCount_;
-    if (!tr.ok && tr.error == "budget_exceeded") budgetExhausted_ = true;
-    else if (tr.ok) budgetExhausted_ = false;
-  }
+  ThinkCallResult tr = askModel(req);
   if (!tr.ok) {
     outError = tr.error;
-    retry_ = std::max(retry_, retryFor(tr.error));
     return false;
   }
   ClassifierVerdict cv = parseClassifierVerdict(tr.content);
   if (!cv.parsed) {
+    unclear_ = true;
     outError = (tr.content.empty() && tr.finishReason == "length")
                    ? "empty vision reply (hit max_tokens — disable model reasoning/thinking?)"
                    : "unparseable vision reply";
@@ -1055,10 +1154,10 @@ std::string ContentMonitor::applyAction(const ScanCtx& ctx, uint32_t score,
   // another person can take the path. The verdict is about the bytes that the
   // model saw. New bytes are in the bag, because each write puts them there.
   // A file over 64 MiB has no hash, and a kv store changes all the time.
-  const bool ifSame = ctx.flat && !ctx.sha.empty();
+  // Of a file that the operator released, only a sha256_block rule comes here.
+  const std::string same = ctx.flat ? ctx.sha : std::string();
   if (ctx.action == "delete") {
-    if (ifSame ? backend_->fileDeleteIfSame(ctx.path, ctx.sha)
-               : backend_->fileDelete(ctx.path)) {
+    if (backend_->fileDeleteIfSame(ctx.path, same, ctx.released)) {
       {
         std::lock_guard<std::mutex> lk(mu_);
         ++deletedCount_;
@@ -1068,9 +1167,8 @@ std::string ContentMonitor::applyAction(const ScanCtx& ctx, uint32_t score,
       return "delete";
     }
   } else if (ctx.action == "quarantine") {
-    if (ifSame ? backend_->fileQuarantineIfSame(ctx.path, ctx.sha, reason,
-                                                category)
-               : backend_->fileQuarantine(ctx.path, reason, category)) {
+    if (backend_->fileQuarantineIfSame(ctx.path, same, ctx.released, reason,
+                                       category)) {
       {
         std::lock_guard<std::mutex> lk(mu_);
         ++quarantinedCount_;
@@ -1097,7 +1195,7 @@ ScanRecord ContentMonitor::finishScan(ScanRecord rec) {
   // A new policy sets policy_ and then empties the cache. This scan can have put
   // its verdict of the old policy into the cache after that.
   if (policyChanged) stage0_.forgetCached(rec.sha256);
-  appendAuditLog(rec);
+  if (retry_ != Retry::kBudget) appendAuditLog(rec);   // else it has no result yet
   flushVerdictCache(/*force=*/false);
   notifyChanged();
   return rec;
@@ -1147,7 +1245,7 @@ bool ContentMonitor::scanImage(const ScanCtx& ctx, const Stage0Result& s0,
     rec.stage = "error";
     rec.actionTaken = "skip";
     rec.reason = "vision call failed: " + err;
-    logActivity("stage2_vision error on " + ctx.path + ": " + err);
+    logModelError("stage2_vision error on " + ctx.path + ": " + err);
     return true;
   }
   if (phashHit) {
@@ -1212,7 +1310,7 @@ bool ContentMonitor::scanVideo(const ScanCtx& ctx, const Stage0Result& s0,
     rec.stage = "error";
     rec.actionTaken = "skip";
     rec.reason = "video vision failed: " + err;
-    logActivity("stage2_video error on " + ctx.path + ": " + err);
+    logModelError("stage2_video error on " + ctx.path + ": " + err);
     return true;
   }
   rec.stage = "stage2_video";
@@ -1595,7 +1693,7 @@ void ContentMonitor::scanTextPayload(const ScanCtx& ctx,
     rec.stage = "error";
     rec.actionTaken = "skip";
     rec.reason = "think call failed: " + textErr;
-    logActivity("stage2 error on " + ctx.path + ": " + textErr);
+    logModelError("stage2 error on " + ctx.path + ": " + textErr);
     return;
   }
   rec.stage = "stage2";
@@ -1623,6 +1721,8 @@ ScanRecord ContentMonitor::scanFileNow(const std::string& path) {
   rec.tsSec = unixNowSec();
   rec.path = path;
   retry_ = Retry::kNo;
+  scanTokens_ = 0;
+  unclear_ = false;
 
   if (!detail::zoneAllowed(cfg_.zones, path)) {
     rec.stage = "skip";
@@ -1651,6 +1751,7 @@ ScanRecord ContentMonitor::scanFileNow(const std::string& path) {
   uint8_t fileType = 0;
   if (!backend_->fileRead(path, kMaxExtractorBytes, data, ctx.totalSize, ctx.sha,
                           fileType)) {
+    unclear_ = true;
     rec.stage = "error";
     rec.actionTaken = "skip";
     rec.reason = "file disappeared or unreadable";
@@ -1658,9 +1759,12 @@ ScanRecord ContentMonitor::scanFileNow(const std::string& path) {
   }
   rec.sha256 = ctx.sha;
   ctx.flat = (fileType == kFileTypeFlat);
+  // After the bytes, so that an old release does not count for new bytes.
+  ctx.released = backend_->fileReleased(path);
 
-  // KV store: run Stage-0 on serialized key/value text, check cache, then Stage-2 text.
-  if (fileType == 1) {
+  // KV store of a kv file or of a service: run Stage-0 on serialized key/value text,
+  // check cache, then Stage-2 text.
+  if (isKvBacked(fileType)) {
     rec.fileKind = "kv_store";
     if (data.empty()) {
       {
@@ -1674,7 +1778,8 @@ ScanRecord ContentMonitor::scanFileNow(const std::string& path) {
       return finishScan(std::move(rec));
     }
     Stage0Result s0 = stage0_.evaluate(path, ctx.sha, data, data.size(),
-                                       /*forceTextScan=*/true, ctx.threshold);
+                                       /*forceTextScan=*/true, ctx.threshold,
+                                       ctx.released);
     if (s0.decision == Stage0Result::kClean) {
       {
         std::lock_guard<std::mutex> lk(mu_);
@@ -1721,7 +1826,8 @@ ScanRecord ContentMonitor::scanFileNow(const std::string& path) {
   ces::Bytes sample(data.begin(),
                     data.begin() + std::min<size_t>(data.size(), ctx.maxScanBytes));
   Stage0Result s0 = stage0_.evaluate(path, ctx.sha, sample, ctx.totalSize,
-                                     /*forceTextScan=*/false, ctx.threshold);
+                                     /*forceTextScan=*/false, ctx.threshold,
+                                     ctx.released);
   rec.fileKind = s0.fileKind;
 
   if (s0.decision == Stage0Result::kClean) {

@@ -776,11 +776,22 @@ struct Sidecar {
   std::string quarantine_reason;
   std::string quarantine_category;
   uint64_t quarantined_us = 0;
+  // The marks of the moderator. checked_us is the time of the check of the present
+  // content, and 0 means that no check saw it. `released`: FileHandler::isReleased.
+  uint64_t checked_us = 0;
+  bool released = false;
   // Server-enforced ownerless CAS / signed-head metadata.
   bool sealed_cas = false;
   uint64_t head_seq_ms = 0;
   std::array<uint8_t, 32> head_sha256{};
 };
+
+// The file gets new content. Each operation that changes the bytes of a file calls
+// this before it writes the sidecar. A new sidecar has no marks.
+void markContentChanged(Sidecar& sc) {
+  sc.checked_us = 0;
+  if (sc.type == kFileTypeFlat) sc.released = false;
+}
 
 bool isNonZero32(const std::array<uint8_t, 32>& a) {
   for (auto b : a) if (b != 0) return true;
@@ -1078,6 +1089,9 @@ bool writeSidecar(const std::filesystem::path& path, const Sidecar& s) {
     tbl.insert_or_assign("quarantined_us",
                          static_cast<int64_t>(s.quarantined_us));
   }
+  if (s.checked_us > 0)
+    tbl.insert_or_assign("checked_us", static_cast<int64_t>(s.checked_us));
+  if (s.released) tbl.insert_or_assign("released", true);
   if (s.sealed_cas) {
     tbl.insert_or_assign("sealed_cas", true);
   }
@@ -1207,6 +1221,9 @@ bool readSidecar(const std::filesystem::path& path, Sidecar& s) {
     getStr("quarantine_category", s.quarantine_category);
     getU64("quarantined_us", s.quarantined_us);
   }
+  s.checked_us = 0;
+  getU64("checked_us", s.checked_us);
+  s.released = tbl["released"].value_or<bool>(false);
   s.sealed_cas = tbl["sealed_cas"].value_or<bool>(false);
   s.head_seq_ms = 0;
   s.head_sha256.fill(0);
@@ -2426,6 +2443,7 @@ WriteOutcome writeCore(CesServer* server, const std::string& name,
     if (!readSidecar(sPath, sc2)) return { CES_ERROR_INTERNAL, 0 };
     sc2.modified_us = std::max(sc2.modified_us + 1, getMicrosSinceEpoch());
     sc2.program_hash.fill(0);
+    markContentChanged(sc2);
     if (!writeSidecar(sPath, sc2)) return { CES_ERROR_INTERNAL, 0 };
     notifyFileEvent(server, "write", name, sc2.size,
                     hexOf(sc2.owner_pubkey.data(), sc2.owner_pubkey.size()));
@@ -3191,6 +3209,7 @@ AppendOutcome appendCore(CesServer* server, const std::string& name,
               server->fileHandler()->rentIndex());
   sc2.modified_us = std::max(sc2.modified_us + 1, getMicrosSinceEpoch());
   sc2.program_hash.fill(0);
+  markContentChanged(sc2);
   if (!writeSidecar(sPath, sc2)) return fail();
   if (!serverZone) {
     std::lock_guard lk(server->fileHandler()->storeMetaMutex_);
@@ -3331,6 +3350,7 @@ ResizeOutcome resizeCore(CesServer* server, const std::string& name,
               server->fileHandler()->rentIndex());
   sc2.modified_us = std::max(sc2.modified_us + 1, getMicrosSinceEpoch());
   sc2.program_hash.fill(0);
+  markContentChanged(sc2);
   if (!writeSidecar(sPath, sc2)) {
     if (bytesDelta > 0) std::filesystem::resize_file(cPath, sc.size, ec);
     return { CES_ERROR_INTERNAL, 0, 0 };
@@ -3608,6 +3628,12 @@ KvPutOutcome kvPutCore(CesServer* server, const std::string& name,
     cellBalance = addAmounts(cellBalance, deposit);
     logkv::Bytes nv = kvCellBuild(cellBalance, lastCharged,
         reinterpret_cast<const char*>(value.data()), value.size());
+    // The first change after a check takes the mark away. The next puts find none, and
+    // write no sidecar for it.
+    if (Sidecar cur{}; sc.checked_us != 0 && readSidecar(sPath, cur)) {
+      markContentChanged(cur);
+      writeSidecar(sPath, cur);
+    }
     st->update(k, nv);
     st->flush(true);
     live = kvOnMutationLocked(server, cfg.cesFileStoreDir, name, st, storedDelta);
@@ -5853,6 +5879,8 @@ AdminFileInfo sidecarToAdminInfo(const Sidecar& s) {
   info.quarantineReason = s.quarantine_reason;
   info.quarantineCategory = s.quarantine_category;
   info.quarantinedUs = s.quarantined_us;
+  info.checkedUs = s.checked_us;
+  info.released = s.released;
   return info;
 }
 
@@ -6326,9 +6354,37 @@ bool FileHandler::auditReadPublicFile(
   return true;
 }
 
+bool FileHandler::isReleased(const std::string& name) {
+  Sidecar sc{};
+  return server_ && isValidPublicAuditPath(name) &&
+         readSidecar(resolveSidecarPath(server_->_config().cesFileStoreDir, name), sc) &&
+         sc.released;
+}
+
+bool FileHandler::markChecked(const std::string& name,
+                              std::function<bool()> unchanged) {
+  if (!server_ || !isValidPublicAuditPath(name)) return false;
+  const std::string dir = server_->_config().cesFileStoreDir;
+  if (dir.empty()) return false;
+  // A flat file tells its change under the path guard, and a store in the same task
+  // of rpcTaskIO_ that changes it. So `unchanged` knows each change before this one.
+  return runSerializedOnRpcTask(
+      server_, stopped_,
+      [this, dir, name, unchanged = std::move(unchanged)]() -> bool {
+        SealPathGuard pathGuard(this, name, /*acquire=*/false);
+        if (!pathGuard.tryAcquireWait(8, 25)) return false;
+        auto sPath = resolveSidecarPath(dir, name);
+        Sidecar sc{};
+        if (!readSidecar(sPath, sc) || sc.quarantined || !unchanged()) return false;
+        sc.checked_us = getMicrosSinceEpoch();
+        return writeSidecar(sPath, sc);
+      });
+}
+
 bool FileHandler::quarantineFile(const std::string& name,
                                  const std::string& reason,
-                                 const std::string& category) {
+                                 const std::string& category,
+                                 bool evenReleased) {
   if (!server_ || validateCesFileName(name) != CES_OK) return false;
   // Hard invariant: never quarantine /s/ server files or /m/ private mail.
   if (isServerZone(name) || isMailZone(name)) return false;
@@ -6339,11 +6395,12 @@ bool FileHandler::quarantineFile(const std::string& name,
     if (!pathGuard.tryAcquireWait(8, 25)) return false;
     auto sPath = resolveSidecarPath(dir, name);
     Sidecar sc{};
-    if (!readSidecar(sPath, sc)) return false;
+    if (!readSidecar(sPath, sc) || (sc.released && !evenReleased)) return false;
     sc.quarantined = true;
     sc.quarantine_reason = truncateUtf8Copy(reason, 512);
     sc.quarantine_category = truncateUtf8Copy(category, 64);
     sc.quarantined_us = getMicrosSinceEpoch();
+    sc.released = false;
     if (!writeSidecar(sPath, sc)) return false;
     {
       std::lock_guard lk(quarantineIndexMutex_);
@@ -6364,7 +6421,8 @@ bool FileHandler::quarantineFileIfMatch(const std::string& name,
                                         const std::string& expectedOwnerHex,
                                         const std::string& expectedSha256Hex,
                                         const std::string& reason,
-                                        const std::string& category) {
+                                        const std::string& category,
+                                        bool evenReleased) {
   if (!server_ || !isValidPublicAuditPath(name)) return false;
   if (expectedOwnerHex.empty() || expectedSha256Hex.empty()) return false;
   const std::string dir = server_->_config().cesFileStoreDir;
@@ -6429,12 +6487,13 @@ bool FileHandler::quarantineFileIfMatch(const std::string& name,
   return runSerializedOnRpcTask(
       server_, stopped_,
       [this, dir, name, expectedOwnerHex, expectedSha256Hex, reason, category,
-       expStamp, expKvGen, expOwner, expProg, isKv, expType]() -> bool {
+       expStamp, expKvGen, expOwner, expProg, isKv, expType, evenReleased]() -> bool {
         SealPathGuard pathGuard(this, name, /*acquire=*/false);
         if (!pathGuard.tryAcquireWait(8, 25)) return false;
         auto sPath = resolveSidecarPath(dir, name);
         Sidecar sc{};
         if (!readSidecar(sPath, sc) || sc.quarantined) return false;
+        if (sc.released && !evenReleased) return false;
         if (sc.type != expType || sc.owner_pubkey != expOwner ||
             sc.program_pubkey != expProg) {
           return false;
@@ -6457,6 +6516,7 @@ bool FileHandler::quarantineFileIfMatch(const std::string& name,
         sc.quarantine_reason = truncateUtf8Copy(reason, 512);
         sc.quarantine_category = truncateUtf8Copy(category, 64);
         sc.quarantined_us = getMicrosSinceEpoch();
+        sc.released = false;
         if (!writeSidecar(sPath, sc)) return false;
         {
           std::lock_guard lk(quarantineIndexMutex_);
@@ -6511,6 +6571,8 @@ bool FileHandler::unquarantineFile(const std::string& name) {
     sc.quarantine_reason.clear();
     sc.quarantine_category.clear();
     sc.quarantined_us = 0;
+    sc.released = true;
+    sc.checked_us = getMicrosSinceEpoch();   // the operator looked at it
     if (!writeSidecar(sPath, sc)) return false;
     {
       std::lock_guard lk(quarantineIndexMutex_);
@@ -6524,7 +6586,7 @@ bool FileHandler::unquarantineFile(const std::string& name) {
   });
 }
 
-bool FileHandler::adminDeleteFile(const std::string& name) {
+bool FileHandler::adminDeleteFile(const std::string& name, bool evenReleased) {
   if (!server_ || validateCesFileName(name) != CES_OK) return false;
   // Hard invariant: never admin-delete /s/ server files or /m/ private mail.
   if (isServerZone(name) || isMailZone(name)) return false;
@@ -6534,7 +6596,7 @@ bool FileHandler::adminDeleteFile(const std::string& name) {
     auto sPath = resolveSidecarPath(dir, name);
     auto cPath = resolveContentPath(dir, name);
     Sidecar sc{};
-    if (!readSidecar(sPath, sc)) return false;
+    if (!readSidecar(sPath, sc) || (sc.released && !evenReleased)) return false;
     uint64_t size = sc.size;
     std::string ownerHex = hexOf(sc.owner_pubkey.data(), sc.owner_pubkey.size());
     // Refund any remaining prepaid rent balance from the file's program account
@@ -6574,7 +6636,8 @@ bool FileHandler::adminDeleteFile(const std::string& name) {
 
 bool FileHandler::adminDeleteFileIfMatch(const std::string& name,
                                          const std::string& expectedOwnerHex,
-                                         const std::string& expectedSha256Hex) {
+                                         const std::string& expectedSha256Hex,
+                                         bool evenReleased) {
   if (!server_ || !isValidPublicAuditPath(name)) return false;
   if (expectedOwnerHex.empty() || expectedSha256Hex.empty()) return false;
   const std::string dir = server_->_config().cesFileStoreDir;
@@ -6635,11 +6698,12 @@ bool FileHandler::adminDeleteFileIfMatch(const std::string& name,
   return runSerializedOnRpcTask(
       server_, stopped_,
       [this, dir, name, expectedOwnerHex, expectedSha256Hex, expStamp,
-       expKvGen, expOwner, expProg, isKv, expType]() -> bool {
+       expKvGen, expOwner, expProg, isKv, expType, evenReleased]() -> bool {
         auto sPath = resolveSidecarPath(dir, name);
         auto cPath = resolveContentPath(dir, name);
         Sidecar sc{};
         if (!readSidecar(sPath, sc) || sc.quarantined) return false;
+        if (sc.released && !evenReleased) return false;
         if (sc.type != expType || sc.owner_pubkey != expOwner ||
             sc.program_pubkey != expProg) {
           return false;
@@ -7111,6 +7175,7 @@ void FileHandler::startupReconcile() {
                   s.head_sha256 = shaH;
                   // A cache that has the old text looks at the size and the time.
                   s.modified_us = std::max(s.modified_us + 1, getMicrosSinceEpoch());
+                  markContentChanged(s);
                   writeSidecar(sp, s);
                 }
               }

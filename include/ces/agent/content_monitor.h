@@ -70,18 +70,26 @@ class AgentBackend {
                               const std::string& reason,
                               const std::string& category) = 0;
   virtual bool fileDelete(const std::string& name) = 0;
-  // The same two, but only while the flat file still has the bytes with this
-  // hash. The default is for a backend whose files do not change.
+  // The same two, for a verdict. The file must still have the bytes with this hash
+  // (empty: a store, or a file that is too large for one). A release by the operator
+  // that the check did not know (`released`) stops them. The default is for a backend
+  // whose files do not change.
   virtual bool fileQuarantineIfSame(const std::string& name,
                                     const std::string& /*sha256Hex*/,
+                                    bool /*released*/,
                                     const std::string& reason,
                                     const std::string& category) {
     return fileQuarantine(name, reason, category);
   }
   virtual bool fileDeleteIfSame(const std::string& name,
-                                const std::string& /*sha256Hex*/) {
+                                const std::string& /*sha256Hex*/,
+                                bool /*released*/) {
     return fileDelete(name);
   }
+  // FileHandler::isReleased and FileHandler::markChecked.
+  virtual bool fileReleased(const std::string& /*name*/) { return false; }
+  virtual void fileMarkChecked(const std::string& /*name*/,
+                               std::function<bool()> /*unchanged*/) {}
 };
 
 struct ContentMonitorConfig {
@@ -153,12 +161,14 @@ class ContentMonitor {
 
   // Add/refresh one path in the deduplicated pending audit bag with a short
   // write debounce (capped so continuous trickle writes cannot starve auditing).
+  // A path that was checked a moment ago rests first (see PendingScan).
   void enqueueFile(const std::string& path, uint32_t debounceMs);
   // Scan one file synchronously (used by worker thread & unit tests).
   ScanRecord scanFileNow(const std::string& path);
-  // Add every non-quarantined file in configured zones to the pending bag.
-  size_t enqueueBacklog();
-  // Number of deduplicated files currently waiting in the pending bag.
+  // "Scan now": add every non-quarantined file in configured zones to the pending
+  // bag. A restart goes on with the files that this did not reach.
+  size_t enqueueBacklog() { return enqueueStored(/*scanNow=*/true); }
+  // Number of deduplicated files whose content waits for a check.
   size_t pendingCount() const;
   // Called when an operator releases a quarantined file so it isn't
   // immediately re-quarantined on future scans.
@@ -196,6 +206,13 @@ class ContentMonitor {
   void _testSetDebounce(uint32_t ms) { debounceMs_ = ms; }
   // Test helper: pop one ready path uniformly at random from the pending bag.
   std::string _testPickNextPending();
+  // Test hook: one turn of the worker, on the caller's thread. Gives the path that it
+  // checked, or "" when no file is ready.
+  std::string _testCheckNext();
+  // Test hook: move the clock of the bag on.
+  void _testAdvanceClock(std::chrono::seconds by) { testClockSecs_ += by.count(); }
+  // Test hook: the worker looked for the files in the store that need a check.
+  bool _testStoreListed() const { return storeListed_.load(); }
   std::string _testControlSystemPrompt() const { return buildControlSystemPrompt(); }
 
  private:
@@ -214,6 +231,7 @@ class ContentMonitor {
     bool visionEnabled = true;
     uint64_t totalSize = 0;
     bool flat = false;   // a flat file: `sha` is the hash of all its bytes
+    bool released = false;   // the operator released the file
   };
 
   // Per-format Data-Plane scanners (return true if handled; false falls back to text).
@@ -248,12 +266,15 @@ class ContentMonitor {
                           const std::string& reason);
   // What to do with a file after a model call failed with `err`.
   enum class Retry : uint8_t {
-    kNo,       // the same file fails again, there is no model, or a stop
-    kNextDay,  // the budget of the day is used
-    kLater     // the model does not answer
+    kNo,      // the same file fails again, there is no model, or a stop
+    kBudget,  // the file waits for its turn at the model
+    kLater    // the model does not answer
   };
   Retry retryFor(const std::string& err) const;
-  void requeueAfter(const std::string& path, std::chrono::seconds wait);
+  // One call of the model for the scan that runs now.
+  ThinkCallResult askModel(const boost::json::object& req);
+  // A file that waits for its turn is no news, so this logs only the other errors.
+  void logModelError(const std::string& msg);
   ScanRecord finishScan(ScanRecord rec);
 
   void loadPersistentState();
@@ -302,25 +323,60 @@ class ContentMonitor {
   std::chrono::steady_clock::time_point lastCacheFlush_{};
   mutable std::mutex queueMu_;
   std::condition_variable queueCv_;
+  // A path in the bag. Its content waits for a check, or the path rests after one. The
+  // rules, the hashes and the virus scanner cost no tokens, so they see new content
+  // after about a minute. The model rests longer: one path gets about a twentieth of
+  // the daily budget. The rests are random, so nobody knows the time of a check.
   struct PendingScan {
-    std::chrono::steady_clock::time_point firstSeen;
-    std::chrono::steady_clock::time_point readyAt;
+    using Time = std::chrono::steady_clock::time_point;
+    bool changed = false;      // the content has no verdict
+    bool asked = false;        // by "Scan now": the pace of the budget does not hold it
+    bool needsModel = false;   // the free checks saw this content, the model did not
+    Time firstWrite{};         // of a burst of writes
+    Time readyAt{};            // the next check
+    Time restUntil{};          // no check of the path before
+    Time modelAt{};            // no model call for the path before
   };
   // Deduplicated pending audit bag: next ready entry is chosen uniformly at
   // random so an upload burst cannot bury malicious content at the tail.
   std::map<std::string, PendingScan> pendingScans_;
   std::mt19937_64 rng_;
-  // Used by the thread that scans: the failure of the scan that runs now, and
-  // how many times each waiting file failed.
+  // Used by the thread that scans, for the scan that runs now, and how many times each
+  // waiting file failed.
   Retry retry_ = Retry::kNo;
+  uint64_t scanTokens_ = 0;
+  bool unclear_ = false;       // no verdict: an unreadable file, or a reply without one
+  bool modelAllowed_ = true;   // false: the path or the budget rests
+  bool scanAsked_ = false;     // by "Scan now"
   std::map<std::string, uint32_t> retries_;
+  std::atomic<bool> storeListed_{false};
+  std::atomic<int64_t> testClockSecs_{0};   // _testAdvanceClock
   std::thread workerThread_;
 
-  // Pick and erase one ready path uniformly at random (queueMu_ held).
+  // One moment of the bag: the time, whether the day has tokens left, and whether
+  // they are on the pace of the day.
+  struct Moment {
+    std::chrono::steady_clock::time_point now;
+    bool budget = false;
+    bool pace = false;
+  };
+  std::chrono::steady_clock::time_point bagNow() const {
+    return std::chrono::steady_clock::now() + std::chrono::seconds(testClockSecs_.load());
+  }
+  Moment moment() const { return {bagNow(), budget_->allow(), budget_->onPace()}; }
+  static bool isReady(const PendingScan& e, const Moment& m);
+
+  // Put the files of the store that need a check into the bag: all of them for "Scan
+  // now", and else the ones whose content no check saw, or not since the last "Scan
+  // now". Gives how many did not wait already.
+  size_t enqueueStored(bool scanNow);
+  // Pick one ready path uniformly at random (queueMu_ held). It stays in the bag, so a
+  // write during the check shows there. Drops the paths whose rest is over.
   // Sets `nextReadyOut` to the earliest future readyAt when none are ready yet.
   std::string pickReadyPendingLocked(
-      std::chrono::steady_clock::time_point now,
       std::chrono::steady_clock::time_point* nextReadyOut);
+  // Check a picked path, mark its content in the store, and let the path rest.
+  void checkPicked(const std::string& path);
 };
 
 }  // namespace ces::agent

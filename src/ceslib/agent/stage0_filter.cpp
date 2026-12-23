@@ -185,6 +185,7 @@ bool Stage0Filter::loadFile(const std::string& path) {
     persistedThreshold_ =
         static_cast<uint32_t>(std::clamp<int64_t>(val, 0, 1000));
   }
+  scanAskedUs_ = detail::jU64(o, "scan_asked_us");
   rules_.clear();
   if (const auto* arr = o.if_contains("rules"); arr && arr->is_array()) {
     for (const auto& item : arr->as_array()) {
@@ -245,7 +246,7 @@ Stage0Result Stage0Filter::evaluate(const std::string& name,
                                     const ces::Bytes& sample,
                                     uint64_t totalSize,
                                     bool forceTextScan,
-                                    uint32_t threshold) const {
+                                    uint32_t threshold, bool released) const {
   Stage0Result res;
   res.fileKind = detectFileKind(name, sample);
   if (totalSize == 0 || sample.empty()) {
@@ -273,7 +274,7 @@ Stage0Result Stage0Filter::evaluate(const std::string& name,
 
   // Explicit precedence:
   //   1. sha256_block (highest priority blocklist)
-  //   2. sha256_allow (operator-released allowlist overrides EICAR/heuristics)
+  //   2. a release by the operator, sha256_allow (both override EICAR/heuristics)
   //   3. builtin:eicar
   //   4. path_prefix_allow
   //   5. custom mime_flag / keyword_flag
@@ -298,6 +299,12 @@ Stage0Result Stage0Filter::evaluate(const std::string& name,
         return res;
       }
     }
+  }
+  if (released) {
+    res.decision = Stage0Result::kClean;
+    res.reason = "Released by operator";
+    res.matchedRule = "builtin:released";
+    return res;
   }
 
   if (scanText && scanBuf.find(kEicarTestString) != std::string::npos) {
@@ -809,6 +816,16 @@ void Stage0Filter::setPersistedThreshold(uint32_t threshold) {
   persistedThreshold_ = std::min<uint32_t>(threshold, 1000u);
 }
 
+uint64_t Stage0Filter::scanAskedUs() const {
+  std::lock_guard<std::mutex> lk(mu_);
+  return scanAskedUs_;
+}
+
+void Stage0Filter::setScanAskedUs(uint64_t us) {
+  std::lock_guard<std::mutex> lk(mu_);
+  scanAskedUs_ = us;
+}
+
 json::object Stage0Filter::controlSummaryJson() const {
   std::lock_guard<std::mutex> lk(mu_);
   json::object o;
@@ -835,6 +852,7 @@ json::object Stage0Filter::diskJsonLocked() const {
   json::object o;
   o["flag_public_executables"] = flagPublicExecutables_;
   if (persistedThreshold_) o["score_threshold"] = *persistedThreshold_;
+  if (scanAskedUs_ > 0) o["scan_asked_us"] = scanAskedUs_;
   json::array arr;
   for (const auto& r : rules_) {
     json::object ro;

@@ -866,7 +866,8 @@ std::string buildFileStat(CesServer& s, const std::string& path) {
       << ",\"fileBalance\":" << f.fileBalance
       << ",\"pricePerKb\":" << f.pricePerKb
       << ",\"createdUs\":" << f.createdUs
-      << ",\"modifiedUs\":" << f.modifiedUs;
+      << ",\"modifiedUs\":" << f.modifiedUs
+      << ",\"released\":" << (s.fileHandler()->isReleased(path) ? "true" : "false");
   }
   o << "}";
   return o.str();
@@ -1521,8 +1522,9 @@ void WebAdminSession::route(const std::string& method, const std::string& path,
         respondJson("{\"ok\":false,\"error\":\"name missing\"}");
         return;
       }
-      if (action != "release" && action != "delete") {
-        respondJson("{\"ok\":false,\"error\":\"action must be release or delete\"}");
+      if (action != "release" && action != "delete" && action != "quarantine") {
+        respondJson("{\"ok\":false,\"error\":"
+                    "\"action must be release, delete or quarantine\"}");
         return;
       }
       runAsync([&server = server_, &admin = admin_, name, action]() -> std::string {
@@ -1546,6 +1548,9 @@ void WebAdminSession::route(const std::string& method, const std::string& path,
             if (auto* ah = server.auditHandler()) ah->onOperatorRelease(name);
           }
           ok = fh->unquarantineFile(name);
+        } else if (action == "quarantine") {
+          // It also ends the release of a store.
+          ok = fh->quarantineFile(name, "Hidden by the operator", "policy");
         } else {
           ok = fh->adminDeleteFile(name);
         }
@@ -3291,7 +3296,9 @@ async function lookupFile(){const p=$('#fileLookupPath').value.trim();if(!p){toa
       <tr><td>file_balance</td><td class="num">${fmtCredits(f.fileBalance)}</td></tr>
       <tr><td>price / KB</td><td class="num">${fmtCredits(f.pricePerKb)}</td></tr>
       <tr><td>created</td><td class="muted">${ago(Math.floor(f.createdUs/1e6))}</td></tr>
-      <tr><td>modified</td><td class="muted">${ago(Math.floor(f.modifiedUs/1e6))}</td></tr></table>`;
+      <tr><td>modified</td><td class="muted">${ago(Math.floor(f.modifiedUs/1e6))}</td></tr>
+      ${f.released?'<tr><td>released by the operator</td><td>yes</td></tr>':''}</table>`+
+      (p.startsWith('/s/')?'':`<button class="danger sm" style="margin-top:8px" onclick="fileQuarAct('${jsq(p)}','quarantine','lookupFile')">Quarantine</button>`);
   }catch(err){toast('lookup failed','err');}}
 
 /* billing */
@@ -3741,7 +3748,8 @@ async function fileQuarAct(name,action,after){
   if(action==='delete'&&!confirm('Permanently delete '+name+'?'))return;
   try{
     const r=await post('/api/file_quarantine_action',{name,action});
-    toast(r.ok?(action==='release'?'file released':'file deleted'):(r.error||'failed'),r.ok?'ok':'err');
+    const done={release:'file released',delete:'file deleted',quarantine:'file in quarantine'};
+    toast(r.ok?done[action]:(r.error||'failed'),r.ok?'ok':'err');
     if(after==='loadFile')loadFile();
     else if(after==='lookupFile')lookupFile();
     else if(!wsOk)loadAgents();

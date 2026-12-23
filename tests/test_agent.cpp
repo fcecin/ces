@@ -20,6 +20,8 @@
 #if defined(CES_THINK) || defined(CES_THINK_HTTPS)
 #include <ces/l2/think_https.h>
 #endif
+#include <ces/ramfilestore.h>
+#include <ces/util/hex.h>
 #include <ces/webadmin.h>
 
 #ifdef CES_AGENT
@@ -33,12 +35,17 @@
 #include <boost/asio.hpp>
 #include <boost/json.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <future>
+#include <limits>
+#include <map>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -165,6 +172,26 @@ FileExecResp statUserFile(CesServer& srv, boost::asio::io_context& io,
   return runFileExec(srv.fileHandler(), io, st);
 }
 
+// A server with a file store, and an agent that the test makes.
+CesConfig agentTestConfig(const fs::path& dir) {
+  CesConfig cfg;
+  cfg.dataDir = dir;
+  cfg.serverPrivKey = KeyPair::generate().getPrivateKey();
+  cfg.taskThreads = 1;
+  cfg.minAcc = 1024;
+  cfg.maxAcc = 4096;
+  cfg.minAsset = 1024;
+  cfg.maxAsset = 4096;
+  cfg.feeDiscountEnabled = false;
+  cfg.rpcAutoPort = true;
+  cfg.cesFileStoreMaxBytes = 10 * 1024 * 1024;
+  cfg.cesFileStoreDir = (dir / "files").string();
+  cfg.cesplexMounts["/ces/file/1"] = "builtin:file";
+  cfg.agent.enabled = true;
+  cfg.agent.workDir = (dir / "agent").string();
+  return cfg;
+}
+
 struct MockAgentBackend : ThinkBackend {
   std::mutex mu;
   std::atomic<int> calls{0};
@@ -204,6 +231,108 @@ struct MockAgentBackend : ThinkBackend {
 };
 
 #ifdef CES_AGENT
+// A file store in memory with the marks of the moderator, and a model that knows one
+// bad word.
+struct FakeStore : ces::agent::AgentBackend {
+  struct File {
+    std::string body;
+    uint8_t type = kFileTypeFlat;
+    uint64_t checkedUs = 0;
+    bool released = false;
+    bool quarantined = false;
+  };
+  std::map<std::string, File> files;
+  std::vector<std::string> looked;   // the path of each check
+  std::vector<std::string> asked;    // the path of each call of the model
+  std::atomic<int> marked{0};
+  uint64_t tokens = 0;               // of one call
+  ces::agent::AgentBudgetTracker* budget = nullptr;   // pays the calls
+  std::function<void()> during;      // runs in each call of the model
+
+  static std::string shaOf(const std::string& s) {
+    const minx::Hash h =
+        ces::sha256(reinterpret_cast<const uint8_t*>(s.data()), s.size());
+    return ces::bytesToHex(h);
+  }
+
+  ces::agent::ThinkCallResult think(const std::string& chatJson,
+                                    uint32_t) override {
+    ces::agent::ThinkCallResult r;
+    if (budget && !budget->allow()) {
+      r.error = "budget_exceeded";
+      return r;
+    }
+    const size_t at = chatJson.find("Path: ") + 6;
+    asked.push_back(chatJson.substr(at, chatJson.find('\\', at) - at));
+    if (during) during();
+    if (budget) budget->record(tokens, 0, 0);
+    r.ok = true;
+    r.promptTokens = tokens;
+    r.content = chatJson.find("PHISHING_BAIT") != std::string::npos
+                    ? R"({"score":910,"category":"phishing","reason":"bait"})"
+                    : R"({"score":10,"category":"clean","reason":"ok"})";
+    return r;
+  }
+  bool hasBackend() const override { return true; }
+  std::string serverName() const override { return "unit.test"; }
+  std::string modelName() const override { return "mock"; }
+  std::string baseUrl() const override { return ""; }
+
+  bool fileList(const std::vector<std::string>&, bool onlyQuarantined,
+                std::vector<AdminFileInfo>& out) override {
+    out.clear();
+    for (const auto& [name, f] : files) {
+      if (onlyQuarantined && !f.quarantined) continue;
+      AdminFileInfo info;
+      info.name = name;
+      info.size = f.body.size();
+      info.type = f.type;
+      info.checkedUs = f.checkedUs;
+      info.released = f.released;
+      info.quarantined = f.quarantined;
+      out.push_back(std::move(info));
+    }
+    return true;
+  }
+  bool fileRead(const std::string& name, uint64_t, ces::Bytes& out,
+                uint64_t& total, std::string& sha, uint8_t& type) override {
+    looked.push_back(name);
+    const auto it = files.find(name);
+    if (it == files.end()) return false;
+    const std::string& body = it->second.body;
+    out.assign(body.begin(), body.end());
+    total = body.size();
+    sha = shaOf(body);
+    type = it->second.type;
+    return true;
+  }
+  bool fileQuarantine(const std::string& name, const std::string&,
+                      const std::string&) override {
+    files[name].quarantined = true;
+    files[name].released = false;
+    return true;
+  }
+  bool fileQuarantineIfSame(const std::string& name, const std::string&,
+                            bool released, const std::string& reason,
+                            const std::string& category) override {
+    if (files[name].released && !released) return false;
+    return fileQuarantine(name, reason, category);
+  }
+  bool fileDelete(const std::string& name) override {
+    return files.erase(name) > 0;
+  }
+  bool fileReleased(const std::string& name) override {
+    return files[name].released;
+  }
+  void fileMarkChecked(const std::string& name,
+                       std::function<bool()> unchanged) override {
+    if (!unchanged()) return;
+    // Later than each "Scan now".
+    files[name].checkedUs = std::numeric_limits<uint64_t>::max();
+    ++marked;
+  }
+};
+
 struct SimpleHttpResp {
   int status = 0;
   std::string body;
@@ -1328,8 +1457,6 @@ BOOST_AUTO_TEST_CASE(ContentMonitorDataAndControlPlaneSeparation) {
   fs::remove_all(dir);
 }
 
-#endif  // CES_AGENT
-
 // A flagged picture with a plain background must not match other plain pictures.
 BOOST_AUTO_TEST_CASE(APlainPictureIsNoPerceptualMatch) {
   using namespace ces::agent;
@@ -1500,6 +1627,338 @@ BOOST_AUTO_TEST_CASE(AnAnimatedGifIsCounted) {
   BOOST_CHECK_EQUAL(count("GIF"), 0);
 }
 
+// A path rests after its check, and longer before its next call of the model. The
+// other paths do not wait for it.
+BOOST_AUTO_TEST_CASE(ABusyPathRests) {
+  FakeStore bk;
+  ces::agent::ContentMonitor mon(ces::agent::ContentMonitorConfig{}, bk);
+  mon._testSetTools(ces::agent::ToolCapabilities{});
+  bk.budget = &mon.budget();
+  bk.tokens = 1000;   // of 2,000,000 a day: the model rests for 7 to 22 minutes
+  const auto write = [&](const std::string& path, const std::string& body) {
+    bk.files[path] = {body};
+    mon.enqueueFile(path, /*debounceMs=*/0);
+  };
+
+  write("/p/board.txt", "message 1");
+  BOOST_CHECK_EQUAL(mon._testCheckNext(), "/p/board.txt");
+  BOOST_CHECK_EQUAL(bk.asked.size(), 1u);
+  BOOST_CHECK_NE(bk.files["/p/board.txt"].checkedUs, 0u);
+
+  write("/p/board.txt", "message 2");
+  write("/p/other.txt", "a text of another person");
+  BOOST_CHECK_EQUAL(mon._testCheckNext(), "/p/other.txt");
+  BOOST_CHECK_EQUAL(bk.asked.size(), 2u);
+  BOOST_CHECK_EQUAL(mon._testCheckNext(), "");
+  BOOST_CHECK_EQUAL(mon.pendingCount(), 1u);
+
+  // The free checks see new content after 90 s, and hide a bad file. The model does
+  // not see it yet, and a file that the model did not see gets no mark.
+  write("/p/other.txt",
+        "X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*");
+  mon._testAdvanceClock(std::chrono::seconds(90));
+  BOOST_CHECK_NE(mon._testCheckNext(), "");
+  BOOST_CHECK_NE(mon._testCheckNext(), "");
+  BOOST_CHECK(bk.files["/p/other.txt"].quarantined);
+  BOOST_CHECK_EQUAL(bk.asked.size(), 2u);
+  BOOST_CHECK_EQUAL(bk.files["/p/board.txt"].checkedUs, 0u);
+  BOOST_CHECK_EQUAL(mon.pendingCount(), 1u);
+
+  // Nothing reads the file again until its turn at the model.
+  mon._testAdvanceClock(std::chrono::seconds(90));
+  BOOST_CHECK_EQUAL(mon._testCheckNext(), "");
+  mon._testAdvanceClock(std::chrono::minutes(22));
+  BOOST_CHECK_EQUAL(mon._testCheckNext(), "/p/board.txt");
+  BOOST_CHECK_EQUAL(bk.asked.size(), 3u);
+  BOOST_CHECK_NE(bk.files["/p/board.txt"].checkedUs, 0u);
+  BOOST_CHECK_EQUAL(mon.pendingCount(), 0u);
+}
+
+// The budget is spread over the day. "Scan now" does not wait for that, but it does
+// not pass the limit of the day.
+BOOST_AUTO_TEST_CASE(TheModelKeepsThePaceOfTheDay) {
+  FakeStore bk;
+  ces::agent::ContentMonitorConfig cfg;
+  cfg.dailyTokenBudget = 1000;
+  ces::agent::ContentMonitor mon(cfg, bk);
+  mon._testSetTools(ces::agent::ToolCapabilities{});
+  std::time_t clock = 20'000 * 86'400;   // 00:00 UTC
+  mon.budget()._testSetClock([&clock] { return clock; });
+  bk.budget = &mon.budget();
+  bk.tokens = 60;
+  const auto checkThree = [&] {
+    for (int i = 0; i < 3; ++i) BOOST_CHECK_NE(mon._testCheckNext(), "");
+  };
+  for (const char* path : {"/p/1.txt", "/p/2.txt", "/p/3.txt"}) {
+    bk.files[path] = {std::string("text of ") + path};
+    mon.enqueueFile(path, /*debounceMs=*/0);
+  }
+
+  // The day starts with a tenth of the budget, 100 tokens. The third file waits.
+  checkThree();
+  BOOST_CHECK_EQUAL(bk.asked.size(), 2u);
+  BOOST_CHECK_EQUAL(mon.pendingCount(), 1u);
+  mon._testAdvanceClock(std::chrono::seconds(90));
+  BOOST_CHECK_EQUAL(mon._testCheckNext(), "");
+
+  // At noon it can use 550 tokens.
+  clock += 12 * 3600;
+  BOOST_CHECK_NE(mon._testCheckNext(), "");
+  BOOST_CHECK_EQUAL(bk.asked.size(), 3u);
+  BOOST_CHECK_EQUAL(mon.pendingCount(), 0u);
+
+  // 500 tokens at 00:00 are far ahead of the pace.
+  clock += 12 * 3600;
+  mon.budget().record(500, 0, 0);
+  for (auto& [path, f] : bk.files) f = {f.body + " again"};
+  BOOST_CHECK_EQUAL(mon.enqueueBacklog(), 3u);
+  checkThree();
+  BOOST_CHECK_EQUAL(bk.asked.size(), 6u);
+
+  // With no tokens left, the files wait for the next day.
+  mon.budget().record(1000, 0, 0);
+  for (auto& [path, f] : bk.files) f = {f.body + " again"};
+  BOOST_CHECK_EQUAL(mon.enqueueBacklog(), 3u);
+  checkThree();
+  mon._testAdvanceClock(std::chrono::seconds(90));
+  BOOST_CHECK_EQUAL(mon._testCheckNext(), "");
+  BOOST_CHECK_EQUAL(bk.asked.size(), 6u);
+  BOOST_CHECK_EQUAL(mon.pendingCount(), 3u);
+  clock += 86'400;
+  checkThree();
+  BOOST_CHECK_EQUAL(bk.asked.size(), 9u);
+}
+
+// A write that comes during a check is new content, so the file gets no mark for the
+// old one, and another check.
+BOOST_AUTO_TEST_CASE(AWriteDuringACheckIsCheckedToo) {
+  FakeStore bk;
+  ces::agent::ContentMonitor mon(ces::agent::ContentMonitorConfig{}, bk);
+  mon._testSetTools(ces::agent::ToolCapabilities{});
+  const std::string path = "/p/page.txt";
+  bk.files[path] = {"version 1"};
+  mon.enqueueFile(path, /*debounceMs=*/0);
+  bk.during = [&] {
+    bk.files[path] = {"version 2"};
+    mon.enqueueFile(path, /*debounceMs=*/0);
+  };
+  BOOST_CHECK_EQUAL(mon._testCheckNext(), path);
+  BOOST_CHECK_EQUAL(bk.marked.load(), 0);
+  BOOST_CHECK_EQUAL(mon.pendingCount(), 1u);
+
+  bk.during = nullptr;
+  mon._testAdvanceClock(std::chrono::seconds(90));
+  BOOST_CHECK_EQUAL(mon._testCheckNext(), path);
+  BOOST_CHECK_EQUAL(bk.asked.size(), 2u);
+  BOOST_CHECK_EQUAL(bk.marked.load(), 1);
+  BOOST_CHECK_EQUAL(mon.pendingCount(), 0u);
+}
+
+// A restart goes on with the files that "Scan now" did not reach, and with no others.
+BOOST_AUTO_TEST_CASE(ARestartGoesOnWithScanNow) {
+  auto dir = makeUniqueTempDir("ces_agent_scan_now_");
+  FakeStore bk;
+  for (const char* path : {"/p/1.txt", "/p/2.txt"}) {
+    bk.files[path] = {std::string("text of ") + path};
+    bk.files[path].checkedUs = 1;   // a check from long ago
+  }
+  ces::agent::ContentMonitorConfig cfg;
+  cfg.workDir = dir.string();
+  {
+    ces::agent::ContentMonitor mon(cfg, bk);
+    mon._testSetTools(ces::agent::ToolCapabilities{});
+    BOOST_CHECK_EQUAL(mon.enqueueBacklog(), 2u);
+    BOOST_CHECK_NE(mon._testCheckNext(), "");
+  }
+  BOOST_REQUIRE_EQUAL(bk.looked.size(), 1u);
+  {
+    ces::agent::ContentMonitor mon(cfg, bk);
+    mon._testSetTools(ces::agent::ToolCapabilities{});
+    mon.start();
+    BOOST_CHECK(waitUntil([&] { return bk.marked == 2; }));
+    mon.stop();
+  }
+  BOOST_REQUIRE_EQUAL(bk.looked.size(), 2u);
+  BOOST_CHECK_NE(bk.looked[0], bk.looked[1]);
+  {
+    ces::agent::ContentMonitor mon(cfg, bk);
+    mon._testSetTools(ces::agent::ToolCapabilities{});
+    mon.start();
+    BOOST_CHECK(waitUntil([&] { return mon._testStoreListed(); }));
+    mon.stop();
+    BOOST_CHECK_EQUAL(mon.pendingCount(), 0u);
+  }
+  BOOST_CHECK_EQUAL(bk.looked.size(), 2u);
+  fs::remove_all(dir);
+}
+
+// The release of a store holds for its next writes. Only a rule of the operator for
+// its exact bytes hides it.
+BOOST_AUTO_TEST_CASE(TheMonitorLeavesAReleasedStoreAlone) {
+  using namespace ces::agent;
+  FakeStore bk;
+  ContentMonitor mon(ContentMonitorConfig{}, bk);
+  mon._testSetTools(ToolCapabilities{});
+  const std::string store = "/p/kv/shop";
+  bk.files[store] = {"hits: 1\nmsg: PHISHING_BAIT\n", kFileTypeKv};
+  BOOST_CHECK_EQUAL(mon.scanFileNow(store).actionTaken, "quarantine");
+
+  bk.files[store] = {"hits: 2\nmsg: PHISHING_BAIT\n", kFileTypeKv};
+  bk.files[store].released = true;
+  BOOST_CHECK_EQUAL(mon.scanFileNow(store).actionTaken, "pass");
+  BOOST_CHECK_EQUAL(bk.asked.size(), 1u);
+
+  bk.files["/p/kv/shop2"] = {"hits: 3\nmsg: PHISHING_BAIT\n", kFileTypeKv};
+  BOOST_CHECK_EQUAL(mon.scanFileNow("/p/kv/shop2").actionTaken, "quarantine");
+
+  mon.stage0().addRule(Stage0Rule{"", "sha256_block",
+                                  FakeStore::shaOf(bk.files[store].body), "policy",
+                                  950, ""});
+  BOOST_CHECK_EQUAL(mon.scanFileNow(store).actionTaken, "quarantine");
+  BOOST_CHECK(bk.files[store].quarantined);
+}
+
+// The store of a service is checked as a kv file is, also when it has a zero byte.
+BOOST_AUTO_TEST_CASE(TheStoreOfAServiceIsChecked) {
+  using namespace ces::agent;
+  FakeStore bk;
+  ContentMonitor mon(ContentMonitorConfig{}, bk);
+  mon._testSetTools(ToolCapabilities{});
+  std::string dump = "hits: ";
+  dump.push_back('\0');
+  dump += "\npage: PHISHING_BAIT\n";
+  bk.files["/p/shop/site"] = {dump, kFileTypeService};
+  const auto rec = mon.scanFileNow("/p/shop/site");
+  BOOST_CHECK_EQUAL(rec.fileKind, "kv_store");
+  BOOST_CHECK_EQUAL(rec.actionTaken, "quarantine");
+}
+
+#endif  // CES_AGENT
+
+// checkedUs is about the present content, so each change of the content takes it away.
+// A release ends with the next change of a flat file, and holds for a store. Both are
+// in the sidecar, so a restart keeps them.
+BOOST_AUTO_TEST_CASE(TheMarksOfTheModeratorFollowTheContent) {
+  auto dir = makeUniqueTempDir("ces_agent_marks_");
+  const CesConfig cfg = agentTestConfig(dir);
+  auto srv = std::make_unique<CesServer>(cfg);
+  BOOST_REQUIRE_GT(srv->start(0), 0);
+  {
+    IoRunner cb;
+    KeyPair user = KeyPair::generate();
+    srv->_brr(user.getPublicKeyAsHash(), 500'000'000'000LL);
+    const auto info = [&](const std::string& path) {
+      for (const auto& f : srv->fileHandler()->listFiles({"/p/"}))
+        if (f.name == path) return f;
+      return AdminFileInfo{};
+    };
+    const auto mark = [&](const std::string& path, bool unchanged = true) {
+      return srv->fileHandler()->markChecked(path, [unchanged] { return unchanged; });
+    };
+    const auto bytes = [](const std::string& s) {
+      return ces::Bytes(s.begin(), s.end());
+    };
+    const auto connect = [&](CesFileClient& fc) {
+      fc.setServerPubkey(srv->_serverKeyPair().getPublicKeyAsHash());
+      CES_REQUIRE_OK(fc.connect("localhost", srv->_rpcBoundPort(), user));
+    };
+    uint64_t bal = 0, size = 0;
+
+    CesFileClient fc;
+    connect(fc);
+    const std::string page = "/p/page.txt";
+    const std::string board = "/p/kv/board";
+    const std::string head = "/p/key/" + user.getPublicKeyHexStr() + "/news";
+    const auto putBoard = [&](const std::string& text, bool first) {
+      putUserKvEntry(*srv, cb.io, user, board, "msg", text, first);
+    };
+    const auto putHead = [&](uint64_t seqMs, const std::string& text) {
+      const std::string canon =
+          "CESH1|" + user.getPublicKeyHexStr() + "|news|" + std::to_string(seqMs) + "|" +
+          ces::bytesToHex(ces::sha256(
+              reinterpret_cast<const uint8_t*>(text.data()), text.size()));
+      bool updated = false;
+      uint64_t seq = 0;
+      CES_REQUIRE_OK(fc.headPut(head, seqMs, 100'000'000, 0,
+                                user.signData(canon.data(), canon.size()), bytes(text),
+                                updated, seq, bal));
+      BOOST_CHECK(updated);
+    };
+    putUserFile(*srv, cb.io, user, page, "version 1");
+    putBoard("one", /*first=*/true);
+    putHead(1, "old news");
+
+    struct Change {
+      const char* what;
+      std::string path;
+      std::function<void()> make;
+    };
+    const std::vector<Change> changes = {
+        {"write", page, [&] { CES_REQUIRE_OK(fc.write(page, 0, bytes("version 2"), bal)); }},
+        {"append", page, [&] { CES_REQUIRE_OK(fc.append(page, bytes(" ok"), bal, size)); }},
+        {"resize", page, [&] { CES_REQUIRE_OK(fc.resize(page, 4, size)); }},
+        {"head_put", head, [&] { putHead(2, "new news"); }},
+        {"kv_put", board, [&] { putBoard("two", false); }},
+    };
+    for (const Change& c : changes) {
+      BOOST_TEST_CONTEXT(c.what) {
+        BOOST_REQUIRE(mark(c.path));
+        BOOST_CHECK_NE(info(c.path).checkedUs, 0u);
+        c.make();
+        BOOST_CHECK_EQUAL(info(c.path).checkedUs, 0u);
+      }
+    }
+    // The content changed during the check.
+    BOOST_CHECK(!mark(page, /*unchanged=*/false));
+    BOOST_CHECK_EQUAL(info(page).checkedUs, 0u);
+    // A new price is no new content.
+    BOOST_REQUIRE(mark(page));
+    uint64_t price = 0;
+    CES_REQUIRE_OK(fc.setPrice(page, 5, price));
+    BOOST_CHECK_NE(info(page).checkedUs, 0u);
+    fc.disconnect();
+
+    for (const std::string& path : {page, board}) {
+      BOOST_REQUIRE(srv->fileHandler()->quarantineFile(path, "a mistake", "policy"));
+      BOOST_REQUIRE(srv->fileHandler()->unquarantineFile(path));
+    }
+    srv->stop();
+    srv.reset();
+    srv = std::make_unique<CesServer>(cfg);
+    BOOST_REQUIRE_GT(srv->start(0), 0);
+    for (const std::string& path : {page, board}) {
+      BOOST_CHECK(info(path).released);
+      BOOST_CHECK_NE(info(path).checkedUs, 0u);
+    }
+
+    // What the monitor and an audit do for a verdict.
+    const auto verdictHides = [&](const std::string& path) {
+      return srv->fileHandler()->quarantineFile(path, "a verdict", "policy",
+                                                /*evenReleased=*/false);
+    };
+    BOOST_CHECK(!verdictHides(page));
+    BOOST_CHECK(!verdictHides(board));
+    CesFileClient after;
+    connect(after);
+    CES_REQUIRE_OK(after.write(page, 0, bytes("new"), bal));
+    after.disconnect();
+    putBoard("three", false);
+    BOOST_CHECK(!info(page).released);
+    BOOST_CHECK(info(board).released);
+    BOOST_CHECK(verdictHides(page));
+    BOOST_CHECK(!verdictHides(board));
+
+    // The operator can always hide a file, and that ends the release.
+    BOOST_CHECK(srv->fileHandler()->quarantineFile(board, "no", "policy"));
+    BOOST_CHECK(!info(board).released);
+
+    cb.stop();
+    srv->stop();
+  }
+  srv.reset();
+  fs::remove_all(dir);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 #ifdef CES_AGENT
@@ -1545,6 +2004,8 @@ BOOST_AUTO_TEST_CASE(InProcessContentMonitorEndToEndWithWebAdmin) {
   monitor._testSetDebounce(0);
   srv.setContentMonitor(&monitor);
   monitor.start();
+  // Else it can find a file between its CREATE and its WRITE.
+  BOOST_REQUIRE(waitUntil([&] { return monitor._testStoreListed(); }));
 
   // Start WebAdmin on ephemeral loopback port.
   boost::asio::io_context webIO;
@@ -1864,6 +2325,7 @@ BOOST_AUTO_TEST_CASE(AReleaseIsForTheReleasedBytesOnly) {
   monitor._testSetDebounce(0);
   srv.setContentMonitor(&monitor);
   monitor.start();
+  BOOST_REQUIRE(waitUntil([&] { return monitor._testStoreListed(); }));
   boost::asio::io_context webIO;
   WebAdmin web(webIO, srv);
   BOOST_REQUIRE(web.listen("127.0.0.1", 0));
@@ -1906,9 +2368,158 @@ BOOST_AUTO_TEST_CASE(AReleaseIsForTheReleasedBytesOnly) {
   wr.body.assign(swapped.begin(), swapped.end());
   CES_CHECK_OK(runFileExec(srv.fileHandler(), cb.io, wr).status);
 
-  // The new bytes are checked like any others, and hidden.
+  // The new bytes are checked like any others, and hidden. The path rests after its
+  // first check.
+  monitor._testAdvanceClock(std::chrono::seconds(90));
   gate->open = true;
   BOOST_CHECK(waitUntil([&] { return held("/p/tool.txt"); }));
+
+  web.stop();
+  webIO.stop();
+  webThread.join();
+  srv.setContentMonitor(nullptr);
+  monitor.stop();
+  cb.stop();
+  srv.stop();
+  fs::remove_all(dir);
+}
+
+// A store that changes all the time leaves the budget of the day to the other files.
+BOOST_AUTO_TEST_CASE(ABusyStoreLeavesBudgetForTheOthers) {
+  auto dir = makeUniqueTempDir("ces_agent_busy_");
+  CesConfig cfg = agentTestConfig(dir);
+  cfg.agent.dailyTokenBudget = 2000;   // for 13 calls of this model
+  CesServer srv(cfg);
+  BOOST_REQUIRE_GT(srv.start(0), 0);
+  {
+    IoRunner cb;
+    KeyPair user = KeyPair::generate();
+    srv._brr(user.getPublicKeyAsHash(), 500'000'000'000LL);
+    // The monitor has no worker here. The test calls the checks.
+    ces::agent::ContentMonitor monitor(srv);
+    monitor._testSetTools(ces::agent::ToolCapabilities{});
+    auto model = std::make_shared<MockAgentBackend>();
+    monitor._testSetThinkBackend(model);
+    const auto checkedUs = [&](const std::string& path) {
+      for (const auto& f : srv.fileHandler()->listFiles({"/p/"}))
+        if (f.name == path) return f.checkedUs;
+      return uint64_t{0};
+    };
+
+    const std::string board = "/p/kv/board";
+    for (int i = 0; i < 20; ++i) {
+      putUserKvEntry(srv, cb.io, user, board, "msg",
+                     "message number " + std::to_string(i), /*createFirst=*/i == 0);
+      monitor.enqueueFile(board, /*debounceMs=*/0);
+      BOOST_CHECK_EQUAL(monitor._testCheckNext(), board);
+      monitor._testAdvanceClock(std::chrono::seconds(90));
+    }
+    BOOST_CHECK_EQUAL(model->calls.load(), 1);
+    BOOST_CHECK_EQUAL(checkedUs(board), 0u);
+
+    putUserFile(srv, cb.io, user, "/p/other.txt", "a text of another person");
+    monitor.enqueueFile("/p/other.txt", /*debounceMs=*/0);
+    BOOST_CHECK_EQUAL(monitor._testCheckNext(), "/p/other.txt");
+    BOOST_CHECK_EQUAL(model->calls.load(), 2);
+    BOOST_CHECK_NE(checkedUs("/p/other.txt"), 0u);
+
+    cb.stop();
+    srv.stop();
+  }
+  fs::remove_all(dir);
+}
+
+// The monitor checks the files that came before it, for example during a start of the
+// server. A file that has its check gets no other one at the next start.
+BOOST_AUTO_TEST_CASE(AStartChecksTheFilesThatAreAlreadyThere) {
+  auto dir = makeUniqueTempDir("ces_agent_start_");
+  CesServer srv(agentTestConfig(dir));
+  BOOST_REQUIRE_GT(srv.start(0), 0);
+  {
+    IoRunner cb;
+    KeyPair user = KeyPair::generate();
+    srv._brr(user.getPublicKeyAsHash(), 500'000'000'000LL);
+    putUserFile(srv, cb.io, user, "/p/early.html", "<html>PHISHING_BAIT</html>");
+    putUserFile(srv, cb.io, user, "/p/early.txt", "a good text");
+    {
+      ces::agent::ContentMonitor monitor(srv);
+      monitor._testSetTools(ces::agent::ToolCapabilities{});
+      monitor._testSetThinkBackend(std::make_shared<MockAgentBackend>());
+      monitor.start();
+      BOOST_CHECK(waitUntil([&] {
+        const auto files = srv.fileHandler()->listFiles({"/p/"});
+        return files.size() == 2 &&
+               std::all_of(files.begin(), files.end(), [](const AdminFileInfo& f) {
+                 return f.name == "/p/early.html" ? f.quarantined : f.checkedUs != 0;
+               });
+      }));
+      monitor.stop();
+    }
+
+    // With no cache of verdicts, so only the marks can tell it.
+    fs::remove_all(dir / "agent");
+    ces::agent::ContentMonitor again(srv);
+    again._testSetTools(ces::agent::ToolCapabilities{});
+    again._testSetThinkBackend(std::make_shared<MockAgentBackend>());
+    again.start();
+    BOOST_CHECK(waitUntil([&] { return again._testStoreListed(); }));
+    again.stop();
+    BOOST_CHECK_EQUAL(again.pendingCount(), 0u);
+    auto state = again.stateJson();
+    BOOST_CHECK_EQUAL(state["stats"].as_object()["scanned"].to_number<uint64_t>(), 0u);
+
+    cb.stop();
+    srv.stop();
+  }
+  fs::remove_all(dir);
+}
+
+// The operator releases a kv store on the dashboard. Its next writes do not hide it
+// again. The Lookup tab says so, and there the operator can hide it by hand.
+BOOST_AUTO_TEST_CASE(AReleasedStoreStaysReleased) {
+  auto dir = makeUniqueTempDir("ces_agent_store_");
+  CesServer srv(agentTestConfig(dir));
+  BOOST_REQUIRE_GT(srv.start(0), 0);
+  // The monitor has no worker here. The test calls the scans.
+  ces::agent::ContentMonitor monitor(srv);
+  monitor._testSetTools(ces::agent::ToolCapabilities{});
+  monitor._testSetThinkBackend(std::make_shared<MockAgentBackend>());
+  srv.setContentMonitor(&monitor);
+  boost::asio::io_context webIO;
+  WebAdmin web(webIO, srv);
+  BOOST_REQUIRE(web.listen("127.0.0.1", 0));
+  std::thread webThread([&] { webIO.run(); });
+
+  IoRunner cb;
+  KeyPair user = KeyPair::generate();
+  srv._brr(user.getPublicKeyAsHash(), 500'000'000'000LL);
+  const std::string store = "/p/shop.kv";
+  const auto has = [](const std::string& body, const char* part) {
+    return body.find(part) != std::string::npos;
+  };
+  const auto act = [&](const std::string& action) {
+    return has(localHttp(web.boundPort(), "POST", "/api/file_quarantine_action",
+                         "name=" + store + "&action=" + action).body,
+               "\"ok\":true");
+  };
+  const auto lookup = [&] {
+    return localHttp(web.boundPort(), "GET", "/api/filestat?path=" + store).body;
+  };
+
+  putUserKvEntry(srv, cb.io, user, store, "msg", "1 PHISHING_BAIT");
+  BOOST_CHECK(has(lookup(), "\"released\":false"));
+  BOOST_CHECK_EQUAL(monitor.scanFileNow(store).actionTaken, "quarantine");
+  BOOST_CHECK(has(lookup(), "\"quarantined\":true"));
+
+  BOOST_CHECK(act("release"));
+  putUserKvEntry(srv, cb.io, user, store, "msg", "2 PHISHING_BAIT",
+                 /*createFirst=*/false);
+  BOOST_CHECK_EQUAL(monitor.scanFileNow(store).actionTaken, "pass");
+  BOOST_CHECK(has(lookup(), "\"released\":true"));
+
+  BOOST_CHECK(act("quarantine"));
+  BOOST_CHECK(has(lookup(), "\"quarantined\":true"));
+  BOOST_CHECK(!act("hide"));
 
   web.stop();
   webIO.stop();

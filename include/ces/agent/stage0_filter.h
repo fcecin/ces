@@ -67,11 +67,12 @@ class Stage0Filter {
   bool saveFile(const std::string& path) const;
 
   // A flag rule with a score under `threshold` cannot hide the file. It is
-  // skipped, so that the file gets the other checks.
+  // skipped, so that the file gets the other checks. `released` (the operator
+  // released the file) counts as a sha256_allow rule.
   Stage0Result evaluate(const std::string& name, const std::string& sha256Hex,
                         const ces::Bytes& sample, uint64_t totalSize,
                         bool forceTextScan = false,
-                        uint32_t threshold = 0) const;
+                        uint32_t threshold = 0, bool released = false) const;
 
   // Evaluate an extracted archive member or KV text dump WITHOUT applying
   // path_prefix_allow or hash allowlists (prevents forged member-name bypass).
@@ -125,6 +126,10 @@ class Stage0Filter {
   bool flagPublicExecutables() const;
   std::optional<uint32_t> persistedThreshold() const;
   void setPersistedThreshold(uint32_t threshold);
+  // When the operator pressed "Scan now" last, in microseconds (0 = never). A
+  // restart goes on with the files that have no check since then.
+  uint64_t scanAskedUs() const;
+  void setScanAskedUs(uint64_t us);
 
   // Safe summary for WebAdmin & Control Plane: omits flagged_phashes array
   // (and never exposes untrusted Data-Plane text) — includes only rule list
@@ -139,6 +144,7 @@ class Stage0Filter {
   mutable std::mutex cacheSaveMu_;
   bool flagPublicExecutables_ = true;
   std::optional<uint32_t> persistedThreshold_;
+  uint64_t scanAskedUs_ = 0;
   std::vector<Stage0Rule> rules_;
   uint64_t nextRuleSeq_ = 1;
 

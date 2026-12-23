@@ -1502,8 +1502,9 @@ uint32_t AuditHandler::applyFlagAction(
     culpritPaths.insert(entry);
   }
 
-  // Build deduplicated target set strictly from kernel-recorded provenance.
-  std::vector<AuditSourceRef> targets;
+  // Build deduplicated target set strictly from kernel-recorded provenance. Next to
+  // each file: whether a sha256_block rule of the operator names it.
+  std::vector<std::pair<AuditSourceRef, bool>> targets;
   for (size_t i = 0; i < sub.sources.size(); ++i) {
     const auto& s = sub.sources[i];
     if (!isAllowedZone(s.path)) continue;
@@ -1529,25 +1530,26 @@ uint32_t AuditHandler::applyFlagAction(
       if (!match) continue;
     }
     bool dup = false;
-    for (const auto& t : targets) {
+    for (const auto& [t, blocked] : targets) {
       if (t.path == s.path && t.ownerHex == s.ownerHex &&
           t.sha256Hex == s.sha256Hex) {
         dup = true;
         break;
       }
     }
-    if (!dup) targets.push_back(s);
+    if (!dup) targets.emplace_back(s, srcExplicitBlock);
   }
 
   uint32_t acted = 0;
-  for (const auto& t : targets) {
+  for (const auto& [t, blocked] : targets) {
     bool ok = false;
     if (acfg.action == "delete") {
       ok = server_->fileHandler()->adminDeleteFileIfMatch(
-          t.path, t.ownerHex, t.sha256Hex);
+          t.path, t.ownerHex, t.sha256Hex, /*evenReleased=*/blocked);
     } else {
       ok = server_->fileHandler()->quarantineFileIfMatch(
-          t.path, t.ownerHex, t.sha256Hex, reason, category);
+          t.path, t.ownerHex, t.sha256Hex, reason, category,
+          /*evenReleased=*/blocked);
     }
     if (ok) acted++;
   }
@@ -1836,6 +1838,9 @@ AuditDslRunResult AuditHandler::runScript(const minx::Hash& payer,
           const std::string& sha = src.sha256Hex;
           if (h_.hasExplicitSha256Block(sha, acfg.scoreThreshold)) return false;
           if (h_.isLocallyReleasedSha256(sha)) return true;
+          // The mark of the file stays after a restart. For a store it also stays
+          // after a write, which gives the store a new hash.
+          if (h_.server_->fileHandler()->isReleased(src.path)) return true;
 #ifdef CES_AGENT
           if (auto* mon = h_.server_->contentMonitor();
               mon && mon->stage0().isSha256Allowed(sha)) {

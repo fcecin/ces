@@ -32,8 +32,17 @@ AgentBudgetTracker::AgentBudgetTracker(std::string persistPath,
   load();
 }
 
-std::string AgentBudgetTracker::currentUtcDay() {
-  std::time_t now = std::time(nullptr);
+std::time_t AgentBudgetTracker::nowSecs() const {
+  return clock_ ? clock_() : std::time(nullptr);
+}
+
+void AgentBudgetTracker::_testSetClock(std::function<std::time_t()> clock) {
+  std::lock_guard<std::mutex> lk(mu_);
+  clock_ = std::move(clock);
+}
+
+std::string AgentBudgetTracker::currentUtcDay() const {
+  std::time_t now = nowSecs();
   std::tm utc{};
   gmtime_r(&now, &utc);
   std::ostringstream oss;
@@ -58,6 +67,14 @@ bool AgentBudgetTracker::allow() const {
   std::lock_guard<std::mutex> lk(mu_);
   maybeResetLocked();
   return limit_ > 0 && used_ < limit_;
+}
+
+bool AgentBudgetTracker::onPace() const {
+  std::lock_guard<std::mutex> lk(mu_);
+  maybeResetLocked();
+  const double partOfDay = static_cast<double>(nowSecs() % 86'400) / 86'400.0;
+  return limit_ == 0 || static_cast<double>(used_) <=
+                            static_cast<double>(limit_) * (0.1 + 0.9 * partOfDay);
 }
 
 BudgetSnapshot AgentBudgetTracker::record(uint64_t promptTokens,

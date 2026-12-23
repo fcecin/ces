@@ -521,6 +521,9 @@ channel_idle_secs = )" << DEFAULT_RPC_RUDP_CHANNEL_IDLE_SECS << R"(
 # Runs in-process with its own independent OpenAI-format LLM backend (completely
 # separate from builtin:think), auditing file writes post-facto in a deduplicated
 # random-order pending bag without blocking uploads. Managed from WebAdmin -> Agent.
+# A file that changes all the time is checked by sample, so that it uses about a
+# twentieth of the daily budget. The budget is spread over the UTC day. After a
+# restart the agent goes on with the files that have no check yet.
 # [agent]
 # enabled = true
 # action = "quarantine"           # report | quarantine | delete

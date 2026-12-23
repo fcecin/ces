@@ -56,6 +56,11 @@ stops.
 - In a service, `ces.kv` is the handle of its own store. Its `deposit` never
   takes the credits that the service needs for 24 hours of its own rent. It
   fails with `INSUFFICIENT_BALANCE` and takes nothing but the fee for a load.
+- Every program can read a store that you make with `ces.store`. Only programs
+  of its owner can read a store in `/m/`, and the store of a service (`ces.kv`).
+- A server can have a moderator that looks for bad content. It can read each
+  store that is not in `/m/`, also the store of a service, and it can send the
+  text to a model on another computer.
 - `range` gives a part when the range is big: then `next` is the first key
   that it did not give. Call `range(next, hi)` again until `next` is `hi`.
 

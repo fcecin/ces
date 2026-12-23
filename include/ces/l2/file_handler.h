@@ -216,6 +216,8 @@ struct AdminFileInfo {
   std::string quarantineReason;
   std::string quarantineCategory;
   uint64_t quarantinedUs = 0;
+  uint64_t checkedUs = 0;   // when the moderator checked the present content (0 = never)
+  bool released = false;    // see FileHandler::isReleased
 };
 
 // Per-server kv-store cache (mutex + open-store map). Defined in the .cpp,
@@ -491,18 +493,30 @@ public:
       const std::array<uint8_t, 32>* knownProgramPubkey = nullptr,
       uint64_t* outDiskBytesRead = nullptr,
       ces::Bytes* outKvSnapshot = nullptr);
+  // The operator can hide and delete each file, and hiding one ends its release. A
+  // verdict of the moderator or of an audit leaves a released file alone. It passes
+  // `evenReleased` only for a sha256_block rule of the operator.
   bool quarantineFile(const std::string& name, const std::string& reason,
-                      const std::string& category = "");
+                      const std::string& category = "", bool evenReleased = true);
   bool quarantineFileIfMatch(const std::string& name,
                              const std::string& expectedOwnerHex,
                              const std::string& expectedSha256Hex,
                              const std::string& reason,
-                             const std::string& category = "");
+                             const std::string& category = "",
+                             bool evenReleased = false);
+  // The operator opens a file in quarantine, and releases its content.
   bool unquarantineFile(const std::string& name);
-  bool adminDeleteFile(const std::string& name);
+  // True when the operator released the file. For a flat file that ends with its next
+  // change. A store changes all the time, so its release lasts.
+  bool isReleased(const std::string& name);
+  // The moderator checked the content of the file. `unchanged` runs under the lock of
+  // the file. When it gives false, the content is new and gets no mark.
+  bool markChecked(const std::string& name, std::function<bool()> unchanged);
+  bool adminDeleteFile(const std::string& name, bool evenReleased = true);
   bool adminDeleteFileIfMatch(const std::string& name,
                               const std::string& expectedOwnerHex,
-                              const std::string& expectedSha256Hex);
+                              const std::string& expectedSha256Hex,
+                              bool evenReleased = false);
   // Daily maintenance pass (runs on rpcTaskIO_): reaps quarantined files past
   // quarantine_ttl_hours (refunding remaining flat balance to owner) or
   // rent-exhausted flat quarantined files. Returns number of files deleted.

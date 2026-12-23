@@ -107,8 +107,9 @@ class AuditHandler : public CesPlexHandler {
   void addStage0Rule(AuditStage0Rule rule);
 
   // Called when the operator Releases a quarantined file in WebAdmin: clears
-  // matching auto-added audit_flag_* rules and records a local sha256_allow so
-  // non-CES_AGENT / agent-disabled servers do not immediately re-quarantine it.
+  // matching auto-added audit_flag_* rules and records a local sha256_allow. The
+  // file has a mark of its own (FileHandler::isReleased). The hash is for its copies,
+  // and with no agent the server forgets it at a restart.
   void onOperatorRelease(const std::string& path);
 
   // Run one Lua audit DSL script directly for `payer` (used by RUN verb and
