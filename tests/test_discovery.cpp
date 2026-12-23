@@ -10,6 +10,8 @@
 #include "test_compute_wait.h"
 #include "test_lua_conn_common.h"
 
+#include <ces/l2/file_handler.h>
+
 using namespace ces;
 using namespace ces::exttest;
 
@@ -212,6 +214,35 @@ BOOST_AUTO_TEST_CASE(ARemovedPeerDoesNotComeBack) {
   BOOST_CHECK_MESSAGE(peerSet(a.server.get()).count(b.pub) == 0, "B is back");
   stopExt(a);
   stopExt(b);
+}
+
+// discovery reads the list of a server whose address is an IPv6 literal. Only this list
+// names C.
+BOOST_AUTO_TEST_CASE(ReadsTheListOfAnIpv6Server) {
+  blog::init();
+  blog::set_level(blog::fatal);
+  const std::string childBin = ces::e2e::findBinary("cesluajitd");
+  ExtNode a, b, c;
+  startExtNode(b, 1, childBin, "", "");
+  startExtNode(c, 2, childBin, "", "");
+  writeFile(b.dir / "cesfilestore" / "s" / "discovery.sample",
+            "localhost:" + std::to_string(c.mainPort));
+  startExtNode(a, 0, childBin, "discovery",
+    "seeds = [::1]:" + std::to_string(b.mainPort) +
+    "\ncrawl_ms = 5\nmaint_ms = 20\nprobe_ms = 1000\npull_floor_ms = 5"
+    "\npull_ceil_ms = 20\nactive_target = 20\nmin_peer_target = 0"
+    "\npeer_min_credit = 0\nsave_ms = 600000\n",
+    /*computePorts=*/16);
+  // The program reads as its own account on B.
+  std::array<uint8_t, 32> prog{};
+  BOOST_REQUIRE(a.server->fileHandler()->readProgramPubkey("/s/discovery.lua", prog));
+  minx::Hash progKey;
+  std::memcpy(progKey.data(), prog.data(), progKey.size());
+  b.server->_brr(progKey, 10'000'000'000);
+  BOOST_CHECK_MESSAGE(becomesPeer(a, c.pub), "A did not read the list of B");
+  stopExt(a);
+  stopExt(b);
+  stopExt(c);
 }
 
 // The walk through the list goes on at its place when the list is cut.

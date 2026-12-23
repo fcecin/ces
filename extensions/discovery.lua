@@ -822,7 +822,7 @@ end
 function Agent:pull()
   local r = self.reg:next_pullable()
   if not r then return self:backoff(false) end
-  local host = r.addr:match("^([^:]+):")
+  local host = r.addr:match("^(.+):%d+$")     -- "[2001:db8::1]:53830" has more colons
   if not host or not ces.file_client then return self:backoff(false) end
   local target = host .. ":" .. r.rpc_port
   ces.log("trace", "discovery: pull <- " .. r.addr)  -- per-op firehose, trace-only
