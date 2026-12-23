@@ -76,7 +76,9 @@
 #include <poll.h>
 #include <pthread.h>
 #include <pwd.h>
+#include <signal.h>
 #include <string>
+#include <sys/prctl.h>
 #include <sys/resource.h>
 #include <malloc.h>
 #include <sys/eventfd.h>
@@ -201,6 +203,9 @@ int main(int argc, char** argv) {
   if (g_sock_fd < 0) return 1;
 
   if (!drop_privileges_if_root(drop_user)) return 1;
+  // End with the server. A program in a loop does not read its socket, so it does
+  // not see a crash of the server. setuid() clears this.
+  ::prctl(PR_SET_PDEATHSIG, SIGKILL);
   apply_rlimits(mem_max_bytes);
 
   // Read bootstrap frame. Body layout (must match

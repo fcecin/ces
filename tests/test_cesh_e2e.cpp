@@ -2084,6 +2084,56 @@ BOOST_AUTO_TEST_CASE(ALedgerInUseIsRefused) {
   fs::remove_all(tempDir, ec);
 }
 
+// A program in a loop reads nothing, so it does not see that its server crashed. It
+// ends with it.
+BOOST_AUTO_TEST_CASE(AProgramInALoopEndsWithAKilledServer) {
+  const fs::path dir = makeUniqueTempDir("ces_killed");
+  fs::create_directories(dir / "files" / "s");
+  { std::ofstream((dir / "files" / "s" / "spin.lua").string())
+      << "ces.log('spins')\nwhile true do end\n"; }
+  // This script writes its pid, and the program keeps the pid.
+  const fs::path child = dir / "child";
+  { std::ofstream(child.string()) << "#!/bin/sh\necho $$ > '" << (dir / "pid").string()
+      << "'\nexec '" << findBinary("cesluajitd") << "' \"$@\"\n"; }
+  fs::permissions(child, fs::owner_all);
+  const uint16_t rpcPort = findFreeUdpPortRange(1);
+  BOOST_REQUIRE(rpcPort != 0);
+  { std::ofstream((dir / "c.toml").string())
+      << "data_dir = \"" << (dir / "data").string() << "\"\n"
+      << "server_key = \"" << std::string(64, 'b') << "\"\n"
+      << "port = 0\nrpc_port = " << rpcPort << "\nno_pow_engine = true\n"
+      << "file_store_max_bytes = 1048576\n"
+      << "file_store_dir = \"" << (dir / "files").string() << "\"\n"
+      << "compute_max_instances = 1\n"
+      << "compute_work_dir = \"" << (dir / "work").string() << "\"\n"
+      << "compute_child_binary = \"" << child.string() << "\"\n"
+      << "[cesplex_mounts]\n\"/ces/file/1\" = \"builtin:file\"\n"
+      << "\"/ces/compute/1\" = \"builtin:compute\"\n"
+      << "[extension]\nspin = 1\n"; }
+
+  CesProcess server("--config " + (dir / "c.toml").string() + " -l info",
+                    (dir / "ces.log").string());
+  BOOST_REQUIRE_MESSAGE(server.serves(), server.output());
+  BOOST_REQUIRE_MESSAGE(waitUntil([&] {
+    return server.output().find("spins") != std::string::npos;
+  }), server.output());
+  pid_t pid = 0;
+  std::ifstream((dir / "pid").string()) >> pid;
+  BOOST_REQUIRE_GT(pid, 0);
+  BOOST_REQUIRE_EQUAL(::kill(pid, 0), 0);
+  BOOST_REQUIRE(server.stop(SIGKILL));
+  // Its new parent collects it, so a dead one can stay as a zombie for a moment.
+  const auto runs = [&] {
+    std::ifstream f("/proc/" + std::to_string(pid) + "/stat");
+    std::string number, name, state;
+    return f >> number >> name >> state && state != "Z";
+  };
+  BOOST_CHECK(waitUntil([&] { return !runs(); }, std::chrono::seconds(5)));
+  if (runs()) ::kill(pid, SIGKILL);
+  boost::system::error_code ec;
+  fs::remove_all(dir, ec);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 // ===========================================================================

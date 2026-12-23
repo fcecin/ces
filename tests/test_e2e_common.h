@@ -96,9 +96,9 @@ public:
     return pid_ <= 0;
   }
 
-  /// SIGTERM, and wait until it ended.
-  bool stop() {
-    if (!ended()) ::kill(pid_, SIGTERM);
+  /// Send `signal`, and wait until it ended.
+  bool stop(int signal = SIGTERM) {
+    if (!ended()) ::kill(pid_, signal);
     return waitUntil([&] { return ended(); });
   }
 
