@@ -162,6 +162,14 @@ if(WIN32)
   endif()
 endif()
 
+# A debug build optimizes the crypto libraries too. With no optimization, their
+# signatures and proofs of work take most of the time of the tests.
+foreach(CES_CRYPTO_LIB cryptopp secp256k1 secp256k1_precomputed randomx)
+  if(TARGET ${CES_CRYPTO_LIB} AND NOT MSVC)
+    target_compile_options(${CES_CRYPTO_LIB} PRIVATE $<$<CONFIG:Debug>:-O2>)
+  endif()
+endforeach()
+
 if(NOT CES_CLIENT_ONLY)
   FetchContent_Declare(
       tomlplusplus
