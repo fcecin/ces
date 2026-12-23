@@ -7,6 +7,7 @@
 #include <ces/buffer.h>
 #include <ces/cesplex/session.h>
 #include <ces/l2/file_handler.h>
+#include <ces/l2/ledger_txn.h>
 #include <ces/ramfilestore.h> // ces::sha256
 #include <ces/server.h>
 #include <ces/util/log.h>
@@ -98,6 +99,16 @@ void dispatchSend(std::shared_ptr<CesPlexRequest> req, ces::Bytes pre,
     }
     if (!self->openToUsers()) {
       req->error(CES_ERROR_DISABLED);
+      return;
+    }
+    // Each real SEND has its own salt, so the same signature again is a copy.
+    bool copy = false;
+    static_cast<CesServer*>(req->host)->_l2Transact([&](LedgerTxn& t) {
+      copy = t.isReplay(req->reqSigHash);
+      if (!copy) t.recordDedup(req->reqSigHash);
+    });
+    if (copy) {
+      req->error(CES_ERROR_WRONG_NONCE);
       return;
     }
     minx::Hash signer = req->bound.boundPubkey.getHash();

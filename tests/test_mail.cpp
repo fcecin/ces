@@ -13,6 +13,7 @@
 #include <ces/account.h>
 #include <ces/buffer.h>
 #include <ces/cesplex/meter.h>
+#include <ces/cesplex/session.h>
 #include <ces/client.h>
 #include <ces/keys.h>
 #include <ces/server.h>
@@ -22,6 +23,7 @@
 #include <ces/l2/file_handler.h>
 #include <ces/l2/mail_client.h>
 #include <ces/l2/mail_handler.h>
+#include <ces/ramfilestore.h>
 
 #include <boost/algorithm/string/join.hpp>
 #include <boost/asio.hpp>
@@ -33,6 +35,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 using namespace ces;
@@ -215,6 +218,39 @@ BOOST_AUTO_TEST_CASE(Submit_LeavesWhatThePayerMustKeep) {
                     CES_ERROR_INSUFFICIENT_BALANCE);
   BOOST_CHECK_EQUAL(balance(), have);
   CES_CHECK_OK(mail()->mailSubmit(me(), "u@example.com", "Hi", "B", "", have - 1'000'000));
+}
+
+// The same signed mail two times on one channel is a copy, because a client signs each
+// mail with a new salt. The copy sends nothing and costs nothing.
+BOOST_AUTO_TEST_CASE(ACopyOfASendDoesNothing) {
+  CesPlexClient cpc;
+  cpc.setServerPubkey(server->_serverKeyPair().getPublicKeyAsHash());
+  CES_REQUIRE_OK(cpc.connect("127.0.0.1", rpcPort, "/ces/mail/1", ownerKey));
+  const ces::Bytes text{'x'};
+  const minx::Hash hash = ces::sha256(text.data(), text.size());
+  ces::Buffer pre;
+  pre.put<uint32_t>(CES_NONCELESS);
+  for (const std::string s : {"u@example.com", "Hi"})
+    pre.put<uint16_t>(static_cast<uint16_t>(s.size())).putBytes(s);
+  pre.put<uint32_t>(1).put(hash).put<uint16_t>(0);   // the text, and no attachment
+  constexpr uint8_t kSend = 1;
+  const auto envelope = cpc.buildEnvelope(kSend, pre.vec());
+  const auto send = [&] {
+    ces::Bytes resp, body;
+    return cpc.driveVerb(kSend, envelope, 0, nullptr, nullptr, text, resp, body);
+  };
+  const auto delivered = [&] {
+    std::lock_guard<std::mutex> lk(rec.mu);
+    return std::exchange(rec.got, false);
+  };
+
+  const int64_t before = balance();
+  CES_CHECK_OK(send());
+  BOOST_CHECK(delivered());
+  CES_CHECK_RC_EQ(send(), CES_ERROR_WRONG_NONCE);
+  BOOST_CHECK(!delivered());
+  BOOST_CHECK_EQUAL(before - balance(), 1'000'000);
+  cpc.disconnect();
 }
 
 BOOST_AUTO_TEST_SUITE_END()
