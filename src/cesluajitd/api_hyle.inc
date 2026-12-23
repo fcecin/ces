@@ -23,7 +23,8 @@
 // solo it is the program key, so ces.hyle.self() == ces.program_pubkey(); on net it is the SERVER
 // key (the peer-mesh identity). Both are one key across two ledgers -- the CES account and the
 // chain account are the same 32 bytes -- which lets a payment on one side authorize a mint on the
-// other with no mapping table. self()/self_secret()/op.* all report and sign as hyle_active_key().
+// other with no mapping table. self()/op.* report and sign as hyle_active_key(). self_secret()
+// gives that key on solo only.
 //
 // Surface (drives extensions/hylesolo.lua; see apps/hylesolo in cesdk for the source):
 //   solo lifecycle
@@ -162,8 +163,8 @@ static hyle::KeyPair hyle_program_key() {
 
 // The active node identity: the running chain's validator key -- the program key on solo, the
 // server key on net (both a node's own CES identity, per topology) -- or the program key before
-// any chain starts. self()/self_secret()/op.* sign and report as this, so the same code moves
-// from solo to net unchanged.
+// any chain starts. self()/op.* sign and report as this, so the same code moves from solo to net
+// unchanged.
 static hyle::KeyPair hyle_active_key() {
   if (g_hyle_key) return *g_hyle_key;
   return hyle_program_key();
@@ -611,10 +612,16 @@ int lua_ces_hyle_self(lua_State* L) {
   return 1;
 }
 
-// The validator's 32-byte private key. This IS absolute chain authority (mint, sudo), so a
-// program must only ever hand it to a caller it has authenticated as the owner. A caller
-// holding it can act as the node from cesh.
+// The 32-byte private key of a solo validator, which is the key of this program. It IS absolute
+// chain authority (mint, sudo), so a program must only ever hand it to a caller it has
+// authenticated as the owner. On net the key of the node is the key of the CES server, and Lua
+// never gets it.
 int lua_ces_hyle_self_secret(lua_State* L) {
+  if (g_hyle_net_tp) {
+    lua_pushnil(L);
+    lua_pushstring(L, "the server key does not leave the host");
+    return 2;
+  }
   const hyle::KeyPair kp = hyle_active_key();
   lua_pushlstring(L, reinterpret_cast<const char*>(kp.priv.data()), kp.priv.size());
   return 1;

@@ -39,14 +39,13 @@ __mods["main"] = function()
 --   entry <name>              owner, balance, timestamps, payload
 --   txr <hex32>               did this tx apply, and at what height
 --   submit <hex>              admit signed ops; the bytes are opaque, sign them yourself
---   nodekey                   (owner only) the validator private key, to load into cesh
 --
 -- `submit` is the whole service: the K,V verbs (publish, update, give, delete, fund) are
 -- hyle entry ops, so a client encodes and SIGNS one itself and hands it over. This program
 -- never holds a user's key and never inspects the bytes.
 --
--- Money comes only from the validator. `nodekey` hands the node/validator private key to the
--- owner, who loads it into cesh and mints as the node (`cesh hyle <pid> mint <to> <amount>`).
+-- Money comes only from the validators. The key of this node is the key of its CES server, so
+-- the operator has it: with it in the wallet, `cesh hyle <pid> mint <to> <amount>` proposes a mint.
 -- The chain gates minting to validators, so a non-owner client cannot create money.
 
 local cfg = {}
@@ -251,17 +250,6 @@ function cmds.submit(conn, rest)
   local out = {}
   for _, id in ipairs(ids) do out[#out + 1] = hex(id) end
   return "ok " .. table.concat(out, " ")
-end
-
--- Hand the node/validator private key to the owner, and only the owner. It is absolute chain
--- authority: whoever holds it is the validator and can mint or sudo. The owner then loads it
--- into cesh and acts as the node (`cesh hyle <pid> mint <to> <amount>`). Minting is a validator
--- op the chain gates; there is no path for a non-validator caller to create money.
-function cmds.nodekey(conn)
-  if not conn.pubkey or #conn.pubkey ~= 32 or hex(conn.pubkey) ~= hex(ces.owner_pubkey()) then
-    return "err not_owner"
-  end
-  return "ok " .. hex(ces.hyle.self_secret())
 end
 
 -- Membership governance (owner only): this operator votes to add or remove a validator by its

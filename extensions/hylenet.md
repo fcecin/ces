@@ -117,7 +117,6 @@ account <hex32>           balance, sequence
 entry <name>              owner, balance, timestamps, payload
 txr <hex32>               did this tx apply, and at what height
 submit <hex>              admit signed ops; the bytes are opaque
-nodekey                   (owner only) the validator private key, to load into cesh
 vote_add <hex32>          (owner only) vote to add a validator, by its server pubkey
 vote_remove <hex32>       (owner only) vote to remove a validator
 ```

@@ -128,6 +128,9 @@ std::string hylenetSource(const std::vector<minx::Hash>& validators) {
     "      local i = ces.hyle.info()\n"
     "      if not i then c:write('err no_chain\\n')\n"
     "      else c:write('ok height=' .. i.height .. ' app_hash=' .. hex(i.app_hash) .. '\\n') end\n"
+    "    elseif line == 'secret' then\n"
+    "      local s, err = ces.hyle.self_secret()\n"
+    "      c:write((s and 'ok ' .. hex(s) or 'err ' .. err) .. '\\n')\n"
     "    else c:write('err bad_verb\\n') end\n"
     "  end,\n"
     "}\n"
@@ -406,6 +409,9 @@ BOOST_AUTO_TEST_CASE(FourValidatorsCommitAndAgree) {
   }
   pollCommitAndAgree(ls, 3);
 
+  // The key of a node is the key of its CES server. A program does not get it.
+  BOOST_TEST(ls[0].cmd("secret") == "err the server key does not leave the host");
+
   for (auto& l : ls) if (l.peer) l.peer->stop();
   for (auto& n : nodes) stopExt(*n);
 }
@@ -647,6 +653,10 @@ BOOST_AUTO_TEST_CASE(NetGarbageIsRejectedNotCrashed) {
   BOOST_TEST(nc.cmd(0, "submit 00ff00ff").rfind("ok ", 0) != 0u);      // valid hex, not ops
   // The chain is unharmed and still commits.
   BOOST_TEST(nc.waitBlocks(0, 2));
+  // The key of a node is the key of its CES server. It never goes over the wire.
+  const std::string r = nc.cmd(0, "nodekey");
+  BOOST_TEST(r == "err unknown_command");
+  BOOST_TEST(r.find(hexOf(nc.nodes[0]->server->_serverKeyPair().getPrivateKey())) == std::string::npos);
 }
 
 // ---- Multi-node-specific: the coverage a single-validator dev net cannot have. ----
