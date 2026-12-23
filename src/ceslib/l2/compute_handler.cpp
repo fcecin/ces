@@ -6041,9 +6041,9 @@ void ComputeHandler::flushPendingDebits() {
     if (stopped_.load()) return;
     uint64_t now = monoMicros();
     for (auto& [pid, inst] : instances_) {
-      if (inst && inst->pendingDebit > 0) {
-        flushInstanceDebit(*this, *inst, now);
-      }
+      if (!inst) continue;
+      accrueUntilNow(*this, *inst);
+      flushInstanceDebit(*this, *inst, now);
     }
   });
 }

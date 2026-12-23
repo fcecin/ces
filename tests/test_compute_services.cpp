@@ -3151,6 +3151,27 @@ BOOST_FIXTURE_TEST_CASE(AProgramThatCannotPayEndsAtTheNextCheck, ServiceBillFixt
   cc.disconnect();
 }
 
+// A stop of the server bills the time of each program since its last bill.
+BOOST_FIXTURE_TEST_CASE(AStopOfTheServerBillsTheLastSeconds, ServiceBillFixture) {
+  uploadFile(alice, "/p/on.lua", "ces.run()\n");
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", rpcPort, alice));
+  CesComputeClient::ServiceCreateParams p;
+  p.path = "svc@alice";
+  p.codePath = "/p/on.lua";
+  p.initialDeposit = 5'000'000'000;
+  p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::Manual);
+  p.autoStart = true;
+  CesComputeClient::ServiceCreateResult cr;
+  CES_REQUIRE_OK(cc.serviceCreate(p, cr));
+  cc.disconnect();
+  const uint64_t before = wallet(cr.programPubkey);
+  server->stop();
+  minx::Hash key{};
+  std::memcpy(key.data(), cr.programPubkey.data(), 32);
+  BOOST_CHECK_LT(server->_balanceOf(key), static_cast<int64_t>(before));
+}
+
 // The programs pay at each tick, also after a tick that threw. Here the end of a
 // program that cannot pay throws.
 struct FastTickFixture : ServiceFixture {
