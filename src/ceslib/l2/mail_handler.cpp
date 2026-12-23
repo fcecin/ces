@@ -84,7 +84,7 @@ void dispatchSend(std::shared_ptr<CesPlexRequest> req, ces::Bytes pre,
   }
   const auto& cfg = static_cast<CesServer*>(req->host)->_config();
   if (to.empty() || textLen > cfg.mailMaxEncodedBytes) {
-    req->errorAndClose(CES_ERROR_BAD_INPUT);   // body in flight -> close
+    req->errorAfterBody(CES_ERROR_BAD_INPUT, textLen);
     return;
   }
   // Consume the body before any check that could loop, so the wire stays in

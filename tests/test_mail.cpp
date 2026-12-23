@@ -16,6 +16,7 @@
 #include <ces/keys.h>
 #include <ces/server.h>
 #include <ces/l2/file_client.h>
+#include <ces/l2/mail_client.h>
 #include <ces/l2/mail_handler.h>
 
 #include <boost/asio.hpp>
@@ -220,6 +221,17 @@ BOOST_AUTO_TEST_CASE(Submit_TooBig_RejectedBeforeCharge) {
   BOOST_CHECK_EQUAL(before, balance());          // nothing burned
   std::lock_guard<std::mutex> lk(rec.mu);
   BOOST_CHECK(!rec.got);
+}
+
+// The server refuses a text by its length. The client gets the code, also for a
+// text that fits in no buffer, and the client works after it.
+BOOST_AUTO_TEST_CASE(ARefusedTextKeepsTheChannel) {
+  CesMailClient mc;
+  CES_REQUIRE_OK(mc.connect("127.0.0.1", rpcPort, ownerKey));
+  for (int i = 0; i < 2; ++i)
+    CES_CHECK_RC_EQ(mc.send("u@example.com", "Hi", ces::Bytes(4 * 1024 * 1024, 'x'), ""),
+                    CES_ERROR_BAD_INPUT);
+  mc.disconnect();
 }
 BOOST_AUTO_TEST_SUITE_END()
 

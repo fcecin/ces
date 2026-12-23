@@ -2293,9 +2293,9 @@ WriteOutcome writeCore(CesServer* server, const std::string& name,
 }
 
 void dispatchWrite(std::shared_ptr<ReqCtx> ctx, ces::Bytes pre) {
-  // Parse + length-bound must precede the body stream (close on failure, since
-  // the body is in flight). The body is always consumed before writeCore runs,
-  // so every post-stream outcome can loop (the wire stays in sync).
+  // A header that does not parse closes the channel, because it does not tell how
+  // long the body is. The body is always consumed before writeCore runs, so every
+  // other outcome can loop (the wire stays in sync).
   ces::Buffer buf(std::move(pre));
   uint64_t offset = 0;
   uint32_t length = 0;
@@ -2307,14 +2307,14 @@ void dispatchWrite(std::shared_ptr<ReqCtx> ctx, ces::Bytes pre) {
     contentHash = buf.get<std::array<uint8_t, 32>>();
     uint16_t nameLen = buf.get<uint16_t>();
     if (nameLen == 0 || nameLen > kMaxNameLen) {
-      sendErrorAndClose(ctx, CES_ERROR_BAD_NAME); return;
+      ctx->errorAfterBody(CES_ERROR_BAD_NAME, length); return;
     }
     name = buf.getBytes<std::string>(nameLen);
   } catch (const std::out_of_range&) {
     sendErrorAndClose(ctx, CES_ERROR_BAD_INPUT); return;
   }
   if (length == 0 || length > kMaxWriteLen) {
-    sendErrorAndClose(ctx, CES_ERROR_BAD_INPUT); return;
+    ctx->errorAfterBody(CES_ERROR_BAD_INPUT, length); return;
   }
   ces::PublicKey signer = ctx->bound.boundPubkey;
   uint32_t reqNonce = ctx->reqNonce;
@@ -3062,14 +3062,14 @@ void dispatchAppend(std::shared_ptr<ReqCtx> ctx, ces::Bytes pre) {
     contentHash = buf.get<std::array<uint8_t, 32>>();
     uint16_t nameLen = buf.get<uint16_t>();
     if (nameLen == 0 || nameLen > kMaxNameLen) {
-      sendErrorAndClose(ctx, CES_ERROR_BAD_NAME); return;
+      ctx->errorAfterBody(CES_ERROR_BAD_NAME, length); return;
     }
     name = buf.getBytes<std::string>(nameLen);
   } catch (const std::out_of_range&) {
     sendErrorAndClose(ctx, CES_ERROR_BAD_INPUT); return;
   }
   if (length == 0 || length > kMaxWriteLen) {
-    sendErrorAndClose(ctx, CES_ERROR_BAD_INPUT); return;
+    ctx->errorAfterBody(CES_ERROR_BAD_INPUT, length); return;
   }
   ces::PublicKey signer = ctx->bound.boundPubkey;
   uint32_t reqNonce = ctx->reqNonce;
@@ -4958,17 +4958,17 @@ void dispatchHeadPut(std::shared_ptr<ReqCtx> ctx, ces::Bytes pre) {
     sig = buf.get<ces::Signature>();
     uint16_t nameLen = buf.get<uint16_t>();
     if (nameLen == 0 || nameLen > kMaxNameLen) {
-      sendErrorAndClose(ctx, CES_ERROR_BAD_NAME); return;
+      ctx->errorAfterBody(CES_ERROR_BAD_NAME, payloadLen); return;
     }
     name = buf.getBytes<std::string>(nameLen);
     if (buf.remaining() != 0) {
-      sendErrorAndClose(ctx, CES_ERROR_BAD_INPUT); return;
+      ctx->errorAfterBody(CES_ERROR_BAD_INPUT, payloadLen); return;
     }
   } catch (const std::out_of_range&) {
     sendErrorAndClose(ctx, CES_ERROR_BAD_INPUT); return;
   }
   if (payloadLen == 0 || payloadLen > kMaxHeadPayloadBytes) {
-    sendErrorAndClose(ctx, CES_ERROR_BAD_INPUT); return;
+    ctx->errorAfterBody(CES_ERROR_BAD_INPUT, payloadLen); return;
   }
   ces::PublicKey signer = ctx->bound.boundPubkey;
   minx::Hash callerHash = signer.getHash();

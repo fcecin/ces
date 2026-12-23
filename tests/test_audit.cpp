@@ -5055,4 +5055,18 @@ BOOST_AUTO_TEST_CASE(ACleanVerdictSaysWhenTheTextWasReadInPart) {
   BOOST_CHECK_EQUAL(piece.detail, "llm_clean");
 }
 
+// The server refuses a long script before it has all of it, and closes the
+// channel. The client still gets the code.
+BOOST_AUTO_TEST_CASE(ARefusedLongScriptGetsItsCode) {
+  AuditFixture fx([](CesConfig& cfg) { cfg.audit.enableLlm = false; });
+  CesAuditClient ac;
+  ac.setServerPubkey(fx.server->_serverKeyPair().getPublicKeyAsHash());
+  CES_REQUIRE_OK(ac.connect("localhost", fx.rpcPort, fx.hetznerKey));
+  AuditRunReply rep;
+  CES_CHECK_RC_EQ(ac.run(std::string(8 * 1024 * 1024, ' '), rep), CES_ERROR_BAD_INPUT);
+  std::string caps;
+  CES_CHECK_OK(ac.caps(caps));
+  ac.disconnect();
+}
+
 BOOST_AUTO_TEST_SUITE_END()

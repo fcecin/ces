@@ -342,4 +342,21 @@ BOOST_AUTO_TEST_CASE(ALongBodyOnASlowLinkArrives) {
   fs::remove_all(dir, ec);
 }
 
+// The server refuses a WRITE by its length. The client gets the code, also for a
+// body that fits in no buffer, and the next verb works.
+BOOST_FIXTURE_TEST_CASE(ARefusedWriteKeepsTheChannel, L2EdgeFixture) {
+  const std::string path = base + "refused.bin";
+  CesFileClient fc;
+  connect(fc);
+  uint64_t fb = 0, cost = 0;
+  CES_REQUIRE_OK(fc.create(path, /*size=*/10, /*pricePerKb=*/0,
+                           /*initialDeposit=*/1'000'000'000ull, fb, cost));
+  CesFileClient::StatInfo info;
+  for (size_t n : {size_t{0}, size_t{1024 * 1024 + 1}, size_t{8 * 1024 * 1024}}) {
+    CES_CHECK_RC_EQ(fc.write(path, 0, ces::Bytes(n, 0x61), fb), CES_ERROR_BAD_INPUT);
+    CES_CHECK_RC_EQ(fc.stat(path, info), CES_OK);
+  }
+  fc.disconnect();
+}
+
 BOOST_AUTO_TEST_SUITE_END()

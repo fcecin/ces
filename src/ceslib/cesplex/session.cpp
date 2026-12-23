@@ -177,6 +177,21 @@ void CesPlexRequest::respond(uint8_t status, ces::Bytes preamble,
     });
 }
 
+void CesPlexRequest::errorAfterBody(uint8_t status, uint64_t bodyLen) {
+  if (bodyLen == 0) { error(status); return; }
+  auto self = shared_from_this();
+  // In small steps: a client can promise a body and not send it.
+  auto chunk = std::make_shared<ces::Bytes>(
+    static_cast<size_t>(std::min<uint64_t>(bodyLen, 4096)));
+  boost::asio::async_read(
+    *stream, boost::asio::buffer(*chunk),
+    [self, chunk, status, bodyLen](const boost::system::error_code& ec,
+                                   std::size_t n) {
+      if (ec) return;   // stream dead
+      self->errorAfterBody(status, bodyLen - n);
+    });
+}
+
 void CesPlexRequest::respondAndClose(uint8_t status, ces::Bytes preamble) {
   auto str = stream;
   auto env = std::make_shared<ces::Bytes>(
@@ -564,14 +579,18 @@ public:
   }
 
   // One write for the verb, its envelope and its body. A second one would wait for
-  // the ACK of the first.
+  // the ACK of the first. A server can refuse a request before it has the body, and
+  // close. So a channel that ends during the write can have an answer to read.
   bool sendVerb(uint8_t verb, const minx::Bytes& envelope, const ces::Bytes& body) {
     auto out = std::make_shared<ces::Bytes>();
     out->reserve(1 + envelope.size() + body.size());
     out->push_back(verb);
     out->insert(out->end(), envelope.begin(), envelope.end());
     out->insert(out->end(), body.begin(), body.end());
-    return writeAll(std::move(out));
+    if (writeAll(std::move(out))) return true;
+    if (ioRc_ != CES_ERROR_CONNECTION_LOST) return false;
+    ioRc_ = CES_OK;
+    return true;
   }
 
   bool readExact(ces::Bytes& out, size_t n) {

@@ -96,6 +96,10 @@ struct CesPlexRequest : std::enable_shared_from_this<CesPlexRequest> {
   // Server-signed error (empty preamble), then loop. Clean-stream
   // rejections — the envelope was consumed, nothing in flight.
   void error(uint8_t status) { respond(status, {}); }
+  // Read and drop the `bodyLen` bytes of the request body, then error(status).
+  // The client gets the code, and the channel stays usable. The channel meter
+  // bills the signer for the bytes.
+  void errorAfterBody(uint8_t status, uint64_t bodyLen);
   // Response (default empty preamble), then close the channel. For
   // body-bearing verbs rejected before their trailing body was read —
   // looping would desync the stream.
