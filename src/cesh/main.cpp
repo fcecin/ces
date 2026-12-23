@@ -1234,6 +1234,15 @@ int ceshRun(int argc, char* argv[]) {
                                           tries_arg, clientPort, cacheOnly, opt_secp});
 
   bool useProxy = !proxy_arg.empty();
+  // A proxy carries the main port only. The services are on the rpc port of the
+  // server, so these commands must know the server itself.
+  if (useProxy && !serverGiven && !std::getenv("CESH_SERVER") &&
+      (cmd_dfile->parsed() || cmd_compute->parsed() || cmd_think->parsed() ||
+       cmd_mail->parsed() || cmd_audit->parsed() || cmd_dial->parsed())) {
+    std::cerr << "Error: this command goes over UDP to the rpc port of the server, and a "
+                 "proxy does not carry it. Set CESH_SERVER to the address of the server.\n";
+    return 1;
+  }
   boost::asio::ip::udp::endpoint server_endpoint;
   boost::asio::ip::tcp::endpoint proxy_endpoint;
   // `cesh dial` only talks /ces/lua/1 on --rpc-port; it never opens a

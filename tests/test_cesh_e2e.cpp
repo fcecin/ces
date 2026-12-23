@@ -1746,6 +1746,16 @@ BOOST_AUTO_TEST_CASE(AssetCreateThroughProxy) {
   assertContains(r.out, "Success");
 }
 
+// The services do not go through a proxy. cesh says it, and does not look for them on
+// this machine.
+BOOST_AUTO_TEST_CASE(AServiceThroughAProxyIsRefused) {
+  for (const std::string c : {"file stat /p/x", "compute ps", "think hello", "dial 5"}) {
+    auto r = run(cmd(c));
+    BOOST_CHECK_EQUAL(r.exitCode, 1);
+    assertContains(r.out, "proxy does not carry it", c);
+  }
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 // ============================================================================
