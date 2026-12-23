@@ -1600,6 +1600,45 @@ BOOST_AUTO_TEST_CASE(AServiceDebitLeavesTheReserve) {
   cc.disconnect();
 }
 
+// A service that connects to this server, or to a program here, pays for the traffic as
+// each caller does. That bill leaves the reserve too, also when no Activation runs. A
+// flat program has no reserve.
+BOOST_AUTO_TEST_CASE(ANetworkBillLeavesTheReserve) {
+  const std::string code = home(alice) + "noop.lua";
+  uploadFile(alice, code, "function on_l2call() return 'ok' end\nces.run()\n");
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", rpcPort, alice));
+  CesComputeClient::ServiceCreateParams p;
+  p.path = "caller@alice";
+  p.codePath = code;
+  p.initialDeposit = 10'000'000;
+  p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::Manual);
+  CesComputeClient::ServiceCreateResult cr;
+  CES_REQUIRE_OK(cc.serviceCreate(p, cr));
+  cc.disconnect();
+  const uint64_t r = reserve();
+  const auto bill = [&](const minx::Hash& payer, uint64_t amount) {
+    auto paid = std::make_shared<std::promise<bool>>();
+    server->debitNetworkBill(Account::getMapKey(payer), HashPrefix{}, amount,
+                             [paid](bool ok) { paid->set_value(ok); });
+    return paid->get_future().get();
+  };
+
+  lowerWallet(cr.programPubkey, r + 1000);
+  BOOST_CHECK(bill(cr.programPubkey, 400));
+  BOOST_CHECK_EQUAL(wallet(cr.programPubkey), r + 600);
+  BOOST_CHECK(!bill(cr.programPubkey, 601));
+  BOOST_CHECK_EQUAL(wallet(cr.programPubkey), r);
+  BOOST_CHECK(!bill(cr.programPubkey, 1));
+  BOOST_CHECK_EQUAL(wallet(cr.programPubkey), r);
+
+  std::array<uint8_t, 32> flat{};
+  BOOST_REQUIRE(server->fileHandler()->readProgramPubkey(code, flat));
+  BOOST_REQUIRE_GT(wallet(flat), 0u);
+  BOOST_CHECK(!bill(flat, wallet(flat) + 1));
+  BOOST_CHECK_EQUAL(wallet(flat), 0u);
+}
+
 // A debit of a service wallet for a purchase (the default) takes the full
 // amount or nothing. It takes the amount when the wallet covers the amount and
 // the reserve. In each other case it takes nothing, so a refused purchase

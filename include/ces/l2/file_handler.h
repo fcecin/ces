@@ -335,6 +335,10 @@ public:
   // hours of rent on its 4 KiB shell at the base price and one daily account
   // fee, or 0 with no file rent.
   uint64_t serviceComputeReserve() const;
+  // The credits that a network bill leaves in the account `account`:
+  // serviceComputeReserve() in the wallet of a service, and 0 in each other
+  // account. Any thread.
+  uint64_t reserveOf(const minx::Hash& account);
   // Credit `amount` into the file's program account (rolls rent first).
   bool creditBalance(const std::string& name, uint64_t amount);
   // Register a callback invoked right after a file is deleted by any internal

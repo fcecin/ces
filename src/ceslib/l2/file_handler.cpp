@@ -5628,6 +5628,13 @@ uint64_t FileHandler::serviceComputeReserve() const {
          server_->discountFee(FeeKind::AccountRent, cfg.feeAccount);
 }
 
+uint64_t FileHandler::reserveOf(const minx::Hash& account) {
+  std::string path;
+  if (!findPathByProgramPubkey(account, path) || isServerZone(path)) return 0;
+  std::lock_guard<std::mutex> lk(serviceIndexMutex_);
+  return pathToOwnerHex_.count(path) ? serviceComputeReserve() : 0;   // only services are in it
+}
+
 bool FileHandler::debitBalance(const std::string& name, uint64_t amount,
                                bool* deferred, bool collectPartial,
                                bool purchase) {

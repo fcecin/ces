@@ -6960,9 +6960,13 @@ void CesServer::_l2DebitNetworkBill(
       const __uint128_t charge = static_cast<__uint128_t>(amount) + payout;
       bool ok = false;
       ActiveAccount acc = self->accounts_.get(payerPfx);
-      if (charge <= static_cast<uint64_t>(BALANCE_MAX) && acc.exists() &&
-          acc.balance() > 0) {
-        const uint64_t has = static_cast<uint64_t>(acc.balance());
+      // A service keeps the reserve for its shell rent, as with each other fee that is
+      // due (FileHandler::debitBalance).
+      const uint64_t keep = acc.exists() && self->fileHandler_
+        ? self->fileHandler_->reserveOf(acc.data().getKey(payerPfx)) : 0;
+      const uint64_t bal = static_cast<uint64_t>(std::max<int64_t>(acc.balance(), 0));
+      if (charge <= static_cast<uint64_t>(BALANCE_MAX) && bal > keep) {
+        const uint64_t has = bal - keep;
         ok = has >= charge;
         const uint64_t paid = ok ? static_cast<uint64_t>(charge) : has;
         const uint64_t toPayee = paid > amount ? paid - amount : 0;
