@@ -2169,6 +2169,42 @@ BOOST_AUTO_TEST_CASE(ALargeAliasLogStartsASnapshot) {
   fs::remove_all(pDir, ec);
 }
 
+// The daily pass writes no events, so only its snapshot has it. The pass takes one
+// also right after another snapshot, and a crash does not give the rent back.
+BOOST_AUTO_TEST_CASE(TheDailyPassIsSavedRightAfterASnapshot) {
+  const fs::path pDir = makeUniqueTempDir("ces_daily_snap");
+  const fs::path accounts = pDir / "accounts";
+  minx::Hash sPriv;
+  sPriv.fill(0xEE);
+  const CesConfig cfg = makeTestConfig(pDir, sPriv, 0);
+  const minx::Hash uk = KeyPair().getPublicKeyAsHash();
+  constexpr int64_t kFunds = 1'000'000'000;
+  constexpr int64_t kAfter = kFunds - static_cast<int64_t>(BASE_FEE_ACCOUNT);
+  {
+    CesServer srv(cfg);
+    BOOST_REQUIRE(srv.start(0) > 0);
+    srv._brr(uk, kFunds);
+    srv.liveSnapshot();
+    srv._runDailyMaintenance();
+    srv._drainLogic();
+    BOOST_REQUIRE_EQUAL(srv._balanceOf(uk), kAfter);
+
+    // A snapshot starts a new log with its number, and a child writes its file.
+    std::string last;
+    for (fs::directory_iterator it(accounts), end; it != end; ++it)
+      if (it->path().extension() == ".events")
+        last = std::max(last, it->path().stem().string());
+    BOOST_REQUIRE(waitUntil([&] {
+      return fs::exists(accounts / (last + ".snapshot"));
+    }));
+  }   // crash
+  CesServer again(cfg);
+  BOOST_CHECK_EQUAL(again._balanceOf(uk), kAfter);
+
+  boost::system::error_code ec;
+  fs::remove_all(pDir, ec);
+}
+
 // The link of an account can outlive its cell, and the id can go to another
 // account. A delete by the first account leaves the cell of the other alone.
 BOOST_AUTO_TEST_CASE(DeleteAliasNeverTakesTheCellOfAnother) {

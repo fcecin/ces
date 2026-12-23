@@ -1874,7 +1874,9 @@ public:
   std::function<void(uint8_t status)> _rpcCompletionObserver;
 
 private:
-  bool doSnapshot(const char* reason); // strand-only
+  // Strand-only. `force` skips the cooldown. The daily pass writes no events, so
+  // only its snapshot has it.
+  bool doSnapshot(const char* reason, bool force = false);
   void logSnapshotResults();           // strand-only
   void _brrInner(const minx::Hash& accountKey, int64_t amount);
   void _burnInner(const minx::Hash& accountKey, int64_t amount);

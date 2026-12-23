@@ -2193,9 +2193,9 @@ int64_t CesServer::resolveFee(int64_t passedFee, int64_t defaultFee) const {
 }
 
 // Must be called on logicStrand_. Returns true if snapshot was taken.
-bool CesServer::doSnapshot(const char* reason) {
+bool CesServer::doSnapshot(const char* reason, bool force) {
   uint64_t now = minx::getSecsSinceEpoch();
-  if (now - lastSnapshotTime_ < SNAPSHOT_COOLDOWN_SECS) {
+  if (!force && now - lastSnapshotTime_ < SNAPSHOT_COOLDOWN_SECS) {
     LOGWARNING << "snapshot debounced (cooldown " << SNAPSHOT_COOLDOWN_SECS
                << "s)" << VAL("reason", reason);
     return false;
@@ -6107,7 +6107,7 @@ void CesServer::dailyTaskTick(const boost::system::error_code& ec) {
     // Re-clamp the server's own account so incoming transfers can't drift its
     // 48-bit balance toward the cap between reboots.
     topUpServerAccount();
-    doSnapshot("daily maintenance");
+    doSnapshot("daily maintenance", /*force=*/true);
   });
 
   // Flat-file rent is collected lazily (per-op + JIT GC on CREATE). The daily

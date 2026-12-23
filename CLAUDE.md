@@ -395,7 +395,7 @@ Two stores: `accountStore_`, `assetStore_` (`Store<unordered_flat_map, K, V>`). 
 
 Serialization modes are thread-local, set before each `store.update()`: a `Full` mode (creation/snapshot) plus narrower modes for hot paths (balance+nonce, transfer, content, meta, balance-only) and `None` for deletion. `updateAssetFast` skips the WAL; content survives via snapshot only.
 
-Snapshots: the log grows until `max_log_size_gb`, then `forkSave` (`fork(2)`, child writes `.snapshot` while the parent serves). Graceful shutdown, cesco snapshot, and daily maintenance also fire one. Recovery loads the newest `.snapshot` and replays the WAL suffix. 30s debounce.
+Snapshots: the log grows until `max_log_size_gb`, then `forkSave` (`fork(2)`, child writes `.snapshot` while the parent serves). Graceful shutdown, cesco snapshot, and daily maintenance also fire one. Recovery loads the newest `.snapshot` and replays the WAL suffix. 30s debounce, but not for the daily maintenance: its pass writes no events, so only its snapshot has it.
 
 ## Concurrency model
 
