@@ -2624,6 +2624,13 @@ private:
                       : static_cast<uint64_t>(static_cast<__uint128_t>(raw) * bp / 10000);
   }
 
+  // The price of one second of an open channel. The discount does not bring it to
+  // 0: the bill is what ends the channel of a payer with no credit, and the rpc
+  // port takes no ticket.
+  uint64_t channelSecPrice() const {
+    return std::max<uint64_t>(1, discountFee(FeeKind::Net, cfg_.feeNetChannelSec));
+  }
+
   // Test hook: pin the multiplier of one fee kind. The metrics pulse does not
   // change a pinned one.
   void _testSetFeeMult(FeeKind k, uint16_t bp) {

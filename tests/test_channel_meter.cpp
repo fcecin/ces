@@ -654,4 +654,29 @@ BOOST_FIXTURE_TEST_CASE(TheChannelsHaveAClockThatNeverJumps, NetBillFixture) {
   peer.closeStream();
 }
 
+// On a quiet server the discount brings the network prices to 0. An open channel
+// still has a bill, so one whose payer has no account ends at the next tick.
+BOOST_FIXTURE_TEST_CASE(AQuietServerEndsAnUnpaidChannel, NetBillFixture) {
+  ces::KeyPair broke;   // no account
+  NbTestPeer peer;
+  BOOST_REQUIRE(peer.start() != 0);
+  auto stream = peer.selectAndOpen(rpcPort, "/ces/test/echo/1", broke);
+  BOOST_REQUIRE(stream != nullptr);
+  const auto rows = server->_channelMeter()->snapshot();
+  BOOST_REQUIRE_EQUAL(rows.size(), 1u);
+
+  // What the meter reports of a channel that was open and quiet for one tick. The
+  // pulse of the metrics can write the multiplier back, so set it in the same step.
+  ces::runSync(server->_rpcTaskIOExecutor(), [&] {
+    server->_testSetFeeMult(ces::FeeKind::Net, 0);
+    server->cesplexReportUsage(rows[0].payerPfx, ces::HashPrefix{}, rows[0].peer,
+                               rows[0].channelId,
+                               ces::CesPlexUsage{.ageSeconds = 60});
+  });
+  server->_drainLogic();                               // the debit fails
+  ces::runSync(server->_rpcTaskIOExecutor(), [] {});   // and ends the channel
+  BOOST_CHECK(server->_channelMeter()->snapshot().empty());
+  peer.closeStream();
+}
+
 BOOST_AUTO_TEST_SUITE_END()

@@ -2884,7 +2884,7 @@ uint8_t CesServer::queryBuiltinInfo(const minx::Hash& originKey,
   if (metered) {
     kv("feeNetKiBSent", std::to_string(discountFee(FeeKind::Net, cfg_.feeNetKiBSent)));
     kv("feeNetKiBReceived", std::to_string(discountFee(FeeKind::Net, cfg_.feeNetKiBReceived)));
-    kv("feeNetChannelSec", std::to_string(discountFee(FeeKind::Net, cfg_.feeNetChannelSec)));
+    kv("feeNetChannelSec", std::to_string(channelSecPrice()));
     kv("feeNetMemByteDay", std::to_string(discountFee(FeeKind::Net, cfg_.feeNetMemByteDay)));
   }
   std::vector<std::pair<std::string, std::string>> own;
@@ -6924,7 +6924,7 @@ uint64_t CesServer::priceNetUsage(const CesPlexUsage& usage) const {
   // Price a channel's measured resource usage in credits at the live discounted
   // feeNet* rates. mem-byte-seconds → the per-byte-DAY rate (divide by
   // seconds/day); __uint128_t guards the conversion against overflow.
-  const uint64_t feeChanSec = discountFee(FeeKind::Net, cfg_.feeNetChannelSec);
+  const uint64_t feeChanSec = channelSecPrice();
   const uint64_t feeMemDay  = discountFee(FeeKind::Net, cfg_.feeNetMemByteDay);
   const uint64_t feeKiBSent = discountFee(FeeKind::Net, cfg_.feeNetKiBSent);
   const uint64_t feeKiBRecv = discountFee(FeeKind::Net, cfg_.feeNetKiBReceived);
