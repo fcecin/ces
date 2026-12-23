@@ -2258,6 +2258,7 @@ BOOST_AUTO_TEST_CASE(TheExportKeepsTheSettingsAndCesReadsEachKey) {
   cfg.webAllowPublic = true;
   cfg.feeDiscountEnabled = false;
   cfg.powDelaySecs = 7500;
+  cfg.gatewayKeys = {KeyPair().getPublicKeyAsHash(), KeyPair().getPublicKeyAsHash()};
   std::string path;
   {
     CesServer srv(cfg);
@@ -2274,11 +2275,20 @@ BOOST_AUTO_TEST_CASE(TheExportKeepsTheSettingsAndCesReadsEachKey) {
   assertContains(toml, "web_allow_public = true\n");
   assertContains(toml, "fee_discount_enabled = false\n");
   assertContains(toml, "pow_delay = 7500\n");
+  assertContains(toml, "gateway_keys = [\"" + minx::hashToString(cfg.gatewayKeys[0]) +
+                         "\", \"" + minx::hashToString(cfg.gatewayKeys[1]) + "\"]\n");
 
   RunResult r = loadConfigOnly(findCesBinary(), path);
   BOOST_CHECK_EQUAL(r.exitCode, 0);
   assertNotContains(r.out, "Config parse error");
   assertNotContains(r.out, kNoEffect);
+
+  // A key that is no public key stops the start.
+  const fs::path bad = dir / "bad.toml";
+  { std::ofstream o(bad); o << "gateway_keys = [\"abc\"]\n"; }
+  r = runShell("\"" + findCesBinary() + "\" --config \"" + bad.string() + "\"");
+  BOOST_CHECK_EQUAL(r.exitCode, 1);
+  assertContains(r.out, "gateway_keys takes public keys of 64 hex characters");
 
   boost::system::error_code ec;
   fs::remove_all(dir, ec);

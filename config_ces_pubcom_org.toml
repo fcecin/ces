@@ -17,6 +17,8 @@ server_key_file = "./private-key-config.toml"
 server_name = "ces.pubcom.org:53830"
 # Public HTTPS web gateway origin serving this server.
 web_gateway = "https://ces.pubcom.org"
+# The public key of the wallet of that gateway, so that its visits pay no payout.
+# gateway_keys = []
 
 # Production scarcity: ~minutes per solution on modern hardware (default 10 is dev-fast).
 min_difficulty = 15

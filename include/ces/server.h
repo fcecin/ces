@@ -260,6 +260,10 @@ struct CesConfig {
   // "webGateway" and Lua ces.server_info() as "web_gateway".
   // The operator sets this value; clients must not treat it as verified.
   std::string webGateway;
+  // The public keys of web gateways. A gateway pays for its visitors, and a visitor
+  // can own the program. So a channel that one of these keys opens pays the network
+  // price only, with no compute payout.
+  std::vector<minx::Hash> gatewayKeys;
 
   // Peering
   struct PeerConfig {

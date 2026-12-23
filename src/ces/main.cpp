@@ -31,6 +31,7 @@
 #include <ces/util/ctrlc.h>
 #include <ces/util/log.h>
 #include <ces/util/helpers.h>
+#include <ces/util/wallet.h>
 #include <ces/server.h>
 #include <ces/l2/audit_handler.h>
 
@@ -185,6 +186,12 @@ fee_discount_enabled = )" << (DEFAULT_FEE_DISCOUNT_ENABLED ? "true" : "false") <
 # If set, exposed in CES_QUERY_SERVER_INFO (webGateway) and ces.server_info()
 # (web_gateway). Must be an http:// or https:// origin with no path or query.
 # web_gateway = "https://myserver.example.com"
+
+# The public keys (64 hex characters each) of web gateways, also of a gateway on
+# another host. A gateway pays for its visitors, and a visitor can own the program.
+# So these keys pay the network price only, and their visits pay nothing to a program
+# (see compute_payout_factor).
+# gateway_keys = []
 
 # Peering: target credit balance to maintain on each peer server
 peer_target = )" << DEFAULT_PEER_TARGET << R"(
@@ -597,6 +604,7 @@ int main(int argc, char* argv[]) {
   std::string optServerKeyFile;
   std::string optServerName;
   std::string optWebGateway;
+  std::vector<std::string> optGatewayKeys;
   uint64_t optPeerTarget = DEFAULT_PEER_TARGET;
   uint64_t optPeerPowInboundReciprocationBps = DEFAULT_PEER_POW_INBOUND_RECIPROCATION_BPS;
   int optPeerMinerInterval = DEFAULT_PEER_MINER_INTERVAL_SECS;
@@ -785,6 +793,9 @@ int main(int argc, char* argv[]) {
     app.add_option("--webgateway", optWebGateway,
       "Public HTTP(S) web gateway origin serving this server "
       "(e.g. https://ces.pubcom.org)");
+    app.add_option("--gatewaykey", optGatewayKeys,
+      "Public key (64 hex characters) of a web gateway. It pays the network price "
+      "only, with no payout to a program (repeatable)");
     app.add_option("--peertarget", optPeerTarget,
       "Credit target on each peer server")
       ->default_val(std::to_string(DEFAULT_PEER_TARGET));
@@ -1505,6 +1516,15 @@ int main(int argc, char* argv[]) {
         }
       }
 
+      readKeys.insert("gateway_keys");
+      if (optGatewayKeys.empty()) {
+        if (auto keys = tbl["gateway_keys"].as_array())
+          for (const auto& k : *keys)
+            optGatewayKeys.push_back(k.value_or(std::string("")));
+        else if (auto key = tbl["gateway_keys"])
+          optGatewayKeys.push_back(key.value_or(std::string("")));
+      }
+
       // Peers from config (only if no CLI peers specified)
       readKeys.insert("peers");
       if (optPeers.empty()) {
@@ -1558,6 +1578,13 @@ int main(int argc, char* argv[]) {
   for (auto& p : optPeers) {
     if (p.find('@') == std::string::npos) {
       std::cerr << "ERROR: invalid peer format (expected key@host:port): " << p << "\n";
+      return 1;
+    }
+  }
+  for (const auto& hex : optGatewayKeys) {
+    if (!is32ByteHex(hex)) {
+      std::cerr << "Error: gateway_keys takes public keys of 64 hex characters, not \""
+                << hex << "\".\n";
       return 1;
     }
   }
@@ -1635,6 +1662,8 @@ int main(int argc, char* argv[]) {
       return 1;
     }
   }
+  for (const auto& hex : optGatewayKeys)
+    minx::stringToHash(config.gatewayKeys.emplace_back(), hex);
   config.peerTarget = optPeerTarget;
   config.peerPowInboundReciprocationBps = optPeerPowInboundReciprocationBps;
   config.peerMinerIntervalSecs = optPeerMinerInterval;

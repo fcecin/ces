@@ -310,6 +310,29 @@ BOOST_AUTO_TEST_CASE(AChargeBeyondInt64NeverMints) {
   }
 }
 
+// A web gateway pays for its visitors, who can own the program. So its key pays the
+// plain price, and other callers pay the payout as before.
+BOOST_AUTO_TEST_CASE(AGatewayKeyPaysNoPayout) {
+  KeyPair gateway, caller, program;
+  BuiltinInfoFixture fx([&](CesConfig& c) {
+    c.gatewayKeys = {gateway.getPublicKeyAsHash()};
+  });
+  const auto gk = gateway.getPublicKeyAsHash(), ck = caller.getPublicKeyAsHash(),
+             pk = program.getPublicKeyAsHash();
+  fx.server->_brr(gk, 10'000);
+  fx.server->_brr(ck, 10'000);
+  fx.server->_brr(pk, 1);
+  fx.server->debitNetworkBill(Account::getMapKey(gk), Account::getMapKey(pk), 1000);
+  fx.server->_drainLogic();
+  BOOST_CHECK_EQUAL(fx.bal(gk), 9000);
+  BOOST_CHECK_EQUAL(fx.bal(pk), 1);
+
+  fx.server->debitNetworkBill(Account::getMapKey(ck), Account::getMapKey(pk), 1000);
+  fx.server->_drainLogic();
+  BOOST_CHECK_EQUAL(fx.bal(ck), 8500);
+  BOOST_CHECK_EQUAL(fx.bal(pk), 501);
+}
+
 // The bus report pays the payee the same way, at the price of the usage.
 BOOST_AUTO_TEST_CASE(TheBusReportPaysThePayee) {
   KeyPair payer, payee;

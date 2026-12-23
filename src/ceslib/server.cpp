@@ -6837,9 +6837,15 @@ void CesServer::_l2DebitNetworkBill(
       // server keeps `amount`. The payout is `amount` times (factor - 1), and
       // never more than the payee can hold. A payee that is the payer, that
       // has no account, or that is a payment record (a negative balance)
-      // gets none, and the payer pays `amount` only.
+      // gets none, and the payer pays `amount` only. The same goes for a payer
+      // that is a web gateway.
       uint64_t payout = 0;
-      if (payeePfx != HashPrefix{} && payeePfx != payerPfx) {
+      const auto& gateways = self->cfg_.gatewayKeys;
+      const bool fromGateway =
+        std::any_of(gateways.begin(), gateways.end(), [&](const minx::Hash& k) {
+          return Account::getMapKey(k) == payerPfx;
+        });
+      if (payeePfx != HashPrefix{} && payeePfx != payerPfx && !fromGateway) {
         ActiveAccount payee = self->accounts_.get(payeePfx);
         if (payee.exists() && payee.balance() >= 0) {
           const __uint128_t surcharge =
@@ -8163,6 +8169,12 @@ std::string CesServer::_exportConfig(std::string* errReason) {
       o << "server_name = " << q(cfg_.serverName) << "\n";
     if (!cfg_.webGateway.empty())
       o << "web_gateway = " << q(cfg_.webGateway) << "\n";
+    if (!cfg_.gatewayKeys.empty()) {
+      o << "gateway_keys = [";
+      for (size_t i = 0; i < cfg_.gatewayKeys.size(); ++i)
+        o << (i ? ", " : "") << q(minx::hashToString(cfg_.gatewayKeys[i]));
+      o << "]\n";
+    }
     o << "min_difficulty = " << static_cast<int>(cfg_.minDiff) << "\n";
     o << "spend_slot_size = " << cfg_.spendSlotSize << "\n";
     o << "pow_delay = " << cfg_.powDelaySecs << "\n";

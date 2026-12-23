@@ -28,6 +28,11 @@ ssh $HOST 'chown -R cesweb:cesweb /opt/cesweb && chmod 0600 /opt/cesweb/wallet.t
 ssh $HOST 'ufw allow 80,443/tcp && ufw allow 443/udp'
 ```
 
+Put the public key of this wallet into `gateway_keys` in the config of the CES server. The
+gateway pays for its visitors, and by default a visited service gets as much as the network
+costs. Without the setting, the owner of a service can visit it through the gateway and take
+the credits of the wallet.
+
 ## Deploy
 
 The script copies `node_modules` from this machine, so install it first.
