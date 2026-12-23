@@ -3169,6 +3169,21 @@ BOOST_AUTO_TEST_CASE(TheCrossTransfersOfARunShareTheReserve) {
   bfs::remove_all(dir, ec);
 }
 
+// --flushvalue takes the largest number, and TOML does not.
+BOOST_AUTO_TEST_CASE(TheExportOfTheLargestFlushValueParses) {
+  bfs::path dir = makeUniqueTempDir("ces_config_flush");
+  minx::Hash priv; priv.fill(0xDA);
+  CesConfig cfg = makePeeringConfig(dir, priv);
+  BOOST_REQUIRE_EQUAL(cfg.flushValue, std::numeric_limits<uint64_t>::max());
+  {
+    CesServer srv(cfg);
+    BOOST_CHECK_EQUAL(toml::parse_file(srv._exportConfig())["flush_value"].value_or(int64_t{0}),
+                      std::numeric_limits<int64_t>::max());
+  }
+  boost::system::error_code ec;
+  bfs::remove_all(dir, ec);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 // Resolver::fillHost — give an advertised peer address a routable host from the

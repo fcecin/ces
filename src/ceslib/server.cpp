@@ -8461,7 +8461,9 @@ std::string CesServer::_exportConfig(std::string* errReason) {
     o << "max_assets = " << cfg_.maxAsset << "\n";
     o << "min_aliases = " << cfg_.minAlias << "\n";
     o << "max_aliases = " << cfg_.maxAlias << "\n";
-    o << "flush_value = " << cfg_.flushValue << "\n";
+    // A TOML integer is signed.
+    o << "flush_value = "
+      << std::min<uint64_t>(cfg_.flushValue, std::numeric_limits<int64_t>::max()) << "\n";
     o << "max_log_size_gb = "
       << (cfg_.maxLogBytes / (1024ULL * 1024 * 1024)) << "\n\n";
 
