@@ -1970,6 +1970,11 @@ void CesServer::stop(bool flushEvents) {
     peerMinerRunning_ = false;
   }
   stopping_.notify();
+  {
+    // A silent peer holds a probe for 9 s.
+    std::lock_guard lock(peerProbeMutex_);
+    if (peerProbe_) peerProbe_->cancel();
+  }
   if (peerMinerThread_.joinable()) {
     LOGDEBUG << "stop stopping peer miner";
     peerMinerThread_.join();
@@ -8579,6 +8584,20 @@ void CesServer::peerMinerLoop() {
     ? ":" + std::to_string(boundPort_)
     : cfg_.serverName;
 
+  // Gives the client of a probe to stop(). After a stop its calls end at once.
+  struct OpenProbe {
+    CesServer& server;
+    OpenProbe(CesServer& s, CesClient& client) : server(s) {
+      std::lock_guard lock(server.peerProbeMutex_);
+      server.peerProbe_ = &client;
+      if (!server.peerMinerRunning_) client.cancel();
+    }
+    ~OpenProbe() {
+      std::lock_guard lock(server.peerProbeMutex_);
+      server.peerProbe_ = nullptr;
+    }
+  };
+
   // A signal ends the miner too. After one, no wait and no sleep takes time, so
   // a new round would find no peer.
   while (peerMinerRunning_ && ces::notInterrupted()) {
@@ -8730,12 +8749,12 @@ void CesServer::peerMinerLoop() {
         peer.resolvedEndpointValid = true;
         CesClient client(ep, false);
         if (peerRetryMs_ > 0) client.setRetryIntervalMs(peerRetryMs_);
+        const OpenProbe probe(*this, client);
         client.setKey(serverKeyPair_);  // to sign + pay for the verification query
         client.start(0);
         if (!client.connect()) {
-          // The signal of a stop ends the wait for the answer. That says nothing
-          // about this peer.
-          if (ces::interrupted()) break;
+          // A stop ends the wait for the answer. That says nothing about this peer.
+          if (!peerMinerRunning_ || ces::interrupted()) break;
           peer.reachable = false;
           peer.pingFailures++;
           peer.lastCheckTime = minx::getSecsSinceEpoch();
@@ -8768,7 +8787,7 @@ void CesServer::peerMinerLoop() {
         int64_t balance = 0;
         uint32_t nonce = 0;
         uint8_t rc = client.queryAccount(serverMapKey, balance, nonce);
-        if (ces::interrupted()) break;
+        if (!peerMinerRunning_ || ces::interrupted()) break;
         peer.ourBalanceThere = (rc == CES_OK) ? balance : -1;
 
         // Verification toll, paid once. A peer becomes `verified` only after a

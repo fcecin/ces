@@ -2733,6 +2733,9 @@ private:
   std::atomic<bool> peerMinerRunning_{false};
   // Serializes ensurePeerMinerStarted()'s spawn against stop()'s join decision.
   std::mutex peerMinerLifecycleMutex_;
+  // The client of the probe that runs, so that stop() can end its wait.
+  std::mutex peerProbeMutex_;
+  CesClient* peerProbe_ = nullptr;
   void peerMinerLoop();
 
   // Runtime peer-credit target. Seeded from cfg_.peerTarget in the ctor and

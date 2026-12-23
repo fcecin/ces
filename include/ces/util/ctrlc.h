@@ -48,6 +48,15 @@ public:
     cv_.notify_all();
   }
 
+  // Each wait ends as Interrupted, now and later.
+  void cancel() {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      cancelled_ = true;
+    }
+    cv_.notify_all();
+  }
+
   // `pred` runs on the caller's thread.
   template <typename Predicate>
   WaitResult waitFor(uint64_t millis, Predicate pred) {
@@ -55,7 +64,7 @@ public:
     const auto end = Clock::now() + std::chrono::milliseconds(millis);
     std::unique_lock<std::mutex> lock(mutex_);
     for (;;) {
-      if (ces::interrupted())
+      if (cancelled_ || ces::interrupted())
         return WaitResult::Interrupted;
       if (pred())
         return WaitResult::Success;
@@ -70,6 +79,7 @@ public:
 private:
   std::mutex mutex_;
   std::condition_variable cv_;
+  bool cancelled_ = false;
 };
 
 } // namespace ces

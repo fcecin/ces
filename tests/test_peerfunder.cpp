@@ -12,6 +12,31 @@
 using namespace ces;
 using namespace ces::exttest;
 
+namespace {
+
+// An open dial of `who` into the console of the program `pid`.
+struct Console {
+  PlexLuaPeer p;
+  PlexLineReader rd{p};
+
+  Console(const ExtNode& n, const KeyPair& who, uint64_t pid) {
+    BOOST_REQUIRE(p.start() != 0);
+    ces::BindDigest bindDigest{};
+    BOOST_REQUIRE(p.bind(n.rpcPort, who, bindDigest));
+    CES_REQUIRE_RC_EQ(p.attach(who, bindDigest, pid).status, CES_OK);
+  }
+  ~Console() { p.closeStream(); }
+
+  // Send one line, and give back the reply.
+  std::string ask(const std::string& line) {
+    const std::string q = line + "\n";
+    BOOST_REQUIRE(peerWrite(p, ces::Bytes(q.begin(), q.end())));
+    return rd.nextLine();
+  }
+};
+
+}  // namespace
+
 BOOST_AUTO_TEST_SUITE(PeerfunderSmokeTests)
 
 BOOST_AUTO_TEST_CASE(FundsReachablePeer) {
@@ -22,7 +47,7 @@ BOOST_AUTO_TEST_CASE(FundsReachablePeer) {
   // require_inbound=0: no PoW is exchanged in-process, so fund any reachable
   // peer. Fast tick, a small per-peer amount well under the program budget.
   const std::string conf =
-    "emit_ms = 400\nemit_per_peer = 1000000\nper_peer_cap = 0"
+    "emit_ms = 20\nemit_per_peer = 1000000\nper_peer_cap = 0"
     "\nmin_reserve = 0\nrequire_inbound = 0\n";
 
   ExtNode a;
@@ -36,13 +61,9 @@ BOOST_AUTO_TEST_CASE(FundsReachablePeer) {
     peerPub, "127.0.0.1:1", boost::asio::ip::make_address("127.0.0.1"), 1);
 
   // Observe the peer's balance on A's ledger climb as peerfunder emits.
-  int64_t bal = 0;
-  for (int t = 0; t < 100 && bal <= 0; ++t) {
-    bal = balanceOnLedger(a.server.get(), peerPub);
-    if (bal <= 0) std::this_thread::sleep_for(std::chrono::milliseconds(100));
-  }
-  BOOST_CHECK_MESSAGE(bal > 0,
-    "peerfunder never funded the reachable peer (balance " << bal << ")");
+  BOOST_CHECK_MESSAGE(
+    waitUntil([&] { return balanceOnLedger(a.server.get(), peerPub) > 0; }),
+    "peerfunder never funded the reachable peer");
 
   stopExt(a);
 }
@@ -65,44 +86,20 @@ BOOST_AUTO_TEST_CASE(OnlyTheOwnerCommandsTheFunder) {
   a.server->_brr(stranger.getPublicKeyAsHash(), 10'000'000'000);
   a.server->_drainLogic();
 
-  uint64_t pid = 0;
-  BOOST_REQUIRE(waitUntil([&] {
-    CesComputeClient cc;
-    cc.setServerPubkey(a.pub);
-    std::vector<CesComputeClient::InstanceInfo> rows;
-    if (cc.connect("localhost", a.rpcPort, stranger) == CES_OK &&
-        cc.instances("/s/peerfunder.lua", rows) == CES_OK && !rows.empty())
-      pid = rows[0].pid;
-    cc.disconnect();
-    return pid != 0;
-  }, kTestWaitLimit, std::chrono::milliseconds(100)));
-  BOOST_REQUIRE(waitInstanceListening(*a.server, pid));
-
-  // Send one line to the console as `who`, and give back the reply.
-  auto ask = [&](const KeyPair& who, const std::string& line) {
-    PlexLuaPeer p;
-    BOOST_REQUIRE(p.start() != 0);
-    ces::BindDigest bindDigest{};
-    BOOST_REQUIRE(p.bind(a.rpcPort, who, bindDigest));
-    auto r = p.attach(who, bindDigest, pid);
-    CES_REQUIRE_RC_EQ(r.status, CES_OK);
-    PlexLineReader rd(p);
-    const std::string q = line + "\n";
-    BOOST_REQUIRE(peerWrite(p, ces::Bytes(q.begin(), q.end())));
-    const std::string out = rd.nextLine();
-    p.closeStream();
-    return out;
-  };
-
-  BOOST_CHECK_EQUAL(ask(stranger, "emit"), "err not_owner");
-  BOOST_CHECK_EQUAL(ask(stranger, "blacklist " + minx::hashToString(peerPub)),
-                    "err not_owner");
-  BOOST_CHECK_EQUAL(balanceOnLedger(a.server.get(), peerPub), 0);
-  BOOST_CHECK_EQUAL(ask(stranger, "status").rfind("budget=", 0), 0u);
-
-  const KeyPair owner = a.server->_serverKeyPair();
-  BOOST_CHECK_EQUAL(ask(owner, "emit").rfind("emitted=1 ", 0), 0u);
-  BOOST_CHECK_EQUAL(balanceOnLedger(a.server.get(), peerPub), 1000000);
+  const uint64_t pid = waitExtListening(a, "peerfunder");
+  {
+    Console console(a, stranger, pid);
+    BOOST_CHECK_EQUAL(console.ask("emit"), "err not_owner");
+    BOOST_CHECK_EQUAL(console.ask("blacklist " + minx::hashToString(peerPub)),
+                      "err not_owner");
+    BOOST_CHECK_EQUAL(balanceOnLedger(a.server.get(), peerPub), 0);
+    BOOST_CHECK_EQUAL(console.ask("status").rfind("budget=", 0), 0u);
+  }
+  {
+    Console console(a, a.server->_serverKeyPair(), pid);
+    BOOST_CHECK_EQUAL(console.ask("emit").rfind("emitted=1 ", 0), 0u);
+    BOOST_CHECK_EQUAL(balanceOnLedger(a.server.get(), peerPub), 1000000);
+  }
   stopExt(a);
 }
 

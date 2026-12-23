@@ -10,79 +10,24 @@ using namespace ces::exttest;
 
 BOOST_AUTO_TEST_SUITE(CwbVellumTests)
 
-BOOST_AUTO_TEST_CASE(ShippedServicesLaunchTogetherAndOwnLivePorts) {
-  ExtNode n;
-  const std::string child = ces::e2e::findBinary("cesluajitd");
-  startExtNode(n, 91, child, std::vector<std::string>{"cwb", "vellum"},
-               "", 8);
-
-  KeyPair browser;
-  n.server->_brr(browser.getPublicKeyAsHash(), 100'000'000'000ull);
-  CesComputeClient cc;
-  cc.setServerPubkey(n.pub);
-  CES_REQUIRE_OK(cc.connect("127.0.0.1", n.rpcPort, browser));
-
-  auto waitFor = [&cc](const std::string& source) {
-    std::vector<CesComputeClient::InstanceInfo> rows;
-    for (int i = 0; i < 100; ++i) {
-      rows.clear();
-      if (cc.instances(source, rows) == CES_OK && rows.size() == 1 &&
-          rows.front().rpcPort != 0)
-        return rows.front();
-      std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    }
-    BOOST_FAIL("live service not discoverable: " + source);
-    return CesComputeClient::InstanceInfo{};
-  };
-
-  const auto cwb = waitFor("/s/cwb.lua");
-  const auto vellum = waitFor("/s/vellum.lua");
-  BOOST_CHECK_NE(cwb.rpcPort, vellum.rpcPort);
-
-  // Give Vellum's initial discovery/registration coroutine time to execute;
-  // both services must remain alive afterward (a callback-yield regression
-  // used to terminate or wedge this path).
-  std::this_thread::sleep_for(std::chrono::milliseconds(500));
-  std::vector<CesComputeClient::InstanceInfo> rows;
-  CES_REQUIRE_OK(cc.instances("/s/cwb.lua", rows));
-  BOOST_REQUIRE_EQUAL(rows.size(), 1u);
-  CES_REQUIRE_OK(cc.instances("/s/vellum.lua", rows));
-  BOOST_REQUIRE_EQUAL(rows.size(), 1u);
-  const fs::path s = n.dir / "cesfilestore" / "s";
-  BOOST_CHECK(!fs::exists(s / "cwb" / "index.html"));
-  BOOST_CHECK(!fs::exists(s / "cwb" / "registry.log"));
-  BOOST_CHECK(!fs::exists(s / "vellum" / "index.html"));
-  BOOST_CHECK(!fs::exists(s / "vellum" / "stories.log"));
-  cc.disconnect();
-  n.server->stop();
-}
-
 namespace {
 
-// Vellum on a real server, and one author with credits. `get` and `post` send one
-// request as the author and give back the full reply.
-struct VellumNode {
+// The extensions `names` on a real server, and one author with credits. `get` and `post`
+// send one request to the first one as the author, and give back the full reply.
+struct WebNode {
   ExtNode n;
   KeyPair author;
   uint64_t pid = 0;
 
-  VellumNode() {
-    startExtNode(n, 92, ces::e2e::findBinary("cesluajitd"), "vellum", "");
+  WebNode(int idx, const std::vector<std::string>& names, uint16_t computePorts,
+          const std::string& prelude) {
+    startExtNode(n, idx, ces::e2e::findBinary("cesluajitd"), names, "", computePorts,
+                 /*mainPort=*/0, prelude);
     n.server->_brr(author.getPublicKeyAsHash(), 100'000'000'000);
     n.server->_drainLogic();
-    BOOST_REQUIRE(waitUntil([&] {
-      CesComputeClient cc;
-      cc.setServerPubkey(n.pub);
-      std::vector<CesComputeClient::InstanceInfo> rows;
-      if (cc.connect("localhost", n.rpcPort, author) == CES_OK &&
-          cc.instances("/s/vellum.lua", rows) == CES_OK && !rows.empty())
-        pid = rows[0].pid;
-      cc.disconnect();
-      return pid != 0;
-    }, kTestWaitLimit, std::chrono::milliseconds(100)));
-    BOOST_REQUIRE(waitInstanceListening(*n.server, pid));
+    pid = waitExtListening(n, names.front());
   }
-  ~VellumNode() { stopExt(n); }
+  ~WebNode() { stopExt(n); }
 
   // An open dial, a request into it, and the reply up to the end of the dial.
   std::unique_ptr<PlexLuaPeer> dial() {
@@ -125,6 +70,12 @@ struct VellumNode {
     const size_t at = r.find("\r\n\r\n");
     return at == std::string::npos ? "" : r.substr(at + 4);
   }
+};
+
+struct VellumNode : WebNode {
+  explicit VellumNode(const std::string& prelude = "")
+    : WebNode(92, {"vellum"}, /*computePorts=*/0, prelude) {}
+
   bool publish(const std::string& path, const std::string& title) {
     return post("/publish", path + "|" + title) == "ok";
   }
@@ -150,7 +101,53 @@ struct VellumNode {
   }
 };
 
+// cwb and Vellum, with a heartbeat of 200 ms and a clock that runs 20 times faster.
+struct CwbNode : WebNode {
+  CwbNode() : WebNode(91, {"cwb", "vellum"}, /*computePorts=*/8, R"lua(
+do
+  local every, now = ces.every, ces.now
+  ces.every = function(_, fn) return every(200, fn) end
+  ces.now = function() return now() * 20 end
+end
+)lua") {}
+
+  bool shows(const std::string& text) { return get("/").find(text) != std::string::npos; }
+};
+
 }  // namespace
+
+BOOST_AUTO_TEST_CASE(ShippedServicesLaunchTogetherAndOwnLivePorts) {
+  CwbNode node;
+  CesComputeClient cc;
+  cc.setServerPubkey(node.n.pub);
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", node.n.rpcPort, node.author));
+
+  // The one instance of `source`, with its port, is in `rows`.
+  std::vector<CesComputeClient::InstanceInfo> rows;
+  auto live = [&](const std::string& source) {
+    return cc.instances(source, rows) == CES_OK && rows.size() == 1 &&
+           rows[0].rpcPort != 0;
+  };
+  BOOST_REQUIRE(waitUntil([&] { return live("/s/cwb.lua"); }));
+  const auto cwb = rows[0];
+  BOOST_REQUIRE(waitUntil([&] { return live("/s/vellum.lua"); }));
+  const auto vellum = rows[0];
+  BOOST_CHECK_NE(cwb.rpcPort, vellum.rpcPort);
+
+  // Vellum registers at cwb. Both services must remain alive afterward (a
+  // callback-yield regression used to terminate or wedge this path).
+  BOOST_REQUIRE(waitUntil([&] { return node.shows(">Vellum</a>"); }));
+  BOOST_REQUIRE(live("/s/cwb.lua"));
+  BOOST_CHECK_EQUAL(rows[0].pid, cwb.pid);
+  BOOST_REQUIRE(live("/s/vellum.lua"));
+  BOOST_CHECK_EQUAL(rows[0].pid, vellum.pid);
+  const fs::path s = node.n.dir / "cesfilestore" / "s";
+  BOOST_CHECK(!fs::exists(s / "cwb" / "index.html"));
+  BOOST_CHECK(!fs::exists(s / "cwb" / "registry.log"));
+  BOOST_CHECK(!fs::exists(s / "vellum" / "index.html"));
+  BOOST_CHECK(!fs::exists(s / "vellum" / "stories.log"));
+  cc.disconnect();
+}
 
 // The name of a story cannot end the link that shows it.
 BOOST_AUTO_TEST_CASE(AStoryNameStaysInsideItsLink) {
@@ -166,19 +163,35 @@ BOOST_AUTO_TEST_CASE(AStoryNameStaysInsideItsLink) {
 // A publish that arrives while a reader's page takes a dead story out of the list
 // stays in the list.
 BOOST_AUTO_TEST_CASE(APublishSurvivesTheCheckOfAReader) {
-  VellumNode v;
-  std::vector<std::string> paths;
-  for (int i = 0; i < 100; ++i) paths.push_back(v.home("s" + std::to_string(i)));
-  const std::string fresh = v.home("fresh");
-  v.makeStories(paths);
-  v.makeStories({fresh});
-  for (const auto& p : paths) BOOST_REQUIRE(v.publish(p, "old"));
-  v.deleteStory(paths.back());
+  // The page waits at the dead story for the publish, and the publish for that page.
+  VellumNode v(R"lua(
+do
+  local stat, log = ces.file_stat, ces.log
+  local found, listed = ces.chan(), ces.chan()
+  ces.file_stat = function(path)
+    local st = stat(path)
+    if path:find("/gone$") and not st then
+      found:send(true)
+      listed:recv()
+    elseif path:find("/fresh$") then
+      found:recv()
+    end
+    return st
+  end
+  ces.log = function(...)
+    log(...)
+    if (...):find("listed .*/fresh$") then listed:send(true) end
+  end
+end
+)lua");
+  const std::string gone = v.home("gone"), fresh = v.home("fresh");
+  v.makeStories({gone, fresh});
+  BOOST_REQUIRE(v.publish(gone, "old"));
+  v.deleteStory(gone);
 
   auto reader = v.dial();
   auto writer = v.dial();
   v.send(*reader, v.getRequest("/"));
-  std::this_thread::sleep_for(std::chrono::milliseconds(5));
   v.send(*writer, v.postRequest("/publish", fresh + "|new"));
   const std::string said = v.reply(*writer);
   BOOST_REQUIRE_MESSAGE(said.find("\r\n\r\nok") != std::string::npos, said);
@@ -189,11 +202,29 @@ BOOST_AUTO_TEST_CASE(APublishSurvivesTheCheckOfAReader) {
 
 // The front page shows the 30 last stories, also before a restart.
 BOOST_AUTO_TEST_CASE(TheFrontPageHasThirtyStories) {
-  VellumNode v;
-  std::vector<std::string> paths;
-  for (int i = 0; i < 35; ++i) paths.push_back(v.home("s" + std::to_string(i)));
-  v.makeStories(paths);
-  for (const auto& p : paths) BOOST_REQUIRE(v.publish(p, "t"));
+  // The owner of the server publishes 35 stories before Vellum opens its listener.
+  VellumNode v(R"lua(
+do
+  local listen, me = ces.conn.set_listener, ces.owner_pubkey()
+  local home = "/h/" .. me:gsub(".", function(c) return ("%02x"):format(c:byte()) end) .. "/s"
+  ces.file_stat = function() return { size = 1 } end
+  ces.conn.set_listener = function(web)
+    ces.spawn(function()
+      for i = 0, 34 do
+        local body, said = home .. i .. "|t", nil
+        local conn = { id = "s" .. i, pubkey = me, close = function() end,
+                       write = function(_, reply) said = reply end }
+        web.on_open(conn)
+        web.on_data(conn, "POST /publish HTTP/1.1\r\nContent-Length: " .. #body ..
+                          "\r\n\r\n" .. body)
+        web.on_close(conn)
+        assert(said:find("\r\n\r\nok$"), said)
+      end
+      listen(web)
+    end)
+  end
+end
+)lua");
   const std::string page = v.get("/");
   size_t shown = 0;
   for (size_t at = page.find("<p class=e>"); at != std::string::npos;
@@ -206,15 +237,20 @@ BOOST_AUTO_TEST_CASE(TheFrontPageHasThirtyStories) {
 
 // One dial makes one registration, whatever comes after the line.
 BOOST_FIXTURE_TEST_CASE(OneDialRegistersOneTime, LuaConnFixture) {
-  std::string src = "ces.log = function() end\n" + readExtSource("cwb");
+  std::string src = "ces.log = function() end\nMORE = ces.chan()\n" + readExtSource("cwb");
   auto edit = [&](const std::string& from, const std::string& to) {
     const size_t at = src.find(from);
     BOOST_REQUIRE_MESSAGE(at != std::string::npos, from);
     src.replace(at, from.size(), to);
   };
+  // The check says that it runs, and ends when more data comes.
   edit("local function same_instance(source, rpc_port, pubkey)\n",
        "local function same_instance(source, rpc_port, pubkey)\n"
-       "  CHECKS = (CHECKS or 0) + 1; ces.sleep(500); do return false end\n");
+       "  CHECKS = (CHECKS or 0) + 1; APP:write('checking\\n'); MORE:recv()\n"
+       "  do return false end\n");
+  edit("  on_data = function(conn, data)\n",
+       "  on_data = function(conn, data)\n"
+       "    if CHECKS then MORE:send(true) else APP = conn end\n");
   edit("No applications are currently registered.",
        "checks=\" .. (CHECKS or 0) .. \".");
   const std::string path = "/h/" + ownerKey.getPublicKeyHexStr() + "/cwb.lua";
@@ -234,11 +270,11 @@ BOOST_FIXTURE_TEST_CASE(OneDialRegistersOneTime, LuaConnFixture) {
   };
   PlexLuaPeer app;
   dial(app);
+  PlexLineReader answers(app);
   write(app, "REGISTER|x|/s/x.lua||1\n");
-  for (int i = 0; i < 5; ++i) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    write(app, "x");
-  }
+  BOOST_REQUIRE_EQUAL(answers.nextLine(), "checking");
+  write(app, "x");
+  BOOST_CHECK_EQUAL(answers.nextLine(), "ERR not live instance");
 
   PlexLuaPeer browser;
   dial(browser);
@@ -257,57 +293,14 @@ BOOST_FIXTURE_TEST_CASE(OneDialRegistersOneTime, LuaConnFixture) {
 // An application that ended goes from the page. Its port is free, and the next
 // program that starts gets it.
 BOOST_AUTO_TEST_CASE(AnEndedApplicationLeavesThePage) {
-  ExtNode n;
-  startExtNode(n, 93, ces::e2e::findBinary("cesluajitd"),
-               std::vector<std::string>{"cwb", "vellum"}, "", 8);
-  KeyPair browser;
-  n.server->_brr(browser.getPublicKeyAsHash(), 100'000'000'000ull);
-  n.server->_drainLogic();
-  uint64_t cwb = 0;
-  BOOST_REQUIRE(waitUntil([&] {
-    CesComputeClient cc;
-    cc.setServerPubkey(n.pub);
-    std::vector<CesComputeClient::InstanceInfo> rows;
-    if (cc.connect("127.0.0.1", n.rpcPort, browser) == CES_OK &&
-        cc.instances("/s/cwb.lua", rows) == CES_OK && !rows.empty())
-      cwb = rows[0].pid;
-    cc.disconnect();
-    return cwb != 0;
-  }, kTestWaitLimit, std::chrono::milliseconds(100)));
-  BOOST_REQUIRE(waitInstanceListening(*n.server, cwb));
-
-  auto listed = [&] {
-    PlexLuaPeer p;
-    BOOST_REQUIRE(p.start() != 0);
-    ces::BindDigest bindDigest{};
-    BOOST_REQUIRE(p.bind(n.rpcPort, browser, bindDigest));
-    auto r = p.attach(browser, bindDigest, cwb);
-    CES_REQUIRE_RC_EQ(r.status, CES_OK);
-    const std::string q = "GET / HTTP/1.1\r\n\r\n";
-    BOOST_REQUIRE(peerWrite(p, ces::Bytes(q.begin(), q.end())));
-    std::string page;
-    for (;;) {
-      ces::Bytes chunk;
-      if (peerReadSome(p, chunk, 65536) == 0) break;
-      page.append(chunk.begin(), chunk.end());
-    }
-    return page.find(">Vellum</a>") != std::string::npos;
-  };
-  // Vellum registers at its start. When cwb was not ready then, start Vellum again.
-  bool there = false;
-  for (int i = 0; i < 5 && !there; ++i) {
-    there = waitUntil(listed, std::chrono::seconds(4), std::chrono::milliseconds(200));
-    if (there) break;
-    std::string err;
-    extensionDisable(n.server.get(), "vellum");
-    BOOST_REQUIRE_MESSAGE(extensionEnable(n.server.get(), "vellum", err), err);
-  }
-  BOOST_REQUIRE_MESSAGE(there, "Vellum never registered");
-
-  BOOST_REQUIRE(extensionDisable(n.server.get(), "vellum"));
-  BOOST_CHECK(waitUntil([&] { return !listed(); }, std::chrono::seconds(10),
-                        std::chrono::milliseconds(200)));
-  stopExt(n);
+  CwbNode node;
+  BOOST_REQUIRE_MESSAGE(waitUntil([&] { return node.shows(">Vellum</a>"); }),
+                        "Vellum never registered");
+  BOOST_REQUIRE(extensionDisable(node.n.server.get(), "vellum"));
+  // The lease of Vellum lasts 90 s here, longer than this wait.
+  BOOST_CHECK(waitUntil([&] {
+    return node.shows("No applications are currently registered.");
+  }));
 }
 
 // An author whose key name is not ASCII has a shelf.

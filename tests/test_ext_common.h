@@ -9,9 +9,10 @@
 #pragma once
 
 #include "test_common.h"
+#include "test_compute_wait.h"
 #include "test_e2e_common.h"   // ces::e2e::findBinary
 
-#include <ces/account.h>
+#include <ces/extension_manager.h>
 #include <ces/keys.h>
 #include <ces/server.h>
 #include <ces/l2/peer_handler.h>
@@ -19,12 +20,12 @@
 #include <boost/asio/ip/address.hpp>
 #include <boost/test/unit_test.hpp>
 
-#include <chrono>
 #include <fstream>
 #include <memory>
 #include <set>
+#include <sstream>
 #include <string>
-#include <thread>
+#include <utility>
 #include <vector>
 
 namespace ces {
@@ -59,10 +60,12 @@ inline void writeFile(const fs::path& p, const std::string& content) {
 // name="" to start a plain server (e.g. a ping/peer target with no extension).
 // computePorts > 0 leases the instance a UDP port range so it can do outbound
 // client networking (ces.ping / ces.file_client); 0 = local-only (no ports).
+// `prelude` is Lua that runs before the source of each extension.
 inline void startExtNode(ExtNode& n, int idx, const std::string& childBin,
                          const std::vector<std::string>& names,
                          const std::string& conf,
-                         uint16_t computePorts = 0, uint16_t mainPort = 0) {
+                         uint16_t computePorts = 0, uint16_t mainPort = 0,
+                         const std::string& prelude = "") {
   n.dir = makeUniqueTempDir("ext_" + std::to_string(idx));
   minx::Hash priv;
   priv.fill(static_cast<uint8_t>(0x41 + idx));
@@ -101,7 +104,7 @@ inline void startExtNode(ExtNode& n, int idx, const std::string& childBin,
     if (name.empty()) continue;
     cfg.extensions.insert(name);
     writeFile(fs::path(cfg.cesFileStoreDir) / "s" / (name + ".lua"),
-              readExtSource(name));
+              prelude + readExtSource(name));
     writeFile(fs::path(cfg.cesFileStoreDir) / "s" / (name + ".conf"), conf);
   }
 
@@ -115,9 +118,10 @@ inline void startExtNode(ExtNode& n, int idx, const std::string& childBin,
 
 inline void startExtNode(ExtNode& n, int idx, const std::string& childBin,
                          const std::string& name, const std::string& conf,
-                         uint16_t computePorts = 0, uint16_t mainPort = 0) {
+                         uint16_t computePorts = 0, uint16_t mainPort = 0,
+                         const std::string& prelude = "") {
   startExtNode(n, idx, childBin, std::vector<std::string>{name}, conf,
-               computePorts, mainPort);
+               computePorts, mainPort, prelude);
 }
 
 inline std::set<minx::Hash> peerSet(CesServer* s) {
@@ -126,15 +130,35 @@ inline std::set<minx::Hash> peerSet(CesServer* s) {
   return out;
 }
 
+// Reads on the ledger strand, so a test can poll it while the server works.
 inline int64_t balanceOnLedger(CesServer* s, const minx::Hash& pubkey) {
-  int64_t bal = 0;
-  uint32_t nonce = 0;
-  uint64_t lastAmt = 0;
-  uint32_t lastTime = 0;
-  HashPrefix dest{};
-  s->unsignedQueryAccount(Account::getMapKey(pubkey), bal, nonce, dest,
-                          lastAmt, lastTime);
-  return bal;
+  return s->_adminQueryAccount(pubkey).balance;
+}
+
+// The pid of the running extension `name`, as soon as its listener is open.
+inline uint64_t waitExtListening(ExtNode& n, const std::string& name) {
+  const std::string source = "/s/" + name + ".lua";
+  uint64_t pid = 0;
+  BOOST_REQUIRE_MESSAGE(waitUntil([&] {
+    for (const auto& i : n.server->computeHandler()->snapshot())
+      if (i.source == source) pid = i.pid;
+    return pid != 0;
+  }), source << " does not run");
+  BOOST_REQUIRE_MESSAGE(waitInstanceListening(*n.server, pid),
+                        source << " does not listen");
+  return pid;
+}
+
+// The number `key` in the status of the extension `name`, as soon as it answers.
+inline int64_t extStat(CesServer* s, const std::string& name, const std::string& key) {
+  std::vector<std::pair<std::string, std::string>> kv;
+  BOOST_REQUIRE_MESSAGE(waitUntil([&] {
+    kv.clear();
+    return extensionStatus(s, name, kv);
+  }), name << " gives no status");
+  for (const auto& [k, v] : kv)
+    if (k == key) return std::stoll(v);
+  return -1;
 }
 
 // Fund a one-way gossip corridor `from` -> `to` with printed money (no mining):
@@ -161,15 +185,12 @@ inline void meshPeers(std::vector<std::unique_ptr<ExtNode>>& nodes) {
         nodes[i]->server->_testAddPeerWithRpc(
             nodes[j]->pub, "[::1]:" + std::to_string(nodes[j]->rpcPort), v6lo, nodes[j]->rpcPort);
   for (auto& n : nodes) n->server->peerHandler()->reconcileNow();
-  bool meshed = false;
-  for (int t = 0; t < 200 && !meshed; t++) {
-    meshed = true;
-    for (int i = 0; i < N && meshed; i++)
-      for (int j = 0; j < N && meshed; j++)
-        if (i != j && !nodes[i]->server->peerHandler()->isLinked(nodes[j]->pub)) meshed = false;
-    if (!meshed) std::this_thread::sleep_for(std::chrono::milliseconds(50));
-  }
-  BOOST_REQUIRE_MESSAGE(meshed, "the nodes did not form a full peer mesh");
+  BOOST_REQUIRE_MESSAGE(waitUntil([&] {
+    for (int i = 0; i < N; i++)
+      for (int j = 0; j < N; j++)
+        if (i != j && !nodes[i]->server->peerHandler()->isLinked(nodes[j]->pub)) return false;
+    return true;
+  }), "the nodes did not form a full peer mesh");
 }
 
 inline void stopExt(ExtNode& n) {

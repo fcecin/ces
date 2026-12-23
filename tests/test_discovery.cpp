@@ -10,12 +10,28 @@
 #include "test_compute_wait.h"
 #include "test_lua_conn_common.h"
 
-#include <ces/l2/compute_handler.h>
-#include <ces/extension_manager.h>
-#include <ces/l2/file_handler.h>
-
 using namespace ces;
 using namespace ces::exttest;
+
+namespace {
+
+// The server with the key `key` becomes a peer of the host of `n`.
+bool becomesPeer(ExtNode& n, const minx::Hash& key) {
+  return waitUntil([&] { return peerSet(n.server.get()).count(key) > 0; });
+}
+
+// Adds a dead peer, and waits for the maint round that takes it as server number `known`.
+void addDeadPeer(ExtNode& n, uint8_t port, int64_t known) {
+  minx::Hash key;
+  key.fill(port);
+  n.server->_testAddPeerWithRpc(key, "127.0.0.1:" + std::to_string(port),
+                                boost::asio::ip::make_address("127.0.0.1"), 1);
+  BOOST_REQUIRE(waitUntil([&] {
+    return extStat(n.server.get(), "discovery", "registry") == known;
+  }));
+}
+
+}  // namespace
 
 BOOST_AUTO_TEST_SUITE(DiscoverySmokeTests)
 
@@ -33,7 +49,7 @@ BOOST_AUTO_TEST_CASE(PromotesSeedIntoPeerTable) {
   // peer_min_credit=0 so it does not try to fund. Fast crawl/maint.
   const std::string conf =
     "seeds = localhost:" + std::to_string(b.mainPort) +
-    "\ncrawl_ms = 400\nmaint_ms = 700\nprobe_ms = 1000\nactive_target = 20"
+    "\ncrawl_ms = 5\nmaint_ms = 20\nprobe_ms = 1000\nactive_target = 20"
     "\nmin_peer_target = 0\npeer_min_credit = 0\nsave_ms = 600000\n";
 
   // discovery does outbound client networking (ces.ping the seed), so its
@@ -42,12 +58,8 @@ BOOST_AUTO_TEST_CASE(PromotesSeedIntoPeerTable) {
   startExtNode(a, 0, childBin, "discovery", conf, /*computePorts=*/16);
 
   // discovery should ping B, learn its pubkey, and promote it into A's table.
-  bool found = false;
-  for (int t = 0; t < 150 && !found; ++t) {   // up to ~15s
-    found = peerSet(a.server.get()).count(b.pub) > 0;
-    if (!found) std::this_thread::sleep_for(std::chrono::milliseconds(100));
-  }
-  BOOST_CHECK_MESSAGE(found, "discovery never promoted the seed server B");
+  BOOST_CHECK_MESSAGE(becomesPeer(a, b.pub),
+    "discovery never promoted the seed server B");
 
   stopExt(a);
   stopExt(b);
@@ -67,12 +79,12 @@ BOOST_AUTO_TEST_CASE(AnnounceReachesPeerOverGossipHub) {
   // A announces its OWN address, so it needs a known main port up front.
   const uint16_t aPort = findFreeUdpPortRange(1);
 
-  // A: discovery self-announcing every 500ms (and once on boot). No seeds, no
+  // A: discovery self-announcing every 20ms (and once on boot). No seeds, no
   // crawl pressure -- it only announces.
   const std::string aConf =
     "seeds =\nmin_peer_target = 0\npeer_min_credit = 0\ncrawl_ms = 60000"
     "\nannounce = localhost:" + std::to_string(aPort) +
-    "\nannounce_ms = 500\nannounce_budget = 100000000\n";
+    "\nannounce_ms = 20\nannounce_budget = 100000000\n";
   ExtNode a;
   startExtNode(a, 0, childBin, "discovery", aConf, /*computePorts=*/0,
               /*mainPort=*/aPort);
@@ -84,8 +96,8 @@ BOOST_AUTO_TEST_CASE(AnnounceReachesPeerOverGossipHub) {
   // C: discovery that must LEARN A from the relayed announce, then ping+promote
   // (needs a compute port for ces.ping).
   const std::string cConf =
-    "seeds =\nmin_peer_target = 0\npeer_min_credit = 0\ncrawl_ms = 400"
-    "\nmaint_ms = 700\nprobe_ms = 1000\nactive_target = 20\nsave_ms = 600000\n";
+    "seeds =\nmin_peer_target = 0\npeer_min_credit = 0\ncrawl_ms = 5"
+    "\nmaint_ms = 20\nprobe_ms = 1000\nactive_target = 20\nsave_ms = 600000\n";
   ExtNode c;
   startExtNode(c, 2, childBin, "discovery", cConf, /*computePorts=*/16);
 
@@ -93,13 +105,8 @@ BOOST_AUTO_TEST_CASE(AnnounceReachesPeerOverGossipHub) {
   fundGossipCorridor(a, hub, 10'000'000'000ll);   // hub collects A's announce
   fundGossipCorridor(hub, c, 10'000'000'000ll);   // C collects hub's relay
 
-  // A re-announces every 500ms; once a flood carries it through hub, C learns A.
-  bool found = false;
-  for (int t = 0; t < 300 && !found; ++t) {   // up to ~30s
-    found = peerSet(c.server.get()).count(a.pub) > 0;
-    if (!found) std::this_thread::sleep_for(std::chrono::milliseconds(100));
-  }
-  BOOST_CHECK_MESSAGE(found,
+  // A re-announces every 20ms; once a flood carries it through hub, C learns A.
+  BOOST_CHECK_MESSAGE(becomesPeer(c, a.pub),
     "C did not learn A from the announce gossip relayed via hub");
 
   stopExt(c);
@@ -113,29 +120,18 @@ BOOST_AUTO_TEST_CASE(KeepsThePeersOfTheOperator) {
   blog::init();
   blog::set_level(blog::fatal);
   const std::string conf =
-    "seeds =\nactive_target = 1\nmaint_ms = 200\ncrawl_ms = 60000"
+    "seeds =\nactive_target = 1\nmaint_ms = 20\ncrawl_ms = 60000"
     "\nmin_peer_target = 0\npeer_min_credit = 0\nsave_ms = 600000\n";
   ExtNode a;
   startExtNode(a, 0, ces::e2e::findBinary("cesluajitd"), "discovery", conf);
-  for (int i = 1; i <= 3; ++i) {
-    minx::Hash key;
-    key.fill(static_cast<uint8_t>(i));
-    a.server->_testAddPeerWithRpc(key, "127.0.0.1:" + std::to_string(i),
-                                  boost::asio::ip::make_address("127.0.0.1"), 1);
-  }
-  uint64_t pid = 0;
-  BOOST_REQUIRE(waitUntil([&] {
-    for (const auto& s : a.server->computeHandler()->snapshot()) pid = s.pid;
-    return pid != 0;
-  }));
-  BOOST_REQUIRE(waitInstanceListening(*a.server, pid));
-  std::this_thread::sleep_for(std::chrono::seconds(2));   // ten rounds of maint
-  BOOST_CHECK_EQUAL(peerSet(a.server.get()).size(), 3u);
+  // The rounds with two and with three peers, both over the target, end before the check.
+  for (uint8_t i = 1; i <= 4; ++i) addDeadPeer(a, i, i);
+  BOOST_CHECK_EQUAL(peerSet(a.server.get()).size(), 4u);
   stopExt(a);
 }
 
 // A server with a long peer table does not hold the crawl. The next server gets its
-// turn, and is found.
+// turn, and is found, before the crawl has read that table.
 BOOST_AUTO_TEST_CASE(ALongTableDoesNotHoldTheCrawl) {
   blog::init();
   blog::set_level(blog::fatal);
@@ -143,25 +139,25 @@ BOOST_AUTO_TEST_CASE(ALongTableDoesNotHoldTheCrawl) {
   ExtNode b, c;
   startExtNode(b, 1, childBin, "", "");
   startExtNode(c, 2, childBin, "", "");
-  const std::string bAddr = "localhost:" + std::to_string(b.mainPort);
-  for (uint32_t i = 1; i <= 5000; ++i) {
+  constexpr uint32_t kPeersOfB = 400;
+  for (uint32_t i = 1; i <= kPeersOfB; ++i) {
     minx::Hash key{};
     std::memcpy(key.data(), &i, sizeof(i));
-    b.server->_upsertPeerForTest(key, bAddr, 0);
+    b.server->_upsertPeerForTest(key, "127.0.0.1:" + std::to_string(i), 0);
   }
 
   const std::string conf =
-    "seeds = " + bAddr + ", localhost:" + std::to_string(c.mainPort) +
-    "\ncrawl_ms = 5\nmaint_ms = 300\nprobe_ms = 1000\nactive_target = 20"
+    "seeds = localhost:" + std::to_string(b.mainPort) +
+    ", localhost:" + std::to_string(c.mainPort) +
+    "\ncrawl_ms = 1\nmaint_ms = 20\nprobe_ms = 1000\nactive_target = 20"
     "\nmin_peer_target = 0\npeer_min_credit = 0\nsave_ms = 600000\n";
   ExtNode a;
   startExtNode(a, 0, childBin, "discovery", conf, /*computePorts=*/16);
-  bool found = false;
-  for (int t = 0; t < 120 && !found; ++t) {   // up to 12 s
-    found = peerSet(a.server.get()).count(c.pub) > 0;
-    if (!found) std::this_thread::sleep_for(std::chrono::milliseconds(100));
-  }
-  BOOST_CHECK_MESSAGE(found, "the crawl still reads the table of B");
+  BOOST_CHECK_MESSAGE(becomesPeer(a, c.pub), "the crawl never came to C");
+  // Each slot of B that the crawl reads gives the registry one address.
+  BOOST_CHECK_MESSAGE(
+    extStat(a.server.get(), "discovery", "registry") < int64_t{kPeersOfB} / 2,
+    "the crawl read the table of B first");
   stopExt(a);
   stopExt(b);
   stopExt(c);
@@ -174,11 +170,10 @@ BOOST_AUTO_TEST_CASE(ASeedThatWasDownIsTriedAgain) {
   const std::string childBin = ces::e2e::findBinary("cesluajitd");
   ExtNode a, b;
   startExtNode(b, 1, childBin, "", "");
-  startExtNode(a, 0, childBin, "", "", /*computePorts=*/16);
 
   const std::string conf =
     "seeds = localhost:" + std::to_string(b.mainPort) +
-    "\ncrawl_ms = 100\nmaint_ms = 300\nsave_ms = 700\nprobe_ms = 1000\ndead_after = 3"
+    "\ncrawl_ms = 5\nmaint_ms = 20\nsave_ms = 50\nprobe_ms = 1000\ndead_after = 3"
     "\nactive_target = 20\nmin_peer_target = 0\npeer_min_credit = 0\n";
   const std::string firstThreeFail = R"lua(
 do
@@ -189,19 +184,9 @@ do
   end
 end
 )lua";
-  auto* files = a.server->fileHandler();
-  BOOST_REQUIRE(files->writeServerFile("/s/discovery.conf", conf));
-  BOOST_REQUIRE(files->writeServerFile("/s/discovery.lua",
-                                       firstThreeFail + readExtSource("discovery")));
-  std::string err;
-  BOOST_REQUIRE_MESSAGE(extensionEnable(a.server.get(), "discovery", err), err);
-
-  bool found = false;
-  for (int t = 0; t < 150 && !found; ++t) {   // up to 15 s
-    found = peerSet(a.server.get()).count(b.pub) > 0;
-    if (!found) std::this_thread::sleep_for(std::chrono::milliseconds(100));
-  }
-  BOOST_CHECK_MESSAGE(found, "discovery gave up on its seed for ever");
+  startExtNode(a, 0, childBin, "discovery", conf, /*computePorts=*/16, /*mainPort=*/0,
+               firstThreeFail);
+  BOOST_CHECK_MESSAGE(becomesPeer(a, b.pub), "discovery gave up on its seed for ever");
   stopExt(a);
   stopExt(b);
 }
@@ -215,19 +200,15 @@ BOOST_AUTO_TEST_CASE(ARemovedPeerDoesNotComeBack) {
   startExtNode(b, 1, childBin, "", "");
   startExtNode(a, 0, childBin, "discovery",
     "seeds = localhost:" + std::to_string(b.mainPort) +
-    "\ncrawl_ms = 200\nmaint_ms = 300\nprobe_ms = 1000\nactive_target = 20"
+    "\ncrawl_ms = 5\nmaint_ms = 20\nprobe_ms = 1000\nactive_target = 20"
     "\nmin_peer_target = 0\npeer_min_credit = 0\nsave_ms = 600000\n",
     /*computePorts=*/16);
-  bool found = false;
-  for (int t = 0; t < 150 && !found; ++t) {   // up to 15 s
-    found = peerSet(a.server.get()).count(b.pub) > 0;
-    if (!found) std::this_thread::sleep_for(std::chrono::milliseconds(100));
-  }
-  BOOST_REQUIRE_MESSAGE(found, "discovery never promoted B");
+  BOOST_REQUIRE_MESSAGE(becomesPeer(a, b.pub), "discovery never promoted B");
 
   a.server->_setPeerRefused(b.pub, true);                        // as the dashboard does
   BOOST_REQUIRE(a.server->_removePeer(b.pub));
-  std::this_thread::sleep_for(std::chrono::seconds(3));          // ten rounds, B is alive
+  // B is alive, and server number 1. A full maint round ends before the check.
+  for (uint8_t i = 1; i <= 2; ++i) addDeadPeer(a, i, 1 + i);
   BOOST_CHECK_MESSAGE(peerSet(a.server.get()).count(b.pub) == 0, "B is back");
   stopExt(a);
   stopExt(b);

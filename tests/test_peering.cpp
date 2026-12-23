@@ -2124,6 +2124,37 @@ BOOST_AUTO_TEST_CASE(ASignalInThePauseKeepsThePeersReachable) {
   bfs::remove_all(dir, ec);
 }
 
+// A stop does not wait 9 s for a silent peer, and leaves it reachable.
+BOOST_AUTO_TEST_CASE(AStopEndsAProbe) {
+  struct Silent : TicketCheckingPeer {
+    std::atomic<int> asked{0};
+    void incomingGetInfo(const minx::SockAddr&, const minx::MinxGetInfo&) override {
+      ++asked;
+    }
+  } silent;
+  bfs::path dir = makeUniqueTempDir("ces_stopsilent");
+  minx::Hash priv; priv.fill(0xDA);
+  CesConfig cfg = makePeeringConfig(dir, priv);
+  cfg.peerTarget = 0;
+  cfg.peerMinerIntervalSecs = 3600;
+  auto srv = std::make_unique<CesServer>(cfg);
+  BOOST_REQUIRE(srv->start(0) > 0);
+  const minx::Hash key = silent.kp.getPublicKeyAsHash();
+  const std::string at = "127.0.0.1:" + std::to_string(silent.port);
+  srv->_upsertPeerForTest(key, at, 1000);
+  srv->_markPeerReachable(key, at);
+  srv->startPeerMiner();
+  BOOST_REQUIRE(waitUntil([&] { return silent.asked.load() > 0; }));
+
+  const auto from = std::chrono::steady_clock::now();
+  srv->stop();
+  BOOST_CHECK(std::chrono::steady_clock::now() - from < std::chrono::seconds(5));
+  BOOST_CHECK(srv->_isPeerReachable(key));
+  srv.reset();
+  boost::system::error_code ec;
+  bfs::remove_all(dir, ec);
+}
+
 // The signal of a stop ends the wait for the answer of a peer. The peer stays
 // reachable, in the table and in the file, and the miner asks nobody else.
 BOOST_AUTO_TEST_CASE(ASignalDuringAProbeEndsTheMiner) {

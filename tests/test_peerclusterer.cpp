@@ -6,7 +6,8 @@
 // extensions/peerclusterer.lua via the production extension loader (cfg.extensions
 // + a /s/ drop), gossiping peer lists over /ces/peer/1, and add-only nudging
 // their peer tables toward cliques of `group_size`. The assertion is on the
-// ground-truth peer table (CesServer::_peerSnapshot), not the program's view.
+// ground-truth peer table (CesServer::_peerSnapshot). The status of the program
+// gives its ticks, and the adds and culls that the table does not remember.
 //
 // Seeding stands in for discovery: a sparse but connected "fuel" graph with live
 // /ces/peer/1 links (so the pheromone flows), from which the clusterer closes
@@ -19,6 +20,7 @@
 
 #include "test_common.h"
 #include "test_e2e_common.h"   // ces::e2e::findBinary
+#include "test_ext_common.h"   // ces::exttest::extStat
 
 #include <ces/account.h>
 #include <ces/keys.h>
@@ -29,12 +31,11 @@
 #include <boost/asio/ip/address.hpp>
 #include <boost/test/unit_test.hpp>
 
-#include <chrono>
 #include <fstream>
 #include <memory>
 #include <set>
+#include <sstream>
 #include <string>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -66,6 +67,13 @@ void writeFile(const fs::path& p, const std::string& content) {
   f << content;
 }
 
+// The key of the server of node `idx`.
+KeyPair nodeKey(int idx) {
+  minx::Hash priv;
+  priv.fill(static_cast<uint8_t>(0x31 + idx));
+  return KeyPair(priv);
+}
+
 // Bring up a peerclusterer-enabled node: full L2 stack, real cesluajitd, the
 // shipped extension dropped into /s/ and enabled via cfg.extensions, with the
 // given operator config.
@@ -73,11 +81,8 @@ void startNode(Node& n, int idx, const std::string& childBin,
                const std::string& extSrc, const std::string& conf,
                bool clusterer = true) {
   n.dir = makeUniqueTempDir("pclust_" + std::to_string(idx));
-  minx::Hash priv;
-  priv.fill(static_cast<uint8_t>(0x31 + idx));
-
-  CesConfig cfg =
-    makeTestConfig(n.dir, priv, std::numeric_limits<uint64_t>::max());
+  CesConfig cfg = makeTestConfig(n.dir, nodeKey(idx).getPrivateKey(),
+                                 std::numeric_limits<uint64_t>::max());
   cfg.rpcPort = 0;
   cfg.rpcAutoPort = true;
   cfg.cesplexMounts = {
@@ -130,12 +135,8 @@ void seedEdge(Node& a, Node& b) {
     a.pub, "[::1]:" + std::to_string(a.mainPort), kV6Lo, a.rpcPort);
 }
 
-bool pollLinked(CesServer* s, const minx::Hash& k) {
-  for (int i = 0; i < 200; ++i) {
-    if (s->peerHandler() && s->peerHandler()->isLinked(k)) return true;
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-  }
-  return s->peerHandler() && s->peerHandler()->isLinked(k);
+bool waitLinked(Node& a, Node& b) {
+  return waitUntil([&] { return a.server->peerHandler()->isLinked(b.pub); });
 }
 
 std::set<minx::Hash> peerSet(CesServer* s) {
@@ -153,11 +154,9 @@ void linkSeed(std::vector<Node>& nodes,
   for (auto& e : edges) seedEdge(nodes[e.first], nodes[e.second]);
   for (auto& n : nodes) n.server->peerHandler()->reconcileNow();
   for (auto& e : edges) {
-    BOOST_REQUIRE_MESSAGE(pollLinked(nodes[e.first].server.get(),
-                                     nodes[e.second].pub),
+    BOOST_REQUIRE_MESSAGE(waitLinked(nodes[e.first], nodes[e.second]),
       "seed link " << e.first << "-" << e.second << " did not come up");
-    BOOST_REQUIRE_MESSAGE(pollLinked(nodes[e.second].server.get(),
-                                     nodes[e.first].pub),
+    BOOST_REQUIRE_MESSAGE(waitLinked(nodes[e.second], nodes[e.first]),
       "seed link " << e.second << "-" << e.first << " did not come up");
   }
 }
@@ -170,19 +169,30 @@ void stopAll(std::vector<Node>& nodes) {
   }
 }
 
-// Wait (up to ~timeoutMs) until every (i,j) in `members` x `members`, i != j,
-// is a mutual peer -- i.e. the members form a closed clique.
-bool waitClique(std::vector<Node>& nodes, const std::vector<int>& members,
-                int timeoutMs) {
-  auto closed = [&]() {
+// Wait until every (i,j) in `members` x `members`, i != j, is a mutual peer --
+// i.e. the members form a closed clique.
+bool waitClique(std::vector<Node>& nodes, const std::vector<int>& members) {
+  return waitUntil([&] {
     for (int i : members)
       for (int j : members)
         if (i != j && !hasPeer(nodes[i], nodes[j])) return false;
     return true;
-  };
-  for (int t = 0; t * 250 < timeoutMs && !closed(); ++t)
-    std::this_thread::sleep_for(std::chrono::milliseconds(250));
-  return closed();
+  });
+}
+
+// The number `key` in the status of the clusterer of `n`.
+int64_t statusOf(Node& n, const std::string& key) {
+  return ces::exttest::extStat(n.server.get(), "peerclusterer", key);
+}
+
+// Let the clusterer of each node run `rounds` more ticks.
+void runTicks(std::vector<Node>& nodes, int rounds) {
+  std::vector<int64_t> from;
+  for (auto& n : nodes) from.push_back(statusOf(n, "ticks"));
+  for (size_t i = 0; i < nodes.size(); ++i)
+    BOOST_REQUIRE(waitUntil([&] {
+      return statusOf(nodes[i], "ticks") > from[i] + rounds;
+    }));
 }
 
 std::string confFor(int groupSize) {
@@ -190,7 +200,7 @@ std::string confFor(int groupSize) {
   // disabled for tests (a peer counts on reciprocation alone). The 24h dud
   // window is never reached in a seconds-long test, so no peers are reclaimed.
   return "group_size = " + std::to_string(groupSize) +
-         "\nmax_peers = 50\ntick_ms = 400\ngossip_cap = 64"
+         "\nmax_peers = 50\ntick_ms = 20\ngossip_cap = 64"
          "\npeer_credit_target = 0\n";
 }
 
@@ -213,7 +223,7 @@ BOOST_AUTO_TEST_CASE(ClosesOneClique) {
   linkSeed(nodes, {{0, 1}, {0, 2}, {0, 3}});
 
   std::vector<int> all = {0, 1, 2, 3};
-  BOOST_CHECK_MESSAGE(waitClique(nodes, all, 60000), "K4 did not close");
+  BOOST_CHECK_MESSAGE(waitClique(nodes, all), "K4 did not close");
   for (int i = 0; i < N; ++i)
     for (int j = 0; j < N; ++j)
       if (i != j)
@@ -238,10 +248,11 @@ BOOST_AUTO_TEST_CASE(MultipleClusters) {
   linkSeed(nodes, {{0, 1}, {0, 2}, {0, 3}, {4, 5}, {4, 6}, {4, 7}});
 
   std::vector<int> a = {0, 1, 2, 3}, b = {4, 5, 6, 7};
-  BOOST_CHECK_MESSAGE(waitClique(nodes, a, 60000), "cluster A K4 did not close");
-  BOOST_CHECK_MESSAGE(waitClique(nodes, b, 60000), "cluster B K4 did not close");
+  BOOST_CHECK_MESSAGE(waitClique(nodes, a), "cluster A K4 did not close");
+  BOOST_CHECK_MESSAGE(waitClique(nodes, b), "cluster B K4 did not close");
 
   // No cross-cluster edges: a node in A is never peered with a node in B.
+  runTicks(nodes, 3);
   for (int i : a)
     for (int j : b)
       BOOST_CHECK_MESSAGE(!hasPeer(nodes[i], nodes[j]),
@@ -262,7 +273,7 @@ BOOST_AUTO_TEST_CASE(VaryingClusterSize) {
   linkSeed(nodes, {{0, 1}, {0, 2}, {0, 3}, {0, 4}});
 
   std::vector<int> all = {0, 1, 2, 3, 4};
-  BOOST_CHECK_MESSAGE(waitClique(nodes, all, 70000), "K5 did not close");
+  BOOST_CHECK_MESSAGE(waitClique(nodes, all), "K5 did not close");
   stopAll(nodes);
 }
 
@@ -280,82 +291,95 @@ BOOST_AUTO_TEST_CASE(SparseIdles) {
   for (int i = 0; i < N; ++i) startNode(nodes[i], i, childBin, extSrc, confFor(4));
   linkSeed(nodes, {{0, 1}});
 
-  // Give the clusterer ample ticks to (mis)behave, then assert no growth.
-  std::this_thread::sleep_for(std::chrono::seconds(6));
-  BOOST_CHECK_EQUAL(peerSet(nodes[0].server.get()).size(), size_t(1));
-  BOOST_CHECK_EQUAL(peerSet(nodes[1].server.get()).size(), size_t(1));
+  // With a core of two, a node has heard the other. Then it gets ample ticks.
+  for (auto& n : nodes)
+    BOOST_REQUIRE(waitUntil([&] { return statusOf(n, "core") == 2; }));
+  runTicks(nodes, 5);
+  for (auto& n : nodes) {
+    BOOST_CHECK_EQUAL(statusOf(n, "adds"), 0);
+    BOOST_CHECK_EQUAL(peerSet(n.server.get()).size(), size_t(1));
+  }
   BOOST_CHECK_MESSAGE(hasPeer(nodes[0], nodes[1]) && hasPeer(nodes[1], nodes[0]),
     "the single seed edge should remain");
   stopAll(nodes);
 }
 
-// Nodes 0..3 run peerclusterer; node 4 is a full server (peer/1 enabled) that
-// does NOT run it, seeded as a peer of hub node 0. The clusterers must close the
-// K4 among themselves and must NEVER recruit node 4 -- it is connected to a
-// cluster member but never speaks the mesh, so node 0 never hears it, never
-// flags it a speaker, and 1/2/3 never vouch or add it. (A peer/1-DISABLED node
-// is strictly more excluded: it cannot even link, so it is never heard either.)
+// Node 0 is the hub of four nodes. One of them is a full server (peer/1 enabled)
+// that does NOT run peerclusterer. The others must close the K4 with the hub and
+// must NEVER recruit it -- it is connected to a cluster member but never speaks
+// the mesh, so node 0 never hears it, never flags it a speaker, and the others
+// never vouch or add it. (A peer/1-DISABLED node is strictly more excluded: it
+// cannot even link, so it is never heard either.)
 BOOST_AUTO_TEST_CASE(NonSpeakerNotRecruited) {
   blog::init();
   blog::set_level(blog::fatal);
   const std::string childBin = ces::e2e::findBinary("cesluajitd");
   const std::string extSrc = readSource();
 
-  const int N = 5;   // 0..3 clusterer, 4 non-clusterer
+  const int N = 5;
+  // The smallest key is the first choice of a clusterer that takes non-speakers.
+  int mute = 1;
+  for (int i = 2; i < N; ++i)
+    if (nodeKey(i).getPublicKeyAsHash() < nodeKey(mute).getPublicKeyAsHash()) mute = i;
   std::vector<Node> nodes(N);
-  for (int i = 0; i < 4; ++i) startNode(nodes[i], i, childBin, extSrc, confFor(4));
-  startNode(nodes[4], 4, childBin, extSrc, confFor(4), /*clusterer=*/false);
-  // Star around 0 for the clusterers, plus 0-4 (node 4 is a peer of the hub).
+  for (int i = 0; i < N; ++i)
+    startNode(nodes[i], i, childBin, extSrc, confFor(4), /*clusterer=*/i != mute);
   linkSeed(nodes, {{0, 1}, {0, 2}, {0, 3}, {0, 4}});
 
-  std::vector<int> clique = {0, 1, 2, 3};
-  BOOST_CHECK_MESSAGE(waitClique(nodes, clique, 60000), "K4 did not close");
+  std::vector<int> clique;
+  for (int i = 0; i < N; ++i)
+    if (i != mute) clique.push_back(i);
+  BOOST_CHECK_MESSAGE(waitClique(nodes, clique), "K4 did not close");
 
-  // The non-speaker is never pulled into the cluster: 1/2/3 never peer node 4.
-  for (int i = 1; i <= 3; ++i)
-    BOOST_CHECK_MESSAGE(!hasPeer(nodes[i], nodes[4]),
-      "node " << i << " wrongly recruited the non-clusterer node 4");
-  // Node 4 itself never clusters; it keeps only its seed peer (the hub).
-  BOOST_CHECK_EQUAL(peerSet(nodes[4].server.get()).size(), size_t(1));
+  // The non-speaker is never pulled into the cluster: only the hub peers it.
+  for (int i : clique)
+    BOOST_CHECK_MESSAGE(i == 0 || !hasPeer(nodes[i], nodes[mute]),
+      "node " << i << " wrongly recruited the non-clusterer node " << mute);
+  // It never clusters itself; it keeps only its seed peer (the hub).
+  BOOST_CHECK_EQUAL(peerSet(nodes[mute].server.get()).size(), size_t(1));
   stopAll(nodes);
 }
 
-// The dud-reclamation path, driven by a SHORT dud_timeout so the real 24h logic
-// fires in seconds (no mocks, no clock manipulation -- dud_timeout_ms is a
-// config). Topology is a path A--B--C (not a triangle): B has heard C (B--C is
-// linked), so B vouches C to A, and A (wanting group_size=3) adds C. But A--C
-// never links in-process, so A never hears C; after the window A reclaims C as a
-// dud and, because a culled dud is never re-recruited, leaves it out.
+// The dud-reclamation path. Topology is a path A--B--C (not a triangle): B has
+// heard C (B--C is linked), so B vouches C to A, and A (wanting group_size=3) adds
+// C. But A--C never links in-process, so A never hears C; after the window A
+// reclaims C as a dud and, because a culled dud is never re-recruited, leaves it
+// out. The clock of A goes on by a second with each message that A gets. So the
+// window of C is five messages of B, and B is never late.
 BOOST_AUTO_TEST_CASE(ReclaimsOwnDud) {
   blog::init();
   blog::set_level(blog::fatal);
   const std::string childBin = ces::e2e::findBinary("cesluajitd");
   const std::string extSrc = readSource();
-  const std::string conf =
-    "group_size = 3\nmax_peers = 50\ntick_ms = 300\ngossip_cap = 64"
-    "\npeer_credit_target = 0\ndud_timeout_ms = 3000\n";
+  const std::string clock = R"lua(
+do
+  local now, listen = 1e12, ces.peer.listen
+  ces.now = function() return now end
+  ces.peer.listen = function(service, fn)
+    return listen(service, function(from, payload)
+      now = now + 1e6
+      return fn(from, payload)
+    end)
+  end
+end
+)lua";
 
-  const int N = 3;   // 0=A, 1=B, 2=C
-  std::vector<Node> nodes(N);
-  for (int i = 0; i < N; ++i) startNode(nodes[i], i, childBin, extSrc, conf);
+  std::vector<Node> nodes(3);   // 0=A, 1=B, 2=C
+  startNode(nodes[0], 0, childBin, clock + extSrc,
+            confFor(3) + "dud_timeout_ms = 5000\n");
+  for (int i = 1; i < 3; ++i) startNode(nodes[i], i, childBin, extSrc, confFor(3));
   linkSeed(nodes, {{0, 1}, {1, 2}});   // path A--B--C; A and C are NOT linked
 
   // A must first ADD C (learned + vouched via B), then RECLAIM it once the dud
   // window passes without C ever reciprocating to A.
-  bool sawAdded = false;
-  bool reclaimed = false;
-  for (int t = 0; t < 120; ++t) {       // ~12s, well past the 3s window
-    bool hasC = peerSet(nodes[0].server.get()).count(nodes[2].pub) > 0;
-    if (hasC) sawAdded = true;
-    if (sawAdded && !hasC) { reclaimed = true; break; }
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-  }
-  BOOST_CHECK_MESSAGE(sawAdded, "A never added the vouched peer C");
-  BOOST_CHECK_MESSAGE(reclaimed, "A did not reclaim the dud C after the window");
-  // And it stays reclaimed (a culled dud is not re-recruited).
-  std::this_thread::sleep_for(std::chrono::seconds(2));
-  BOOST_CHECK_MESSAGE(!peerSet(nodes[0].server.get()).count(nodes[2].pub),
-    "A re-added a reclaimed dud");
+  BOOST_CHECK_MESSAGE(waitUntil([&] { return statusOf(nodes[0], "adds") >= 1; }),
+    "A never added the vouched peer C");
+  BOOST_CHECK_MESSAGE(waitUntil([&] { return statusOf(nodes[0], "culls") >= 1; }),
+    "A did not reclaim the dud C after the window");
+  // And it stays reclaimed (a culled dud is not re-recruited), while B names it.
+  runTicks(nodes, 5);
+  BOOST_CHECK_EQUAL(statusOf(nodes[0], "adds"), 1);
+  BOOST_CHECK_MESSAGE(!hasPeer(nodes[0], nodes[2]), "A re-added a reclaimed dud");
   // B keeps C (for B, C is a live, reciprocating member).
   BOOST_CHECK_MESSAGE(peerSet(nodes[1].server.get()).count(nodes[2].pub),
     "B wrongly dropped its live peer C");
@@ -381,12 +405,8 @@ BOOST_AUTO_TEST_CASE(AnInboundServerCanJoin) {
   BOOST_REQUIRE(!added());
   linkSeed(nodes, {{0, 1}, {1, 2}});   // node 1 tells node 0 about node 2
 
-  bool ok = false;
-  for (int t = 0; t < 150 && !ok; ++t) {   // up to 15 s
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    ok = added();
-  }
-  BOOST_CHECK_MESSAGE(ok, "node 0 counts node 2 as a member and never adds it");
+  BOOST_CHECK_MESSAGE(waitUntil(added),
+    "node 0 counts node 2 as a member and never adds it");
   stopAll(nodes);
 }
 
@@ -401,16 +421,17 @@ BOOST_AUTO_TEST_CASE(ABannedPeerDoesNotBlockTheNext) {
   for (int i = 0; i < 4; ++i) startNode(nodes[i], i, childBin, extSrc, confFor(4));
   const int banned = nodes[2].pub < nodes[3].pub ? 2 : 3;
   const int other = 5 - banned;
-  nodes[1].server->_testAddPeerWithRpc(nodes[banned].pub, "127.0.0.1:1", kV6Lo, 1);
+  nodes[1].server->_testAddPeerWithRpc(
+    nodes[banned].pub, "[::1]:" + std::to_string(nodes[banned].mainPort), kV6Lo,
+    nodes[banned].rpcPort);
   nodes[1].server->banPeer(nodes[banned].pub);
-  linkSeed(nodes, {{0, 1}, {0, 2}, {0, 3}});
+  // Node 0 hears both first (a core of three), so node 1 tries the smaller key first.
+  linkSeed(nodes, {{0, 2}, {0, 3}});
+  BOOST_REQUIRE(waitUntil([&] { return statusOf(nodes[0], "core") == 3; }));
+  linkSeed(nodes, {{0, 1}});
 
-  bool added = false;
-  for (int t = 0; t < 150 && !added; ++t) {   // up to 15 s
-    added = hasPeer(nodes[1], nodes[other]);
-    if (!added) std::this_thread::sleep_for(std::chrono::milliseconds(100));
-  }
-  BOOST_CHECK_MESSAGE(added, "node 1 only tries the banned node " << banned);
+  BOOST_CHECK_MESSAGE(waitUntil([&] { return hasPeer(nodes[1], nodes[other]); }),
+    "node 1 only tries the banned node " << banned);
   stopAll(nodes);
 }
 
@@ -420,25 +441,24 @@ BOOST_AUTO_TEST_CASE(ASilentMemberIsReplaced) {
   blog::set_level(blog::fatal);
   const std::string childBin = ces::e2e::findBinary("cesluajitd");
   const std::string extSrc = readSource();
-  const std::string conf =
-    "group_size = 3\nmax_peers = 50\ntick_ms = 300\ngossip_cap = 64"
-    "\npeer_credit_target = 0\ndud_timeout_ms = 3000\n";
-
   std::vector<Node> nodes(4);
-  for (int i = 0; i < 4; ++i) startNode(nodes[i], i, childBin, extSrc, conf);
+  for (int i = 0; i < 4; ++i) startNode(nodes[i], i, childBin, extSrc, confFor(3));
   linkSeed(nodes, {{0, 1}, {1, 2}, {0, 2}});               // a closed group of three
-  std::this_thread::sleep_for(std::chrono::seconds(2));
+  BOOST_REQUIRE(waitUntil([&] { return statusOf(nodes[0], "core") == 3; }));
   linkSeed(nodes, {{1, 3}});                               // node 1 names node 3 to node 0
-  std::this_thread::sleep_for(std::chrono::seconds(2));
+  // The core of node 1 has node 3 as soon as node 1 has heard it, and names it.
+  BOOST_REQUIRE(waitUntil([&] { return statusOf(nodes[1], "core") == 4; }));
+  runTicks(nodes, 5);
   BOOST_REQUIRE_MESSAGE(!hasPeer(nodes[0], nodes[3]), "the group of node 0 was full");
 
+  // Each node gives a silent member one day. Now it is 100 ms for the two that speak.
   BOOST_REQUIRE(extensionDisable(nodes[2].server.get(), "peerclusterer"));
-  bool added = false;
-  for (int t = 0; t < 150 && !added; ++t) {   // up to 15 s
-    added = hasPeer(nodes[0], nodes[3]);
-    if (!added) std::this_thread::sleep_for(std::chrono::milliseconds(100));
-  }
-  BOOST_CHECK_MESSAGE(added, "node 0 still counts the silent node 2");
+  for (int i : {0, 1})
+    BOOST_REQUIRE(extensionConfigSet(nodes[i].server.get(), "peerclusterer",
+                                     confFor(3) + "dud_timeout_ms = 100\n"));
+  // Nobody links node 3 to node 0, so the table has it for 100 ms only.
+  BOOST_CHECK_MESSAGE(waitUntil([&] { return statusOf(nodes[0], "adds") == 1; }),
+    "node 0 still counts the silent node 2");
   stopAll(nodes);
 }
 

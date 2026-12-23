@@ -52,6 +52,8 @@ public:
   // not block 3s on a dead host) lowers it. Clamped to >= 1.
   void setRetryIntervalMs(int ms) { retryIntervalMs_ = ms > 0 ? ms : 1; }
   int getRetryIntervalMs() const { return retryIntervalMs_; }
+  // Another thread ends the wait of the running call, and of each later one.
+  void cancel() { answered_.cancel(); }
   bool start(uint16_t localPort = 0);
   bool stop();
   bool connect();
