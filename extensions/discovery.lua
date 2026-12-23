@@ -98,15 +98,20 @@ function on_gossip(msg, meta)
   end
 end
 
--- Outbound self-announce: once on boot (immediate, so it is easy to observe),
--- then every announce_ms. Off when `announce` is unset.
+-- Outbound self-announce: once on boot (immediate, so it is easy to observe) and once
+-- for a new address, then every announce_ms. Off when `announce` is unset.
 local function announce()
   if opts.announce ~= "" and ces.gossip and ces.gossip.send then
     ces.gossip.send(opts.announce, opts.announce_budget, ANNOUNCE_DEST)
   end
 end
+local announce_timer
+local function arm_announce()
+  if announce_timer then ces.cancel(announce_timer) end
+  announce_timer = ces.every(opts.announce_ms, announce)
+end
 announce()
-ces.every(opts.announce_ms, announce)
+arm_announce()
 
 admin.attach(reg)   -- observability over the relay (cesh dial); inbound-only, not a mesh
 
@@ -114,8 +119,11 @@ admin.attach(reg)   -- observability over the relay (cesh dial); inbound-only, n
 -- form: rebuild opts (so the form re-renders current values) and retune the
 -- running agent.
 local function apply_cfg(c)
+  local address, every_ms = opts.announce, opts.announce_ms
   opts = build_opts(c)
   agent:reconfigure(opts)
+  if opts.announce_ms ~= every_ms then arm_announce() end
+  if opts.announce ~= address then announce() end
 end
 
 -- Extension contract: live registry stats on the dashboard, a dump command, the

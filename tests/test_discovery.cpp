@@ -116,6 +116,29 @@ BOOST_AUTO_TEST_CASE(AnnounceReachesPeerOverGossipHub) {
   stopExt(a);
 }
 
+// An address that the operator sets while discovery runs goes out at once.
+BOOST_AUTO_TEST_CASE(ANewAddressIsAnnouncedAtOnce) {
+  blog::init();
+  blog::set_level(blog::fatal);
+  const std::string childBin = ces::e2e::findBinary("cesluajitd");
+  const std::string quiet =
+    "seeds =\nmin_peer_target = 0\npeer_min_credit = 0\nsave_ms = 600000\n";
+  ExtNode a, c;
+  startExtNode(a, 0, childBin, "discovery", quiet);
+  startExtNode(c, 2, childBin, "discovery",
+    quiet + "crawl_ms = 5\nmaint_ms = 20\nprobe_ms = 1000\nactive_target = 20\n",
+    /*computePorts=*/16);
+  fundGossipCorridor(a, c, 10'000'000'000ll);
+  // Both programs run, so A takes the new config with no restart, and C hears A.
+  for (ExtNode* n : {&a, &c}) extStat(n->server.get(), "discovery", "registry");
+  BOOST_REQUIRE(extensionConfigSet(a.server.get(), "discovery",
+    quiet + "announce_budget = 100000000\nannounce = localhost:" +
+    std::to_string(a.mainPort) + "\n"));
+  BOOST_CHECK_MESSAGE(becomesPeer(c, a.pub), "C did not hear the new address of A");
+  stopExt(a);
+  stopExt(c);
+}
+
 // discovery sheds only the peers that it added. The peers of the operator stay, also
 // when there are more of them than active_target.
 BOOST_AUTO_TEST_CASE(KeepsThePeersOfTheOperator) {
