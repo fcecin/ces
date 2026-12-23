@@ -1814,12 +1814,10 @@ void WebAdminSession::wsHandleMessage(const std::string& text) {
   if (type == "hello" && !ext.empty()) {
     admin_.wsSubscribe(this, ext);
     // Fresh pull so the new watcher paints immediately; later updates arrive
-    // as unsolicited pushes from the child.
-    std::string frame;
-    if (extensionPanel(&server_, ext, frame) && !frame.empty()) {
-      wsSend("{\"type\":\"panel\",\"ext\":" + jstr(ext) +
-             ",\"frame\":" + frame + "}");
-    }
+    // as unsolicited pushes from the child. With no answer from the child the
+    // frame is the error object of GET /api/extension_panel.
+    wsSend("{\"type\":\"panel\",\"ext\":" + jstr(ext) +
+           ",\"frame\":" + buildExtensionPanel(server_, ext) + "}");
     return;
   }
   if (type == "bye" && !ext.empty()) {
@@ -1829,12 +1827,11 @@ void WebAdminSession::wsHandleMessage(const std::string& text) {
   if (type == "event" && !ext.empty()) {
     std::string ev = wireEvent(text);
     std::string frame;
-    if (!ev.empty() && extensionPanelEvent(&server_, ext, ev, frame) &&
-        !frame.empty()) {
-      // Reply to the actor; other watchers get the bridge's auto-push.
-      wsSend("{\"type\":\"panel\",\"ext\":" + jstr(ext) +
-             ",\"frame\":" + frame + "}");
-    }
+    if (ev.empty() || !extensionPanelEvent(&server_, ext, ev, frame) || frame.empty())
+      frame = "{\"ok\":false,\"error\":\"panel event failed\"}";
+    // Reply to the actor; other watchers get the bridge's auto-push.
+    wsSend("{\"type\":\"panel\",\"ext\":" + jstr(ext) +
+           ",\"frame\":" + frame + "}");
     return;
   }
   if (type == "logs-on") {
@@ -3599,6 +3596,11 @@ function extPaintPanel(name,f){
     el.innerHTML=`<span class="muted">${esc((f&&f.error)||'panel unavailable')}</span>`;
   }
 }
+// A frame from the socket. An error object (the extension gave no answer) leaves a
+// painted panel alone, because the next frame comes only when the panel changes.
+function extPushPanel(name,f){const el=$('#extPanel-'+cssid(name));
+  if(f&&f.ok===false&&el&&el.__menePainted)toast(name+': '+(f.error||'no answer'),'err');
+  else extPaintPanel(name,f);}
 function extFetchPanel(name){
   if(wsOk){wsSend({type:'hello',ext:name});return;}
   api('/api/extension_panel?name='+encodeURIComponent(name))
@@ -3628,7 +3630,7 @@ function wsConnect(){
   s.onopen=()=>{ws=s;wsOk=true;wsResubscribe();wsLogsSync();wsViewSync();};
   s.onmessage=(m)=>{
     let d;try{d=JSON.parse(m.data);}catch(e){return;}
-    if(d.type==='panel'&&d.ext)extPaintPanel(d.ext,d.frame);
+    if(d.type==='panel'&&d.ext)extPushPanel(d.ext,d.frame);
     else if(d.type==='status'&&d.data){wsLastStatus=Date.now();setLive(true);setHeader(d.data);}
     else if(d.type==='logs'&&d.data){if(!$('#logPause').checked)applyLogs(d.data);}
     else if(d.type==='view'&&d.view==='peers')renderPeers(d.data);

@@ -677,4 +677,42 @@ BOOST_AUTO_TEST_CASE(TheConfigExportHasTheEnabledExtensions) {
   stopExt(n);
 }
 
+// The socket tells the page when nobody answers for a panel, as the HTTP path does.
+BOOST_AUTO_TEST_CASE(ThePanelSocketTellsWhenNobodyAnswers) {
+  ExtNode n;
+  n.dir = makeUniqueTempDir("extwsfail");
+  minx::Hash priv;
+  priv.fill(0x7B);
+  n.server = std::make_unique<CesServer>(
+    makeTestConfig(n.dir, priv, std::numeric_limits<uint64_t>::max()));
+  BOOST_REQUIRE(n.server->start(0) > 0);
+  boost::asio::io_context webIO;
+  auto guard = boost::asio::make_work_guard(webIO);
+  ces::WebAdmin web(webIO, *n.server);
+  BOOST_REQUIRE(web.listen("127.0.0.1", 0));
+  std::thread webThread([&] { webIO.run(); });
+
+  boost::asio::io_context io;
+  BoostTcp::socket sock(io);
+  sock.connect({boost::asio::ip::make_address("127.0.0.1"), web.boundPort()});
+  const bool up = wsClientHandshake(sock, web.boundPort());
+  BOOST_CHECK(up);
+  std::string msg;
+  if (up) {
+    wsClientSend(sock, "{\"type\":\"hello\",\"ext\":\"gone\"}");
+    BOOST_CHECK(wsWaitFor(sock, "panel unavailable", msg, 4));
+    wsClientSend(sock, "{\"type\":\"event\",\"ext\":\"gone\","
+                       "\"event\":{\"on\":\"x\",\"value\":null}}");
+    BOOST_CHECK(wsWaitFor(sock, "panel event failed", msg, 4));
+  }
+
+  boost::system::error_code ic;
+  sock.close(ic);
+  web.stop();
+  guard.reset();
+  webIO.stop();
+  webThread.join();
+  stopExt(n);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
