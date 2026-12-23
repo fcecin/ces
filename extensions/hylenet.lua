@@ -294,6 +294,9 @@ local function write_line(conn, text)
   end
 end
 
+-- The bytes of the unfinished lines of all dials. Four of the longest have room.
+local unfinished = 0
+
 local function serve()
   ces.conn.set_listener{
     on_open = function(conn)
@@ -302,6 +305,7 @@ local function serve()
     on_data = function(conn, data)
       -- The pieces of a line that did not end yet, and their bytes together.
       local b = bufs[conn.id] or { size = 0 }
+      unfinished = unfinished - b.size
       local from = 1
       while true do
         local i = data:find("\n", from, true)
@@ -323,9 +327,17 @@ local function serve()
         conn:close()
         return
       end
+      if b.size > 4096 and unfinished + b.size > 4 * LINE_MAX then
+        bufs[conn.id] = nil
+        conn:write("err too many long lines, try again\n")
+        conn:close()
+        return
+      end
+      unfinished = unfinished + b.size
       bufs[conn.id] = b
     end,
     on_close = function(conn)
+      unfinished = unfinished - (bufs[conn.id] or { size = 0 }).size
       bufs[conn.id] = nil
     end,
   }

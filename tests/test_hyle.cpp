@@ -1284,6 +1284,42 @@ BOOST_AUTO_TEST_CASE(TheSamePutWorksWhenTheNameIsFree) {
   BOOST_TEST(HyleFixture::field(f.cmd("entry site"), "owner") == hexOf(other.pub));
 }
 
+// The unfinished lines of all dials together have a limit, as each one has.
+BOOST_AUTO_TEST_CASE(ManyLinesWithNoEndDoNotFillTheMemory) {
+  // The longest line has 24096 bytes here, and four of them have room.
+  HyleFixture f(0, 5, "", R"lua(
+do
+  local config = ces.hyle.config
+  ces.hyle.config = function()
+    local c = config()
+    if c then c.max_value_bytes = 10000 end
+    return c
+  end
+end
+)lua");
+  std::vector<std::unique_ptr<PlexLuaPeer>> dials;
+  std::vector<PlexLineReader> readers;
+  for (int i = 0; i < 5; ++i) {
+    dials.push_back(std::make_unique<PlexLuaPeer>());
+    PlexLuaPeer& p = *dials.back();
+    BOOST_REQUIRE(p.start() != 0);
+    ces::BindDigest digest{};
+    BOOST_REQUIRE(p.bind(f.node.rpcPort, f.userKey, digest));
+    CES_REQUIRE_RC_EQ(p.attach(f.userKey, digest, f.pid).status, CES_OK);
+    BOOST_REQUIRE(peerWrite(p, ces::Bytes(24'000, 'a')));
+    readers.emplace_back(p);
+  }
+  std::string said;
+  BOOST_TEST(waitUntil([&] {
+    for (PlexLineReader& r : readers)
+      if (said = r.nextLine(std::chrono::milliseconds(0)); !said.empty()) return true;
+    return false;
+  }));
+  BOOST_TEST(said == "err too many long lines, try again");
+  BOOST_TEST(f.cmd("height").rfind("ok ", 0) == 0u);
+  for (auto& p : dials) p->stop();
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 #endif  // CES_HYLE
