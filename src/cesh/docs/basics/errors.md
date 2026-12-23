@@ -43,7 +43,7 @@ These are the common codes.
 | --- | --- | --- |
 | `CES_ERROR_DISABLED` | The server has this service off | Use another server |
 | `CES_ERROR_QUEUE_FULL` | The server is busy, a program holds too many calls, a call on the same file is in progress, or the other server of a `cross` restarted a few minutes ago, or has too few credits of this server | Try again later |
-| `CES_ERROR_PROTO_REJECTED` | The server does not run that service, for example a file store or compute | Use a server that runs it |
+| `CES_ERROR_PROTO_REJECTED` | The server does not run that service, for example a file store or compute. Or the clock of your computer is more than 5 minutes wrong: then each server refuses each service | Look at your clock (`date -u`) and set it. If it is right, use a server that runs the service |
 | `CES_ERROR_UNREACHABLE` | No server answered at that address | Check the address and the port, then try again |
 | `CES_ERROR_CONNECTION_LOST` | The connection to the server closed during the command. The server can have done it | After a command that pays (a deposit, a call), look at the balance first. Else try again |
 | `CES_ERROR_TIMEOUT` | No reply in time. The server can have done the command, because the reply can be lost | Look at your balance there with `query`. After a payment, send it again only if the balance did not go down by the amount (a fee alone is no payment). Else try again |

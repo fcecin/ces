@@ -127,7 +127,8 @@ void printConnectFailed(const std::string& service, uint8_t rc) {
             << "\n";
   if (rc == CES_ERROR_PROTO_REJECTED)
     std::cerr << "this server does not run the " << service
-              << " service; use a server that runs it\n";
+              << " service, or the clock of this computer is more than 5 minutes wrong; "
+                 "look at the clock first, then use a server that runs the service\n";
   else if (rc == CES_ERROR_UNREACHABLE)
     std::cerr << "no server answered at that address\n";
   else if (rc == CES_ERROR_INTERNAL)

@@ -41,7 +41,7 @@ Each returns `nil` and a code of `ces.err` when it cannot open the service:
 
 | Code | Meaning |
 | --- | --- |
-| `PROTO_REJECTED` | The server does not run that service |
+| `PROTO_REJECTED` | The server does not run that service, or the clocks of the two servers are more than 5 minutes apart |
 | `UNREACHABLE` | No server answered there |
 | `INTERNAL` | The server has another key than `server_key` |
 | `QUEUE_FULL` | The program has 64 handles open there |

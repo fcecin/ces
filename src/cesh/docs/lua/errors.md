@@ -47,7 +47,7 @@ These come up most:
 | `INSUFFICIENT_BALANCE` | Too few credits in the account that pays |
 | `UNKNOWN_PEER` | This server has no peer at that address, or the peer does not answer now |
 | `DISABLED` | This server does not run that service |
-| `PROTO_REJECTED` | The other server does not run that service |
+| `PROTO_REJECTED` | The other server does not run that service, or the clocks of the two servers are more than 5 minutes apart |
 | `UNREACHABLE` | No server answered at that address |
 | `CONNECTION_LOST` | The connection to the server closed during the call |
 | `TIMEOUT` | No reply in time |
