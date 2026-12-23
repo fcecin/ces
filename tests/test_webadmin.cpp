@@ -807,4 +807,15 @@ BOOST_AUTO_TEST_CASE(PeersGiveTheNumberOfBans) {
   BOOST_CHECK(!has(list.body, "peer-bad.example"));
 }
 
+// The page names the unit of each number: an asset price is stored in whole
+// credits, and the amount of a transfer, a mint or a burn in raw units.
+BOOST_AUTO_TEST_CASE(ThePageShowsCredits) {
+  const std::string page = httpReq(port, "GET", "/").body;
+  BOOST_CHECK(!has(page, "price (units)"));
+  BOOST_CHECK(has(page, "price (credits)"));
+  BOOST_CHECK(has(page, "fmtCredits(r.lastXferAmount)"));
+  BOOST_CHECK(has(page, "'minted ')+fmtCredits(raw)"));
+  BOOST_CHECK(has(page, "toast('sent '+fmtCredits(raw)"));
+}
+
 BOOST_AUTO_TEST_SUITE_END()

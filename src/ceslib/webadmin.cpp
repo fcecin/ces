@@ -3195,7 +3195,7 @@ async function mint(kind){const isBurn=kind==='debit';
   if(!(cr>0)){toast('amount must be a positive number of credits','err');return;}
   const raw=Math.round(cr*PRICE_UNIT);  // credits (dot notation) → raw ledger units
   const r=await moveCredits('/api/'+kind,{pubkey:key,amount:String(raw)},isBurn?'#burnBtn':'#mintBtn');if(!r)return;
-  if(r.ok){toast(r.message,'ok');$(aEl).value='';const c=$(aEl).closest('.section'),fc=isBurn?'flash-red':'flash';if(c){c.classList.remove(fc);void c.offsetWidth;c.classList.add(fc);}
+  if(r.ok){toast((isBurn?'burned ':'minted ')+fmtCredits(raw)+' credits','ok');$(aEl).value='';const c=$(aEl).closest('.section'),fc=isBurn?'flash-red':'flash';if(c){c.classList.remove(fc);void c.offsetWidth;c.classList.add(fc);}
     isBurn?checkBurnAcct():checkMintAcct();}  // re-query so the shown balance updates
   else toast(r.error||'failed','err');}
 // Live account check: validate the key is a 64-hex hash, query it, show the
@@ -3253,7 +3253,7 @@ async function doXfer(){
   const cr=parseFloat(amt);if(!(cr>0)){toast('amount must be a positive number of credits','err');return;}
   const raw=Math.round(cr*PRICE_UNIT);
   const r=await moveCredits('/api/transfer',{pubkey:key,amount:String(raw)},'#xferBtn');if(!r)return;
-  if(r.ok){toast(r.message,'ok');$('#xferAmt').value='';const c=$('#xferAmt').closest('.section');if(c){c.classList.remove('flash');void c.offsetWidth;c.classList.add('flash');}
+  if(r.ok){toast('sent '+fmtCredits(raw)+' credits','ok');$('#xferAmt').value='';const c=$('#xferAmt').closest('.section');if(c){c.classList.remove('flash');void c.offsetWidth;c.classList.add('flash');}
     loadWallet();checkXferAcct();}  // refresh node balance + destination balance
   else toast(r.error||'failed','err');}
 async function snapshot(){const b=$('#snapBtn');b.disabled=true;b.textContent='Snapshotting…';
@@ -3269,7 +3269,7 @@ async function lookupAccount(){const key=$('#accKey').value.trim();if(key.length
     <tr><td>balance</td><td class="num">${fmtCredits(r.balance)}${r.balance<0?' <span class="badge in">payment acct</span>':''}</td></tr>
     <tr><td>nonce</td><td class="num">${fmtNum(r.nonce)}</td></tr>
     <tr><td>last transfer to</td><td class="mono">${esc(r.lastXferDest)}</td></tr>
-    <tr><td>last transfer amount</td><td class="num">${fmtNum(r.lastXferAmount)}</td></tr>
+    <tr><td>last transfer amount</td><td class="num">${fmtCredits(r.lastXferAmount)}</td></tr>
     <tr><td>last transfer time</td><td>${r.lastXferTime?new Date(r.lastXferTime*1000).toLocaleString():'—'}</td></tr></table>`;}
 async function lookupAsset(){const key=$('#astKey').value.trim();if(key.length!==64){toast('need 64 hex chars','err');return;}
   const r=await api('/api/asset?key='+encodeURIComponent(key));const e=$('#astResult');
@@ -3280,7 +3280,7 @@ async function lookupAsset(){const key=$('#astKey').value.trim();if(key.length!=
     <tr><td>owner prefix</td><td class="mono">${esc(r.owner)}</td></tr>
     <tr><td>days remaining</td><td class="num">${fmtNum(r.days)}</td></tr>
     <tr><td>flags</td><td>${flags}</td></tr>
-    <tr><td>price (units)</td><td class="num">${fmtNum(r.price)}</td></tr>
+    <tr><td>price (credits)</td><td class="num">${fmtNum(r.price)}</td></tr>
     <tr><td>content (hex)</td><td class="mono" style="word-break:break-all;font-size:11px">${esc((r.content||'').slice(0,200))}${r.content&&r.content.length>200?'…':''}</td></tr></table>`;}
 // File lookup: only show the section when the file feature is on.
 async function loadLookup(){
