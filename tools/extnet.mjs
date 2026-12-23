@@ -27,7 +27,7 @@
 //   TOPO       "7,7,6" disjoint cliques | "mesh" full mesh (default 7,7,6)
 //   EXTS       comma list of extensions to deploy (default: coalition)
 //   GROUP_MAX  coalition size; a clique with fewer nodes never forms (default 7)
-//   MAL        node index to run a divergent-params malicious (default none)
+//   MAL        index of a node with other settings: the others leave it out (default none)
 //   TICK_MS    coalition tick (default 2000)
 
 import { execFileSync, spawn } from 'node:child_process';
@@ -92,8 +92,7 @@ function peersOf(i, cl) {
 
 function confFor(name, i, mal) {
   if (name === 'coalition') {
-    // Malicious: other params, with which it still finds its clique and votes. The others ban a
-    // node for a vote with other params.
+    // MAL has another target. The others leave it out of the group, and do not ban it.
     const target = mal ? POW_TARGET - 1 : POW_TARGET;
     return [
       `group_size = ${GROUP_MAX}`,

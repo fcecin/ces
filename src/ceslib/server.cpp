@@ -7979,8 +7979,8 @@ uint32_t CesServer::griefPeer(const minx::Hash& ckey, uint32_t amount) {
 }
 
 void CesServer::banPeer(const minx::Hash& ckey) {
-  // Conclusive evidence (an extension is certain, e.g. an incompatible params hash an
-  // honest peer cannot emit): ban immediately, not via the accumulating counter. The
+  // Conclusive evidence (an extension is certain, e.g. two signed votes of the peer that
+  // contradict each other): ban immediately, not via the accumulating counter. The
   // ban is enforced and lifted exactly like a grief ban (hidden from ces.peers(),
   // refused at bind, not dialed, removed when it expires).
   bool banned = false;

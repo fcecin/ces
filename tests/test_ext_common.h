@@ -55,6 +55,13 @@ inline void writeFile(const fs::path& p, const std::string& content) {
   f << content;
 }
 
+// The key of the server of node `idx`.
+inline KeyPair extNodeKey(int idx) {
+  minx::Hash priv;
+  priv.fill(static_cast<uint8_t>(0x41 + idx));
+  return KeyPair(priv);
+}
+
 // Bring up a node running extension `name` (deployed from extensions/<name>.lua)
 // with the given /s/<name>.conf contents. Full L2 stack + real cesluajitd. Pass
 // name="" to start a plain server (e.g. a ping/peer target with no extension).
@@ -67,11 +74,8 @@ inline void startExtNode(ExtNode& n, int idx, const std::string& childBin,
                          uint16_t computePorts = 0, uint16_t mainPort = 0,
                          const std::string& prelude = "") {
   n.dir = makeUniqueTempDir("ext_" + std::to_string(idx));
-  minx::Hash priv;
-  priv.fill(static_cast<uint8_t>(0x41 + idx));
-
-  CesConfig cfg =
-    makeTestConfig(n.dir, priv, std::numeric_limits<uint64_t>::max());
+  CesConfig cfg = makeTestConfig(n.dir, extNodeKey(idx).getPrivateKey(),
+                                 std::numeric_limits<uint64_t>::max());
   cfg.rpcPort = 0;
   cfg.rpcAutoPort = true;
   cfg.serverName = "127.0.0.1";

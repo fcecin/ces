@@ -75,9 +75,7 @@ the candidate. By confidence in the evidence:
    function of the fingerprint, so an honest member emits exactly one; two is a portable
    proof anyone re-verifies. The member is banned via `ces.ban_peer` and any coalition
    it is in is retracted.
-2. Conclusive (params divergence): a divergent params hash is something an honest member
-   cannot emit, so it is reported via `ces.ban_peer` for an immediate ban.
-3. Withholding (an individual timeout, no vote): a member that vouches the fingerprint, so
+2. Withholding (an individual timeout, no vote): a member that vouches the fingerprint, so
    it owed a confirm, but almost never produces it while the clique does is withholding
    rather than losing packets (per-tick retransmit masks loss). Each node drops it from its
    own candidate on its own first-hand record -- collateral-free and reversible. Because
@@ -87,8 +85,18 @@ the candidate. By confidence in the evidence:
    withholder's). So every node sheds it and the honest set reforms without it -- no quorum
    vote, since excluding an unprovable fault stays a per-node timeout, made to converge by
    universal relayed witnessing.
-4. Fallback (grief): the host peer table accrues a small grief on a withheld confirm and
+3. Fallback (grief): the host peer table accrues a small grief on a withheld confirm and
    decays it slowly, banning only a sustained pattern. A backstop under the per-node detector.
+
+## A server with other settings
+
+All members need the same `group_size` and `group_pow_target`. An operator can change one of
+them before the others do, so a server with other settings is left out of the group, and
+nobody bans it. Each gossip has a hash of the settings of its sender, and a server is in
+again with the first gossip that has the right hash. While no group can form, the status
+says how many peers have other settings, for example `outside-window (other settings: 1)`.
+An older `coalition.lua` sends no hash, so its server counts there too. Use the same file on
+all members.
 
 ## Output
 
@@ -103,7 +111,8 @@ read / has / both_members / subset).
 
 ```
 group_size = 7                 # the coalition size N (a protocol constant; all members must match)
-group_pow_target = 500000000   # lifetime inbound PoW (raw units) to admit a peer; 0 disables the check
+group_pow_target = 500000000   # lifetime inbound PoW (raw units) to admit a peer (all members must
+                               # match); 0 disables the check
 tick_ms = 60000                # heartbeat (gossip + eval): 1 min
 gossip_cap = 512               # max peers advertised per gossip; real bound is the RUDP message size
 stable_ticks = 3               # ticks a candidate must hold before an attempt

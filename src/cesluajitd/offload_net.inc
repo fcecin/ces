@@ -1026,8 +1026,8 @@ int lua_ces_grief_peer(lua_State* L) {
 }
 
 // ces.ban_peer(pubkey(32)) -> true | nil,err. Ban a peer immediately on conclusive
-// evidence (bypasses the accumulating grief counter), e.g. a params hash an honest
-// peer cannot produce. For uncertain evidence use ces.grief_peer instead.
+// evidence (bypasses the accumulating grief counter), e.g. two signed votes of it that
+// contradict each other. For uncertain evidence use ces.grief_peer instead.
 int lua_ces_ban_peer(lua_State* L) {
   size_t pk_len = 0;
   const char* pk = luaL_checklstring(L, 1, &pk_len);

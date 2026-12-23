@@ -45,12 +45,13 @@ __mods["main"] = function()
 -- reform), and a coalition is relied upon only once it has stood maturity_ms unretracted.
 --
 -- Shedding a member, by confidence in the evidence. Conclusive (immediate ban via
--- ces.ban_peer): equivocation and a divergent params hash, neither of which an honest
--- member can emit. Uncertain (ces.grief_peer at weight 1; the host accrues, decays, and
--- bans at a threshold): a member that vouched then withheld its confirm by the deadline
--- while still fresh, which may merely be packet loss; the withholding detector below is
--- the primary path and grief is the fast fallback. A banned peer vanishes from
--- ces.peers(), so the candidate reforms without it; safety is unaffected.
+-- ces.ban_peer): equivocation, which an honest member cannot emit. Uncertain
+-- (ces.grief_peer at weight 1; the host accrues, decays, and bans at a threshold): a
+-- member that vouched then withheld its confirm by the deadline while still fresh, which
+-- may merely be packet loss; the withholding detector below is the primary path and grief
+-- is the fast fallback. A banned peer vanishes from ces.peers(), so the candidate reforms
+-- without it; safety is unaffected. A peer with other params is no offender. It is only
+-- out of the candidate, until its gossip has the hash of my params.
 
 local coalition = require("coalition")
 local admin     = require("admin")
@@ -59,14 +60,12 @@ local conf      = require("conf")
 local SERVICE  = "coalition"
 local PROTOCOL = "coalition/1"   -- bumped if the wire or criteria change (criterion 5)
 
-local MSG_GOSSIP  = 0
+local MSG_GOSSIP  = 0   -- [0][peers][ph 32]
 local MSG_VOUCH   = 1   -- [1][origin 32][fp 32][ph 32][sig 65]
 local MSG_CONFIRM = 2   -- [2][origin 32][fp 32][vhash 32][ph 32][sig 65]
 
 -- A withheld confirm is a low-confidence signal (could be packet loss or a slow peer),
--- so report it as 1 grief and let the host's accumulate-and-decay policy decide. A
--- params divergence is conclusive (an honest member never emits a foreign params hash),
--- so it is not grief at all: report it via ces.ban_peer, an immediate ban.
+-- so report it as 1 grief and let the host's accumulate-and-decay policy decide.
 local GRIEF_DEFECT = 1
 
 -- Withholding detector: an INDIVIDUAL timeout, not a vote. For each candidate member,
@@ -203,6 +202,7 @@ local me = ces.owner_pubkey and ces.owner_pubkey() or nil
 --   coal : the installed coalition { id, members, fp, formed_at }
 -- ---------------------------------------------------------------------------
 local view, heard, pow = {}, {}, {}
+local ph_of = {}       -- ph_of[peer] = the params hash in its last gossip
 local peer_set = {}
 local state = "idle"
 local att = nil
@@ -270,10 +270,8 @@ end
 local function set_of(list)
   local s = {}; for _, m in ipairs(list) do s[m] = true end; return s
 end
--- ph = H(params): carried alongside the fingerprint so a receiver can tell a params
--- divergence (criterion 5, a malicious or misconfigured node, grief-worthy) from a
--- mere roster divergence (two honest members transiently disagreeing on S, which is
--- not grief-worthy -- honest members share params, so their ph always matches).
+-- ph = H(params). Each gossip has the ph of its sender, so I know a peer with other params
+-- (criterion 5) before any vote.
 local function params_hash() return ces.sha256(params_blob()) end
 
 -- ---------------------------------------------------------------------------
@@ -329,6 +327,9 @@ end
 local function send_payload(to, payload)
   ces.peer.send(to, SERVICE, payload)
 end
+local function gossip_body(peers)
+  return encode_peers(peers, opts.gossip_cap, heard) .. params_hash()
+end
 
 -- The signed scope. fp = H(S || params) already binds the roster and params; vhash is
 -- the canonical H(complete vouch set) for that fp. The host (ces.serverSign) adds its
@@ -382,14 +383,19 @@ local function is_withholder(m)
   return r ~= nil and r.seen >= WITHHOLD_MIN_SEEN and (r.done * 3) < r.seen
 end
 
--- Drop withholders (never self) from a candidate-member list, so this node re-derives its
--- candidate without them. An individual timeout: each node acts on its own evidence.
-local function drop_withholders(list)
-  local out = {}
+-- Drop withholders and peers with other params (never self) from a candidate-member list, so
+-- this node re-derives its candidate without them. Each node acts on its own evidence. Also
+-- returns how many peers have other params.
+local function drop_unfit(list)
+  local out, others, ph = {}, 0, params_hash()
   for _, m in ipairs(list) do
-    if m == me or not is_withholder(m) then out[#out + 1] = m end
+    if m ~= me and ph_of[m] ~= ph then
+      if ph_of[m] then others = others + 1 end   -- nil: no gossip from it yet
+    elseif m == me or not is_withholder(m) then
+      out[#out + 1] = m
+    end
   end
-  return out
+  return out, others
 end
 
 -- Observe the canonical clique this node is OUTSIDE of, via the relayed votes (obs). A
@@ -460,7 +466,7 @@ local function coal_has(m)
   return false
 end
 
--- Retract a provisional coalition. A transferable proof (equivocation, params) against
+-- Retract a provisional coalition. A transferable proof (equivocation) against
 -- one of its members destroys it: a Byzantine member taints the whole set. Safe because
 -- nothing has been built on it yet and the consumer waits for maturity. The offender is
 -- already banned by the caller; here the KV is tombstoned (so a restart does not resurrect
@@ -626,7 +632,8 @@ local function on_msg(from, payload)
       if e.speaker and not heard[e.pubkey] then heard[e.pubkey] = now_ms() end
     end
     view[from] = pubs
-    if first then send_msg(from, MSG_GOSSIP, encode_peers(ces.peers() or {}, opts.gossip_cap, heard)) end
+    ph_of[from] = body:sub(-32)
+    if first then send_msg(from, MSG_GOSSIP, gossip_body(ces.peers() or {})) end
     return
   end
 
@@ -652,19 +659,13 @@ local function on_msg(from, payload)
       if coal and fp == coal.fp and coal.id then resend_committed(origin) end
       return
     end
-    -- Params divergence is conclusive (an honest member never signs a foreign params
-    -- hash). Ban first-hand only (from == origin), so a relayed config-difference is not
-    -- amplified network-wide; the offender vouches every peer directly, so each bans it.
-    if from == origin and ph ~= params_hash() then
-      if ces.ban_peer then ces.ban_peer(origin) end
-    end
     -- Idle: a VOUCH for a fingerprint this member also derives starts its attempt.
     if state == "idle" then
       local fresh = fresh_heard(now_ms())
       local peers = ces.peers() or {}
       local mypubs = {}; for _, p in ipairs(peers) do if p.pubkey then mypubs[#mypubs + 1] = p.pubkey end end
       if me then view[me] = mypubs end
-      local cand = coalition.candidate(me, drop_withholders(mypubs), view, fresh, pow, opts)
+      local cand = coalition.candidate(me, drop_unfit(mypubs), view, fresh, pow, opts)
       if cand.closed and cand.members and fingerprint(cand.members) == fp
          and coalition.can_vouch(me, cand.members, peer_set, fresh, pow, opts) then
         fire(cand.members)
@@ -726,9 +727,6 @@ local function on_msg(from, payload)
       if coal and fp == coal.fp and coal.id then resend_committed(origin) end
       return
     end
-    if from == origin and ph ~= params_hash() then
-      if ces.ban_peer then ces.ban_peer(origin) end
-    end
     if state ~= "collecting" then return end
     if not att.S_set[origin] then return end
     if fp ~= att.fp then   -- as for a vouch
@@ -765,6 +763,7 @@ local function gc_caches(mypubs)
   for k in pairs(view)    do if not live[k] then view[k]    = nil end end
   for k in pairs(heard)   do if not live[k] then heard[k]   = nil end end
   for k in pairs(pow)     do if not live[k] then pow[k]     = nil end end
+  for k in pairs(ph_of)   do if not live[k] then ph_of[k]   = nil end end
   -- crecord (the per-member withholding tally) is keyed by member pubkey: prune departed
   -- members so it cannot grow unbounded toward the extension RLIMIT.
   for k in pairs(crecord) do if not live[k] then crecord[k] = nil end end
@@ -822,7 +821,8 @@ local function drive(mypubs)
   if now < cooldown_until then return end
 
   local fresh = fresh_heard(now)
-  local cand = coalition.candidate(me, drop_withholders(mypubs), view, fresh, pow, opts)
+  local fit, others = drop_unfit(mypubs)
+  local cand = coalition.candidate(me, fit, view, fresh, pow, opts)
   -- Track the relayed votes for my current canonical clique; reset on a clique change.
   local cfp = (cand.clique and #cand.clique > 0) and fingerprint(cand.clique) or nil
   if cfp ~= obs.fp then obs = { fp = cfp, vouched = {}, confirmed = {} } end
@@ -841,7 +841,8 @@ local function drive(mypubs)
     end
   else
     cand_key, cand_stable = nil, 0
-    stat.last = cand.reason or "idle"
+    stat.last = (cand.reason or "idle") ..
+                (others > 0 and " (other settings: " .. others .. ")" or "")
   end
 end
 
@@ -854,7 +855,7 @@ local function tick()
   if me then view[me] = mypubs end
   gc_caches(mypubs)
 
-  local frame = encode_peers(peers, opts.gossip_cap, heard)
+  local frame = gossip_body(peers)
   for _, p in ipairs(peers) do if p.pubkey then send_msg(p.pubkey, MSG_GOSSIP, frame) end end
 
   drive(mypubs)

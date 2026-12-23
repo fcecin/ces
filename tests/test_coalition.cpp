@@ -23,9 +23,15 @@ using namespace ces::exttest;
 
 namespace {
 
-const char* const kThreeMembers =
-  "group_size = 3\ngroup_pow_target = 0\ntick_ms = 20\nstable_ticks = 2\n"
-  "attempt_timeout_ms = 60000\ncooldown_ms = 500\nmember_stale_ms = 60000\n";
+// The settings of a member of a group of `size`, where a peer needs `target` units of work.
+std::string settings(int size, int target = 0) {
+  return "group_size = " + std::to_string(size) +
+         "\ngroup_pow_target = " + std::to_string(target) +
+         "\ntick_ms = 20\nstable_ticks = 2\n"
+         "attempt_timeout_ms = 60000\ncooldown_ms = 500\nmember_stale_ms = 60000\n";
+}
+
+const std::string kThreeMembers = settings(3);
 
 // The value of `key` in the status of the program. "" when it does not answer.
 std::string statusOf(ExtNode& n, const std::string& key) {
@@ -49,6 +55,64 @@ bool waitTicks(ExtNode& n, uint64_t more) {
   const uint64_t goal = ticksOf(n) + more;
   return waitUntil([&] { return ticksOf(n) >= goal; });
 }
+
+// A vote that `by` signed: [kind][origin 32][text][sig 65]. The text of kind 1, a vouch, is
+// [fp 32][ph 32], and the text of kind 2, a confirm, is [fp 32][vhash 32][ph 32].
+ces::Bytes voteOf(ExtNode& by, char kind, const std::string& text) {
+  const std::string scope = "coalition/1" + std::string(1, kind) + text;
+  const ces::Signature sig = by.server->serverSign(
+    reinterpret_cast<const uint8_t*>(scope.data()), scope.size());
+  ces::Bytes vote{static_cast<uint8_t>(kind)};
+  vote.insert(vote.end(), by.pub.begin(), by.pub.end());
+  vote.insert(vote.end(), text.begin(), text.end());
+  vote.insert(vote.end(), sig.begin(), sig.end());
+  return vote;
+}
+
+// Four servers want a group of four, and one of them has another setting. It has the smallest
+// key, so a group of three would begin with it too.
+struct OneDiffers {
+  std::vector<std::unique_ptr<ExtNode>> nodes;
+  int odd = 0;
+
+  OneDiffers() {
+    for (int i = 1; i < 4; i++)
+      if (extNodeKey(i).getPublicKeyAsHash() < extNodeKey(odd).getPublicKeyAsHash()) odd = i;
+    const std::string bin = ces::e2e::findBinary("cesluajitd");
+    for (int i = 0; i < 4; i++) {
+      nodes.push_back(std::make_unique<ExtNode>());
+      startExtNode(*nodes.back(), i, bin, "coalition", settings(4, i == odd ? -1 : 0));
+    }
+    meshPeers(nodes);
+    // The wait ends when each server knows who differs, or at the first ban.
+    BOOST_REQUIRE(waitUntil([&] { return eachKnows() || !allPeers(); }));
+    BOOST_REQUIRE_MESSAGE(allPeers(), "a server was banned for its settings");
+  }
+  ~OneDiffers() {
+    for (auto& n : nodes) stopExt(*n);
+  }
+
+  bool eachKnows() {
+    for (int i = 0; i < 4; i++) {
+      const char* sign = i == odd ? "(other settings: 3)" : "(other settings: 1)";
+      if (statusOf(*nodes[i], "last").find(sign) == std::string::npos) return false;
+    }
+    return true;
+  }
+  // No server has banned another one.
+  bool allPeers() {
+    for (auto& a : nodes)
+      for (auto& b : nodes)
+        if (a != b && !a->server->_isPeerByKey(b->pub)) return false;
+    return true;
+  }
+  // Each server but `skip` has formed.
+  bool haveFormed(int skip = -1) {
+    for (int i = 0; i < 4; i++)
+      if (i != skip && !formed(*nodes[i])) return false;
+    return true;
+  }
+};
 
 }  // namespace
 
@@ -85,37 +149,29 @@ BOOST_AUTO_TEST_CASE(AnOldVoteFromAStrangerDoesNotStopTheMembers) {
   const std::string bin = ces::e2e::findBinary("cesluajitd");
   // Node 2 votes for the group and does not confirm, so the attempt of node 0 stays open.
   const std::string confs[] = {kThreeMembers, kThreeMembers,
-                               std::string(kThreeMembers) + "defect = 1\n", ""};
+                               kThreeMembers + "defect = 1\n", ""};
   std::vector<std::unique_ptr<ExtNode>> nodes;
   for (int i = 0; i < 4; i++) {
     nodes.push_back(std::make_unique<ExtNode>());
     startExtNode(*nodes.back(), i, bin, i < 3 ? "coalition" : "", confs[i]);
   }
-  // [1][origin 32][fp 32][ph 32][sig 65], signed by `by` for another group.
-  auto voteOf = [](ExtNode& by) {
-    const std::string group = std::string(32, 'x') + std::string(32, 'y');
-    const std::string scope = "coalition/1\1" + group;
-    const ces::Signature sig = by.server->serverSign(
-      reinterpret_cast<const uint8_t*>(scope.data()), scope.size());
-    ces::Bytes vote{1};
-    vote.insert(vote.end(), by.pub.begin(), by.pub.end());
-    vote.insert(vote.end(), group.begin(), group.end());
-    vote.insert(vote.end(), sig.begin(), sig.end());
-    return vote;
-  };
-  const ces::Bytes oldVote = voteOf(*nodes[1]), ownVote = voteOf(*nodes[3]);
+  // The old vote of node 1, for another group, and two confirms of the stranger that
+  // contradict each other.
+  const std::string x(32, 'x'), y(32, 'y');
+  const ces::Bytes votes[] = {voteOf(*nodes[1], 1, x + y), voteOf(*nodes[3], 2, x + x + x),
+                              voteOf(*nodes[3], 2, x + y + x)};
 
   meshPeers(nodes);
   BOOST_REQUIRE(waitUntil([&] { return statusOf(*nodes[0], "state") == "collecting"; }));
   const std::string faults = statusOf(*nodes[0], "faults");
   BOOST_REQUIRE(!faults.empty());
 
-  // The own vote of the stranger has other settings, so node 0 bans the stranger for it.
-  // Then node 0 has read the old vote too, because that one goes first.
+  // Node 0 bans the stranger for its confirms. Then node 0 has read the old vote too, because
+  // that one goes first.
   runSync(nodes[3]->server->_rpcTaskIOExecutor(), [&] {
-    for (const ces::Bytes* v : {&oldVote, &ownVote})
+    for (const ces::Bytes& v : votes)
       nodes[3]->server->peerHandler()->sendMessage(nodes[0]->pub, "coalition",
-                                                   v->data(), v->size());
+                                                   v.data(), v.size());
   });
   BOOST_REQUIRE(waitUntil([&] { return !nodes[0]->server->_isPeerByKey(nodes[3]->pub); }));
   BOOST_TEST(statusOf(*nodes[0], "state") == "collecting");
@@ -127,6 +183,23 @@ BOOST_AUTO_TEST_CASE(AnOldVoteFromAStrangerDoesNotStopTheMembers) {
     [&] { return formed(*nodes[0]) && formed(*nodes[1]) && formed(*nodes[2]); }));
   BOOST_TEST(statusOf(*nodes[0], "faults") == faults);
   for (auto& n : nodes) stopExt(*n);
+}
+
+// A server with another setting is left out of the group. It stays a peer.
+BOOST_FIXTURE_TEST_CASE(AServerWithOtherSettingsIsLeftOut, OneDiffers) {
+  for (int i = 0; i < 4; i++)                     // the others want a group of three now
+    if (i != odd)
+      BOOST_REQUIRE(extensionConfigSet(nodes[i]->server.get(), "coalition", settings(3)));
+  BOOST_TEST(waitUntil([&] { return haveFormed(odd); }));
+  BOOST_TEST(!formed(*nodes[odd]));
+  BOOST_TEST(allPeers());
+}
+
+// It is in the group as soon as its setting is right.
+BOOST_FIXTURE_TEST_CASE(AServerWithTheRightSettingsIsIn, OneDiffers) {
+  BOOST_REQUIRE(extensionConfigSet(nodes[odd]->server.get(), "coalition", settings(4)));
+  BOOST_TEST(waitUntil([&] { return haveFormed(); }));
+  BOOST_TEST(allPeers());
 }
 
 BOOST_AUTO_TEST_SUITE_END()
