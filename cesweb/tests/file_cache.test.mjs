@@ -645,3 +645,76 @@ test('the cache counts the files on the disk, not only their content', async () 
     cleanup();
   }
 });
+
+test('a page with 150 new files comes up complete', async () => {
+  const { cfg, dir, cleanup } = makeTemp();
+  // This `cesh rpc` answers no lookup before the line "free", so all files wait at one time.
+  cfg.cesh = path.join(dir, 'fake-cesh.mjs');
+  fs.writeFileSync(cfg.cesh, `#!/usr/bin/env node
+import fs from 'node:fs';
+import readline from 'node:readline';
+let free;
+const freed = new Promise((r) => { free = r; });
+readline.createInterface({ input: process.stdin }).on('line', async (line) => {
+  const { id, method, params } = JSON.parse(line);
+  if (method === 'free') return free();
+  if (method === 'file_stat') await freed;
+  if (method === 'file_get') fs.writeFileSync(params.out_path, 'x');
+  const result = { remote: params.path, size: 1, pricePerKb: 0, modifiedUs: 1000000 };
+  process.stdout.write(JSON.stringify({ id, ok: true, result }) + '\\n');
+  if (method === 'shutdown') process.exit(0);
+});
+`, { mode: 0o755 });
+  const gw = createGateway(cfg, { log: () => {} });
+  const { port } = await gw.listen();
+  try {
+    const allCame = requests(gw, 150);
+    const page = Array.from({ length: 150 }, (_, i) => reqHttp(port, { path: `/p/trip/${i}.jpg` }));
+    await allCame;
+    gw.rpc.lookup.child.stdin.write('{"method":"free"}\n');
+    const got = await Promise.all(page);
+    assert.deepEqual(got.map((r) => r.status), Array(150).fill(200));
+  } finally {
+    await gw.close();
+    cleanup();
+  }
+});
+
+test('the updates of many old copies leave room for a new file', async () => {
+  const { cfg, dir, cleanup } = makeTemp();
+  let fakeNow = 1000;
+  let held = null;       // the lookups wait for it
+  let running = 0;
+  const fakeRpc = {
+    async fileStat(_node, p) {
+      running++;
+      await held;
+      running--;
+      return { remote: p, size: 1, pricePerKb: 0, modifiedUs: 1000000 };
+    },
+    async fileGet(_node, params) {
+      fs.writeFileSync(params.out_path, 'x');
+      return { remote: params.path, size: 1, pricePerKb: 0, modifiedUs: 1000000 };
+    },
+  };
+  const resolver = new NodeResolver({ node: cfg.node, rpc: fakeRpc, now: () => fakeNow });
+  const cache = new FileCache({
+    cacheDir: dir, cacheMb: 1, resolver, rpc: fakeRpc, now: () => fakeNow, revalidateTtlMs: 50, log: () => {},
+  });
+  const photos = Array.from({ length: 10 }, (_, i) => `/p/${i}.jpg`);
+  try {
+    for (const p of photos) assert.equal((await cache.get(p)).ok, true);
+    fakeNow += 1000;
+    let release;
+    held = new Promise((r) => { release = r; });
+    for (const p of photos) assert.equal((await cache.get(p)).cacheHit, true);
+    await turn();
+    assert.equal(running, 4, 'only some updates run at one time');
+    release();
+    await turn();
+    for (const p of photos) assert.equal(cache.entries.get(p).fetchedMs, fakeNow, `${p} is up to date`);
+  } finally {
+    cache.close();
+    cleanup();
+  }
+});

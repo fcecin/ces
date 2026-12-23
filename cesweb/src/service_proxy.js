@@ -413,7 +413,7 @@ class BoundedMemCache {
   }
 }
 
-class ServiceConcurrencyGate {
+export class ServiceConcurrencyGate {
   constructor({ maxConcurrent = 12, maxQueue = 48, queueTimeoutMs = 5000 } = {}) {
     this.maxConcurrent = maxConcurrent;
     this.maxQueue = maxQueue;

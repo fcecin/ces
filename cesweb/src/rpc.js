@@ -9,6 +9,7 @@
 //   3. bulkWorker:   dedicated file_get transfers to out_path
 
 import { spawn } from 'node:child_process';
+import { ServiceConcurrencyGate } from './service_proxy.js';
 
 const DEFAULT_MAX_LINE_BYTES = 24 * 1024 * 1024;
 // 4 workers have 32 lanes. A service holds at most 8 (service_proxy.js).
@@ -308,6 +309,9 @@ export class RpcPool {
       defaultTimeoutMs: opts.bulkTimeoutMs || 60000,
       maxPending: opts.maxBulkPending ?? 16,
     });
+    // `cesh rpc` does one lookup at a time, and the worker refuses a request when 96 wait in
+    // it. A page can have more new files, so they wait here and leave room for services.
+    this.fileLookups = new ServiceConcurrencyGate({ maxConcurrent: 16, maxQueue: 3000, queueTimeoutMs: 60000 });
   }
 
   _withWallet(server, extra = {}) {
@@ -348,8 +352,14 @@ export class RpcPool {
     return this.lookup.call('compute_stat', this._withWallet(server, { pid }), opts);
   }
 
-  fileStat(server, filePath, opts) {
-    return this.lookup.call('file_stat', this._withWallet(server, { path: filePath }), opts);
+  async fileStat(server, filePath, opts) {
+    const release = await this.fileLookups.acquire('file_stat');
+    if (!release) throw new RpcError('RPC_BUSY', 'too many files wait for a lookup', true);
+    try {
+      return await this.lookup.call('file_stat', this._withWallet(server, { path: filePath }), opts);
+    } finally {
+      release();
+    }
   }
 
   fileGet(server, params, opts) {

@@ -13,9 +13,12 @@ src/config.js         Zero-dep TOML parser, defaults, validation, CLI flags
                       (--config, --generate-config, local dev overrides).
 src/rpc.js            Persistent `cesh rpc` worker pool (lookup/control,
                       parallel lua_http, dedicated bulk file_get), each capped
-                      strictly below cesh rpc's kMaxOpenRequests (256).
-src/ratelimit.js      Bounded global and per-IP token-bucket rate limiter for
-                      cache-miss RPC paths and cold untrusted fetches.
+                      strictly below cesh rpc's kMaxOpenRequests (256). File
+                      lookups wait in a line of their own, so a page with many
+                      new files comes up complete.
+src/ratelimit.js      Token buckets for the lookups that miss the cache: one for
+                      each visitor and one for all. The `visitor_lookup_*` and
+                      `total_lookup_*` settings are the limits. 0 is no limit.
 src/resolver.js       Single-node resolver (`NodeResolver`) over config.node.
                       Singleflight service/handle/file/PID resolution, split
                       positive/negative LRU caches, and 15s cached nodePulse()

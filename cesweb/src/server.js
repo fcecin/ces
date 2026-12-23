@@ -178,7 +178,12 @@ export function createGateway(config, deps = {}) {
   });
   const missLimiter = deps.missLimiter !== undefined
     ? deps.missLimiter
-    : new TokenBucketPool();
+    : new TokenBucketPool({
+      perIpBurst: config.visitor_lookup_burst,
+      perIpRps: config.visitor_lookup_rate,
+      globalBurst: config.total_lookup_burst,
+      globalRps: config.total_lookup_rate,
+    });
   const fileCache = deps.fileCache || new FileCache({
     cacheDir: config.cache_dir,
     cacheMb: config.cache_mb,

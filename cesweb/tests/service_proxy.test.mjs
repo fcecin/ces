@@ -353,6 +353,34 @@ test('split positive/negative LRU prevents random-miss floods from evicting live
   }
 });
 
+test('each limit on lookups is a setting that is off at 0', async () => {
+  const fakeRpc = { async serviceResolve() { return { exists: false }; }, async close() {} };
+  // The visitors a and b look up three names each.
+  const statuses = async (limits) => {
+    const { cfg, cleanup } = makeTempConfig(limits);
+    const gw = createGateway(cfg, { rpc: fakeRpc, log: () => {} });
+    gw.missLimiter.now = () => 0;   // the clock stands, so nobody gets a lookup back
+    const { port } = await gw.listen();
+    try {
+      const got = [];
+      for (const name of ['a1', 'a2', 'a3', 'b1', 'b2', 'b3']) {
+        const headers = { 'X-Forwarded-For': name[0] };
+        got.push((await rawHttpRequest(port, { path: `/service/${name}/`, headers })).status);
+      }
+      return got;
+    } finally {
+      await gw.close();
+      cleanup();
+    }
+  };
+  assert.deepEqual(await statuses({ visitor_lookup_burst: 2, total_lookup_burst: 3 }),
+    [404, 404, 429, 404, 429, 429]);
+  assert.deepEqual(await statuses({ visitor_lookup_burst: 0, total_lookup_burst: 3 }),
+    [404, 404, 404, 429, 429, 429]);
+  assert.deepEqual(await statuses({ visitor_lookup_burst: 2, total_lookup_rate: 0 }),
+    [404, 404, 429, 404, 404, 429]);
+});
+
 test('per-service concurrency queue cancels queued POST-with-body on client disconnect via res.once(close)', async () => {
   const { cfg, cleanup } = makeTempConfig();
   let releaseFirst;

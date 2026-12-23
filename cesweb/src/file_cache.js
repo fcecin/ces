@@ -84,6 +84,8 @@ export class FileCache {
     this.revalidateTimeoutMs = opts.revalidateTimeoutMs ?? 10000;
     this.fetchTimeoutMs = opts.fetchTimeoutMs ?? 60000;
     this.fetchSem = new Semaphore(opts.maxConcurrentFetches ?? 4);
+    // A page can have hundreds of old copies. A new file must not wait for all their updates.
+    this.revalidateSem = new Semaphore(4);
 
     this.entries = new Map(); // cesPath -> entry (insertion order = LRU)
     this.totalBytes = 0;
@@ -366,9 +368,10 @@ export class FileCache {
     this.revalidating.add(cesPath);
 
     const run = async () => {
+      const release = await this.revalidateSem.acquire();
       const probe = await withTimeout(
         this.resolver.resolveFile(cesPath, { bypassNegCache: true }),
-        this.revalidateTimeoutMs, `revalidate ${cesPath}`);
+        this.revalidateTimeoutMs, `revalidate ${cesPath}`).finally(release);
       if (probe.nodeDown || probe.busy) return;
       if (!probe.found) {
         if (probe.code === 'FILE_NOT_FOUND') this._removeEntry(cesPath);

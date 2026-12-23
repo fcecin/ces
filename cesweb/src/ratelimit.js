@@ -1,12 +1,15 @@
 // src/ratelimit.js - bounded global + per-IP token-bucket rate limiter
 // for cache-miss RPC paths and cold fetches.
 
+// A rate or a burst of 0 is no limit. Such a bucket never runs dry.
+const bucketSize = (rps, burst) => (rps > 0 && burst > 0 ? burst : Infinity);
+
 export class TokenBucketPool {
   constructor(opts = {}) {
-    this.globalRps = opts.globalRps ?? 100;
-    this.globalBurst = opts.globalBurst ?? 300;
-    this.perIpRps = opts.perIpRps ?? 20;
-    this.perIpBurst = opts.perIpBurst ?? 60;
+    this.globalRps = opts.globalRps ?? 0;
+    this.globalBurst = bucketSize(this.globalRps, opts.globalBurst);
+    this.perIpRps = opts.perIpRps ?? 0;
+    this.perIpBurst = bucketSize(this.perIpRps, opts.perIpBurst);
     this.maxTrackedIps = opts.maxTrackedIps ?? 8192;
     this.now = opts.now || (() => Date.now());
 
@@ -22,7 +25,6 @@ export class TokenBucketPool {
   }
 
   take(ip, cost = 1) {
-    if (this.globalRps <= 0 || this.perIpRps <= 0) return { allowed: true };
     const nowMs = this.now();
 
     // Refill global bucket.

@@ -36,11 +36,13 @@ test('generateConfigToml round-trips through parseToml and validateConfig', () =
   assert.equal(cfg.service_domain, '');
   assert.equal(cfg.node, '127.0.0.1:53830');
   assert.equal(cfg.nodes, undefined);
+  assert.deepEqual(parsed, DEFAULT_CONFIG, 'the generated file names each setting with its default');
 
   // deploy/cesweb.toml template must also round-trip cleanly.
   const deployToml = fs.readFileSync(new URL('../deploy/cesweb.toml', import.meta.url), 'utf8');
   const deployCfg = validateConfig(parseToml(deployToml));
   assert.equal(deployCfg.node, '127.0.0.1:53830');
+  assert.deepEqual(parseToml(deployToml), DEFAULT_CONFIG, 'the template names each setting with its default');
 });
 
 test('parseToml handles comments, escapes, literal strings, underscores, IPv6 node, and strict array commas', () => {
@@ -91,6 +93,8 @@ test('validateConfig enforces cesh rpc body/response caps, non-empty paths, sing
   assert.throws(() => validateConfig({ node: '127.0.0.1:0' }), /port out of range/);
   assert.throws(() => validateConfig({ listen: '127.0.0.1:99999' }), /port out of range/);
   assert.throws(() => validateConfig({ cache_mb: 0 }), /cache_mb/);
+  assert.equal(validateConfig({ visitor_lookup_burst: 0 }).visitor_lookup_burst, 0);
+  assert.throws(() => validateConfig({ total_lookup_rate: -1 }), /total_lookup_rate/);
   assert.throws(() => validateConfig({ legacy_pid: 'yes' }), /boolean/);
   assert.throws(() => validateConfig({ cesh: '   ' }), /non-empty path/);
   assert.throws(() => validateConfig({ wallet: '' }), /non-empty path/);

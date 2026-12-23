@@ -21,6 +21,10 @@ export const DEFAULT_CONFIG = Object.freeze({
   legacy_pid: false,
   service_domain: '',
   node: '127.0.0.1:53830',
+  visitor_lookup_burst: 1000,
+  visitor_lookup_rate: 20,
+  total_lookup_burst: 3000,
+  total_lookup_rate: 100,
 });
 
 const KNOWN_KEYS = new Set(Object.keys(DEFAULT_CONFIG));
@@ -272,6 +276,10 @@ export function validateConfig(raw) {
     ['mem_cache_mb', 0, 65536],
     ['max_body_bytes', 0, MAX_BODY_BYTES_CAP],
     ['max_response_bytes', 1024, MAX_RESPONSE_BYTES_CAP],
+    ['visitor_lookup_burst', 0, 1000000],
+    ['visitor_lookup_rate', 0, 1000000],
+    ['total_lookup_burst', 0, 1000000],
+    ['total_lookup_rate', 0, 1000000],
   ]) {
     if (!Number.isInteger(cfg[k]) || cfg[k] < min || cfg[k] > max) {
       throw new Error(`config '${k}' must be an integer between ${min} and ${max}`);
@@ -329,6 +337,15 @@ service_domain = ""
 
 # CES server address (host:port) fronted by this gateway.
 node = "127.0.0.1:53830"
+
+# Limits on lookups. The gateway wallet pays for each lookup of a file or a service
+# that is not in the cache. One visitor can do visitor_lookup_burst of them at once,
+# and then visitor_lookup_rate per second. The total limits count all visitors
+# together. A request over a limit gets a 429. 0 is no limit.
+visitor_lookup_burst = 1000
+visitor_lookup_rate = 20
+total_lookup_burst = 3000
+total_lookup_rate = 100
 `;
 }
 
