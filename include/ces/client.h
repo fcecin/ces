@@ -302,6 +302,9 @@ public:
   // Server PoW engine presence: 1 = present, 0 = absent (mining submissions
   // are dropped), -1 = unknown (server predates the INFO flags byte).
   int8_t getServerPowEngine() const { return serverPowEngine_; }
+  // The server restarted and refuses nonceless requests for some minutes, so a
+  // settlement that is sent to it now is lost.
+  bool getServerRefusesNonceless() const { return serverRefusesNonceless_; }
   const minx::Hash& getServerKey() const { return serverKey_; }
   HashPrefix getServerId() const { return Account::getMapKey(serverKey_); }
   // The account of the key that signs.
@@ -396,6 +399,7 @@ private:
   uint16_t serverTps_ = 0;
   uint16_t serverRpcPort_ = 0;
   int8_t serverPowEngine_ = -1;
+  bool serverRefusesNonceless_ = false;
   std::atomic<uint64_t> serverInfoGen_ = 0;
 
   // Tracking vars

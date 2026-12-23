@@ -962,7 +962,7 @@ public:
       for (auto& p : server_.peerTable_) {
         if (p.declaredAddress == server && p.reachable) {
           peerKey = p.ckey;
-          covered = reserveCovers(p, amount);
+          covered = p.settles && reserveCovers(p, amount);
           peerFound = true;
           break;
         }
@@ -2913,7 +2913,7 @@ uint8_t CesServer::crossTransfer(const minx::Hash& originKey,
     for (auto& p : peerTable_) {
       if (p.declaredAddress == destServer && p.reachable) {
         peerKey = p.ckey;
-        covered = reserveCovers(p, amount);
+        covered = p.settles && reserveCovers(p, amount);
         peerFound = true;
         break;
       }
@@ -2930,7 +2930,8 @@ uint8_t CesServer::crossTransfer(const minx::Hash& originKey,
   if (!covered) {
     origin.chargeError(errFee);
     outOriginBalance = origin.balance();
-    LOGDEBUG << "crossTransfer: reserve at the peer too small" << VAR(amount);
+    LOGDEBUG << "crossTransfer: the peer restarted, or the reserve there is too small"
+             << VAR(amount);
     return CES_ERROR_QUEUE_FULL;
   }
 
@@ -5414,8 +5415,10 @@ void CesServer::incomingGetInfo(const SockAddr& addr, const MinxGetInfo& msg) {
   uint16_t tps = tpsCurrent_.load(std::memory_order_relaxed);
   uint16_t rpcPort = rpcBoundPort_;
   // bit 0: a PoW engine exists (mining submissions can be verified).
+  // bit 1: this server restarted and refuses nonceless requests now.
   // Appended after the original 7 bytes; older clients read only those.
   uint8_t powFlags = hasPoWEngine() ? 0x01 : 0x00;
+  if (getMicrosSinceEpoch() < noncelessCutoffUs_.load()) powFlags |= 0x02;
 
   minx::Bytes rdata(sizeof(minSecsPoW) + sizeof(pendingPoWs) + sizeof(tps) +
               sizeof(rpcPort) + sizeof(powFlags));
@@ -8761,6 +8764,7 @@ void CesServer::peerMinerLoop() {
           if (p.declaredAddress != c.declaredAddress) break;
           if (reading) p.ourBalanceThere = c.ourBalanceThere;
           p.reachable = c.reachable;
+          p.settles = c.settles;
           p.verified = c.verified;
           p.pingFailures = c.pingFailures;
           p.rpcPort = c.rpcPort;
@@ -8842,6 +8846,7 @@ void CesServer::peerMinerLoop() {
         // peer table (and ces.peers()) expose where to reach the peer's CesPlex
         // handlers, no separate ces.ping needed on the discovery hot path.
         peer.rpcPort = client.getServerRpcPort();
+        peer.settles = !client.getServerRefusesNonceless();
         peerDiff = client.getMinDifficulty();
         takesWork = client.getServerPowEngine() != 0 && peerDiff <= maxDiff;
         peer.pingFailures = 0;

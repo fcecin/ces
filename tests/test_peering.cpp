@@ -1867,6 +1867,84 @@ BOOST_AUTO_TEST_CASE(ACrossTransferOverTheReserveTakesNothing) {
   bfs::remove_all(dir, ec);
 }
 
+// A peer that just restarted says that it refuses settlements. A cross-transfer to it
+// takes nothing until it takes them again.
+BOOST_AUTO_TEST_CASE(NoCrossTransferToAPeerThatJustRestarted) {
+  struct Restarted : TicketCheckingPeer {
+    std::atomic<uint8_t> flags{2};
+    void incomingGetInfo(const minx::SockAddr& addr,
+                         const minx::MinxGetInfo& msg) override {
+      minx::Bytes data(8);
+      data[7] = static_cast<char>(flags.load());
+      minx->sendInfo(addr, minx::MinxInfo{msg.version, minx->generatePassword(),
+                                          msg.gpassword, 1,
+                                          kp.getPublicKeyAsHash(), std::move(data)});
+    }
+    void incomingMessage(const minx::SockAddr& addr,
+                         const minx::MinxMessage& msg) override {
+      CesUnsignedQueryAccount req;
+      try { req.fromBytes(msg.data); } catch (...) { return; }
+      CesUnsignedQueryAccountResult res{};
+      res.queryId = req.accountMapKey;
+      res.bal = 1'000'000;   // the reserve is there
+      minx->sendMessage(addr, minx::MinxMessage{msg.version, minx->generatePassword(),
+                                                msg.gpassword, res.toBytes()});
+    }
+  } peer;
+  bfs::path dir = makeUniqueTempDir("ces_peer_restarted");
+  minx::Hash priv; priv.fill(0xE9);
+  CesConfig cfg = makePeeringConfig(dir, priv);
+  cfg.peerTarget = 0;
+  cfg.peerMinerIntervalSecs = 0;
+  auto srv = std::make_unique<CesServer>(cfg);
+  const minx::Hash pk = peer.kp.getPublicKeyAsHash();
+  const std::string addr = "127.0.0.1:" + std::to_string(peer.port);
+  srv->_addOutboundPeer(pk, addr);
+  BOOST_REQUIRE(srv->_setPeerVerifiedForTest(pk, true));   // no paid query
+  BOOST_REQUIRE(srv->start(0) > 0);
+  ces::KeyPair alice, bob;
+  const minx::Hash ak = alice.getPublicKeyAsHash();
+  srv->_brr(ak, 10'000);
+  srv->startPeerMiner();
+  const auto rounds = [&](uint64_t n) {
+    const uint64_t until = srv->_peerMinerCycles() + n;
+    BOOST_REQUIRE(waitUntil([&] { return srv->_peerMinerCycles() >= until; }));
+    srv->_drainLogic();
+  };
+
+  rounds(1);
+  int64_t left = 0;
+  CES_CHECK_RC_EQ(
+    srv->crossTransfer(ak, bob.getPublicKeyAsHash(), 1000, addr, 0, left),
+    CES_ERROR_QUEUE_FULL);
+  BOOST_CHECK_EQUAL(left, 10'000);
+  BOOST_CHECK_EQUAL(srv->_balanceOf(pk), 0);
+
+  peer.flags = 0;   // its cutoff is over
+  rounds(2);
+  CES_CHECK_OK(srv->crossTransfer(ak, bob.getPublicKeyAsHash(), 1000, addr, 0, left));
+  BOOST_CHECK_EQUAL(left, 9'000);
+  srv->stop();
+  srv.reset();
+  boost::system::error_code ec;
+  bfs::remove_all(dir, ec);
+}
+
+// The INFO of a server tells if it refuses nonceless requests now.
+BOOST_FIXTURE_TEST_CASE(TheInfoTellsTheRestartCutoff, CesFixture) {
+  CesClient c(testServerEp(serverPort), false);
+  c.start(0);
+  server->_setNoncelessCutoffUs(getMicrosSinceEpoch() + 60'000'000);
+  BOOST_REQUIRE(c.connect());
+  BOOST_CHECK(c.getServerRefusesNonceless());
+  c.disconnect();
+  server->_setNoncelessCutoffUs(0);
+  BOOST_REQUIRE(c.connect());
+  BOOST_CHECK(!c.getServerRefusesNonceless());
+  c.disconnect();
+  c.stop();
+}
+
 // A server that an extension found gets no work beyond the target. This one takes no
 // solution that is worth less than 84 credits, and the target is one credit.
 BOOST_AUTO_TEST_CASE(NoWorkForAFoundPeerBeyondTheTarget) {

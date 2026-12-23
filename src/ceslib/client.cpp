@@ -1336,10 +1336,10 @@ void CesClient::incomingInfo(const minx::SockAddr& addr,
   serverPendingPoWs_ = buf.get<uint16_t>();
   serverTps_ = buf.get<uint16_t>();
   serverRpcPort_ = buf.get<uint16_t>();
-  if (msg.data.size() >= 8)
-    serverPowEngine_ = (buf.get<uint8_t>() & 0x01) ? 1 : 0;
-  else
-    serverPowEngine_ = -1;
+  const bool hasFlags = msg.data.size() >= 8;
+  const uint8_t flags = hasFlags ? buf.get<uint8_t>() : 0;
+  serverPowEngine_ = hasFlags ? (flags & 0x01) : -1;
+  serverRefusesNonceless_ = (flags & 0x02) != 0;
   serverMinPoWTimestamp_ =
     minx::getSecsSinceEpoch() + serverMinSecsPoW_ * SECS_PER_MIN;
   ++serverInfoGen_;

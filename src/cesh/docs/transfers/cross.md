@@ -31,3 +31,8 @@ account has less than the amount, the transfer fails with
 `CES_ERROR_QUEUE_FULL`, and you keep the credits. Send less, or try later.
 `cesh query <key of the origin server>`, with `--server` set to the
 destination server, shows what it has there.
+
+A server that restarted refuses the credits from other servers for about 10
+minutes. The origin server learns this within a minute, and then refuses with
+`CES_ERROR_QUEUE_FULL` too. In the first minute it can still take the credits,
+and they do not arrive.

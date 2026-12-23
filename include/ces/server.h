@@ -2687,6 +2687,8 @@ private:
     uint64_t lastInboundTime = 0;
     uint64_t lastCheckTime = 0;
     bool reachable = false;
+    // False while the peer refuses settlements after a restart, as its last INFO said.
+    bool settles = true;
     bool verified = false;
     bool outbound = false;
     // The operator chose it ([[peers]], the dashboard). Only then the miner
