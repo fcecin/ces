@@ -2814,8 +2814,7 @@ BOOST_FIXTURE_TEST_CASE(ManagedAssetCreatedByVM, CesFixture) {
   BOOST_TEST_MESSAGE("Managed asset owner matches runner prefix:  " << (owner == runnerPrefix));
   BOOST_CHECK(owner == programPrefix);
   BOOST_CHECK(owner != runnerPrefix);
-  // Note: balance from query has flags stripped (assetDays only).
-  // The asset-owned bit is internal — verified by the auth checks in other tests.
+  BOOST_CHECK(isAssetOwned(balance));
 }
 
 BOOST_FIXTURE_TEST_CASE(ManagedAssetWriteByOwningProgram, CesFixture) {

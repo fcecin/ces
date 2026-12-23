@@ -3826,7 +3826,8 @@ void CesServer::unsignedQueryAsset(const minx::Hash& assetId,
   if (asset.exists()) {
     outOwner = asset.getOwnerId();
     outContent = asset.getContent();
-    outBalance = assetDays(asset.getBalance());
+    // The raw 16 bits, as in the signed query.
+    outBalance = asset.getBalance();
     outPrice = asset.getPrice();
   } else {
     outOwner = {};

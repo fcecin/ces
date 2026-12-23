@@ -237,11 +237,12 @@ public:
 
   /**
    * Query asset (Unsigned/Public).
-   * @param outBalance raw 16-bit balance — bits 0..12 = days remaining
-   *   (max 8191); bit 13 = immutable; bit 14 = asset-owned; bit 15 =
-   *   private. Use `assetDays(b)` for the day count and the
-   *   `isAsset{Private,Owned,Immutable}(b)` predicates for flags.
-   * @return CES_OK, CES_ERROR_NOT_FOUND, or CES_ERROR_TIMEOUT
+   * @param outBalance raw 16-bit balance: bits 0..11 = days remaining (max
+   *   4095); bit 12 = owner-pays; bit 13 = immutable; bit 14 = asset-owned;
+   *   bit 15 = private. Use `assetDays(b)` for the day count and the
+   *   `isAsset{Private,Owned,Immutable,OwnerPays}(b)` predicates for flags.
+   * @return CES_OK or CES_ERROR_TIMEOUT. For an asset that does not exist, the
+   *   result is CES_OK with a zero owner, zero content and 0 days.
    */
   uint8_t queryAsset(const Hash& assetId, HashPrefix& outOwner,
                      AssetData& outContent, uint16_t& outBalance,

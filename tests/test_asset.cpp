@@ -441,6 +441,29 @@ BOOST_AUTO_TEST_CASE(PrivateAssetUnsignedQueryHidesContent) {
   BOOST_CHECK(allZero);
 }
 
+// The free query gives the flag bits, as the signed one does, and still hides
+// the content of a private asset.
+BOOST_AUTO_TEST_CASE(UnsignedQueryShowsTheFlags) {
+  minx::Hash aid = makeHash("FLAGS_TEST");
+  AssetData data;
+  data.fill(0x11);
+  CES_REQUIRE_OK(client->createAsset(aid, data, 30, /*private_=*/true,
+                                     /*immutable=*/true, /*ownerPays=*/true));
+  server->_drainLogic();
+
+  HashPrefix owner;
+  AssetData content;
+  uint16_t balance = 0;
+  uint32_t price = 0;
+  CES_REQUIRE_OK(client->queryAsset(aid, owner, content, balance, price));
+  BOOST_CHECK(isAssetPrivate(balance));
+  BOOST_CHECK(isAssetImmutable(balance));
+  BOOST_CHECK(isAssetOwnerPays(balance));
+  BOOST_CHECK(!isAssetOwned(balance));
+  BOOST_CHECK_EQUAL(assetDays(balance), 31);
+  BOOST_CHECK(content == AssetData{});
+}
+
 BOOST_AUTO_TEST_CASE(PrivateAssetSignedQueryByOwnerShowsContent) {
   minx::Hash aid = makeHash("PRIV_TEST2");
   AssetData data;
