@@ -622,6 +622,45 @@ BOOST_AUTO_TEST_CASE(PrivateAssetSkippedInRangeQuery) {
   otherClient.stop();
 }
 
+// A page from the start of the table has the assets that the requester can see. Alice
+// and Bob have one private asset each, so one of the two finds the other one first.
+BOOST_AUTO_TEST_CASE(APageFromTheStartSkipsPrivateAssets) {
+  const fs::path dir = makeUniqueTempDir("ces_asset_page");
+  minx::Hash serverPriv;
+  serverPriv.fill(0xE9);
+  {
+    // This server does not start, so its table has no program of its own.
+    CesServer srv(
+      makeTestConfig(dir, serverPriv, std::numeric_limits<uint64_t>::max()));
+    const minx::Hash alice = KeyPair().getPublicKeyAsHash();
+    const minx::Hash bob = KeyPair().getPublicKeyAsHash();
+    const minx::Hash carol = KeyPair().getPublicKeyAsHash();
+    for (const minx::Hash& who : {alice, bob, carol}) srv._brr(who, 1'000'000'000);
+
+    const auto hide = [&](const minx::Hash& who, const std::string& name) {
+      CES_REQUIRE_OK(srv.createAsset(who, Account::getMapKey(who), makeHash(name),
+                                     AssetData{}, assetBalance(5, /*priv=*/true), 0));
+    };
+    hide(alice, "OF_ALICE");
+    hide(bob, "OF_BOB");
+
+    std::vector<AssetEntry> page;
+    for (const minx::Hash& who : {alice, bob}) {
+      page.clear();
+      CES_CHECK_OK(srv.queryAsset(who, minx::Hash{}, 3, 0, page));
+      BOOST_REQUIRE_EQUAL(page.size(), 1u);
+      BOOST_CHECK(page[0].ownerId == Account::getMapKey(who));
+    }
+    // Carol can see nothing.
+    page.clear();
+    CES_CHECK_RC_EQ(srv.queryAsset(carol, minx::Hash{}, 3, 0, page),
+                    CES_ERROR_ASSET_NOT_FOUND);
+    BOOST_CHECK(page.empty());
+  }
+  boost::system::error_code ec;
+  fs::remove_all(dir, ec);
+}
+
 // --- IMMUTABLE assets ---
 
 BOOST_AUTO_TEST_CASE(ImmutableAssetCreate) {

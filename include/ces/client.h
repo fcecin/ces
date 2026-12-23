@@ -232,7 +232,8 @@ public:
   uint8_t gossip(const ces::Bytes& msg, uint64_t budget, const Hash& dest);
 
   /**
-   * Query asset.
+   * Query an asset, and up to `items` that follow it in the table (3 at most). A
+   * zero id starts at the first one. Private assets of others are left out.
    * @return CES_OK, CES_ERROR_ASSET_NOT_FOUND, etc.
    */
   uint8_t queryAssetSigned(const Hash& assetId, uint8_t items,

@@ -3794,8 +3794,8 @@ uint8_t CesServer::queryAsset(const minx::Hash& originKey,
   if (rc != CES_OK)
     return rc;
 
-  ActiveAsset target =
-    LOGKV_IS_EMPTY(assetId) ? assets_.getFirst() : assets_.get(assetId);
+  const bool fromStart = LOGKV_IS_EMPTY(assetId);
+  ActiveAsset target = fromStart ? assets_.getFirst() : assets_.get(assetId);
 
   if (!target.exists()) {
     origin.chargeError(errFee);
@@ -3803,9 +3803,10 @@ uint8_t CesServer::queryAsset(const minx::Hash& originKey,
     return CES_ERROR_ASSET_NOT_FOUND;
   }
 
-  // Treat private assets not owned by requester as not found
+  // Treat private assets not owned by requester as not found. A page from the
+  // start names no asset, and the loop below skips them.
   HashPrefix requesterPrefix = Account::getMapKey(originKey);
-  if (isAssetPrivate(target.data().getBalance()) &&
+  if (!fromStart && isAssetPrivate(target.data().getBalance()) &&
       target.data().getOwnerId() != requesterPrefix) {
     origin.chargeError(errFee);
     return CES_ERROR_ASSET_NOT_FOUND;
@@ -3830,6 +3831,10 @@ uint8_t CesServer::queryAsset(const minx::Hash& originKey,
     entry.price = itAsset->second.getPrice();
     outResults.push_back(entry);
     ++itAsset;
+  }
+  if (outResults.empty()) {   // each asset is a private one of somebody else
+    origin.chargeError(errFee);
+    return CES_ERROR_ASSET_NOT_FOUND;
   }
 
   origin.debit(queryFee);
