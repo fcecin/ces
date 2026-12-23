@@ -5508,4 +5508,51 @@ BOOST_AUTO_TEST_CASE(AFlaggedFileKeepsTheAnswersAboutOtherFiles) {
   BOOST_CHECK(!fx.isQuarantined("/p/story.txt"));
 }
 
+// A picture that the caller joined from cuts says nothing about the file.
+BOOST_AUTO_TEST_CASE(APictureOfCutsDoesNotHideAFile) {
+  AuditFixture fx;
+  fx.server->auditHandler()->_testSetLlmFn(
+      [](const AuditLlmRequest& req) -> AuditLlmResult {
+        AuditLlmResult r;
+        r.ok = true;
+        r.score = req.isImage ? 950 : 10;
+        return r;
+      });
+  // The smallest GIF that the server takes.
+  const std::string gif("GIF89a\x01\x00\x01\x00\x00\x00\x00\x3b", 14);
+  std::string data;
+  for (int i = 0; i < 256; ++i) data.push_back(static_cast<char>(i));
+  const std::string digits = "0123456789abcdef";
+  fx.putFile(fx.aliceKey, "/p/data.bin", data);
+  fx.putFile(fx.aliceKey, "/p/recipe.txt", digits + " and flour");
+  fx.putFile(fx.aliceKey, "/p/picture.gif", gif);
+
+  // One cut for each character of `text`. In `file` it stands at `place`.
+  const auto join = [](const std::string& file, const std::string& text,
+                       const std::string& place) {
+    std::string cuts;
+    for (char c : text)
+      cuts += "audit.read('" + file + "', " + std::to_string(place.find(c)) + ", 1),";
+    return "audit.concat({" + cuts + "})";
+  };
+  const std::string hex =
+      toHex(reinterpret_cast<const uint8_t*>(gif.data()), gif.size());
+  for (const std::string& h :
+       {join("/p/data.bin", gif, data),
+        "audit.hex_decode(" + join("/p/recipe.txt", hex, digits) + ")"}) {
+    const auto rep = fx.runViaWire(fx.bobKey, "audit.submit(" + h + ")");
+    BOOST_CHECK_EQUAL(rep.verdict, "flagged");
+    BOOST_CHECK_EQUAL(rep.action, "report");
+    BOOST_CHECK_EQUAL(rep.detail, "llm_flagged_not_confirmed_report_only");
+  }
+  BOOST_CHECK(!fx.isQuarantined("/p/data.bin"));
+  BOOST_CHECK(!fx.isQuarantined("/p/recipe.txt"));
+
+  // A picture that is in the file goes.
+  const auto real = fx.runViaWire(
+      fx.bobKey, "audit.submit(audit.read('/p/picture.gif'))");
+  BOOST_CHECK_EQUAL(real.filesActed, 1u);
+  BOOST_CHECK(fx.isQuarantined("/p/picture.gif"));
+}
+
 BOOST_AUTO_TEST_SUITE_END()

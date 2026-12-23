@@ -2064,8 +2064,9 @@ AuditDslRunResult AuditHandler::runScript(const minx::Hash& payer,
     bool ownLookAgrees(const AuditSubmission& sub, const std::string& fileKind,
                        bool isImage, uint32_t threshold, AuditLlmResult& res) {
       std::vector<OwnBlock> blocks;
-      if (isImage) blocks.push_back({sub.artifact, 0});
-      else blocks = ownBlocks(sub);
+      // A picture of several cuts is the work of the caller, and not in the file.
+      if (!isImage) blocks = ownBlocks(sub);
+      else if (sub.pieces.size() == 1) blocks.push_back({sub.artifact, 0});
       for (OwnBlock& block : blocks) {
         AuditSubmission own;
         own.mode = "llm";
