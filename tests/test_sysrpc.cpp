@@ -1141,6 +1141,37 @@ BOOST_FIXTURE_TEST_CASE(ShortTimeoutFailsAsync, ShortTimeoutFixture) {
   BOOST_CHECK_EQUAL((int)status, (int)CES_ERROR_TIMEOUT);
 }
 
+// A host name or the port 0 is a mistake of the program, and not a fault of the
+// server.
+BOOST_FIXTURE_TEST_CASE(AHostNameOrPortZeroIsBadInput, SysRpcFixture) {
+  std::atomic<int> ended{-1};
+  server->_rpcCompletionObserver = [&ended](uint8_t status) { ended = status; };
+  minx::Hash fileKey{}; fileKey[0] = 0xE8;
+  const ces::Bytes body(20, 'x');
+  CES_REQUIRE_OK(ramfilePut(*client, fileKey, body.data(), body.size(), 1));
+
+  // The call refuses the port.
+  minx::Hash portKey{}; portKey[0] = 0xE9;
+  minx::Hash followupKey{}; followupKey[0] = 0xEA;
+  CES_CHECK_RC_EQ(
+    runObservableGateway(*client, /*destPort=*/0, portKey, followupKey, fileKey),
+    CES_ERROR_BAD_INPUT);
+
+  // The followup gets the status of the name.
+  minx::Hash nameKey{}; nameKey[0] = 0xEB;
+  CES_REQUIRE_OK(client->createAsset(nameKey, buildGatewayProgram("localhost"), 1));
+  uint64_t vmError = 0, budgetUsed = 0;
+  ces::Bytes output;
+  CES_REQUIRE_OK(client->runAsset(nameKey, 10'000'000,
+                                  buildGatewayInput(mockPort, fileKey, followupKey),
+                                  vmError, budgetUsed, output));
+  BOOST_REQUIRE_EQUAL(vmError, CESVM_OK);
+  BOOST_REQUIRE(waitUntil([&] { return ended.load() >= 0; }));
+  BOOST_CHECK_EQUAL(ended.load(), static_cast<int>(CES_ERROR_BAD_INPUT));
+  server->_drainLogic();
+  server->_rpcCompletionObserver = nullptr;
+}
+
 // A call over the channel cap of its address ends with QUEUE_FULL, and not as a
 // fault of the server. The call that has the channel goes on.
 BOOST_FIXTURE_TEST_CASE(ACallOverTheChannelCapIsQueueFull, OneChannelFixture) {

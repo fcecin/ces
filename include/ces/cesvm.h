@@ -266,7 +266,8 @@ enum CesVMSyscall : uint64_t {
   //     cannot write, and compare the key with it before you trust the status.
   //
   // io layout:
-  //   io[4]  = host cell ptr     (cell index of ASCII host/IP bytes)
+  //   io[4]  = host cell ptr     (cell index of an IP address as text. A host
+  //            name gets no lookup, and the followup gets the status BAD_INPUT)
   //   io[5]  = host length       (bytes, max 255)
   //   io[6]  = port              (u16)
   //   io[7]  = file_head cell    (cell index of a 32-byte cesh file head)
@@ -279,8 +280,9 @@ enum CesVMSyscall : uint64_t {
   // followups of the run.
   //
   // Returns CES_OK in S() on successful queue; CES_ERROR_DISABLED if
-  // the server was started with rpcPort == 0; error codes from the
-  // file auth / materialization checks otherwise.
+  // the server was started with rpcPort == 0; CES_ERROR_BAD_INPUT for an
+  // empty host or the port 0; error codes from the file auth /
+  // materialization checks otherwise.
   SYS_RPC             = 18,
   // SYS_OWNER_TRANSFER — same shape as SYS_TRANSFER (io[4]=dest cell ptr,
   // io[5]=amount), but the source account is programOwner, not the

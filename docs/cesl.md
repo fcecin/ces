@@ -275,7 +275,7 @@ update of the asset (`cesh asset update`).
 | `load_code(key)` | append an asset's 210 bytes to the code space |
 | `send_client(id, ptr, len)` | push to a connected client. It goes out at once, also when the run fails later |
 | `schedule(key, budget, allowance, in_ptr, in_len, time_us)` | future run |
-| `rpc(host, hostlen, port, filehead, followup, budget, tag)` | call to a service outside CES. `filehead` points to the key of a ramfile that has the request and then gets the answer. `followup` points to the key of a program that runs at the end of the call |
+| `rpc(host, hostlen, port, filehead, followup, budget, tag)` | call to a service outside CES. `host` is an IP address as text. There is no lookup of a name. With a host name the followup gets the status 34 (`CES_ERROR_BAD_INPUT`). `filehead` points to the key of a ramfile that has the request and then gets the answer. `followup` points to the key of a program that runs at the end of the call |
 | `refill(n)` | account hooks: draw up to `n` more gas from the account (sidecar-capped); yields the amount granted |
 | `read_alias(id, off, len, dest)` | windowed read of an alias's value image into cells at `dest`; yields `len` |
 | `write_alias(id, off, len, src)` | patch bytes into an alias as the run's programOwner principal |

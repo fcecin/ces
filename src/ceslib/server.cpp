@@ -9600,10 +9600,10 @@ uint8_t CesServer::queueRpc(PendingRpc& pending) {
     return CES_ERROR_DISABLED;
   }
   if (pending.host.empty() || pending.host.size() > 255) {
-    return CES_ERROR_INTERNAL;
+    return CES_ERROR_BAD_INPUT;
   }
   if (pending.port == 0) {
-    return CES_ERROR_INTERNAL;
+    return CES_ERROR_BAD_INPUT;
   }
 
   // Backpressure: bounce before touching the asset store or allocating
@@ -9649,16 +9649,15 @@ void CesServer::executeRpc(std::shared_ptr<PendingRpc> pending) {
     return;
   }
 
-  // Resolve host. For MVP we only support numeric IPs (address_v4 /
-  // address_v6 from a plain string). DNS resolution can be added as
-  // a follow-up if a real use case demands it.
+  // The host is an IP address as text. A name gets no lookup, because a slow one
+  // would stop the other work of this thread.
   boost::system::error_code resolveEc;
   auto addr = Resolver::parseIp(pending->host, resolveEc);
   if (resolveEc) {
     LOGDEBUG << "executeRpc: host is not a numeric IP"
              << SVAR(pending->host);
     postLogic(
-      [this, pending]() { completeRpc(pending, CES_ERROR_INTERNAL, {}); });
+      [this, pending]() { completeRpc(pending, CES_ERROR_BAD_INPUT, {}); });
     return;
   }
   // RUDP finds a channel by its address, and the rpc socket gives an IPv4

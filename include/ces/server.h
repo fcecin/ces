@@ -2278,7 +2278,7 @@ private:
   // when it commits. Returns CES_OK when the call can go out, error code
   // otherwise.
   struct PendingRpc {
-    std::string host;                  // destination host / IP (ASCII)
+    std::string host;                  // an IP address as text, no name
     uint16_t port = 0;
     minx::Hash fileHeadKey;            // the file — request source AND
                                        // response destination

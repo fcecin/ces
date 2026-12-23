@@ -805,8 +805,8 @@ public:
   // result. See SYS_RPC in cesvm.h for the full io layout and
   // wire protocol.
   struct RpcArgs {
-    VmVal hostCell;      // io[4] — cell index of ASCII host string
-    VmVal hostLen;       // io[5] — host string length in bytes
+    VmVal hostCell;      // io[4]: cell index of an IP address as text, no name
+    VmVal hostLen;       // io[5]: its length in bytes
     VmVal port;          // io[6] — destination UDP port (u16)
     VmVal fileHead;      // io[7] — cell holding 32-byte cesh file head key
     VmVal followup;      // io[8] — cell holding 32-byte followup asset key
