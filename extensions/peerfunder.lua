@@ -134,6 +134,16 @@ local DEFAULTS = {
                                -- 0 = any reachable, also a key that is no server
 }
 
+-- The set of the keys (32 raw bytes) in the blacklist line of a config.
+local function blacklist_of(c)
+  local set = {}
+  for _, h in ipairs(conf.list(c, "blacklist")) do
+    local k = unhex(h)
+    if k and #k == 32 then set[k] = true end
+  end
+  return set
+end
+
 function M.new(cfgpath)
   local c = conf.load(cfgpath or "/s/peerfunder.conf")
   local self = setmetatable({
@@ -142,26 +152,23 @@ function M.new(cfgpath)
     per_peer_cap  = conf.num(c, "per_peer_cap", DEFAULTS.per_peer_cap),
     min_reserve   = conf.num(c, "min_reserve", DEFAULTS.min_reserve),
     require_inbound = conf.num(c, "require_inbound", DEFAULTS.require_inbound) ~= 0,
-    blacklist     = {},
+    blacklist     = blacklist_of(c),
     granted_total = 0,
     ticks         = 0,
     last_emitted  = 0,
   }, Peerfunder)
-  for _, h in ipairs(conf.list(c, "blacklist")) do
-    local k = unhex(h)
-    if k and #k == 32 then self.blacklist[k] = true end
-  end
   return self
 end
 
 -- Live retune of all knobs (dashboard on_config); main.lua re-arms the tick when
--- emit_ms changes.
+-- emit_ms changes. The form of the panel sends no blacklist, and then it stays.
 function Peerfunder:reconfigure(c)
   self.emit_ms       = conf.num(c, "emit_ms", self.emit_ms)
   self.emit_per_peer = conf.num(c, "emit_per_peer", self.emit_per_peer)
   self.per_peer_cap  = conf.num(c, "per_peer_cap", self.per_peer_cap)
   self.min_reserve   = conf.num(c, "min_reserve", self.min_reserve)
   self.require_inbound = conf.num(c, "require_inbound", self.require_inbound and 1 or 0) ~= 0
+  if c.blacklist then self.blacklist = blacklist_of(c) end
 end
 
 -- Remaining emission budget = our program account balance (our own ledger).

@@ -130,4 +130,35 @@ BOOST_AUTO_TEST_CASE(OnlyTheOwnerCommandsTheFunder) {
   stopExt(a);
 }
 
+// A blacklist that comes with a new config works at once. A config with no such line, as
+// the form of the panel sends it, keeps the list.
+BOOST_AUTO_TEST_CASE(ANewConfigBringsItsBlacklist) {
+  blog::init();
+  blog::set_level(blog::fatal);
+  const std::string conf =
+    "emit_ms = 3600000\nemit_per_peer = 1000000\nrequire_inbound = 0\n";
+  ExtNode a;
+  startExtNode(a, 0, ces::e2e::findBinary("cesluajitd"), "peerfunder", conf);
+  KeyPair peer;
+  const minx::Hash peerPub = peer.getPublicKeyAsHash();
+  a.server->_testAddPeerWithRpc(
+    peerPub, "127.0.0.1:1", boost::asio::ip::make_address("127.0.0.1"), 1);
+
+  const uint64_t pid = waitExtListening(a, "peerfunder");
+  extStat(a.server.get(), "peerfunder", "peers");   // it takes a config with no restart now
+  Console console(a, a.server->_serverKeyPair(), pid);
+  // The peers that a round pays after the program took the config `text`.
+  auto paidWith = [&](const std::string& text, const std::string& paid) {
+    BOOST_REQUIRE(extensionConfigSet(a.server.get(), "peerfunder", text));
+    return waitUntil([&] { return console.ask("emit").rfind(paid, 0) == 0; });
+  };
+  BOOST_CHECK_EQUAL(console.ask("emit").rfind("emitted=1 ", 0), 0u);
+  BOOST_CHECK(paidWith(conf + "blacklist = " + minx::hashToString(peerPub) + "\n",
+                       "emitted=0 "));
+  BOOST_REQUIRE(extensionConfigSet(a.server.get(), "peerfunder", conf));
+  BOOST_CHECK_EQUAL(console.ask("emit").rfind("emitted=0 ", 0), 0u);
+  BOOST_CHECK(paidWith(conf + "blacklist =\n", "emitted=1 "));
+  stopExt(a);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
