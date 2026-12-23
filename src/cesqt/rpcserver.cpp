@@ -207,6 +207,19 @@ static ces::AssetData contentFromText(const QString& text) {
   return ad;
 }
 
+// A whole number from 0 to `max` in the parameters of a page. `out` keeps its value when
+// the name is absent. False for all else, such as a text or a fraction: toInt() gives
+// its default for these, and the page would get "ok" for a number that it did not send.
+static bool readWhole(const QJsonObject& params, const QString& name, qint64 max,
+                      qint64& out) {
+  const QJsonValue v = params.value(name);
+  if (v.isUndefined() || v.isNull()) return true;
+  const qint64 n = v.toInteger(-1);
+  if (n < 0 || n > max) return false;
+  out = n;
+  return true;
+}
+
 static bool isOriginLabel(const std::string& label) {
   return label == "null" || label.find("://") != std::string::npos;
 }
@@ -360,9 +373,11 @@ QJsonObject RpcServer::dispatch(const QJsonObject& request, int keyIndex) {
   if (method == "createAsset") {
     QString assetKey = params.value("key").toString();
     QString content = params.value("content").toString();
-    int days = params.value("days").toInt(30);
+    qint64 days = 30;
     if (assetKey.isEmpty() || content.isEmpty())
       return errorResult(-32602, "Missing 'key' or 'content' parameter");
+    if (!readWhole(params, "days", UINT16_MAX, days))
+      return errorResult(-32602, "'days' must be a whole number");
 
     return executeOnServer(keyIndex, [&](ces::CesClient& client) {
       minx::Hash aid = parseAssetKey(assetKey);
@@ -377,9 +392,11 @@ QJsonObject RpcServer::dispatch(const QJsonObject& request, int keyIndex) {
 
   if (method == "fundAsset") {
     QString assetKey = params.value("key").toString();
-    int days = params.value("days").toInt(1);
+    qint64 days = 1;
     if (assetKey.isEmpty())
       return errorResult(-32602, "Missing 'key' parameter");
+    if (!readWhole(params, "days", UINT16_MAX, days))
+      return errorResult(-32602, "'days' must be a whole number");
 
     return executeOnServer(keyIndex, [&](ces::CesClient& client) {
       minx::Hash aid = parseAssetKey(assetKey);
@@ -430,9 +447,11 @@ QJsonObject RpcServer::dispatch(const QJsonObject& request, int keyIndex) {
   if (method == "updateAsset") {
     QString assetKey = params.value("key").toString();
     QString content = params.value("content").toString();
-    int price = params.value("price").toInt(0);
+    qint64 price = 0;
     if (assetKey.isEmpty() || content.isEmpty())
       return errorResult(-32602, "Missing 'key' or 'content' parameter");
+    if (!readWhole(params, "price", UINT32_MAX, price))
+      return errorResult(-32602, "'price' must be a whole number of credits");
 
     return executeOnServer(keyIndex, [&](ces::CesClient& client) {
       minx::Hash aid = parseAssetKey(assetKey);
@@ -461,9 +480,11 @@ QJsonObject RpcServer::dispatch(const QJsonObject& request, int keyIndex) {
 
   if (method == "updateAssetMeta") {
     QString assetKey = params.value("key").toString();
-    int price = params.value("price").toInt(0);
+    qint64 price = 0;
     if (assetKey.isEmpty())
       return errorResult(-32602, "Missing 'key' parameter");
+    if (!readWhole(params, "price", UINT32_MAX, price))
+      return errorResult(-32602, "'price' must be a whole number of credits");
 
     return executeOnServer(keyIndex, [&](ces::CesClient& client) {
       minx::Hash aid = parseAssetKey(assetKey);

@@ -697,4 +697,28 @@ BOOST_AUTO_TEST_CASE(AnEndDuringARequestIsNoCrash) {
   BOOST_CHECK_MESSAGE(gui.output().find("SIGABRT") == std::string::npos, gui.output());
 }
 
+// The days and the price of an asset are whole numbers. Anything else is an
+// error, and not the default with "ok".
+BOOST_AUTO_TEST_CASE(DaysAndPriceMustBeWholeNumbers) {
+  auto isError = [&](const std::string& method, const std::string& params) {
+    auto r = rpcCall(rpcPort, testOrigin, method, params);
+    BOOST_CHECK_MESSAGE(r.find("\"error\"") != std::string::npos, method + " " + params + ": " + r);
+  };
+  auto isOk = [&](const std::string& method, const std::string& params) {
+    auto r = rpcCall(rpcPort, testOrigin, method, params);
+    BOOST_CHECK_MESSAGE(r.find("\"ok\"") != std::string::npos, method + " " + params + ": " + r);
+  };
+  isError("createAsset", "{\"key\":\"typed\",\"content\":\"x\",\"days\":\"365\"}");
+  isError("createAsset", "{\"key\":\"typed\",\"content\":\"x\",\"days\":-1}");
+  isOk("createAsset", "{\"key\":\"typed\",\"content\":\"x\"}");  // absent: the default
+  isError("fundAsset", "{\"key\":\"typed\",\"days\":\"365\"}");
+  isOk("updateAssetMeta", "{\"key\":\"typed\",\"price\":7}");
+  for (const char* price : {"\"5\"", "0.5", "-1"}) {
+    isError("updateAssetMeta", std::string("{\"key\":\"typed\",\"price\":") + price + "}");
+    isError("updateAsset", std::string("{\"key\":\"typed\",\"content\":\"y\",\"price\":") + price + "}");
+  }
+  auto q = rpcCall(rpcPort, testOrigin, "queryAsset", "{\"key\":\"typed\"}");
+  BOOST_CHECK_MESSAGE(q.find("\"price\":7") != std::string::npos, q);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
