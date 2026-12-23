@@ -62,11 +62,12 @@ The server takes the `cesluajitd` next to its own binary, else the one on its
 **Reserves and PoW.** Crawling and promotion are free (peer-table reads
 and pings are ticketless). The *gossip pull* — reading a peer's
 published sample — is a paid file read, funded from a small reserve the
-host mines at each peer. So a node that should learn via gossip needs
-the PoW engine enabled (the default; not `--nopowengine`) to mine those
-reserves, or the operator can seed reserves manually. Without any
-reserve a node still crawls and promotes from peer tables; it just does
-not pull samples.
+host mines at each peer. While the host mines, it takes about 2.5 GB of
+RAM more, also with `--nopowengine` or `--cacheonlypowengine`. On a host
+with no room for that, set `min_peer_target = 0` here and `peer_target = 0`
+in the config of the server, and restart it. The operator can then seed
+reserves manually. Without any reserve a node still crawls and promotes
+from peer tables; it just does not pull samples.
 
 **Deploy discovery.lua to /s/.** /s/ is operator-controlled at the disk
 level — copy the file directly into `<storeDir>/s/`:

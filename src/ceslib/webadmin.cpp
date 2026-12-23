@@ -2630,6 +2630,7 @@ R"DASH(  <div class="tab" data-tab="logs">Logs</div>
       <div class="row" style="align-items:center;margin-top:8px">
         <span class="muted">current: <b id="curTarget" class="mono">&mdash;</b></span>
       </div>
+      <p class="hint">The server mines for this, and takes about 2.5 GB more RAM while it does. <b>0 = no mining for a target</b>.</p>
     </div>
     <div class="section" style="flex:1;min-width:300px;margin:0">
       <h2>Peer table size <span class="sub">peers kept and exposed; RAM holds 3x this</span></h2>

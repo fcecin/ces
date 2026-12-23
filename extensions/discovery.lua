@@ -1121,7 +1121,7 @@ function M.build(reg, agent, apply_cfg, get_opts)
               num_field("probe_ms", "probe ms", o.probe_ms),
               num_field("dead_after", "dead after", o.dead_after),
               num_field("peer_min_credit", "peer min credit", o.peer_min_credit),
-              num_field("min_peer_target", "min peer target (0 = no mining)", o.min_peer_target),
+              num_field("min_peer_target", "min peer target (0 = leave it alone)", o.min_peer_target),
               num_field("announce_ms", "announce ms", o.announce_ms),
               num_field("announce_budget", "announce budget", o.announce_budget)),
             mene.row({ align = "end" },

@@ -131,14 +131,18 @@ nonceless_delay = )" << DEFAULT_NONCELESS_DELAY << R"(
 # Size of the PoW double-spend tracking slots in seconds
 spend_slot_size = )" << DEFAULT_SPEND_SLOT_SIZE << R"(
 
-# Don't create the RandomX verifier (no mining). true = the server accepts no
-# mints (instant boot, no RandomX RAM). All its other operations still work:
-# transfers, assets, program runs, names, files and compute. Leave false for
-# any node that mints.
+# Don't create the RandomX verifier (nobody can mine here). true = the server
+# accepts no mints (instant boot, no RandomX RAM). All its other operations
+# still work: transfers, assets, program runs, names, files and compute. Leave
+# false for any node that mints.
 no_pow_engine = false
 
 # Use cache-only RandomX: ~256 MB instead of the full ~2.5 GB dataset, at
-# slower verification. true only when RAM is tight.
+# slower verification. true only when RAM is tight. This and no_pow_engine are
+# only for the check of proofs of work. While the server mines on a peer, it
+# always takes ~2.5 GB more. A server with no room for that must not mine: set
+# peer_target and peer_pow_inbound_reciprocation_bps to 0, and min_peer_target
+# to 0 in the config of the extension `discovery`.
 cache_only_pow = false
 
 # Number of task processing threads (default = hardware_concurrency/2 - 2).
@@ -194,7 +198,9 @@ fee_discount_enabled = )" << (DEFAULT_FEE_DISCOUNT_ENABLED ? "true" : "false") <
 # (see compute_payout_factor).
 # gateway_keys = []
 
-# Peering: target credit balance to maintain on each peer server
+# Peering: target credit balance to maintain on each peer server. The server
+# mines for it, with ~2.5 GB more RAM while it does (see cache_only_pow).
+# 0 = no mining for a target.
 peer_target = )" << DEFAULT_PEER_TARGET << R"(
 
 # Seconds between two cycles of the peer miner.

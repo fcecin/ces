@@ -557,7 +557,7 @@ Network simulator:
 
 ## RandomX (via MINX)
 
-CPU-hard PoW for Sybil-resistance on minting (credits from PoW only; no premine). The default keeps the full dataset in RAM for fast verify; `cache_only_pow = true` trades speed for memory. Solutions arrive on the main UDP port as unsigned packets; verification runs on its own thread. `min_difficulty` is the per-solution hash floor; higher-difficulty solutions mint more credit. `no_pow_engine = true` for dev/test (no minting).
+CPU-hard PoW for Sybil-resistance on minting (credits from PoW only; no premine). The default keeps the full dataset in RAM for fast verify; `cache_only_pow = true` trades speed for memory. That setting and `no_pow_engine` are for the verifier only: while the peer miner mines, it always has a full dataset of its own (about 2.5 GB more). Solutions arrive on the main UDP port as unsigned packets; verification runs on its own thread. `min_difficulty` is the per-solution hash floor; higher-difficulty solutions mint more credit. `no_pow_engine = true` for dev/test (no minting).
 
 The engine only checks proofs of work. A main-port ticket needs none: it is a random number that the server gives with each reply and finds again in a table. So with `no_pow_engine = true` (instant boot, no RandomX RAM) the server drops each proof of work (`delegateProveWork`), and every other operation works, the signed ones of the main port too. Its accounts then get credits from transfers, `ces credit` or the admin console. The MINX `GetInfo` (cesh `ping`) and all rpc-port CesPlex/L2 traffic (file/compute binds and verbs) take no ticket. The cesweb file gateway uses `ping` plus `--server-key` plus rpc-port READ, never a signed main-port op.
 
