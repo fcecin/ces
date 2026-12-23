@@ -42,11 +42,11 @@
  *   0  NOP                  S=ok
  *   1  READ_ACCOUNT         io[4]=prefix_ptr → R=balance, io[5]=nonce, io[6]=aliasId (0 = none), S=ok
  *   2  TRANSFER             io[4]=dest_key_ptr, io[5]=amount → S=error_code
- *   3  READ_ASSET           io[4]=key_ptr, io[5]=owner_out, io[6]=content_out → io[7]=balance (raw u16: bits 0..11 days, bit 12 owner-pays, bit 13 immut, bit 14 aowned, bit 15 priv), io[8]=price, S=ok/ASSET_NOT_FOUND
+ *   3  READ_ASSET           io[4]=key_ptr, io[5]=owner_out, io[6]=content_out → io[7]=balance (raw u16: bits 0..11 days, bit 12 owner-pays, bit 13 immut, bit 14 aowned, bit 15 priv), io[8]=price (whole credits), S=ok/ASSET_NOT_FOUND
  *   4  CREATE_ASSET_RANDOM  io[4]=content_ptr, io[5]=days, io[6]=key_out_ptr → S=ok
  *   5  UPDATE_ASSET         io[4]=key_ptr, io[5]=content_ptr → S=error_code
  *   6  FUND_ASSET           io[4]=key_ptr, io[5]=days → S=error_code
- *   7  BUY_ASSET            io[4]=key_ptr, io[5]=max_price → S=error_code
+ *   7  BUY_ASSET            io[4]=key_ptr, io[5]=max_price (raw units) → S=error_code
  *   8  GIVE_ASSET           io[4]=key_ptr, io[5]=new_owner_ptr → S=error_code
  *   9  SEND_UDP             DISABLED (returns S=DISABLED). Use SEND_CLIENT instead.
  *  10  HASH                 io[4]=data_ptr, io[5]=len, io[6]=out_ptr → S=ok
@@ -61,7 +61,7 @@
  *  19  OWNER_TRANSFER       io[4]=dest_key_ptr, io[5]=amount → S=error_code (drains programOwner, not caller)
  *  20  DEPOSIT              io[4]=amount → S=error_code (caller → programOwner)
  *  21  WITHDRAW             io[4]=amount → S=error_code (programOwner → caller)
- *  22  UPDATE_ASSET_META    io[4]=key_ptr, io[5]=new_owner_ptr, io[6]=new_price → S=error_code (owner/price only, content untouched)
+ *  22  UPDATE_ASSET_META    io[4]=key_ptr, io[5]=new_owner_ptr, io[6]=new_price (whole credits, uint32) → S=error_code (owner/price only, content untouched)
  *  25  READ_ALIAS           io[4]=alias_id, io[5]=offset, io[6]=len, io[7]=dest_ptr → R=len, S=ok/ALIAS_NOT_FOUND/BAD_INPUT (public windowed read of the value image)
  *  26  WRITE_ALIAS          io[4]=alias_id, io[5]=offset, io[6]=len, io[7]=src_ptr → S=error_code (patch as programOwner: owner floor 8, editor floor 18; principal-less runs always NOT_OWNER)
  *  27  LOAD_CODE_ALIAS      io[4]=alias_id → R=code_offset, S=ok/ALIAS_NOT_FOUND (appends the whole ALIAS_INLINE_CODE_BYTES area)

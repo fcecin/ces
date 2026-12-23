@@ -247,6 +247,11 @@ Syscall builtins mirror the CesVM syscall ABI one to one (see
 parameters take a region (or any expression yielding a cell index);
 value-typed parameters take any expression.
 
+Each amount is in raw units (1 credit is `PRICE_UNIT`), with one
+exception: the price of an asset is a number of whole credits, at most
+4294967295. A program that charges such a price must multiply it:
+`deposit(peek(8) * PRICE_UNIT)`.
+
 The program owner is the owner of the program's asset, when that owner wrote
 the program. A program that you got from another account (a gift or a sale)
 has no program owner, and the calls that name it fail, until you sign a full
@@ -259,15 +264,15 @@ update of the asset (`cesh asset update`).
 | `deposit(amt)` | caller -> program owner; allowance-bound |
 | `withdraw(amt)` | program owner -> caller |
 | `owner_transfer(dest, amt)` | program owner pays |
-| `read_asset(key, owner_out, content_out)` | balance/price land in `arg3`/io[8]; the days are `arg3 & 0xFFF`, and the bits above are flags |
+| `read_asset(key, owner_out, content_out)` | balance lands in `arg3`, and the price in whole credits in io[8] (`peek(8)`, 0 = not for sale); the days are `arg3 & 0xFFF`, and the bits above are flags |
 | `create_asset(key, content, days)` | |
 | `create_asset_random(content, days, key_out)` | |
 | `create_asset_range(count, days, key_out)` | atomic N account-owned cells at a random prefix; cell 0 holds `count` |
 | `create_asset_managed(key, content, days)` | caller pays, program owns |
 | `update_asset(key, content)` | |
-| `update_asset_meta(key, owner, price)` | |
+| `update_asset_meta(key, owner, price)` | price in whole credits, 0 = not for sale |
 | `fund_asset(key, days)` | |
-| `buy_asset(key, max_price)` | allowance-bound |
+| `buy_asset(key, max_price)` | allowance-bound; max_price in raw units |
 | `give_asset(key, owner)` | |
 | `hash(ptr, len, out)` | SHA-256, byte length |
 | `verify_sig(ptr, len, sig, pubkey)` | yields 1/0 |

@@ -654,8 +654,8 @@ public:
 
   // SYS_READ_ASSET — read asset content and metadata. Three input
   // slots at io[4..6] (key, owner-out cell-index, content-out
-  // cell-index); balance and price are written directly by the
-  // syscall into io[7] and io[8] respectively.
+  // cell-index); balance and price (whole credits) are written directly
+  // by the syscall into io[7] and io[8] respectively.
   struct ReadAssetArgs {
     VmVal keyPtr;         // io[4] — cell index of a 32-byte hash
     VmVal ownerOutCell;   // io[5] — cell index where owner (HashPrefix) is written
@@ -708,7 +708,7 @@ public:
   struct UpdateAssetMetaArgs {
     VmVal keyPtr;      // io[4]
     VmVal newOwnerPtr; // io[5] — cell index of an 8-byte HashPrefix
-    VmVal newPrice;    // io[6] — new price (0 = remove from sale)
+    VmVal newPrice;    // io[6] — new price in whole credits (0 = remove from sale)
   };
   VmProgram& sysUpdateAssetMeta(UpdateAssetMetaArgs a);
 
@@ -722,7 +722,7 @@ public:
   // SYS_BUY_ASSET — purchase an asset from its current owner.
   struct BuyAssetArgs {
     VmVal keyPtr;   // io[4]
-    VmVal maxPrice; // io[5]
+    VmVal maxPrice; // io[5] — in raw units, not in whole credits
   };
   VmProgram& sysBuyAsset(BuyAssetArgs a);
 

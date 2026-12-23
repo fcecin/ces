@@ -370,6 +370,38 @@ BOOST_FIXTURE_TEST_CASE(VmBuyAssetNearCapSellerNoBurn, OverflowFixture) {
                  ces::BALANCE_MAX - static_cast<int64_t>(maxPrice));
 }
 
+// The price that a program reads is in whole credits. The limit of SYS_BUY_ASSET is in
+// raw units.
+BOOST_FIXTURE_TEST_CASE(AProgramSeesAPriceInWholeCredits, OverflowFixture) {
+  KeyPair seller, buyer;
+  const minx::Hash sk = seller.getPublicKeyAsHash(), bk = buyer.getPublicKeyAsHash();
+  const HashPrefix sellerPfx = Account::getMapKey(sk), buyerPfx = Account::getMapKey(bk);
+  fund(sk, 100'000'000'000);
+  fund(bk, 100'000'000'000);
+  minx::Hash art, shop;
+  art.fill(0xE1);
+  shop.fill(0xE2);
+
+  // Input: the key of the asset. Read the price, and buy with it times PRICE_UNIT.
+  VmProgram p;
+  const Region own = p.allocHashPrefix(), content = p.allocContent();
+  p.sysReadAsset({.keyPtr = Imm(CESVM_IO_INPUT), .ownerOutCell = own, .contentOutCell = content});
+  p.mulx(Ref(8), Imm(ces::PRICE_UNIT));
+  p.sysBuyAsset({.keyPtr = Imm(CESVM_IO_INPUT), .maxPrice = Ref(CESVM_CELL_R)});
+  p.term();
+  server->_onLogic([&] {
+    CES_REQUIRE_OK(server->createAsset(sk, sellerPfx, art, AssetData{}, /*days=*/5, 0));
+    CES_REQUIRE_OK(server->updateAssetMeta(sk, art, sellerPfx, /*price=*/5, 0));
+    CES_REQUIRE_OK(server->createAsset(bk, buyerPfx, shop, p.buildBootBlock(), /*days=*/5, 0));
+  });
+  const int64_t before = bal(sk);
+  BOOST_REQUIRE(server->_executeScheduledRunSync(buyerPfx, shop, 10'000'000,
+                                                 std::numeric_limits<uint64_t>::max(),
+                                                 ces::Bytes(art.begin(), art.end())));
+  server->_drainLogic();
+  BOOST_CHECK_EQUAL(bal(sk), before + 5 * static_cast<int64_t>(ces::PRICE_UNIT));
+}
+
 // Without an account of the seller, nobody would get the price. So the buyer keeps
 // the credits, on the wire and in a program.
 BOOST_FIXTURE_TEST_CASE(APurchaseNeedsTheAccountOfTheSeller, OverflowFixture) {
