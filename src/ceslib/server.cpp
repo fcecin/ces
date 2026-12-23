@@ -8469,8 +8469,7 @@ std::string CesServer::_exportConfig(std::string* errReason) {
       << "# in hello.txt. Both load automatically and are NOT duplicated here.\n\n";
 
     // The live effective config, so a re-feed reproduces the running server
-    // and set-vs-default is never ambiguous. It leaves out the [extension]
-    // set; see the note in the file.
+    // and set-vs-default is never ambiguous.
     // Every key is exactly the TOML/CLI name (the switch IS the config name —
     // no drift). Top-level scalars first; [table]s last (TOML scoping). Add new
     // CesConfig fields here when you add them, or the export silently rots.
@@ -8721,8 +8720,18 @@ std::string CesServer::_exportConfig(std::string* errReason) {
           o << "[[peers]]\nkey = " << q(minx::hashToString(p.ckey))
             << "\naddress = " << q(p.declaredAddress) << "\n\n";
     }
-    o << "# The [extension] enabled set is dynamic (dashboard) and not captured here.\n";
-    o << "# Re-add any [extension] <name> = 1 you rely on.\n";
+    // The extensions that run now are the programs /s/<name>.lua. A service in
+    // /s/ starts by its own policy.
+    if (computeHandler_) {
+      const std::string pre = "/s/", suf = ".lua";
+      std::set<std::string> running;
+      for (const auto& st : computeHandler_->snapshot())
+        if (!st.isService && st.source.starts_with(pre) && st.source.ends_with(suf))
+          running.insert(
+            st.source.substr(pre.size(), st.source.size() - pre.size() - suf.size()));
+      if (!running.empty()) o << "[extension]\n";
+      for (const auto& name : running) o << q(name) << " = 1\n";
+    }
 
     replaceFile(path, o.str(), /*ownerOnly=*/true);   // it has the private key
     LOGINFO << "config exported via admin" << SVAR(path);

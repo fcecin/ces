@@ -655,4 +655,26 @@ BOOST_AUTO_TEST_CASE(AStoppedExtensionShowsItsInstalledVersion) {
   stopExt(n);
 }
 
+// The export keeps the extensions that run (docs/extensions.md, decision E).
+BOOST_AUTO_TEST_CASE(TheConfigExportHasTheEnabledExtensions) {
+  ExtNode n;
+  startPanelNode(n, 7, "paneltest", kPanelExt);
+  std::string frame;
+  BOOST_REQUIRE(waitPanel(n.server.get(), "paneltest", frame));
+  auto exported = [&] {
+    std::ifstream f(n.server->_exportConfig());
+    return std::string((std::istreambuf_iterator<char>(f)),
+                       std::istreambuf_iterator<char>());
+  };
+  BOOST_TEST(exported().find("[extension]\n\"paneltest\" = 1\n") != std::string::npos);
+
+  // A disabled extension is not in it.
+  BOOST_REQUIRE(extensionDisable(n.server.get(), "paneltest"));
+  BOOST_REQUIRE(waitUntil([&] {
+    return n.server->computeHandler()->snapshot().empty();
+  }));
+  BOOST_TEST(exported().find("[extension]") == std::string::npos);
+  stopExt(n);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
