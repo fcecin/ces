@@ -13,6 +13,7 @@
 #include <ces/account.h>
 #include <ces/buffer.h>
 #include <ces/cesplex/session.h>
+#include <ces/l2/compute_client.h>
 #include <ces/l2/compute_handler.h>
 #include <ces/l2/file_client.h>
 #include <ces/l2/file_handler.h>
@@ -27,6 +28,8 @@
 #include <boost/json.hpp>
 
 #include <cryptopp/base64.h>
+
+#include <toml++/toml.hpp>
 
 #include <atomic>
 #include <chrono>
@@ -169,16 +172,11 @@ public:
 
   void closeStdin() { ::close(in_); in_ = -1; }
   // The exit code, or -1 when the process does not end.
-  int wait(int timeoutMs = 20000) {
-    for (int i = 0; i < timeoutMs / 20; ++i) {
-      int st = 0;
-      if (::waitpid(pid_, &st, WNOHANG) == pid_) {
-        pid_ = -1;
-        return WIFEXITED(st) ? WEXITSTATUS(st) : 1000 + WTERMSIG(st);
-      }
-      std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    }
-    return -1;
+  int wait() {
+    int st = 0;
+    if (!waitUntil([&] { return ::waitpid(pid_, &st, WNOHANG) == pid_; })) return -1;
+    pid_ = -1;
+    return WIFEXITED(st) ? WEXITSTATUS(st) : 1000 + WTERMSIG(st);
   }
   // UDP sockets that the process has open.
   size_t udpSockets() const {
@@ -272,6 +270,15 @@ struct RpcFixture {
     return more;
   }
   std::string home() const { return "/h/" + owner.getPublicKeyHexStr() + "/"; }
+  // Move the last rent charge of `path` back, as if `days` had passed at the base price.
+  void ageFile(const std::string& path, int64_t days) {
+    const std::string sidecar = server->_config().cesFileStoreDir + path + ".sidecar.toml";
+    toml::table t = toml::parse_file(sidecar);
+    const int64_t ms = days * 86'400'000;
+    t.insert_or_assign("last_rent_us", t["last_rent_us"].value_or<int64_t>(0) - ms * 1000);
+    t.insert_or_assign("rent_index", t["rent_index"].value_or<int64_t>(0) - ms * 10000);
+    std::ofstream(sidecar, std::ios::trunc) << t << '\n';
+  }
 };
 
 }  // namespace
@@ -567,7 +574,7 @@ BOOST_AUTO_TEST_CASE(AServiceFromCreateToDestroy) {
   // The deadline of the request hangs up on the call. The program started it, so
   // the outcome is not known, and the session goes on.
   const auto t0 = std::chrono::steady_clock::now();
-  rpc->err("compute_call", p({{"target", "app@owner"}, {"memo", "slow"}, {"timeout_ms", 700}}),
+  rpc->err("compute_call", p({{"target", "app@owner"}, {"memo", "slow"}, {"timeout_ms", 200}}),
            "TIMEOUT", false);
   BOOST_CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(10));
   rpc->ok("compute_call", p({{"target", "app@owner"}, {"memo", "hi"}}));
@@ -612,8 +619,7 @@ BOOST_AUTO_TEST_CASE(InstancesByPidAndTheErrorsOfTheLedger) {
   BOOST_REQUIRE_EQUAL(r.at("instances").as_array().size(), 1u);
   BOOST_CHECK_EQUAL(num(r.at("instances").as_array()[0].as_object(), "pid"), pid);
   BOOST_CHECK_EQUAL(rpc->ok("compute_ps", p()).at("instances").as_array().size(), 1u);
-  // A launch gives the pid before the program runs.
-  BOOST_REQUIRE(waitInstanceConnected(*server, static_cast<uint64_t>(pid)));
+  // A launch gives the pid before the program runs, and the call waits for the program.
   BOOST_CHECK_EQUAL(str(rpc->ok("compute_call", p({{"pid", pid}, {"memo", "yo"}})), "reply"), "yo");
   rpc->err("compute_call", p({{"pid", pid}, {"target", "x@owner"}}), "BAD_PARAMS", true);
   rpc->ok("compute_kill", p({{"pid", pid}}));
@@ -640,12 +646,13 @@ BOOST_AUTO_TEST_CASE(InstancesByPidAndTheErrorsOfTheLedger) {
   rpc->err("think", p({{"prompt", "hi"}}), "PROTO_REJECTED", true);
   rpc->err("mail_send", p({{"to", "a@b.c"}, {"subject", "s"}, {"body", "b"}}), "PROTO_REJECTED", true);
 
-  // The time of the request also limits a new connection to a dead rpc port.
-  const auto t0 = std::chrono::steady_clock::now();
+  // The time of the request also limits a new connection to a dead rpc port. With no
+  // such limit the connection gives up after 800 ms.
   rpc->ok("close_sessions", {});
-  rpc->err("file_stat", p({{"path", "echo.lua"}, {"rpc_port", 1}, {"timeout_ms", 800}}),
+  const auto t0 = std::chrono::steady_clock::now();
+  rpc->err("file_stat", p({{"path", "echo.lua"}, {"rpc_port", 1}, {"timeout_ms", 100}}),
            "UNREACHABLE", true);
-  BOOST_CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5));
+  BOOST_CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(700));
 
   // The key that the caller expects, or none.
   const std::string key = minx::hashToString(server->_serverKeyPair().getPublicKeyAsHash());
@@ -664,9 +671,10 @@ BOOST_AUTO_TEST_CASE(ASessionOutlivesARestartOfTheServer) {
   server.reset();
 
   // Nobody answers: nothing was sent, so nothing changed.
-  std::this_thread::sleep_for(std::chrono::milliseconds(2100));
-  rpc->err("transfer", p({{"to", "@1"}, {"amount", 7}, {"timeout_ms", 2000}}), "UNREACHABLE", true);
-  rpc->err("file_deposit", p({{"path", "keep.txt"}, {"amount", 7}, {"timeout_ms", 2000}}),
+  rpc->ok("_test_quiet", {});
+  rpc->err("transfer", p({{"to", "@1"}, {"amount", 7}, {"timeout_ms", 450}}), "UNREACHABLE", true);
+  // More than the 800 ms after which the kept connection gives up.
+  rpc->err("file_deposit", p({{"path", "keep.txt"}, {"amount", 7}, {"timeout_ms", 1100}}),
            "UNREACHABLE", true);
 
   start(port);
@@ -675,11 +683,12 @@ BOOST_AUTO_TEST_CASE(ASessionOutlivesARestartOfTheServer) {
   BOOST_CHECK_EQUAL(unb64(str(rpc->ok("file_get", p({{"path", "keep.txt"}})), "data_b64")), "kept");
   BOOST_CHECK_EQUAL(num(rpc->ok("balance", p({{"account", "@1"}})), "balance"), before + 7);
 
-  // A restart with no quiet time. A read finds the dead connection and goes on.
+  // A restart with no quiet time. A read gives the dead connection a quarter of its
+  // time, and goes on.
   server->stop();
   server.reset();
   start(port);
-  BOOST_CHECK_EQUAL(str(rpc->ok("file_stat", p({{"path", "keep.txt"}, {"timeout_ms", 12000}})), "remote"),
+  BOOST_CHECK_EQUAL(str(rpc->ok("file_stat", p({{"path", "keep.txt"}, {"timeout_ms", 2000}})), "remote"),
                     home() + "keep.txt");
   rpc->ok("file_deposit", p({{"path", "keep.txt"}, {"amount", 7}}));
 
@@ -689,7 +698,7 @@ BOOST_AUTO_TEST_CASE(ASessionOutlivesARestartOfTheServer) {
   server.reset();
   start(port);
   BOOST_REQUIRE(server->_registerKeyName(friendKey.getPublicKeyAsHash(), "friend"));
-  BOOST_CHECK_EQUAL(str(rpc->ok("balance", p({{"key", "friend"}, {"timeout_ms", 12000}})), "key"),
+  BOOST_CHECK_EQUAL(str(rpc->ok("balance", p({{"key", "friend"}, {"timeout_ms", 1800}})), "key"),
                     friendKey.getPublicKeyHexStr());
 
   // Regression (P0): file_put with default deposit (queries builtin-info via
@@ -698,7 +707,7 @@ BOOST_AUTO_TEST_CASE(ASessionOutlivesARestartOfTheServer) {
   server->stop();
   server.reset();
   start(port);
-  std::this_thread::sleep_for(std::chrono::milliseconds(2100));
+  rpc->ok("_test_quiet", {});
   json::object r = rpc->ok("file_put", p({{"path", "after_restart.txt"}, {"data", "safe"}}));
   BOOST_CHECK_EQUAL(num(r, "size"), 4);
 
@@ -708,19 +717,18 @@ BOOST_AUTO_TEST_CASE(ASessionOutlivesARestartOfTheServer) {
   server->stop();
   server.reset();
   start(port);
-  rpc->ok("transfer", p({{"to", "@1"}, {"amount", 7}, {"timeout_ms", 4000}}));
+  rpc->ok("transfer", p({{"to", "@1"}, {"amount", 7}, {"timeout_ms", 1800}}));
 
   // The server is gone, with no quiet time. The payment was not sent.
   server->stop();
   server.reset();
-  rpc->err("transfer", p({{"to", "@1"}, {"amount", 7}, {"timeout_ms", 1000}}), "UNREACHABLE", true);
+  rpc->err("transfer", p({{"to", "@1"}, {"amount", 7}, {"timeout_ms", 450}}), "UNREACHABLE", true);
   start(port);
 
   // Another server has the address now, also with no quiet time. It gets no payment.
-  rpc->ok("balance", p());
+  rpc->ok("ping", p());
   server->stop();
   server.reset();
-  const CesConfig own = cfg;
   fs::create_directories(tempDir / "other");
   cfg.dataDir = tempDir / "other";
   cfg.cesFileStoreDir = (tempDir / "other_store").string();
@@ -730,14 +738,10 @@ BOOST_AUTO_TEST_CASE(ASessionOutlivesARestartOfTheServer) {
   server->_brr(friendKey.getPublicKeyAsHash(), 1);
   server->_drainLogic();
   const json::object other =
-    rpc->call("transfer", p({{"to", "@1"}, {"amount", 7}, {"timeout_ms", 4000}}));
+    rpc->call("transfer", p({{"to", "@1"}, {"amount", 7}, {"timeout_ms", 900}}));
   BOOST_CHECK_MESSAGE(!other.at("ok").as_bool(), json::serialize(other));
   server->_drainLogic();
   BOOST_CHECK_EQUAL(server->_l2ProgramAccountBalanceSync(friendKey.getPublicKeyAsHash()), 1);
-  server->stop();
-  server.reset();
-  cfg = own;
-  start(port);
 }
 
 // Regression: per-link server_key verification, TOFU pinning across links,
@@ -800,7 +804,7 @@ BOOST_AUTO_TEST_CASE(ServerKeyPinningTofuAndRpcPortReset) {
   rogue->_brr(owner.getPublicKeyAsHash(), 50'000'000'000);
   // No quiet time: file_stat hits dead kept file_ link -> internal closeAll()
   // -> reconnects to rogue on `port` -> MUST reject with SERVER_KEY_MISMATCH!
-  rpc->err("file_stat", p({{"path", "pin.txt"}, {"timeout_ms", 12000}}),
+  rpc->err("file_stat", p({{"path", "pin.txt"}, {"timeout_ms", 2000}}),
            "SERVER_KEY_MISMATCH", true);
   // Explicit close_sessions clears the session and allows re-TOFU on fresh Session.
   rpc->ok("close_sessions", {});
@@ -808,7 +812,6 @@ BOOST_AUTO_TEST_CASE(ServerKeyPinningTofuAndRpcPortReset) {
 
   rogue->stop();
   rogue.reset();
-  start(port);
   boost::system::error_code ec;
   fs::remove_all(rogueDir, ec);
 }
@@ -817,6 +820,10 @@ BOOST_AUTO_TEST_CASE(ServerKeyPinningTofuAndRpcPortReset) {
 // check, concurrent file_get unique .part files, service_update restart pre_exec,
 // and shared multi-signer mining session.
 BOOST_AUTO_TEST_CASE(AuditHardeningRegressions) {
+  // The PoW engines of the server and of cesh start now, for the mining in 5.
+  server->createPoWEngine(false);
+  rpc->call("mine", p({{"cache_only", true}, {"timeout_ms", 1}}));
+
   // 1. JSON null for optional/exclusive params behaves as omitted.
   rpc->ok("file_put", p({{"path", "nulltest.txt"}, {"data", "hello"},
                          {"data_b64", nullptr}, {"file_path", nullptr},
@@ -893,10 +900,7 @@ BOOST_AUTO_TEST_CASE(AuditHardeningRegressions) {
 
   // 5. Multi-signer mine shares one mining Session per (host, port) and credits
   //    each signer's own account.
-  server->createPoWEngine(false);  // cache-only PoW for fast deterministic test
-  BOOST_REQUIRE(waitUntil([&] { return server->isPoWEngineReady(); },
-                          std::chrono::seconds(30)));
-  rpc->ok("close_sessions", {});
+  BOOST_REQUIRE(waitUntil([&] { return server->isPoWEngineReady(); }));
   const int64_t bal0Before = server->_l2ProgramAccountBalanceSync(owner.getPublicKeyAsHash());
   const int64_t bal1Before = server->_l2ProgramAccountBalanceSync(friendKey.getPublicKeyAsHash());
   json::object m0 = rpc->ok("mine", p({{"account", "@0"}, {"count", 1}, {"cache_only", true}}));
@@ -905,8 +909,8 @@ BOOST_AUTO_TEST_CASE(AuditHardeningRegressions) {
   BOOST_CHECK_EQUAL(num(m1, "shares"), 1);
   BOOST_CHECK_GT(server->_l2ProgramAccountBalanceSync(owner.getPublicKeyAsHash()), bal0Before);
   BOOST_CHECK_GT(server->_l2ProgramAccountBalanceSync(friendKey.getPublicKeyAsHash()), bal1Before);
-  // Both mining calls reused a single mining session.
-  BOOST_CHECK_EQUAL(num(rpc->ok("close_sessions", {}), "closed"), 1);
+  // One mining session for both signers, beside the main session of each.
+  BOOST_CHECK_EQUAL(num(rpc->ok("close_sessions", {}), "closed"), 3);
 }
 
 // A server with no rpc port has no files. When it gets the port, the next request
@@ -1132,6 +1136,7 @@ BOOST_AUTO_TEST_CASE(FileGetMaxPricePerKbAtomicGuard) {
 BOOST_AUTO_TEST_CASE(LuaHttpMethodE2E) {
   const std::string httpCode = R"lua(
 local bufs = {}
+local release = ces.chan()
 ces.conn.set_listener({
   on_data = function(conn, data)
     local id = conn.id
@@ -1158,12 +1163,13 @@ ces.conn.set_listener({
       conn:write("HTTP/1.1 200 OK\r\nContent-Length: " .. #b .. "\r\nConnection: close\r\n\r\n" .. b)
       conn:close()
     elseif path == "/slow" then
-      ces.sleep(1200)
+      release:recv(60000)
       local b = "slow-ok"
       conn:write("HTTP/1.1 200 OK\r\nContent-Length: " .. #b .. "\r\nConnection: close\r\n\r\n" .. b)
       conn:close()
-    elseif path == "/hang" then
-      ces.sleep(10000)
+    elseif path == "/release" then
+      release:send(true)
+      conn:write("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
       conn:close()
     else
       conn:write("HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnope")
@@ -1238,7 +1244,8 @@ ces.run()
 
   // 4. Concurrent requests: a slow lua_http on slowweb@owner must NOT block
   //    fast lua_http hits on web@owner OR Main-lane service_resolve / file_stat.
-  // Warm slowweb@owner first so the timing is pure handler sleep, not cold wake.
+  //    It ends only after /release, which goes out when the other four are done.
+  // Warm slowweb@owner first, so all five requests find a program that runs.
   rpc->ok("lua_http", p({{"target", "slowweb@owner"},
                          {"request", "GET /hello HTTP/1.1\r\nHost: x\r\n\r\n"}}));
   const int64_t idSlow = rpc->request(
@@ -1253,23 +1260,25 @@ ces.run()
   const int64_t idResolve = rpc->request("service_resolve", p({{"target", "web@owner"}}));
   const int64_t idStat = rpc->request("file_stat", p({{"path", "web.lua"}}));
 
-  std::vector<int64_t> arrivalOrder;
   std::map<int64_t, json::object> results;
-  for (int i = 0; i < 5; ++i) {
+  auto take = [&] {
     json::object rep = rpc->next();
     BOOST_REQUIRE_MESSAGE(rep.at("ok").as_bool(), json::serialize(rep));
     const int64_t rid = rep.at("id").as_int64();
-    arrivalOrder.push_back(rid);
     results[rid] = std::move(rep);
-  }
+  };
+  for (int i = 0; i < 4; ++i) take();
+  BOOST_REQUIRE(!results.count(idSlow));
+  rpc->request("lua_http", p({{"target", "slowweb@owner"},
+                              {"request", "GET /release HTTP/1.1\r\nHost: x\r\n\r\n"}}));
+  take();
+  take();
   BOOST_CHECK(unb64(str(results[idSlow].at("result").as_object(), "response_b64"))
                   .find("slow-ok") != std::string::npos);
   BOOST_CHECK(unb64(str(results[idFast1].at("result").as_object(), "response_b64"))
                   .find("hello-world") != std::string::npos);
   BOOST_CHECK(unb64(str(results[idFast2].at("result").as_object(), "response_b64"))
                   .find("hello-world") != std::string::npos);
-  // Slow request (1200ms) must finish AFTER the fast concurrent requests.
-  BOOST_CHECK_EQUAL(arrivalOrder.back(), idSlow);
   BOOST_CHECK(results.count(idResolve) && results.count(idStat));
 
   // 5. max_response_bytes exceeded -> TOO_BIG, pre_exec: false, slot stays healthy.
@@ -1305,13 +1314,7 @@ ces.run()
   // 8. Legacy pid attach via compute_spawn + missing pid.
   const int64_t spawnedPid =
       num(rpc->ok("compute_spawn", p({{"path", "web.lua"}})), "pid");
-  BOOST_REQUIRE(waitInstanceConnected(*server, static_cast<uint64_t>(spawnedPid)));
-  BOOST_REQUIRE(waitUntil([&] {
-    return runSync(server->_rpcTaskIOExecutor(), [&] {
-      return server->computeHandler()->instanceAcceptsConnections(
-          static_cast<uint64_t>(spawnedPid));
-    });
-  }));
+  BOOST_REQUIRE(waitInstanceListening(*server, static_cast<uint64_t>(spawnedPid)));
   // Another signer sees the instance by its pid, but not in its own list.
   BOOST_CHECK_EQUAL(num(rpc->ok("compute_stat", p({{"pid", spawnedPid}, {"account", "@1"}})), "pid"),
                     spawnedPid);
@@ -1328,8 +1331,8 @@ ces.run()
   // 9. Timeout after request bytes sent -> TIMEOUT, pre_exec: false, slot recovers.
   const auto t0 = std::chrono::steady_clock::now();
   rpc->err("lua_http", p({{"target", "slowweb@owner"},
-                          {"request", "GET /hang HTTP/1.1\r\nHost: x\r\n\r\n"},
-                          {"timeout_ms", 500}}),
+                          {"request", "GET /slow HTTP/1.1\r\nHost: x\r\n\r\n"},
+                          {"timeout_ms", 300}}),
            "TIMEOUT", false);
   BOOST_CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5));
   r = rpc->ok("lua_http", p({{"target", "web@owner"},
@@ -1349,7 +1352,7 @@ ces.run()
   // Read-only Main-lane check also reconnects Main after the no-quiet restart
   // and verifies web@owner is online again before destroying the test services.
   BOOST_CHECK_EQUAL(
-      str(rpc->ok("service_resolve", p({{"target", "web@owner"}, {"timeout_ms", 12000}})),
+      str(rpc->ok("service_resolve", p({{"target", "web@owner"}, {"timeout_ms", 2000}})),
           "state"),
       "online");
 
@@ -1364,9 +1367,11 @@ ces.run()
 // never evicting Main sessions).
 BOOST_AUTO_TEST_CASE(LuaHttpSecurityTofuAndPoolIsolation) {
   const std::string code = R"lua(
+local gate = ces.chan()
+function on_l2call() gate:close() return "open" end
 ces.conn.set_listener({
   on_data = function(conn, data)
-    if data:find("/slow", 1, true) then ces.sleep(600) end
+    if data:find("/slow", 1, true) then gate:recv(60000) end
     conn:write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
     conn:close()
   end
@@ -1399,7 +1404,7 @@ ces.run()
   rpc->err("lua_http", p({{"target", "tweb@owner"},
                           {"request", "GET / HTTP/1.1\r\nHost: x\r\n\r\n"},
                           {"rpc_port", 1}, {"server_key", rogueKey},
-                          {"timeout_ms", 600}}),
+                          {"timeout_ms", 200}}),
            "UNREACHABLE", true);
   // Real server call without server_key/rpc_port succeeds cleanly afterward.
   json::object okResp = rpc->ok(
@@ -1449,6 +1454,15 @@ ces.run()
     burstIds.push_back(rpc->request(
         "lua_http", p({{"target", "tweb@owner"},
                        {"request", "GET /slow HTTP/1.1\r\nHost: x\r\n\r\n"}})));
+  }
+  // The reader took all four while the program holds them, so it waited for no slot.
+  rpc->ok("version", {});
+  {
+    CesComputeClient cc;
+    CES_REQUIRE_OK(cc.connect("127.0.0.1", server->_rpcBoundPort(), owner));
+    ces::Bytes reply;
+    CES_REQUIRE_OK(cc.callByName("tweb@owner", 0, {}, reply));   // opens the gate
+    cc.disconnect();
   }
   for (int i = 0; i < 4; ++i) {
     json::object rep = rpc->next();
@@ -1628,8 +1642,7 @@ BOOST_AUTO_TEST_CASE(CasSealHeadPutAndTargetDeposit) {
 
   // 9. Target-capped deposit rescues an overdue file instead of deleting it first.
   {
-    // 2 MiB owes 3 credits after 150 ms at the base price.
-    const std::string saveBody(2 * 1024 * 1024, 'R');
+    const std::string saveBody(1000, 'R');   // it owes 1000 credits for each day
     const std::string saveStage = home() + "overdue_stage.bin";
     rpc->ok("file_put", p({{"path", saveStage}, {"data", saveBody}, {"deposit", 50'000'000}}));
     json::object sealed = rpc->ok("file_seal", p({{"path", saveStage}}));
@@ -1640,11 +1653,9 @@ BOOST_AUTO_TEST_CASE(CasSealHeadPutAndTargetDeposit) {
     const int64_t curBal = server->_l2ProgramAccountBalanceSync(progPk);
     BOOST_REQUIRE_GT(curBal, 1);
     BOOST_REQUIRE(server->_l2DebitProgramAccountSync(progPk, curBal - 1).ok);
-    server->fileHandler()->_testPinRentBp(10000);
-    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    ageFile(saveCas, 10);
     json::object saved = rpc->ok("file_deposit", p({
         {"path", saveCas}, {"amount", 5'000'000}, {"target_balance", 2'000'000}}));
-    server->fileHandler()->_testPinRentBp(0);
     BOOST_CHECK_LE(num(saved, "balance"), 2'000'000);
     BOOST_CHECK_GE(num(saved, "balance"), 1'900'000);
     // File survived and is still readable!
@@ -1658,27 +1669,27 @@ BOOST_AUTO_TEST_CASE(CasSealHeadPutAndTargetDeposit) {
     const std::string rSig = signHead(owner, "renthead", nowMs, pl1);
     rpc->ok("file_head_put", p({{"path", rHead}, {"seq_ms", nowMs}, {"deposit", 5'000'000},
                                 {"sig", rSig}, {"data", pl1}}));
-    server->fileHandler()->_testPinRentBp(10000);
-    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    auto balance = [&] { return num(rpc->ok("file_stat", p({{"path", rHead}})), "balance"); };
+    // The rent of 1000 days falls due before each put, and only one charge takes it.
+    const int64_t rent = num(rpc->ok("file_stat", p({{"path", rHead}})), "size") * 1000;
+    int64_t before = balance();
+    ageFile(rHead, 1000);
     json::object eqRes = rpc->ok("file_head_put", p({
         {"path", rHead}, {"seq_ms", nowMs}, {"deposit", 0},
         {"sig", rSig}, {"data", pl1}}));
-    const int64_t balAfterEq = num(eqRes, "balance");
-    server->fileHandler()->_testPinRentBp(0);
-    const int64_t balStat1 = num(rpc->ok("file_stat", p({{"path", rHead}})), "balance");
-    BOOST_CHECK_LE(balAfterEq - balStat1, 5000);
+    BOOST_CHECK_LE(num(eqRes, "balance"), before - rent);
+    BOOST_CHECK_GT(balance(), before - 2 * rent);
 
-    server->fileHandler()->_testPinRentBp(10000);
-    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    before = balance();
+    ageFile(rHead, 1000);
     const uint64_t staleSeq = nowMs - 500;
     rpc->err("file_head_put", p({
         {"path", rHead}, {"seq_ms", staleSeq}, {"deposit", 0},
         {"sig", signHead(owner, "renthead", staleSeq, pl1)}, {"data", pl1}}),
         "STALE_HEAD", true);
-    server->fileHandler()->_testPinRentBp(0);
-    const int64_t balAfterStale = num(rpc->ok("file_stat", p({{"path", rHead}})), "balance");
-    const int64_t balAfterStale2 = num(rpc->ok("file_stat", p({{"path", rHead}})), "balance");
-    BOOST_CHECK_LE(balAfterStale - balAfterStale2, 5000);
+    const int64_t after = balance();
+    BOOST_CHECK_LE(after, before - rent);
+    BOOST_CHECK_GT(after, before - 2 * rent);
   }
 
   // 11. Quarantined /p/cas/ and /p/key/ return QUARANTINED (never masked as NOT_FOUND),
@@ -1731,7 +1742,7 @@ BOOST_AUTO_TEST_CASE(CasSealHeadPutAndTargetDeposit) {
   // 13. Target deposit that cannot cover overdue rent rejects with INSUFFICIENT_BALANCE
   //     without debiting caller's deposit.
   {
-    const std::string odBody(2 * 1024 * 1024, 'O');
+    const std::string odBody(1000, 'O');
     const std::string odStage = home() + "overdue_short.bin";
     rpc->ok("file_put", p({{"path", odStage}, {"data", odBody}, {"deposit", 50'000'000}}));
     json::object sealed = rpc->ok("file_seal", p({{"path", odStage}}));
@@ -1742,12 +1753,10 @@ BOOST_AUTO_TEST_CASE(CasSealHeadPutAndTargetDeposit) {
     const int64_t curBal = server->_l2ProgramAccountBalanceSync(progPk);
     BOOST_REQUIRE_GT(curBal, 1);
     BOOST_REQUIRE(server->_l2DebitProgramAccountSync(progPk, curBal - 1).ok);
-    server->fileHandler()->_testPinRentBp(10000);
-    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    ageFile(odCas, 10);
     rpc->err("file_deposit", p({
         {"path", odCas}, {"amount", 2}, {"target_balance", 1000}}),
         "INSUFFICIENT_BALANCE", true);
-    server->fileHandler()->_testPinRentBp(0);
     BOOST_CHECK_EQUAL(server->_l2ProgramAccountBalanceSync(progPk), 1);
   }
 
@@ -1815,26 +1824,28 @@ BOOST_AUTO_TEST_CASE(ALateReadOfAPricedFileIsPaidOneTime) {
   }
   auto left = [&] { return server->_l2ProgramAccountBalanceSync(friendKey.getPublicKeyAsHash()); };
 
+  rpc->ok("file_stat", p({{"path", remote}, {"account", "@1"}}));   // the connection is open
   // The ledger must stop after the state query paid its fee and before the read
-  // pays. When it stops too late, the request is fast, and the test tries again.
+  // pays. When the read paid first, it does not stop, and the test tries again.
   for (int i = 0; i < 50; ++i) {
     const int64_t before = left();
     std::atomic<bool> answered{false};
+    bool inTime = false;
     std::thread stop([&] {
       while (left() == before && !answered) std::this_thread::yield();
-      server->_l2Transact([](LedgerTxn&) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+      server->_l2Transact([&](LedgerTxn& t) {
+        inTime = !answered && t.balance(friendKey.getPublicKeyAsHash()) > before - kPrice;
+        // A read that can run again gets a quarter of the time, so stop for longer.
+        if (inTime) std::this_thread::sleep_for(std::chrono::milliseconds(150));
       });
     });
-    const auto t0 = std::chrono::steady_clock::now();
     const json::object r = rpc->call("file_get", p({{"path", remote}, {"account", "@1"},
-                                                    {"timeout_ms", 4000}}));
-    const auto took = std::chrono::steady_clock::now() - t0;
+                                                    {"timeout_ms", 400}}));
     answered = true;
     stop.join();
     server->_drainLogic();
     BOOST_CHECK_MESSAGE(before - left() < 2 * kPrice, json::serialize(r));
-    if (took > std::chrono::milliseconds(1000)) return;
+    if (inTime) return;
   }
   BOOST_ERROR("the ledger never stopped between the state query and the read");
 }
@@ -1866,19 +1877,17 @@ BOOST_AUTO_TEST_CASE(MineSaysThatTheServerTakesNothingYet) {
   server.reset();
   cfg.powDelaySecs = 7500;
   start(port);
-  server->createPoWEngine(false);
+  server->_testClaimPoWEngine();
   rpc->err("mine", p({{"cache_only", true}}), "UNTIMELY", true);
 }
 
 // The time of a `mine` request also ends the wait for the RandomX engine.
 BOOST_AUTO_TEST_CASE(MineStopsAtItsTimeBeforeTheEngineIsReady) {
-  server->createPoWEngine(false);
-  BOOST_REQUIRE(waitUntil([&] { return server->isPoWEngineReady(); }, std::chrono::seconds(30)));
+  server->_testClaimPoWEngine();   // the engine that takes seconds to start is the one of cesh
   rpc->ok("balance", p());   // the process is up
   const auto t0 = std::chrono::steady_clock::now();
-  const json::object r = rpc->call("mine", p({{"cache_only", true}, {"timeout_ms", 150}}));
-  BOOST_CHECK_MESSAGE(std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(900),
-                      json::serialize(r));
+  rpc->err("mine", p({{"cache_only", true}, {"timeout_ms", 50}}), "TIMEOUT", true);
+  BOOST_CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(2));
 }
 
 BOOST_AUTO_TEST_SUITE_END()
@@ -1912,9 +1921,8 @@ BOOST_AUTO_TEST_CASE(AStartThatFailedCanBeRepeated) {
   std::thread([client, done] {
     ces::rpc::LuaHttpRequest req;
     req.target = "x@y";
-    const auto now = std::chrono::steady_clock::now();
-    req.bindDeadline = now + std::chrono::milliseconds(300);
-    req.deadline = now + std::chrono::milliseconds(600);
+    req.bindDeadline = std::chrono::steady_clock::now();
+    req.deadline = req.bindDeadline + std::chrono::minutes(1);
     done->set_value(client->exchange(KeyPair(), std::nullopt, req).bindFailed);
     client->close();
   }).detach();

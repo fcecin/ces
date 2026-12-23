@@ -508,6 +508,11 @@ Session& SessionPool::get(const SessionKey& key) {
   return *sessions_.emplace(key, std::make_unique<Session>(key, pins_)).first->second;
 }
 
+void SessionPool::testMakeQuiet() {
+  for (auto& [key, session] : sessions_)
+    session->post([](Session& s) { s.testMakeQuiet(); });
+}
+
 size_t SessionPool::closeAll() {
   const size_t n = sessions_.size();
   sessions_.clear();

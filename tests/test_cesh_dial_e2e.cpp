@@ -248,14 +248,26 @@ DialChild spawnCeshDialExt(const std::string& ceshBin,
 // waitpid with a deadline. Returns true if reaped, fills `status`.
 bool waitForExit(pid_t pid, int& status,
                  std::chrono::milliseconds timeout) {
-  auto deadline = std::chrono::steady_clock::now() + timeout;
-  while (std::chrono::steady_clock::now() < deadline) {
-    pid_t r = ::waitpid(pid, &status, WNOHANG);
-    if (r == pid) return true;
-    if (r < 0) return false;
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  pid_t r = 0;
+  waitUntil([&] { return (r = ::waitpid(pid, &status, WNOHANG)) != 0; }, timeout);
+  return r == pid;
+}
+
+// What comes out of `fd` up to `want`, or up to its end when `want` is empty.
+std::string readUntil(int fd, const std::string& want) {
+  std::string got;
+  const auto end = std::chrono::steady_clock::now() + kTestWaitLimit;
+  while (want.empty() || got.find(want) == std::string::npos) {
+    const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+      end - std::chrono::steady_clock::now()).count();
+    pollfd p{fd, POLLIN, 0};
+    if (left <= 0 || ::poll(&p, 1, static_cast<int>(left)) <= 0) break;
+    char buf[4096];
+    const ssize_t n = ::read(fd, buf, sizeof buf);
+    if (n <= 0) break;
+    got.append(buf, static_cast<size_t>(n));
   }
-  return false;
+  return got;
 }
 
 // Same compute+lua fixture used in test_lua_conn.cpp / test_compute_lua.cpp,
@@ -367,8 +379,7 @@ BOOST_AUTO_TEST_CASE(EchoThenSigterm) {
   uploadScript(scriptPath, src);
   uint64_t instId = launchScript(scriptPath);
   BOOST_REQUIRE(instId > 0);
-  // Let the child install set_listener (TAG_LISTEN_ON IPC).
-  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  BOOST_REQUIRE(ces::waitInstanceListening(*server, instId));
 
   std::string ceshBin = ces::e2e::findCeshBinary();
   DialChild ch = spawnCeshDial(
@@ -449,7 +460,7 @@ uint64_t launchEchoExt(DialFixture& fx, const std::string& ownerHex) {
     "ces.conn.run()\n";
   fx.uploadScript(scriptPath, src);
   uint64_t instId = fx.launchScript(scriptPath);
-  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  BOOST_REQUIRE(ces::waitInstanceListening(*fx.server, instId));
   return instId;
 }
 
@@ -506,8 +517,7 @@ BOOST_AUTO_TEST_CASE(ExtSignEchoRoundtrip) {
 // A bind signed for another challenge fails: `ERR bind:` and exit 4.
 BOOST_AUTO_TEST_CASE(ExtSignBindForOtherChallengeFails) {
   const std::string ownerHex = ownerKey.getPublicKeyHexStr();
-  uint64_t instId = launchEchoExt(*this, ownerHex);
-  BOOST_REQUIRE(instId > 0);
+  const uint64_t instId = 1;   // no program: the bind comes before the ATTACH
 
   DialChild ch = spawnCeshDialExt(ces::e2e::findCeshBinary(), ownerHex, rpcPort, instId);
   std::string helloLine = readLine(ch.stdoutR, std::chrono::seconds(5));
@@ -534,8 +544,7 @@ BOOST_AUTO_TEST_CASE(ExtSignBindForOtherChallengeFails) {
 // so the tunneler signs nothing.
 BOOST_AUTO_TEST_CASE(ExtSignWrongServerKeyFails) {
   const std::string ownerHex = ownerKey.getPublicKeyHexStr();
-  uint64_t instId = launchEchoExt(*this, ownerHex);
-  BOOST_REQUIRE(instId > 0);
+  const uint64_t instId = 1;   // no program: the hello comes before the ATTACH
 
   const std::string otherKey = KeyPair().getPublicKeyHexStr();
   DialChild ch = spawnCeshDialExt(ces::e2e::findCeshBinary(), ownerHex, rpcPort,
@@ -559,7 +568,7 @@ BOOST_AUTO_TEST_CASE(LineMode_OneExchange) {
   const std::string echo = "/h/" + ownerHex + "/echo_line.lua";
   uploadScript(echo,
     "ces.conn.set_listener({\n"
-    "  on_data = function(conn, data) conn:write(data) end,\n"
+    "  on_data = function(conn, data) if data ~= 'mute\\n' then conn:write(data) end end,\n"
     "})\n"
     "ces.conn.run()\n");
   uint64_t pid = launchScript(echo);
@@ -579,14 +588,8 @@ BOOST_AUTO_TEST_CASE(LineMode_OneExchange) {
   BOOST_CHECK_EQUAL(a.exitCode, 0);
   BOOST_CHECK_EQUAL(a.out, "pong\n");
 
-  const std::string mute = "/h/" + ownerHex + "/mute_line.lua";
-  uploadScript(mute,
-    "ces.conn.set_listener({ on_data = function(conn, data) end })\n"
-    "ces.conn.run()\n");
-  uint64_t mpid = launchScript(mute);
-  BOOST_REQUIRE(mpid > 0);
-  BOOST_REQUIRE(ces::waitInstanceListening(*server, mpid));
-  r = ces::e2e::runShell(cesh + std::to_string(mpid) + " --line ping --timeout 500 < /dev/null", 60);
+  // The program does not answer this line.
+  r = ces::e2e::runShell(cesh + std::to_string(pid) + " --line mute --timeout 50 < /dev/null", 60);
   BOOST_CHECK_EQUAL(r.exitCode, 1);
   BOOST_CHECK_MESSAGE(r.out.find("Dial failed") != std::string::npos, r.out);
 }
@@ -600,14 +603,21 @@ BOOST_AUTO_TEST_CASE(AHandlerKeepsAProgram) {
     BOOST_REQUIRE(pid > 0);
     return pid;
   };
-  auto dial = [&](uint64_t pid, const std::string& in) {
-    return ces::e2e::runShell("printf '" + in + "' | CESH_WALLET=" + ownerWalletInline(ownerKey) +
-                              " timeout -k 1 4 " + ces::e2e::findCeshBinary() +
-                              " -l fatal --server localhost --rpc-port " + std::to_string(rpcPort) +
-                              " dial " + std::to_string(pid), 30).out;
+  // What a dial that sends `in` shows up to `want`, or up to its own end with no `want`.
+  auto dial = [&](uint64_t pid, const std::string& in, const std::string& want = "") {
+    DialChild ch = spawnCeshDial(ces::e2e::findCeshBinary(), ownerWalletInline(ownerKey),
+                                 rpcPort, pid, /*verbose=*/false);
+    BOOST_REQUIRE(writeAll(ch.stdinW, in.data(), in.size()));
+    const std::string out = readUntil(ch.stdoutR, want);
+    ::kill(ch.pid, SIGTERM);
+    int status = 0;
+    BOOST_REQUIRE(waitForExit(ch.pid, status, std::chrono::seconds(10)));
+    ch.pid = -1;
+    return out;
   };
-  auto has = [](const std::string& out, const std::string& what) {
-    BOOST_CHECK_MESSAGE(out.find(what) != std::string::npos, "no [" << what << "] in [" << out << "]");
+  auto shows = [&](uint64_t pid, const std::string& in, const std::string& want) {
+    const std::string out = dial(pid, in, want);
+    BOOST_CHECK_MESSAGE(out.find(want) != std::string::npos, "no [" << want << "] in [" << out << "]");
   };
 
   // With no handler, a compile error or a main chunk error ends the program.
@@ -619,7 +629,7 @@ BOOST_AUTO_TEST_CASE(AHandlerKeepsAProgram) {
                         "ces.on_error(function(e) ces.conn.set_listener({ hello = 'caught: ' .. e .. '\\n' }) end)\n"
                         "error('boom')\n");
   BOOST_REQUIRE(ces::waitInstanceListening(*server, pid));
-  has(dial(pid, ""), "caught: program:2: boom");
+  shows(pid, "", "caught: program:2: boom");
   killScript(pid);
 
   // With no handler, a task error ends the program.
@@ -641,8 +651,8 @@ BOOST_AUTO_TEST_CASE(AHandlerKeepsAProgram) {
     "})\n"
     "ces.run()\n");
   BOOST_REQUIRE(ces::waitInstanceListening(*server, pid));
-  has(dial(pid, "x"), "caught: program:6: bad x");
-  has(dial(pid, "y"), "ok y");
+  shows(pid, "x", "caught: program:6: bad x");
+  shows(pid, "y", "ok y");
   killScript(pid);
 
   // Out of memory ends the program, also with a handler.
@@ -708,20 +718,6 @@ BOOST_AUTO_TEST_CASE(RawSendsEachKeyAtOnce) {
     }
     return Dial{child, master, slave};
   };
-  // What the terminal shows within `ms`, up to `want`.
-  auto read = [](int fd, const std::string& want, int ms) {
-    std::string got;
-    auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
-    while (got.find(want) == std::string::npos && std::chrono::steady_clock::now() < end) {
-      pollfd p{fd, POLLIN, 0};
-      if (::poll(&p, 1, 50) > 0) {
-        char buf[256];
-        ssize_t n = ::read(fd, buf, sizeof buf);
-        if (n > 0) got.append(buf, static_cast<size_t>(n));
-      }
-    }
-    return got;
-  };
   auto lflag = [](int fd) { termios t{}; ::tcgetattr(fd, &t); return t.c_lflag; };
   auto end = [](Dial& d) {
     BOOST_REQUIRE_EQUAL(::write(d.master, "\x03", 1), 1);     // Ctrl+C
@@ -731,24 +727,25 @@ BOOST_AUTO_TEST_CASE(RawSendsEachKeyAtOnce) {
   };
 
   Dial raw = dial(true);
-  BOOST_REQUIRE(read(raw.master, "ready\r\n", 10000).find("ready\r\n") != std::string::npos);
+  BOOST_REQUIRE(readUntil(raw.master, "ready\r\n").find("ready\r\n") != std::string::npos);
   waitUntil([&] { return !(lflag(raw.slave) & ICANON); });
   BOOST_CHECK_EQUAL(lflag(raw.slave) & (ICANON | ECHO), 0u);
   BOOST_REQUIRE_EQUAL(::write(raw.master, "q", 1), 1);
-  BOOST_CHECK_EQUAL(read(raw.master, "]\r\n", 3000), "got [q]\r\n");     // at once, with no echo
+  BOOST_CHECK_EQUAL(readUntil(raw.master, "]\r\n"), "got [q]\r\n");     // at once, with no echo
   BOOST_REQUIRE_EQUAL(::write(raw.master, "\r", 1), 1);
-  BOOST_CHECK_EQUAL(read(raw.master, "]\r\n", 3000), "got [\r]\r\n");
+  BOOST_CHECK_EQUAL(readUntil(raw.master, "]\r\n"), "got [\r]\r\n");
   BOOST_CHECK_EQUAL(end(raw), 130);
   BOOST_CHECK_EQUAL(lflag(raw.slave) & (ICANON | ECHO), static_cast<tcflag_t>(ICANON | ECHO));
   ::close(raw.master);
   ::close(raw.slave);
 
   Dial line = dial(false);
-  BOOST_REQUIRE(read(line.master, "ready\r\n", 10000).find("ready\r\n") != std::string::npos);
+  BOOST_REQUIRE(readUntil(line.master, "ready\r\n").find("ready\r\n") != std::string::npos);
   BOOST_REQUIRE_EQUAL(::write(line.master, "q", 1), 1);
-  BOOST_CHECK_EQUAL(read(line.master, "got", 1000), "q");          // the echo only
+  BOOST_REQUIRE_EQUAL(readUntil(line.master, "q"), "q");           // the echo
   BOOST_REQUIRE_EQUAL(::write(line.master, "\r", 1), 1);
-  BOOST_CHECK(read(line.master, "]\r\n", 3000).find("got [q\r\n]") != std::string::npos);  // the line, at Enter
+  // The echo of Enter, and one answer to the whole line: the key did not go before Enter.
+  BOOST_CHECK_EQUAL(readUntil(line.master, "]\r\n"), "\r\ngot [q\r\n]\r\n");
   BOOST_CHECK_EQUAL(end(line), 130);
   ::close(line.master);
   ::close(line.slave);
@@ -839,23 +836,16 @@ BOOST_AUTO_TEST_CASE(ASlowTerminalGetsAllTheOutput) {
             port.c_str(), "dial", id.c_str(), static_cast<char*>(nullptr));
     ::_exit(127);
   }
-  auto readUntil = [&](const std::string& want) {
-    std::string got;
-    auto end = std::chrono::steady_clock::now() + std::chrono::seconds(20);
-    while (got.find(want) == std::string::npos && std::chrono::steady_clock::now() < end) {
-      pollfd p{master, POLLIN, 0};
-      if (::poll(&p, 1, 50) <= 0) continue;
-      char buf[4096];
-      ssize_t n = ::read(master, buf, sizeof buf);
-      if (n > 0) got.append(buf, static_cast<size_t>(n));
-    }
-    return got;
-  };
-  BOOST_REQUIRE(readUntil("ready\r\n").find("ready\r\n") != std::string::npos);
+  BOOST_REQUIRE(readUntil(master, "ready\r\n").find("ready\r\n") != std::string::npos);
   BOOST_REQUIRE_EQUAL(::write(master, "go\r", 3), 3);
-  // Read nothing for a time, so that the terminal is full.
-  std::this_thread::sleep_for(std::chrono::seconds(1));
-  const std::string got = readUntil("end\r\n");
+  // Read nothing until the terminal is full: it has no room for some looks in a row.
+  int full = 0;
+  BOOST_REQUIRE(ces::waitUntil([&] {
+    pollfd p{slave, POLLOUT, 0};
+    full = ::poll(&p, 1, 0) == 0 ? full + 1 : 0;
+    return full == 5;
+  }));
+  const std::string got = readUntil(master, "end\r\n");
   BOOST_CHECK_EQUAL(std::count(got.begin(), got.end(), 'x'), 200 * 999);
 
   // The dial is still there, and Ctrl+C ends it.
@@ -891,8 +881,10 @@ BOOST_AUTO_TEST_CASE(TheEndOfADialFreesItsChannel) {
     "CESH_WALLET=" + ownerWalletInline(ownerKey) + " " + ces::e2e::findCeshBinary() +
     " -l fatal --server localhost --rpc-port " + std::to_string(rpcPort) + " dial " +
     std::to_string(pid) + " --line x < /dev/null > /dev/null";
+  // Ten at a time. Each one has a port of its own.
   auto r = ces::e2e::runShell(
-    "i=0; while [ $i -lt 30 ]; do " + one + " || exit 1; i=$((i+1)); done", 120);
+    "for n in 1 2 3; do p=; for i in $(seq 10); do " + one + " & p=\"$p $!\"; done; "
+    "for i in $p; do wait $i || exit 1; done; done", 120);
   BOOST_REQUIRE_EQUAL(r.exitCode, 0);
   BOOST_CHECK(ces::waitUntil(free, std::chrono::seconds(3)));
   killScript(pid);
@@ -959,7 +951,7 @@ BOOST_AUTO_TEST_CASE(ALostReaderOrTerminalEndsTheChannel) {
     "ces.conn.set_listener({ hello = 'ready\\n',\n"
     "  on_open = function(c) conns[c.id] = c end,\n"
     "  on_close = function(c) conns[c.id] = nil end })\n"
-    "ces.every(50, function() for _, c in pairs(conns) do c:write('tick\\n') end end)\n"
+    "ces.every(10, function() for _, c in pairs(conns) do c:write('tick\\n') end end)\n"
     "ces.run()\n");
   const uint64_t pid = launchScript(path);
   BOOST_REQUIRE(ces::waitInstanceListening(*server, pid));

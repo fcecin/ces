@@ -23,11 +23,12 @@
 
 #include <boost/test/unit_test.hpp>
 
+#include <csignal>
 #include <fstream>
+#include <future>
 #include <iterator>
 #include <limits>
 #include <string>
-#include <thread>
 
 using namespace ces;
 using namespace ces::e2e;
@@ -126,9 +127,7 @@ struct CeshComputeFixture {
     std::string path = "/h/" + ownerHex() + "/" + leaf;
     uploadScript(path,
       "function on_l2call(memo, ctx) return 'pong:'..memo end\nces.run()\n");
-    uint64_t pid = launchScript(path);
-    std::this_thread::sleep_for(std::chrono::milliseconds(800));  // child loop
-    return pid;
+    return launchScript(path);
   }
 };
 
@@ -145,7 +144,6 @@ BOOST_AUTO_TEST_CASE(StatPrintsTheProgramKey) {
     "return string.format('%02x', c:byte()) end)) end\n"
     "function on_l2call() return hex(ces.program_pubkey()) end\nces.run()\n");
   uint64_t pid = launchScript(path);
-  std::this_thread::sleep_for(std::chrono::milliseconds(800));  // child loop
   RunResult k = ceshCall(std::to_string(pid) + " 0 --in text:key");
   BOOST_REQUIRE_EQUAL(k.exitCode, 0);
   BOOST_REQUIRE_GE(k.out.size(), 64u);
@@ -206,34 +204,29 @@ BOOST_AUTO_TEST_CASE(CallCtrlCHangsUp) {
   const std::string path = "/h/" + ownerHex() + "/stuck.lua";
   uploadScript(path, "while true do end\n");
   const uint64_t pid = launchScript(path);
-  std::this_thread::sleep_for(std::chrono::milliseconds(500));
-  CesClient client(boost::asio::ip::udp::endpoint(
-                     boost::asio::ip::address_v6::loopback(), mainPort), false);
-  client.start(0);
-  client.setKey(ownerKey);
-  client.connect();
   auto balance = [&] {
-    int64_t bal = 0;
-    uint32_t nonce = 0;
-    client.queryAccount(Account::getMapKey(ownerKey.getPublicKeyAsHash()), bal, nonce);
-    return bal;
+    return server->_l2ProgramAccountBalanceSync(ownerKey.getPublicKeyAsHash());
   };
   const int64_t before = balance();
   BOOST_REQUIRE_GT(before, 0);
-  const auto t0 = std::chrono::steady_clock::now();
-  // No -k: with it, the timeout of Ubuntu 26.04 sends SIGKILL at once.
-  RunResult r = ceshCall(std::to_string(pid) + " 5000000 --in text:hi",
-                         "timeout --preserve-status -s INT 3 ");
-  BOOST_CHECK_LT(std::chrono::steady_clock::now() - t0, std::chrono::seconds(30));
+  // The shell writes its pid and becomes cesh, so the test can signal cesh itself.
+  const std::string pidFile = (tempDir / "cesh.pid").string();
+  auto call = std::async(std::launch::async, [&] {
+    return ceshCall(std::to_string(pid) + " 5000000 --in text:hi",
+                    "/bin/sh -c 'echo $$ > " + pidFile + "; exec \"$0\" \"$@\"' ");
+  });
+  BOOST_REQUIRE(waitUntil([&] { return server->computeHandler()->testOpenCalls() == 1; }));
+  BOOST_CHECK_LE(balance(), before - 5'000'000);
+  pid_t ceshPid = 0;
+  std::ifstream pidIn(pidFile);
+  pidIn >> ceshPid;
+  BOOST_REQUIRE_GT(ceshPid, 0);
+  ::kill(ceshPid, SIGINT);
+  const RunResult r = call.get();
   BOOST_CHECK_EQUAL(r.exitCode, 1);
   assertContains(r.out, "CALL Failed", "hang-up");
-  int64_t left = 0;
-  for (int i = 0; i < 100 && left < before - 1'000'000; ++i) {
-    left = balance();
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-  }
-  BOOST_CHECK_GE(left, before - 1'000'000);   // less the fees: the 5000000 came back
-  client.stop();
+  // Less the fees: the 5000000 came back.
+  BOOST_CHECK(waitUntil([&] { return balance() >= before - 1'000'000; }));
 }
 
 // A reply that cannot go to its file fails the command, and is not lost.

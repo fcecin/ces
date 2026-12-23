@@ -5381,8 +5381,9 @@ void CesServer::incomingGetInfo(const SockAddr& addr, const MinxGetInfo& msg) {
   uint16_t rpcPort = rpcBoundPort_;
   // bit 0: a PoW engine exists (mining submissions can be verified).
   // Appended after the original 7 bytes; older clients read only those.
-  uint8_t powFlags =
-    minx_->getPoWEngine(serverKeyPair_.getPublicKeyAsHash()) ? 0x01 : 0x00;
+  const bool powEngine =
+    testClaimPoWEngine_ || minx_->getPoWEngine(serverKeyPair_.getPublicKeyAsHash());
+  uint8_t powFlags = powEngine ? 0x01 : 0x00;
 
   minx::Bytes rdata(sizeof(minSecsPoW) + sizeof(pendingPoWs) + sizeof(tps) +
               sizeof(rpcPort) + sizeof(powFlags));

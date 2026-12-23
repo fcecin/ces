@@ -232,6 +232,12 @@ int serve(std::streambuf& in, Replies& replies) {
         replies.ok(id, {{"closed", pool.closeAll()}});
         continue;
       }
+      if (name == "_test_quiet") {   // for tests, so `version` does not list it
+        params->done();
+        pool.testMakeQuiet();
+        replies.ok(id, json::object{});
+        continue;
+      }
       if (name == "shutdown") {
         params->done();
         stopMining = true;

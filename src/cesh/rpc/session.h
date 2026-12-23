@@ -146,6 +146,10 @@ public:
 
   void begin(Context ctx);
   Clock::duration left() const { return ctx_.deadline - Clock::now(); }
+  // Test hook: the connections look quiet for so long that their next use checks them.
+  void testMakeQuiet() {
+    mainUsed_ = file_.used = compute_.used = think_.used = mail_.used = lua_.used = {};
+  }
 
   // The wallet, empty without one.
   const Wallet& wallet() const;
@@ -301,6 +305,8 @@ public:
   // Wait until the jobs so far are done, then close each session. Returns how
   // many there were.
   size_t closeAll();
+  // Test hook: Session::testMakeQuiet in each session, before its next request.
+  void testMakeQuiet();
 
   static constexpr size_t kMaxSessions = 32;
   static constexpr size_t kMaxLuaHttpSessions = 16;

@@ -271,7 +271,7 @@ struct E2EServerFixture {
   void ensurePoWEngine() {
     if (!server->isPoWEngineReady()) {
       server->createPoWEngine(false);
-      waitUntil([&] { return server->isPoWEngineReady(); });
+      BOOST_REQUIRE(waitUntil([&] { return server->isPoWEngineReady(); }));
     }
   }
 };
