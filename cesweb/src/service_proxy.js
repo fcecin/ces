@@ -15,6 +15,7 @@ const MAX_UPSTREAM_HEADER_BYTES = 65536;
 const MAX_LUA_HTTP_REQUEST_BYTES = 8 * 1024 * 1024;
 const MAX_WAKE_STATE_ENTRIES = 4096;
 const MAX_VARY_ACCEPT_KEYS = 4096;
+const MAX_CHANGED_ADDRESSES = 4096;
 
 const STRIP_HEADERS = new Set([
   'set-cookie',
@@ -554,6 +555,9 @@ export class ServiceProxy {
     this.wakeState = new Map(); // key -> { times: number[], failUntil: number }
     this.inflightGet = new Map();
     this.varyAcceptKeys = new Set();
+    this.changes = 0;
+    this.changedAt = new Map(); // address -> number of its last change
+    this.changedBefore = 0;     // the number for the addresses that changedAt forgot
     this.memCache = new BoundedMemCache(
       (this.config.mem_cache_mb ?? 64) * 1024 * 1024,
       this.now,
@@ -885,6 +889,16 @@ export class ServiceProxy {
     );
   }
 
+  // RFC 9111, section 4.4: an answered POST, PUT, ... ends the copies of its address.
+  // Its number is a part of their keys, so nobody finds them again.
+  _recordChange(address) {
+    if (this.changedAt.size >= MAX_CHANGED_ADDRESSES && !this.changedAt.has(address)) {
+      this.changedAt.clear();
+      this.changedBefore = this.changes;
+    }
+    this.changedAt.set(address, ++this.changes);
+  }
+
   _emitParsedResponse(req, res, parsed) {
     const method = (req.method || 'GET').toUpperCase();
     if ((method === 'GET' || method === 'HEAD') && parsed.status === 200 && parsed.headers.etag) {
@@ -1119,7 +1133,8 @@ export class ServiceProxy {
     const normHost = (sanitizeReqHeader(req.headers.host) || this.config.domain || 'localhost').toLowerCase();
     const proto = getTrustedProto(req);
     const reqAccept = sanitizeReqHeader(req.headers.accept) || '*/*';
-    const baseCacheKey = `${node}\0${canonTarget}\0${normHost}\0${proto}\0${route.mountPrefix || ''}\0${route.subpath}${route.search || ''}\0GET`;
+    const address = `${node}\0${canonTarget}\0${normHost}\0${proto}\0${route.mountPrefix || ''}\0${route.subpath}${route.search || ''}\0GET`;
+    const baseCacheKey = `${address}\0${this.changedAt.get(address) ?? this.changedBefore}`;
     const lookupKey = this.varyAcceptKeys.has(baseCacheKey)
       ? `${baseCacheKey}\0accept:${reqAccept}`
       : baseCacheKey;
@@ -1256,6 +1271,9 @@ export class ServiceProxy {
       }
     } else {
       outcome = await executeUpstream();
+      if (!['GET', 'HEAD', 'OPTIONS'].includes(method) && outcome.ok && outcome.parsed.status < 400) {
+        this._recordChange(address);
+      }
     }
 
     if (!outcome.ok) {

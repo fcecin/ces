@@ -1200,3 +1200,46 @@ test('the others behind a wake do not wait for the whole page of the first visit
     cleanup();
   }
 });
+
+test('a POST ends the cached copies of its address, also the ones for other Accept headers', async () => {
+  const { cfg, cleanup } = makeTempConfig();
+  let entries = 0;
+  const fakeRpc = {
+    async serviceResolve() {
+      return { exists: true, isService: true, state: 'online', acceptsConn: true, canWake: true, path: '/p/book' };
+    },
+    async luaHttp(_node, params) {
+      const req = Buffer.from(params.request_b64, 'base64').toString('utf8');
+      if (req.startsWith('POST ')) {
+        entries++;
+        return { response_b64: httpResp('HTTP/1.1 303 See Other', { Location: '/', 'Content-Length': '0' }) };
+      }
+      const b = `entries: ${entries}`;
+      return {
+        response_b64: httpResp('HTTP/1.1 200 OK', {
+          'Cache-Control': 'public, max-age=60', Vary: 'Accept', 'Content-Length': String(b.length),
+        }, b),
+      };
+    },
+    async close() {},
+  };
+  const gw = createGateway(cfg, { rpc: fakeRpc, log: () => {} });
+  const { port } = await gw.listen();
+  const page = async (accept) =>
+    (await rawHttpRequest(port, { path: '/service/book/', headers: { Accept: accept } })).body.toString();
+  try {
+    assert.equal(await page('text/html'), 'entries: 0');
+    assert.equal(await page('application/json'), 'entries: 0');
+    const r = await rawHttpRequest(port, {
+      method: 'POST', path: '/service/book/', headers: { 'Content-Length': '5' }, body: 'hello',
+    });
+    assert.equal(r.status, 303);
+    assert.equal(await page('text/html'), 'entries: 1');
+    assert.equal(await page('application/json'), 'entries: 1');
+    entries = 7;   // the new copies are kept again
+    assert.equal(await page('text/html'), 'entries: 1');
+  } finally {
+    await gw.close();
+    cleanup();
+  }
+});
