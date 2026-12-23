@@ -1867,6 +1867,20 @@ int ceshRun(int argc, char* argv[]) {
       hc.host = hc.host.substr(0, colon);
     if (hc.host.empty()) hc.host = "localhost";
     hc.rpcPort = rpcPort_arg;
+    if (hc.rpcPort == 0) {
+      // No --rpc-port: the one that the server announces, as each other command.
+      try {
+        hc.rpcPort = makeSession(&actorKey)->client().getServerRpcPort();
+      } catch (const std::exception& e) {
+        std::cerr << "Error: " << e.what() << "\n";
+        return 1;
+      }
+      if (hc.rpcPort == 0) {
+        std::cerr << "Error: hyle needs the server's rpc port, and the server did not "
+                     "announce one. Give --rpc-port.\n";
+        return 1;
+      }
+    }
     hc.actorKey = actorKey;
     if (!server_key_arg.empty()) {
       minx::Hash pk{};

@@ -797,6 +797,13 @@ BOOST_FIXTURE_TEST_CASE(CeshClientDrivesTheChain, HyleFixture) {
 
   // Enumerate: list shows the instance and its pid.
   e2e::assertContains(e2e::runExpect(base + "list").out, "pid=" + std::to_string(pid), "list");
+  // With no --rpc-port, hyle takes the port that the server announces.
+  {
+    const std::string plain = "CESH_WALLET=\"" + wallet + "\" " + cesh + " -l fatal --server localhost:" +
+                              std::to_string(node.mainPort) + " hyle ";
+    e2e::assertContains(e2e::runExpect(plain + "list").out, "pid=" + std::to_string(pid), "list");
+    e2e::assertContains(e2e::runExpect(plain + std::to_string(pid) + " info").out, "ok chain=", "info");
+  }
 
   // Reads relay through untouched.
   e2e::assertContains(e2e::runExpect(ph + "info").out, "ok chain=", "info");
