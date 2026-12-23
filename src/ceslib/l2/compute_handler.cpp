@@ -443,6 +443,7 @@ struct WorkerProc : std::enable_shared_from_this<WorkerProc> {
 
   uint64_t rssBytes = 0;
   uint64_t lastStatsMonoUs = 0;
+  uint64_t tookFrameUs = 0;   // the last frame that it took in a pause (readPaused)
   uint64_t allocMax = 0;   // the worker refuses a start above it (0 = no limit)
   std::string runStatePath;
   std::atomic<uint64_t>* activeInstShm = nullptr;
@@ -1324,6 +1325,12 @@ void kickOutboundIfIdle(std::shared_ptr<Instance> inst) {
       }
       kickOutboundIfIdle(inst);
     });
+}
+
+// The bytes that wait for the process of this instance. The isolates of a worker share
+// one queue.
+size_t waitingBytes(const Instance& inst) {
+  return inst.worker ? inst.worker->outboxBytes : inst.outboxBytes;
 }
 
 // True when the child is so far behind that a best-effort frame is dropped.
@@ -3830,6 +3837,7 @@ void kickWorkerOutboundIfIdle(std::shared_ptr<WorkerProc> w) {
           handleWorkerDeath(w);
           return;
         }
+        if (w->readPaused) w->tookFrameUs = monoMicros();
         if (w->readPaused && w->outboxBytes <= kMaxOutboxBytes) {
           w->readPaused = false;
           startWorkerReader(w);
@@ -4830,7 +4838,10 @@ void checkWorkerWatchdog(ComputeHandler& H) {
   std::vector<std::shared_ptr<WorkerProc>> stalled;
   for (const auto& w : H.workers_) {
     if (!w || w->dead || !w->connected) continue;
-    const uint64_t from = std::max(w->lastStatsMonoUs, H.watchdogFromUs_);
+    // The reports wait while the server does not read the worker. A worker that takes
+    // its frames meanwhile is alive.
+    const uint64_t from =
+        std::max({w->lastStatsMonoUs, w->tookFrameUs, H.watchdogFromUs_});
     if (w->lastStatsMonoUs > 0 && nowMono > from + H.workerStatsTimeoutUs_) {
       stalled.push_back(w);
     }
@@ -7066,7 +7077,7 @@ bool ComputeHandler::instanceAcceptsConnections(uint64_t pid) {
   if (it == instances_.end()) return false;
   // A program that is this far behind gets no new visitors. The old ones left their
   // bytes in the outbox.
-  return it->second->acceptsConnections && it->second->outboxBytes <= kMaxOutboxBytes;
+  return it->second->acceptsConnections && waitingBytes(*it->second) <= kMaxOutboxBytes;
 }
 
 std::vector<uint8_t> ComputeHandler::instanceHello(uint64_t pid) {
@@ -7217,7 +7228,7 @@ uint8_t ComputeHandler::cesplexL2Call(const L2CallRequest& req,
   // A caller that hung up before this gets its credits back, and nothing runs.
   if (req.caller && !server_->channelAlive(*req.caller)) return CES_ERROR_CONNECTION_LOST;
   // The memo of a caller that hangs up stays in the queue of the program.
-  if (inst->outboxBytes > kMaxOutboxBytes) {
+  if (waitingBytes(*inst) > kMaxOutboxBytes) {
     report(req.callId, L2CallOutcome::Busy, minx::Hash{}, ces::Bytes{});
     return CES_OK;
   }

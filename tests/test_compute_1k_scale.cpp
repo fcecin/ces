@@ -2548,4 +2548,100 @@ ces.run()
   cc.disconnect();
 }
 
+// The starts of large programs fill the queue of a worker, so the server does not read
+// it for a while. The worker takes one start after the other, so it is alive.
+BOOST_AUTO_TEST_CASE(ARowOfLargeStartsDoesNotEndTheWorker) {
+  constexpr int kSpins = 100;
+  ScaleServer env([](CesConfig& cfg) {
+    cfg.computeWorkerCount = 1;
+    cfg.computeMicroQuantumMs = 5;   // the top of a program can take 20 ms
+  });
+  env.uploadFile(env.alice, "/p/calm.lua",
+                 "function on_l2call() return 'ok' end\nces.run()\n");
+  env.uploadFile(env.alice, "/p/spin.lua",
+                 "--" + std::string(1'000'000, 'x') + "\nwhile true do end\n");
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", env.rpcPort, env.alice));
+  ComputeHandler* h = env.server->computeHandler();
+  h->testSetWorkerTimes(std::chrono::milliseconds(10), std::chrono::seconds(5));
+  h->testSetIdleCheckEvery(std::chrono::milliseconds(50));
+  auto make = [&](const std::string& name, const std::string& code, bool start) {
+    CesComputeClient::ServiceCreateParams p;
+    p.path = name;
+    p.codePath = code;
+    p.initialDeposit = 20'000'000;
+    p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::Manual);
+    p.autoStart = start;
+    CesComputeClient::ServiceCreateResult r;
+    CES_REQUIRE_OK(cc.serviceCreate(p, r));
+    return r.pid;
+  };
+  const uint64_t calm = make("calm@alice", "/p/calm.lua", true);
+  std::vector<std::string> spins;
+  for (int i = 0; i < kSpins; ++i) {
+    make("spin" + std::to_string(i) + "@alice", "/p/spin.lua", false);
+    spins.push_back("/h/" + env.alice.getPublicKeyHexStr() + "/spin" + std::to_string(i));
+  }
+
+  auto ex = env.server->_rpcTaskIOExecutor();
+  BOOST_REQUIRE(h->testInstanceOnWorker(calm));
+  auto ended = std::make_shared<std::atomic<int>>(0);
+  // One task, so all the starts wait before the worker takes the first one.
+  runSync(ex, [&] {
+    h->testSetWorkerStatsTimeout(std::chrono::milliseconds(300));
+    for (const auto& path : spins)
+      h->ensureServiceRunning(path, /*autoWake=*/false,
+                              [ended](uint8_t, uint64_t) { ++*ended; });
+  });
+  BOOST_REQUIRE(waitUntil([&] { return *ended == kSpins; }));
+
+  BOOST_CHECK(runSync(ex, [&] { return h->instanceExists(calm); }));
+  BOOST_CHECK_EQUAL(h->workerProcessCount(), 1u);
+  ces::Bytes rep;
+  CES_CHECK_OK(cc.callByName("calm@alice", 0, {}, rep));
+  cc.disconnect();
+}
+
+// The paid calls that wait for a worker have the limit of a dedicated program.
+BOOST_AUTO_TEST_CASE(TheCallsThatWaitForAWorkerHaveALimit) {
+  ScaleServer env([](CesConfig& cfg) { cfg.computeWorkerCount = 1; });
+  env.uploadFile(env.alice, "/p/calm.lua",
+                 "function on_l2call() return 'ok' end\nces.run()\n");
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", env.rpcPort, env.alice));
+  CesComputeClient::ServiceCreateParams p;
+  p.path = "calm@alice";
+  p.codePath = "/p/calm.lua";
+  p.initialDeposit = 20'000'000;
+  p.autoStart = true;
+  CesComputeClient::ServiceCreateResult r;
+  CES_REQUIRE_OK(cc.serviceCreate(p, r));
+  ComputeHandler* h = env.server->computeHandler();
+  BOOST_REQUIRE(h->testInstanceOnWorker(r.pid));
+
+  constexpr int kCalls = 1100;   // 64 KB each, and the limit is 64 MB
+  struct Ends { std::atomic<int> all{0}, busy{0}; };
+  auto ends = std::make_shared<Ends>();
+  const int refused = runSync(env.server->_rpcTaskIOExecutor(), [&] {
+    L2CallRequest req;
+    ces::Buffer::put<uint64_t>(req.blob, r.pid);
+    req.blob.resize(req.blob.size() + CES_L2_CALL_MAX_MEMO);
+    for (int i = 0; i < kCalls; ++i) {
+      req.callId = (uint64_t{1} << 40) + i;   // the calls of the server start at 1
+      CES_CHECK_OK(h->cesplexL2Call(
+        req, [ends](uint64_t, L2CallOutcome o, const minx::Hash&, const ces::Bytes&) {
+          if (o == L2CallOutcome::Busy) ++ends->busy;
+          ++ends->all;
+        }));
+    }
+    return ends->busy.load();
+  });
+  BOOST_CHECK_GT(refused, 0);
+  BOOST_CHECK_GT(kCalls - refused, 1000);
+  BOOST_REQUIRE(waitUntil([&] { return ends->all == kCalls; }));
+  ces::Bytes rep;
+  CES_CHECK_OK(cc.callByName(p.path, 0, {}, rep));
+  cc.disconnect();
+}
+
 BOOST_AUTO_TEST_SUITE_END()
