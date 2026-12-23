@@ -5772,4 +5772,31 @@ BOOST_AUTO_TEST_CASE(TheManualNamesWhatTheSandboxDoesNotHave) {
   BOOST_CHECK_MESSAGE(kept.ok, kept.error);
 }
 
+// The gzip program writes the name of the file into the header.
+BOOST_AUTO_TEST_CASE(GunzipOpensAStreamWithAFileName) {
+  AuditFixture fx([](CesConfig& cfg) { cfg.audit.enableLlm = false; });
+  const std::string text = "a text that was packed with gzip";
+  std::string gz = gzipBytes(text);
+  gz[3] = static_cast<char>(gz[3] | 0x08);            // FNAME
+  gz.insert(10, std::string("notes.txt") + '\0');
+  fx.putFile(fx.aliceKey, "/p/notes.txt.gz", gz);
+  auto one = fx.runViaWire(
+      fx.bobKey,
+      "local h = audit.gunzip(audit.read('/p/notes.txt.gz'))\n"
+      "assert(audit.len(h) == " + std::to_string(text.size()) + ")\n"
+      "audit.submit(h)\n");
+  BOOST_CHECK_MESSAGE(one.ok, one.error);
+  BOOST_CHECK_EQUAL(one.verdict, "clean");
+
+  // Two files: the header could hide one of them, so it is refused as before.
+  fx.putFile(fx.aliceKey, "/p/part1.gz", gz.substr(0, 16));
+  fx.putFile(fx.aliceKey, "/p/part2.gz", gz.substr(16));
+  auto two = fx.runViaWire(
+      fx.bobKey,
+      "audit.gunzip(audit.concat(audit.read('/p/part1.gz'),"
+      " audit.read('/p/part2.gz')))");
+  BOOST_CHECK(!two.ok);
+  BOOST_CHECK(two.error.find("invalid header") != std::string::npos);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

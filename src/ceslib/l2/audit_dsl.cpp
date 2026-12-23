@@ -2046,14 +2046,18 @@ int l_gunzip(lua_State* L) {
       if (checkOpBudget(ctx) && getHandleId(L, ctx, 1, id)) {
         const BufEntry& in = ctx->pool[id];
         // Reject multi-owner handles, post-xor_key streams, and gzip optional
-        // header fields (FEXTRA/FNAME/FCOMMENT/reserved) that skip raw bytes.
+        // header fields that skip raw bytes. The gzip program writes the name
+        // of the file (FNAME). With one source the skipped bytes are of that
+        // same file, so FNAME (0x08) and FCOMMENT (0x10) pass there.
+        const bool oneSource = in.sources.size() == 1 && !in.hasUnauthIv;
+        const uint8_t refusedFlags = oneSource ? 0xE4 : 0xFC;
         if (!rejectIfMultiOwner(in, "gunzip", ctx)) {
           // error populated
         } else if (in.totalXorKeyBytes > 0) {
           ctx->pendingErr = "gunzip not permitted after xor_key (anti-otp)";
         } else if (in.data.size() < 18 || in.data[0] != 0x1F ||
                    in.data[1] != 0x8B || in.data[2] != 0x08 ||
-                   (in.data[3] & 0xFC) != 0) {
+                   (in.data[3] & refusedFlags) != 0) {
           ctx->pendingErr = "gunzip unsupported or invalid header";
         } else {
           ces::Bytes out;
