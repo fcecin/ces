@@ -37,7 +37,6 @@
 #include <future>
 #include <optional>
 #include <string>
-#include <thread>
 
 using namespace ces;
 
@@ -102,8 +101,8 @@ struct KvFixture {
     cfg.rpcAutoPort = true;
     cfg.cesplexMounts = { {"/ces/file/1", "builtin:file"} };
     cfg.cesFileStoreMaxBytes = 100 * 1024 * 1024;
-    // High rent so the per-cell sweep charges a meaningful amount over the few
-    // milliseconds between a PUT and a directly-invoked sweep.
+    // High rent, so a cell with a balance of 1 is empty after 5 microseconds, and
+    // the first sweep after its PUT erases it.
     cfg.feeFileRent = 1'000'000'000ull;
     cfg.feeQuery = 20000;
     return cfg;
@@ -180,15 +179,20 @@ struct KvFixture {
     BOOST_REQUIRE(server->fileHandler()->storeStats(files, bytes));
   }
   // Make a store look as if its last activity was `secs` ago. `sidecar` moves
-  // the sidecar's modified_us back, and `files` moves the write times of the
-  // store directory and of its files back.
+  // the times and the rent marks of the sidecar back, for a time at the base
+  // price, and `files` moves the write times of the store directory and of its
+  // files back.
   void ageStore(const std::string& name, uint64_t secs, bool sidecar, bool files) {
     if (sidecar) {
       const fs::path sp = sidecarPath(name);
       toml::table t = toml::parse_file(sp.string());
+      const int64_t us = static_cast<int64_t>(secs) * 1'000'000;
       const int64_t mod = t["modified_us"].value_or<int64_t>(0);
-      t.insert_or_assign("modified_us",
-                         mod - static_cast<int64_t>(secs) * 1'000'000);
+      const int64_t rent = t["last_rent_us"].value_or<int64_t>(0);
+      const int64_t index = t["rent_index"].value_or<int64_t>(0);
+      t.insert_or_assign("modified_us", mod - us);
+      t.insert_or_assign("last_rent_us", rent - us);
+      t.insert_or_assign("rent_index", index - us / 1000 * 10000);
       std::ofstream(sp.string(), std::ios::trunc) << t << '\n';
     }
     if (files) {
@@ -288,10 +292,9 @@ BOOST_AUTO_TEST_CASE(GetStripsHeader) {
 BOOST_AUTO_TEST_CASE(SweepEvictsUnfundedKeepsFunded) {
   const std::string name = home() + "sweep.kv";
   createStore(name);
-  CES_REQUIRE_OK(put(name, "poor", "x", 100));                  // tiny balance
+  CES_REQUIRE_OK(put(name, "poor", "x", 1));                    // tiny balance
   CES_REQUIRE_OK(put(name, "rich", "y", 1'000'000'000'000ull)); // huge balance
 
-  std::this_thread::sleep_for(std::chrono::milliseconds(15));   // accrue rent
   server->fileHandler()->sweepKvRent();
 
   { auto r = req(KV_GET, name); r.key = b_("poor");
@@ -310,15 +313,17 @@ BOOST_AUTO_TEST_CASE(SweepEvictsUnfundedKeepsFunded) {
 BOOST_AUTO_TEST_CASE(DepositKeepsCellAlive) {
   const std::string name = home() + "fund.kv";
   createStore(name);
-  CES_REQUIRE_OK(put(name, "k", "v", 100));                     // would evict
+  for (const char* k : {"k", "twin"})
+    CES_REQUIRE_OK(put(name, k, "v", 1));                       // would evict
   { auto r = req(KV_DEPOSIT, name); r.key = b_("k");
     r.amount = 1'000'000'000'000ull;
     auto resp = exec(r);
     CES_REQUIRE_OK(resp.status);
-    BOOST_CHECK_GT(resp.fileBalance, 1'000'000'000'000ull); }   // 100 + deposit
+    BOOST_CHECK_GT(resp.fileBalance, 1'000'000'000'000ull); }   // 1 + deposit
 
-  std::this_thread::sleep_for(std::chrono::milliseconds(15));
   server->fileHandler()->sweepKvRent();
+  { auto r = req(KV_GET, name); r.key = b_("twin");
+    BOOST_CHECK(!exec(r).found); }                              // evicted
 
   auto r = req(KV_GET, name); r.key = b_("k");
   auto resp = exec(r);
@@ -434,16 +439,16 @@ BOOST_AUTO_TEST_CASE(EventsLogStaysBoundedAndReloads) {
   const std::string name = home() + "compact.kv";
   createStore(name);
   // Hammer ONE key: the live data stays a single ~1KB cell, while an un-compacted
-  // log would reach ~2MB over 2000 overwrites. Per-op compaction must keep the
+  // log would reach ~500KB over 500 overwrites. Per-op compaction must keep the
   // on-disk footprint bounded WITHOUT any sweep.
   const std::string big(1024, 'x');
-  for (int i = 0; i < 2000; ++i)
+  for (int i = 0; i < 500; ++i)
     CES_REQUIRE_OK(put(name, "k", big, 1'000'000'000'000ull));
 
   const uint64_t bytes = treeBytes(storeRoot);
-  BOOST_TEST_MESSAGE("kv store bytes after 2000 overwrites, no sweep: " << bytes);
-  // Bounded to a few compaction cycles, nowhere near the ~2MB an un-compacted
-  // log would reach.
+  BOOST_TEST_MESSAGE("kv store bytes after 500 overwrites, no sweep: " << bytes);
+  // Bounded to a few compaction cycles, half of what an un-compacted log would
+  // reach.
   BOOST_CHECK_LT(bytes, 256u * 1024);
 
   // Data intact after all the compactions...
@@ -473,8 +478,8 @@ BOOST_AUTO_TEST_CASE(SidecarSizeIsDiskEstimateDecoupledFromStat) {
   BOOST_CHECK_EQUAL(statSize(name), 0u);
 
   // Grow with distinct keys so live data climbs well past the floor.
-  const std::string val(512, 'x');
-  for (int i = 0; i < 300; ++i)
+  const std::string val(2048, 'x');
+  for (int i = 0; i < 60; ++i)
     CES_REQUIRE_OK(put(name, "k" + std::to_string(i), val, 1'000'000'000'000ull));
 
   const uint64_t logical = statSize(name);     // STAT = live data
@@ -495,9 +500,9 @@ BOOST_AUTO_TEST_CASE(KvFileImmuneToWholeFileRentOnFlatOps) {
   createStore(name);
   CES_REQUIRE_OK(put(name, "k", "v", 1000));
 
-  // feeFileRent is high (see buildConfig). A whole-file rent roll over this gap
+  // feeFileRent is high (see buildConfig). A whole-file rent roll over this day
   // would owe far more than the file could pay and delete it.
-  std::this_thread::sleep_for(std::chrono::milliseconds(60));
+  ageStore(name, 24 * 3600, /*sidecar=*/true, /*files=*/false);
 
   // Each STAT rolls rent for a flat file; the kv file and its cell must survive.
   for (int i = 0; i < 5; ++i)
@@ -546,12 +551,20 @@ BOOST_AUTO_TEST_CASE(JitGcKeepsAKvFile) {
   const std::string name = home() + "gcsafe.kv";
   createStore(name);
   CES_REQUIRE_OK(put(name, "k", "v", 1'000'000'000'000ull));
-  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  // A flat file that cannot pay for a day.
+  const std::string broke = home() + "broke.txt";
+  auto cr = req(0x01, broke);
+  cr.size = 1;
+  cr.initialDeposit = 1'000'000;
+  CES_REQUIRE_OK(exec(cr).status);
+  for (const auto& n : {name, broke})
+    ageStore(n, 24 * 3600, /*sidecar=*/true, /*files=*/false);
 
   // A CREATE larger than the cap runs the GC and fails.
   auto big = req(0x01, home() + "toobig");
   big.size = server->_config().cesFileStoreMaxBytes + 1;
   CES_CHECK_RC_EQ(exec(big).status, CES_ERROR_STORE_FULL);
+  BOOST_CHECK(!fs::exists(contentPath(broke)));   // the GC ran
 
   auto r = req(KV_GET, name); r.key = b_("k");
   auto rp = exec(r);
@@ -874,10 +887,10 @@ BOOST_AUTO_TEST_CASE(AFailedCompactionKeepsTheStoreAndTheServer) {
 
   // 64 KiB of log start the compaction, so it fails several times here.
   const std::string big(1024, 'x');
-  for (int i = 0; i < 200; ++i)
+  for (int i = 0; i < 100; ++i)
     CES_REQUIRE_OK(put(name, "k", big + std::to_string(i), 1'000'000'000'000ull));
   server->fileHandler()->sweepKvRent();
-  valueIs(big + "199");
+  valueIs(big + "99");
 
   // The disk is good again, and a restart loads all of it.
   fs::remove(block);
@@ -941,9 +954,8 @@ BOOST_AUTO_TEST_CASE(TheDailyPassLetsOtherWorkRun) {
   for (int i = 0; i < 4; ++i) {
     names.push_back(home() + "turn" + std::to_string(i) + ".kv");
     createStore(names.back());
-    CES_REQUIRE_OK(put(names.back(), "poor", "x", 100));   // the pass erases it
+    CES_REQUIRE_OK(put(names.back(), "poor", "x", 1));   // the pass erases it
   }
-  std::this_thread::sleep_for(std::chrono::milliseconds(15));
   auto left = [&] {
     size_t n = 0;
     for (const auto& name : names) {

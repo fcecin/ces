@@ -8411,6 +8411,10 @@ bool CesServer::_executeScheduledRunSync(const HashPrefix& callerPrefix,
   });
 }
 
+size_t CesServer::_testCronTick(uint64_t nowUs) {
+  return logicSync([this, nowUs]() { return runDueSchedules(nowUs); });
+}
+
 void CesServer::_primePresence(const HashPrefix& prefix,
                                const minx::SockAddr& addr) {
   notePresence(prefix, addr);
@@ -9010,12 +9014,10 @@ void CesServer::cronStartTimer() {
 }
 
 
-void CesServer::cronTick(const boost::system::error_code& ec) {
-  if (ec || !running_) return;
-  FlushAtEnd flush{*this};
-
-  uint64_t now = getMicrosSinceEpoch();
-  uint64_t deadline = now + CesConfig::CRON_TICK_DEADLINE_MS * 1000;
+size_t CesServer::runDueSchedules(uint64_t now) {
+  const uint64_t deadline =
+    getMicrosSinceEpoch() + CesConfig::CRON_TICK_DEADLINE_MS * 1000;
+  size_t ran = 0;
 
   // A run that is queued during this tick waits for the next one, also when its
   // time is over. Otherwise a program that queues itself for "now" uses the
@@ -9029,6 +9031,7 @@ void CesServer::cronTick(const boost::system::error_code& ec) {
              << VAR(it->first.timeUs) << VAR(now);
     auto run = std::move(it->second);
     it = scheduledRuns_.erase(it);
+    ++ran;
     // Swallow any exception that escapes executeScheduledRun (host
     // lambda throwing, logkv serialization error, std::bad_alloc, etc.).
     // The scheduledRuns_ entry has already been erased above, so the
@@ -9042,6 +9045,13 @@ void CesServer::cronTick(const boost::system::error_code& ec) {
     // Check deadline
     if (getMicrosSinceEpoch() > deadline) break;
   }
+  return ran;
+}
+
+void CesServer::cronTick(const boost::system::error_code& ec) {
+  if (ec || !running_) return;
+  FlushAtEnd flush{*this};
+  runDueSchedules(getMicrosSinceEpoch());
 
   // Reschedule
   cronTimer_->expires_after(

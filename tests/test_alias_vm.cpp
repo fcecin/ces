@@ -241,15 +241,15 @@ BOOST_FIXTURE_TEST_CASE(ScheduleAliasAsyncCall, CesFixture) {
                                   output));
   BOOST_CHECK_EQUAL(vmError, static_cast<uint64_t>(CESVM_OK));
 
-  // Wait for the cron tick to fire the child.
-  ces::sleep(1200);
-
+  // The timer of the server fires the child.
   ces::Bytes window;
   bool found = false;
-  CES_REQUIRE_OK(client->readAlias(bId, ALIAS_OFF_CONTENT + 900, 1, window,
-                                   found));
-  BOOST_REQUIRE(found);
-  BOOST_CHECK_EQUAL(window[0], static_cast<uint8_t>('Z'));
+  const bool stamped = waitUntil([&] {
+    return client->readAlias(bId, ALIAS_OFF_CONTENT + 900, 1, window, found) ==
+             CES_OK &&
+           found && window[0] == static_cast<uint8_t>('Z');
+  });
+  BOOST_CHECK(stamped);
 }
 
 // SYS_READ_ALIAS windows a foreign cell; SYS_LOAD_CODE_ALIAS links a library
@@ -639,15 +639,15 @@ BOOST_FIXTURE_TEST_CASE(ScheduleAliasFireTimeRecheck, CesFixture) {
   uint32_t bId = patchOwn(*server, b, ALIAS_OFF_OP,
                           opBytes(ALIAS_OP_INLINE_PROGRAM, q.buildBytes()));
 
-  // Queue for +400ms, then repurpose the cell before it fires.
+  // Queue for one hour later, then repurpose the cell before it fires.
+  const uint64_t at = getMicrosSinceEpoch() + 3'600'000'000;
   BOOST_REQUIRE_EQUAL(
     server->scheduleRun(getMyId(), minx::Hash{}, 1'000'000'000,
-                        std::numeric_limits<uint64_t>::max(), {},
-                        getMicrosSinceEpoch() + 400'000, false, bId),
+                        std::numeric_limits<uint64_t>::max(), {}, at, false, bId),
     static_cast<int>(CES_OK));
   patchOwn(*server, b, ALIAS_OFF_OP, opBytes(ALIAS_OP_NONE, ces::Bytes{}));
 
-  ces::sleep(1200);
+  BOOST_CHECK_EQUAL(server->_testCronTick(at), 1u);   // it had its turn
 
   ces::Bytes window;
   bool found = false;

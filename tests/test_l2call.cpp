@@ -20,13 +20,12 @@
 #include <ces/keys.h>
 #include <ces/ramfilestore.h>
 #include <ces/server.h>
+#include <ces/util/sync_call.h>
 #include <ces/util/vmprogram.h>
 
 #include <array>
 #include <atomic>
-#include <chrono>
 #include <cstring>
-#include <thread>
 
 using namespace ces;
 
@@ -159,13 +158,11 @@ struct L2CallFixture {
     return output[0];
   }
 
-  // Wait until `k`'s balance equals `want`, or fail after ~6s.
-  bool waitBal(const minx::Hash& k, int64_t want) {
-    for (int i = 0; i < 60; ++i) {
-      if (bal(k) == want) return true;
-      std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    }
-    return false;
+  // Every call of an earlier run is settled: its handler had it on the rpc thread,
+  // and then the ledger got the outcome.
+  void settleCalls() {
+    runSync(server->_rpcTaskIOExecutor(), [] {});
+    server->_drainLogic();
   }
 };
 
@@ -188,9 +185,8 @@ BOOST_AUTO_TEST_CASE(Delivered_MintsExactlyValue) {
   uint8_t s = run(pgmKey);
   BOOST_CHECK_EQUAL(s, CES_OK);   // accepted synchronously => burned
 
-  BOOST_CHECK_MESSAGE(waitBal(payee(), payeeBefore + (int64_t)V),
-                      "payee not credited exactly V; got "
-                          << bal(payee()) << " want " << payeeBefore + (int64_t)V);
+  settleCalls();
+  BOOST_CHECK_EQUAL(bal(payee()), payeeBefore + (int64_t)V);
 }
 
 // Refund + conservation: a refunded call costs the caller exactly `value` less
@@ -208,7 +204,8 @@ BOOST_AUTO_TEST_CASE(Refund_ReturnsExactlyValue_And_Conserves) {
   int64_t callerB0 = bal(me());
   int64_t payeeB0 = bal(payee());
   BOOST_CHECK_EQUAL(run(pgmKey), CES_OK);
-  BOOST_REQUIRE(waitBal(payee(), payeeB0 + (int64_t)V));   // delivered V
+  settleCalls();
+  BOOST_REQUIRE_EQUAL(bal(payee()), payeeB0 + (int64_t)V);   // delivered V
   int64_t dropDelivered = callerB0 - bal(me());
 
   // Refund run (handler times out): payee unchanged, value comes back.
@@ -216,17 +213,8 @@ BOOST_AUTO_TEST_CASE(Refund_ReturnsExactlyValue_And_Conserves) {
   int64_t callerB1 = bal(me());
   int64_t payeeB1 = bal(payee());
   BOOST_CHECK_EQUAL(run(pgmKey), CES_OK);   // accepted => burned, then refunded
-  // Let the async refund settle: caller drop stabilizes to gas-only.
-  int64_t dropRefund = 0;
-  bool stable = false;
-  for (int i = 0; i < 60; ++i) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    dropRefund = callerB1 - bal(me());
-    if (dropRefund == dropDelivered - (int64_t)V) { stable = true; break; }
-  }
-  BOOST_CHECK_MESSAGE(stable,
-      "refund did not return exactly V: dropDelivered=" << dropDelivered
-      << " dropRefund=" << dropRefund << " V=" << V);
+  settleCalls();
+  BOOST_CHECK_EQUAL(callerB1 - bal(me()), dropDelivered - (int64_t)V);   // gas only
   BOOST_CHECK_EQUAL(bal(payee()), payeeB1);   // payee untouched on refund
 }
 
@@ -238,8 +226,8 @@ BOOST_AUTO_TEST_CASE(UnmountedDiscriminator_RejectsSync) {
 
   int64_t payeeBefore = bal(payee());
   BOOST_CHECK_EQUAL(run(pgmKey), CES_ERROR_UNSUPPORTED);
-  // No enqueue, so no settle ever touches the payee.
-  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  // No enqueue, so no settle touches the payee.
+  settleCalls();
   BOOST_CHECK_EQUAL(bal(payee()), payeeBefore);
   BOOST_CHECK_EQUAL(mock.calls.load(), 0);   // handler never invoked
 }
@@ -288,8 +276,9 @@ BOOST_AUTO_TEST_CASE(AForeignGateCannotStartARunForLater) {
   const int64_t before = bal(payee());
   int64_t left = 0;
   CES_REQUIRE_OK(client->transfer(payee(), V, left));
-  // Time for the call, its answer, and the cron tick that starts the run.
-  std::this_thread::sleep_for(std::chrono::milliseconds(600));
+  // A call would have its answer now, and this tick would take the run.
+  settleCalls();
+  BOOST_CHECK_EQUAL(server->_testCronTick(getMicrosSinceEpoch()), 0u);
   BOOST_CHECK_EQUAL(mock.calls.load(), 0);
   BOOST_CHECK_EQUAL(bal(payee()), before + static_cast<int64_t>(V));
 }
@@ -314,7 +303,7 @@ BOOST_AUTO_TEST_CASE(QueueFull_RejectsSync) {
 
   int64_t payeeBefore = bal(payee());
   BOOST_CHECK_EQUAL(run(pgmKey), CES_ERROR_QUEUE_FULL);
-  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  settleCalls();
   BOOST_CHECK_EQUAL(bal(payee()), payeeBefore);
   BOOST_CHECK_EQUAL(mock.calls.load(), 0);
 }

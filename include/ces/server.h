@@ -1230,6 +1230,9 @@ public:
   // VM abort rolls back a SYS_SCHEDULE enqueue.
   size_t _scheduledRunCount() const { return scheduledRuns_.size(); }
 
+  // Test hook: one cron tick at the time `nowUs`. Returns how many runs it took.
+  size_t _testCronTick(uint64_t nowUs);
+
   // Test hook: prime the presence cache (both directions) with a
   // (pubkey prefix, addr) pair. Normally presence is populated by
   // the server's signed-op dispatch; tests that just want to
@@ -2598,6 +2601,8 @@ private:
   void dailyTaskStartTimer();
 
   void cronTick(const boost::system::error_code& ec);
+  // One turn for each run that is due at `now`. Returns how many it took.
+  size_t runDueSchedules(uint64_t now);
   void cronStartTimer();
   bool executeScheduledRun(ScheduledRun& run); // returns false if account gone/broke
   void runAutoexec(); // scan assets for autoexec keys, execute on boot

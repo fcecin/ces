@@ -10,7 +10,6 @@
 #include <ces/util/vmprogram.h>
 #include <cryptopp/sha.h>
 #include <future>
-#include <ces/util/ctrlc.h>
 #include <ces/protocol.h>
 
 using namespace ces;
@@ -2186,10 +2185,7 @@ BOOST_FIXTURE_TEST_CASE(SendClientPushToClient, CesFixture) {
   BOOST_CHECK_EQUAL(rc, CES_OK);
   BOOST_CHECK_EQUAL(vmError, CESVM_OK);
 
-  // Wait briefly for the APPLICATION packet to arrive
-  ces::waitFor(2000, [&]() { return gotPush.load(); });
-
-  BOOST_CHECK(gotPush);
+  BOOST_REQUIRE(waitUntil([&] { return gotPush.load(); }));
   BOOST_REQUIRE_EQUAL(received.size(), 5);
   std::string msg(received.begin(), received.end());
   BOOST_TEST_MESSAGE("VM pushed to client: \"" << msg << "\"");
@@ -2251,8 +2247,8 @@ BOOST_FIXTURE_TEST_CASE(NoncelessRunAssetCounter, CesFixture) {
 BOOST_FIXTURE_TEST_CASE(ScheduledRunAsset, CesFixture) {
   // Reuse the counter-increment program from NoncelessRunAssetCounter.
   // First run: create asset with counter program, run it once to set counter=1.
-  // Then: from within a VM, schedule a second run 200ms in the future.
-  // Wait, then verify counter=2.
+  // Then: from within a VM, schedule a second run one hour in the future.
+  // The first tick after that time runs it, and no tick before.
 
   // Counter program: read self, increment byte 209, write back.
   minx::Hash counterAsset;
@@ -2279,7 +2275,7 @@ BOOST_FIXTURE_TEST_CASE(ScheduledRunAsset, CesFixture) {
   rc = client->runAsset(counterAsset, 1'000'000'000, {}, vmError, budgetUsed, output, true);
   BOOST_REQUIRE_EQUAL(rc, CES_OK);
 
-  // Now create a "scheduler" program that schedules the counter to run 200ms from now
+  // Now create a "scheduler" program that schedules the counter to run one hour from now
   minx::Hash schedulerAsset;
   schedulerAsset.fill(0);
   schedulerAsset[0] = 0xF0; schedulerAsset[1] = 0xA1;
@@ -2294,9 +2290,7 @@ BOOST_FIXTURE_TEST_CASE(ScheduledRunAsset, CesFixture) {
   //               io[7]=0 (no input), io[8]=0 (input len), io[9]=time
   schedPgm[pc++] = OP_SET; schedPgm[pc++] = sv(3); schedPgm[pc++] = sv(SYS_SCHEDULE);
   schedPgm[pc++] = OP_SET; schedPgm[pc++] = sv(4); schedPgm[pc++] = sv(16);
-  // budget = 10000000 — too big for sv, use TIME opcode to get "now" then add 200000 (200ms)
-  // Actually, just set budget to 50 (small, sufficient for counter program at unit test gas mult)
-  // Budget needs to cover gasMult (50). Use 4-byte encoding for 10000000.
+  // The budget is too big for sv, so it has 4 bytes.
   schedPgm[pc++] = OP_SET; schedPgm[pc++] = sv(5);
   { uint32_t b = 1'000'000'000;  // child counter program needs headroom
                                   // for SYS_UPDATE_ASSET feeAsset rent
@@ -2307,10 +2301,11 @@ BOOST_FIXTURE_TEST_CASE(ScheduledRunAsset, CesFixture) {
   schedPgm[pc++] = OP_SET; schedPgm[pc++] = sv(6); schedPgm[pc++] = sv(0); // child_allowance = 0
   schedPgm[pc++] = OP_SET; schedPgm[pc++] = sv(7); schedPgm[pc++] = sv(0); // no input ptr
   schedPgm[pc++] = OP_SET; schedPgm[pc++] = sv(8); schedPgm[pc++] = sv(0); // input len = 0
-  // time = now + 100ms (TIME gives microseconds, add 100000)
+  // time = now + one hour
+  constexpr uint32_t kHourUs = 3'600'000'000u;
   schedPgm[pc++] = OP_TIME; // R = now in microseconds
   schedPgm[pc++] = OP_SET; schedPgm[pc++] = sv(10);
-  { uint32_t delay = 100000; // 100ms
+  { uint32_t delay = kHourUs;
     schedPgm[pc++] = 4;
     ces::Buffer::pokeLE<uint32_t>(schedPgm.data() + pc, delay); pc += 4;
   }
@@ -2322,7 +2317,7 @@ BOOST_FIXTURE_TEST_CASE(ScheduledRunAsset, CesFixture) {
   rc = client->createAsset(schedulerAsset, schedPgm, 30);
   BOOST_REQUIRE_EQUAL(rc, CES_OK);
 
-  // Run the scheduler — it schedules the counter to run on next cron tick
+  // Run the scheduler
   ces::Bytes schedInput(counterAsset.begin(), counterAsset.end());
   rc = client->runAsset(schedulerAsset, 1'000'000'000, schedInput,
                          vmError, budgetUsed, output, true);
@@ -2331,7 +2326,8 @@ BOOST_FIXTURE_TEST_CASE(ScheduledRunAsset, CesFixture) {
   BOOST_REQUIRE_EQUAL(rc, CES_OK);
   BOOST_CHECK_EQUAL(vmError, CESVM_OK);
 
-  // Verify counter is still 1 — scheduled run hasn't fired yet (100ms delay)
+  // A tick before its time does not fire it, so the counter is still 1
+  BOOST_CHECK_EQUAL(server->_testCronTick(getMicrosSinceEpoch()), 0u);
   {
     HashPrefix owner;
     AssetData content;
@@ -2343,8 +2339,9 @@ BOOST_FIXTURE_TEST_CASE(ScheduledRunAsset, CesFixture) {
     BOOST_CHECK_EQUAL(content[209], 1);
   }
 
-  // Wait for scheduled run to fire (100ms delay + margin)
-  ces::sleep(1000);
+  // The first tick after its time does
+  BOOST_CHECK_EQUAL(
+    server->_testCronTick(getMicrosSinceEpoch() + 2 * uint64_t{kHourUs}), 1u);
 
   // Verify counter is 2 — scheduled run has fired
   {
@@ -3221,8 +3218,9 @@ BOOST_FIXTURE_TEST_CASE(AllowanceCarriesIntoScheduledChild, CesFixture) {
   BOOST_REQUIRE_EQUAL(rc, CES_OK);
   BOOST_REQUIRE_EQUAL(vmError, CESVM_OK);
 
-  // Wait for cron to fire the scheduled child (CRON_TICK_INTERVAL_MS = 100ms).
-  ces::sleep(500);
+  // The scheduled child has its turn in this tick, or had it before.
+  server->_testCronTick(getMicrosSinceEpoch());
+  BOOST_REQUIRE_EQUAL(server->_scheduledRunCount(), 0u);
 
   int64_t destAAfter = 0;
   rc = client->queryAccount(destAId, destAAfter, nonceTmp);
@@ -3251,7 +3249,7 @@ BOOST_FIXTURE_TEST_CASE(AllowanceCarriesIntoScheduledChild, CesFixture) {
   BOOST_REQUIRE_EQUAL(rc, CES_OK);
   BOOST_REQUIRE_EQUAL(vmError, CESVM_OK);
 
-  ces::sleep(500);
+  server->_testCronTick(getMicrosSinceEpoch());
 
   int64_t destBAfter = 0;
   rc = client->queryAccount(destBId, destBAfter, nonceTmp);
@@ -4177,11 +4175,16 @@ BOOST_FIXTURE_TEST_CASE(ARunForTheNextTickWaitsForIt, CesFixture) {
   BOOST_REQUIRE(server->_executeScheduledRunSync(getMyId(), payer, 1'000'000, kNoCap,
                                                  input(chain, 1)));
 
-  ces::sleep(600);   // about 6 ticks
-  server->_drainLogic();
-  BOOST_CHECK_GE(server->_balanceOf(chain), 1000 + 2);
-  BOOST_CHECK_LE(server->_balanceOf(chain), 1000 + 50);
-  BOOST_CHECK_EQUAL(server->_balanceOf(other), 1000 + 1);
+  // A tick has one turn for the chain, and one for the other run if it still waits.
+  // The timer of the server can tick in between.
+  for (int i = 0; i < 3; ++i) {
+    const size_t ran = server->_testCronTick(getMicrosSinceEpoch() + 1'000'000);
+    BOOST_CHECK_GE(ran, 1u);
+    BOOST_CHECK_LE(ran, 2u);
+  }
+  // The direct run, and at least three ticks.
+  BOOST_CHECK_GE(server->_l2ProgramAccountBalanceSync(chain), 1000 + 1 + 3);
+  BOOST_CHECK_EQUAL(server->_l2ProgramAccountBalanceSync(other), 1000 + 1);
 }
 
 BOOST_AUTO_TEST_SUITE_END()
