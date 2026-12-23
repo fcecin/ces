@@ -694,7 +694,7 @@ void CesVM::decodeAt(uint64_t pc0, Decoded& d) {
       if (v > sizeof(val)) return;
       if (v > size || p > size - v) return;
       val = 0;
-      std::memcpy(&val, &code_[p], v);
+      std::memcpy(&val, code_.data() + p, v);  // p can be the end, with v == 0
       p += v;
     }
     if (control & REG_PTR) {
@@ -1089,7 +1089,7 @@ uint64_t CesVM::read(bool jumpSkipControl) {
       term_ = CESVM_CODESIZE;
       return 0;
     }
-    std::memcpy(&val, &code_[PC()], v);
+    std::memcpy(&val, code_.data() + PC(), v);  // PC can be the end, with v == 0
     PC() += v;
   }
   if (regptr)

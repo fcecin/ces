@@ -3919,6 +3919,10 @@ BOOST_AUTO_TEST_CASE(DifferentialFastVsReferenceCore) {
   diffCores("truncated operand", {OP_ADD, sv(1)}, 100000);
   diffCores("invalid opcode", {200}, 100000);
   diffCores("bad operand width", {OP_PUSH, 0x09}, 100000);
+  // An operand of length 0 (the value 0) as the last byte of the code. With
+  // _GLIBCXX_ASSERTIONS (a debug build with GCC 15) an index there ends the
+  // process.
+  diffCores("empty operand at the end", {OP_PUSH, 0x00}, 100000);
   diffCores("deref PC operand", {OP_ADD, rp(0), sv(5), OP_TERM}, 100000);
   diffCores("stack underflow", {static_cast<uint8_t>(OP_ADD | STACK)}, 100000);
   diffCores("jump past end", {OP_JMP, 100, 0}, 100000);
