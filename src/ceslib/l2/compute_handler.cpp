@@ -930,7 +930,11 @@ void regenerateInstanceCatalog(ComputeHandler& H) {
   FileHandler* fh = server->fileHandler();
   if (!fh) return;
   std::string host = server->_config().serverName;  // "host[:port]" or ""
-  if (auto c = host.find(':'); c != std::string::npos) host.resize(c);
+  // An IPv6 host is in brackets, and its colons do not start the port.
+  const size_t bracket = host.rfind(']');
+  if (auto c = host.find(':', bracket == std::string::npos ? 0 : bracket);
+      c != std::string::npos)
+    host.resize(c);
   const uint16_t plexPort = server->_config().rpcPort;
 
   auto esc = [](const std::string& s) {

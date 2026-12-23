@@ -800,6 +800,42 @@ BOOST_AUTO_TEST_CASE(InstanceCatalogTracksServerZonePidSet) {
   cc.disconnect();
 }
 
+// The links of the catalog keep the brackets of an IPv6 address.
+BOOST_AUTO_TEST_CASE(TheCatalogLinksToAnIpv6Address) {
+  const fs::path dir = makeUniqueTempDir("catalog_ipv6");
+  minx::Hash priv;
+  priv.fill(0xED);
+  CesConfig cfg = makeTestConfig(dir, priv, std::numeric_limits<uint64_t>::max());
+  cfg.rpcPort = 0;
+  cfg.rpcAutoPort = true;
+  cfg.cesplexMounts = {{"/ces/file/1", "builtin:file"}, {"/ces/compute/1", "builtin:compute"}};
+  cfg.cesFileStoreMaxBytes = 16ull * 1024 * 1024;
+  cfg.computeMaxInstances = 1;
+  cfg.cesComputeChildBinary = childBin;
+  cfg.cesComputeWorkDir = (dir / "cescompute").string();
+  cfg.serverName = "[2001:db8::5]:53830";
+  {
+    CesServer s(cfg);
+    BOOST_REQUIRE(s.start(0) > 0);
+    BOOST_REQUIRE(s.fileHandler()->writeServerFile("/s/cat.lua", "-- x"));
+    CES_REQUIRE_OK(runSync(s._rpcTaskIOExecutor(), [&] {
+      return s.computeHandler()->launchInternal("/s/cat.lua");
+    }));
+    std::string page;
+    BOOST_CHECK(waitUntil([&] {
+      std::ifstream f(fs::path(s._config().cesFileStoreDir) / "s" / "instances.html",
+                      std::ios::binary);
+      std::ostringstream all;
+      all << f.rdbuf();
+      page = all.str();
+      return page.find("/s/cat.lua") != std::string::npos;
+    }));
+    BOOST_CHECK_MESSAGE(page.find("lua://1@[2001:db8::5]:") != std::string::npos, page);
+  }
+  boost::system::error_code ec;
+  fs::remove_all(dir, ec);
+}
+
 // The source of a program goes to the child in one frame of at most 2 MiB. A
 // larger file can never run, so LAUNCH refuses it and starts nothing.
 BOOST_AUTO_TEST_CASE(LaunchRefusesASourceThatDoesNotFitAFrame) {

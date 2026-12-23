@@ -24,7 +24,9 @@ local function now_s() return math.floor(ces.now() / 1000000) end
 local function server_endpoint()
   local info = ces.server_info and ces.server_info() or nil
   if type(info) ~= "table" then return nil, nil end
-  local host = tostring(info.server_name or ""):match("^([^:]+)")
+  local name = tostring(info.server_name or "")
+  -- An IPv6 host is in brackets, and its colons do not start the port.
+  local host = name:match("^(%[[^%]]*%])") or name:match("^([^:]+)")
   if not host or host == "" then return nil, nil end
   return host, tonumber(info.rpc_port) or 0
 end
