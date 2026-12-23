@@ -52,7 +52,8 @@ enum op_code_t : uint8_t {
   CES_QUERY_KEYNAME = 0x1e,            // unsigned: pubkey -> name
   CES_QUERY_KEYNAME_BY_NAME = 0x1f,    // unsigned: name -> pubkey
   CES_QUERY_BUILTIN_INFO = 0x20,       // signed: KV info of one mounted builtin
-  CES_SIGNED_QUERY_KEYNAME_BY_NAME = 0x21   // signed: name -> pubkey
+  CES_SIGNED_QUERY_KEYNAME_BY_NAME = 0x21,  // signed: name -> pubkey
+  CES_QUERY_NONCE = 0x22               // unsigned, with a signed answer: the nonce of an account
 };
 
 /**
@@ -108,6 +109,7 @@ enum result_code_t : uint8_t {
   CES_QUERY_KEYNAME_BY_NAME_RESULT = 0x1f,
   CES_QUERY_BUILTIN_INFO_RESULT = 0x20,
   CES_SIGNED_QUERY_KEYNAME_BY_NAME_RESULT = 0x21,
+  CES_QUERY_NONCE_RESULT = 0x22,
   // Request is MINX_PROVE_WORK (no CES opcode for the request side)
   CES_PROVE_WORK_RESULT = 0x80
 };

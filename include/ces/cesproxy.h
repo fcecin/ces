@@ -155,6 +155,10 @@ protected:
       ces::CesUnsignedQueryAccount req;
       return verifyUnsigned(msg.data, req);
     }
+    case ces::CES_QUERY_NONCE: {
+      ces::CesQueryNonce req;
+      return verifyUnsigned(msg.data, req);
+    }
     case ces::CES_UNSIGNED_QUERY_SOLUTION: {
       ces::CesUnsignedQuerySolution req;
       return verifyUnsigned(msg.data, req);

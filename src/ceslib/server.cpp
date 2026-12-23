@@ -2286,9 +2286,7 @@ void CesServer::sendSignedReply(const SockAddr& addr, const MinxMessage& msg,
 template <typename ResT>
 void CesServer::sendUnsignedReply(const SockAddr& addr, const MinxMessage& msg,
                                   ResT res) {
-  // No signature shows who asks, so the ticket must show from where. MINX asks no
-  // ticket of a connected or a loopback address.
-  if (msg.spassword != named(msg.spassword, addr))
+  if (!ticketIsOf(msg, addr))
     return;
   tpsInc();
   boost::asio::post(taskIO_, [this, addr, msg, res = std::move(res)]() {
@@ -4453,6 +4451,19 @@ void CesServer::incomingMessage(const SockAddr& addr, const MinxMessage& msg) {
                                           lastXferDest, lastXferAmount,
                                           lastXferTime, aliasId};
         sendUnsignedReply(addr, msg, std::move(res));
+      });
+      break;
+    }
+
+    case CES_QUERY_NONCE: {
+      CesQueryNonce req;
+      req.fromBytes(msg.data);
+      if (!ticketIsOf(msg, addr)) break;
+      postLogic( [this, addr, msg, req]() {
+        const auto acc = accounts_.get(req.accountMapKey);
+        CesQueryNonceResult res{req.accountMapKey, req.challenge,
+                                acc.exists() ? acc.nonce() : 0};
+        sendSignedReply(addr, msg, std::move(res));
       });
       break;
     }

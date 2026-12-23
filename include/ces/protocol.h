@@ -601,6 +601,26 @@ struct CesUnsignedQueryAccountResult {
   CES_INJECT_UNSIGNED_METHODS(CES_UNSIGNED_QUERY_ACCOUNT_RESULT)
 };
 
+// --- CES_QUERY_NONCE (free; the server signs the answer) ---
+// A client numbers its next signed request with this answer. The answer repeats
+// `challenge`, a random number of the client, so a copy of an old answer fails. With an
+// old number, an old answer would fit the request too.
+#define CES_QUERY_NONCE_FIELDS(X) X(HashPrefix, accountMapKey) X(uint64_t, challenge)
+struct CesQueryNonce {
+  CES_DECLARE_FIELDS(CES_QUERY_NONCE_FIELDS)
+  CES_INJECT_FIXED_UNSIGNED_PAYLOAD(CES_QUERY_NONCE_FIELDS)
+  CES_INJECT_UNSIGNED_METHODS(CES_QUERY_NONCE)
+};
+
+#define CES_QUERY_NONCE_RESULT_FIELDS(X)                                       \
+  X(HashPrefix, accountMapKey) X(uint64_t, challenge) X(uint32_t, nonce)
+struct CesQueryNonceResult {
+  CES_DECLARE_FIELDS(CES_QUERY_NONCE_RESULT_FIELDS)
+  Signature sig{};
+  CES_INJECT_FIXED_SIGNED_PAYLOAD(CES_QUERY_NONCE_RESULT_FIELDS)
+  CES_INJECT_SIGNED_METHODS(CES_QUERY_NONCE_RESULT)
+};
+
 #define CES_UNSIGNED_QUERY_SOLUTION_FIELDS(X)                                  \
   X(uint64_t, time) X(Hash, solution)
 struct CesUnsignedQuerySolution {
@@ -1263,7 +1283,7 @@ struct CesQueryKeyNameByNameResult {
 
 // --- CES_SIGNED_QUERY_KEYNAME_BY_NAME (signed, paid: name -> pubkey) ---
 // The answer repeats `challenge`, a random number of the client, so a copy of an
-// old answer fails. The nonce cannot do that: the client gets it unsigned.
+// old answer fails.
 struct CesSignedQueryKeyNameByName {
   Hash originId{};
   HashPrefix serverId{};

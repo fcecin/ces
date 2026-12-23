@@ -2689,6 +2689,14 @@ private:
   template <typename ResT>
   void sendSignedReply(const SockAddr& addr, const MinxMessage& msg, ResT res);
 
+  // True when the server gave the ticket of this message to `addr`. MINX asks no ticket
+  // of a connected or a loopback address, so a request with no signature needs this.
+  // Else a server takes the reply of another server as a query, and the two answer
+  // each other for ever.
+  bool ticketIsOf(const MinxMessage& msg, const SockAddr& addr) const {
+    return msg.spassword == named(msg.spassword, addr);
+  }
+
   template <typename ResT>
   void sendUnsignedReply(const SockAddr& addr, const MinxMessage& msg, ResT res);
 

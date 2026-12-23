@@ -2757,18 +2757,15 @@ BOOST_AUTO_TEST_CASE(AnImpostorIsNotVerified) {
         res.queryId = req.accountMapKey;
         res.bal = 1'000'000;
         answer(addr, msg, res.toBytes());
-      } else if (op == CES_QUERY_SERVER_INFO) {
+      } else if (op == CES_QUERY_NONCE) {
         if (signedAsks.fetch_add(1) == 0) {
           minx->allocatePassword(msg.spassword);   // the next copy has the same ticket
           tellKey(addr, msg.version, msg.gpassword, kp.getPublicKeyAsHash());
           return;
         }
-        CesQueryServerInfo req;
+        CesQueryNonce req;
         req.fromBytes(msg.data);
-        CesQueryServerInfoResult res{};
-        res.originId = Account::getMapKey(req.originId);
-        res.reqNonce = req.reqNonce;
-        res.rcode = CES_OK;
+        CesQueryNonceResult res{req.accountMapKey, req.challenge, 0};
         answer(addr, msg, res.toBytes(kp));
       }
     }
@@ -2784,7 +2781,7 @@ BOOST_AUTO_TEST_CASE(AnImpostorIsNotVerified) {
   auto srv = std::make_unique<CesServer>(cfg);
   // An unsigned proof of work named the key of the victim and this address.
   srv->_upsertPeerForTest(peer.shown, "127.0.0.1:" + std::to_string(peer.port), 100);
-  srv->_testSetPeerRetryMs(200);
+  srv->_testSetPeerRetryMs(100);
   BOOST_REQUIRE(srv->start(0) > 0);
   srv->startPeerMiner();
   BOOST_REQUIRE(minerRan(srv));

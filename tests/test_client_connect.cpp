@@ -287,10 +287,16 @@ BOOST_AUTO_TEST_CASE(ASolutionThatTheServerCannotTakeIsGivenUp) {
 // answer: it is a copy of the answer to a request of its own.
 struct CopiedAnswerServer : minx::MinxListener {
   ces::KeyPair kp;
+  ces::KeyPair eve;                  // a party on the path
   const Hash another = ces::KeyPair().getPublicKeyAsHash();
   std::atomic<bool> stranger{false};
   std::atomic<uint64_t> paidAt{0};   // the field `time` of the last CES_OPEN_TRANSFER
   minx::Bytes nameAnswer;            // of the first CES_SIGNED_QUERY_KEYNAME_BY_NAME
+  // How the server answers the question about the number of an account.
+  enum class Nonce { Right, AnotherKey, NoSignature, OldAnswer };
+  std::atomic<Nonce> nonce{Nonce::Right};
+  minx::Bytes nonceAnswer;           // of the last question with Right
+  std::atomic<int> payments{0};
   asio::io_context netIO, taskIO;
   asio::executor_work_guard<asio::io_context::executor_type>
     netWork{netIO.get_executor()}, taskWork{taskIO.get_executor()};
@@ -338,6 +344,19 @@ struct CopiedAnswerServer : minx::MinxListener {
     };
     minx::ConstBuffer buf(msg.data);
     switch (buf.get<uint8_t>()) {
+    case CES_QUERY_NONCE: {
+      CesQueryNonce req{};
+      req.fromBytes(msg.data);
+      CesQueryNonceResult res{req.accountMapKey, req.challenge, 41};
+      minx::Bytes data = res.toBytes(kp);
+      const Nonce how = nonce.load();
+      if (how == Nonce::Right) nonceAnswer = data;
+      if (how == Nonce::AnotherKey) data = res.toBytes(eve);
+      if (how == Nonce::NoSignature) data.resize(data.size() - sizeof(res.sig));
+      if (how == Nonce::OldAnswer) data = nonceAnswer;
+      send(data);
+      break;
+    }
     case CES_UNSIGNED_QUERY_ACCOUNT: {
       CesUnsignedQueryAccount req{};
       req.fromBytes(msg.data);
@@ -347,7 +366,10 @@ struct CopiedAnswerServer : minx::MinxListener {
       send(res.toBytes());
       break;
     }
-    case CES_TRANSFER:       answer(CesTransfer{}, CesTransferResult{}); break;
+    case CES_TRANSFER:
+      ++payments;
+      answer(CesTransfer{}, CesTransferResult{});
+      break;
     case CES_OPEN_TRANSFER: {
       CesOpenTransfer req;
       req.fromBytes(msg.data);
@@ -424,8 +446,7 @@ BOOST_AUTO_TEST_CASE(AnAnswerToAnotherKeyIsNoAnswer) {
 }
 
 // A signed answer for a name is good for one question. A party on the path can send a
-// copy of an old one, and the key in it can have lost the name since then. The nonce is
-// the same in both questions, because that party can choose it too.
+// copy of an old one, and the key in it can have lost the name since then.
 BOOST_AUTO_TEST_CASE(AnOldAnswerForANameIsNoAnswer) {
   blog::init();
   blog::set_level(blog::fatal);
@@ -445,6 +466,38 @@ BOOST_AUTO_TEST_CASE(AnOldAnswerForANameIsNoAnswer) {
 
   c.setRetryIntervalMs(50);
   BOOST_CHECK(c.queryKeyNameByNameSigned(name, key, found) != CES_OK);
+  c.stop();
+}
+
+// A client numbers its request with a signed and fresh answer only. With the number of an
+// old request, the signed answer to that request would fit too, and a payment that nobody
+// made would look good.
+BOOST_AUTO_TEST_CASE(AnOldNumberIsNoNumber) {
+  blog::init();
+  blog::set_level(blog::fatal);
+  CopiedAnswerServer server;
+  CesClient c(testServerEp(server.port), /*useDataset=*/false);
+  BOOST_REQUIRE(c.start(0));
+  c.setKey(KeyPair());
+  c.setTries(1);
+  BOOST_REQUIRE(c.connect());
+  const Hash to = KeyPair().getPublicKeyAsHash();
+  int64_t left = 0;
+  CES_REQUIRE_OK(c.transfer(to, 5, left));
+  BOOST_REQUIRE_EQUAL(server.payments.load(), 1);
+
+  c.setRetryIntervalMs(50);
+  using Nonce = CopiedAnswerServer::Nonce;
+  for (const Nonce how : {Nonce::AnotherKey, Nonce::NoSignature, Nonce::OldAnswer}) {
+    server.nonce = how;
+    CES_CHECK_RC_EQ(c.transfer(to, 5000, left), CES_ERROR_UNREACHABLE);
+  }
+  BOOST_CHECK_EQUAL(server.payments.load(), 1);   // the client signed nothing
+
+  server.nonce = Nonce::Right;
+  c.setRetryIntervalMs(3000);
+  CES_CHECK_OK(c.transfer(to, 5000, left));
+  BOOST_CHECK_EQUAL(server.payments.load(), 2);
   c.stop();
 }
 

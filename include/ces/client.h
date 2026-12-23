@@ -337,9 +337,10 @@ public:
   bool ensureServerTicket();
 
 private:
-  // The next nonce of our account, for a signed operation. When the server does
-  // not answer, an operation returns CES_ERROR_UNREACHABLE: it sent nothing but
-  // this question.
+  // The next nonce of our account, for a signed operation. The server signs its
+  // answer: with an old nonce, the signed answer to an old request would fit too.
+  // When no answer comes, an operation returns CES_ERROR_UNREACHABLE: it sent
+  // nothing but this question.
   uint8_t getMyNonce(uint32_t& outNextNonce);
 
   // True iff `addr` is the server currently pointed at; always true in TCP
@@ -365,24 +366,37 @@ private:
                      const uint8_t& resultCode, MatchFn&& matchFn) {
     if (!ensureServerTicket())
       return CES_ERROR_INTERNAL;
-
-    minx::MinxMessage msg{0, transport_->generatePassword(), serverTicket_,
-                          req.toBytes(keyPair_)};
-    uint64_t g = gen.load();
-
-    for (int i = 0; i < tries_; ++i) {
-      transport_->sendMessage(msg);
-      auto res = answered_.waitFor(retryIntervalMs_, [&]() {
-        return g < gen.load() && matchFn();
-      });
-      if (res == ces::WaitResult::Success) {
-        const uint8_t rc = resultCode;
-        if (i > 0 && rc == CES_ERROR_WRONG_NONCE) return CES_ERROR_TIMEOUT;
-        return rc;
-      }
-      if (res == ces::WaitResult::Interrupted) return CES_ERROR_INTERNAL;
+    int sent = 0;
+    switch (ask(req.toBytes(keyPair_), gen, sent, matchFn)) {
+    case ces::WaitResult::Success: {
+      const uint8_t rc = resultCode;
+      if (sent > 1 && rc == CES_ERROR_WRONG_NONCE) return CES_ERROR_TIMEOUT;
+      return rc;
+    }
+    case ces::WaitResult::Interrupted:
+      return CES_ERROR_INTERNAL;
+    case ces::WaitResult::Timeout:
+      break;
     }
     return CES_ERROR_TIMEOUT;
+  }
+
+  // Send a request, and a copy at each timeout, until matchFn takes an answer. The
+  // caller has a ticket. `sent` gets the number of copies.
+  template <typename MatchFn>
+  ces::WaitResult ask(minx::Bytes data, std::atomic<uint64_t>& gen, int& sent,
+                      MatchFn&& matchFn) {
+    const minx::MinxMessage msg{0, transport_->generatePassword(), serverTicket_,
+                                std::move(data)};
+    const uint64_t g = gen.load();
+    for (sent = 1; sent <= tries_; ++sent) {
+      transport_->sendMessage(msg);
+      const auto res = answered_.waitFor(retryIntervalMs_, [&]() {
+        return g < gen.load() && matchFn();
+      });
+      if (res != ces::WaitResult::Timeout) return res;
+    }
+    return ces::WaitResult::Timeout;
   }
 
   std::unique_ptr<minx::MinxClientTransport> transport_;
@@ -421,6 +435,10 @@ private:
   uint32_t accQueryLastXferTime_ = 0;
   uint32_t accQueryAliasId_ = 0;
   std::atomic<uint64_t> accQueryGen_ = 0;
+
+  std::mutex nonceMutex_;   // the caller reads one whole answer
+  CesQueryNonceResult nonceResult_;
+  std::atomic<uint64_t> nonceGen_ = 0;
 
   minx::Hash solQueryHash_;
   uint8_t solQueryCode_ = 0;

@@ -374,22 +374,29 @@ uint8_t CesClient::queryAccount(const ces::HashPrefix& accountMapKey,
 }
 
 uint8_t CesClient::getMyNonce(uint32_t& outNextNonce) {
-  Hash myFullKey = keyPair_.getPublicKeyAsHash();
-  HashPrefix myId = Account::getMapKey(myFullKey);
-  int64_t bal = 0;
-  uint32_t nonce = 0;
-  uint8_t rc = queryAccount(myId, bal, nonce);
+  const HashPrefix myId = Account::getMapKey(keyPair_.getPublicKeyAsHash());
+  const auto query = [&] {
+    if (!ensureServerTicket()) return ces::WaitResult::Interrupted;
+    const CesQueryNonce req{myId, transport_->generatePassword()};
+    int sent = 0;
+    return ask(req.toBytes(), nonceGen_, sent, [&] {
+      std::lock_guard<std::mutex> lk(nonceMutex_);
+      if (nonceResult_.challenge != req.challenge ||
+          nonceResult_.accountMapKey != myId)
+        return false;
+      outNextNonce = nonceResult_.nonce + 1;
+      return true;
+    });
+  };
+  auto res = query();
   // The server drops a question with a ticket that it does not know: one that an
   // earlier request used, or one from before its restart. Ask one more time with
   // a new ticket, but only the same server: the caller compared its key before
   // this operation, and an INFO is not signed.
   const Hash server = serverKey_;
-  if (rc == CES_ERROR_TIMEOUT && getInfo() && serverKey_ == server)
-    rc = queryAccount(myId, bal, nonce);
-  if (rc != CES_OK)
-    return CES_ERROR_UNREACHABLE;
-  outNextNonce = nonce + 1;
-  return CES_OK;
+  if (res == ces::WaitResult::Timeout && getInfo() && serverKey_ == server)
+    res = query();
+  return res == ces::WaitResult::Success ? CES_OK : CES_ERROR_UNREACHABLE;
 }
 
 uint8_t CesClient::queryAccountSigned(const ces::HashPrefix& accountMapKey,
@@ -1571,6 +1578,13 @@ void CesClient::incomingMessage(const minx::SockAddr& addr,
         accQueryLastXferAmount_ = r.lastXferAmount;
         accQueryLastXferTime_ = r.lastXferTime;
         accQueryAliasId_ = r.aliasId;
+      });
+      break;
+
+    case CES_QUERY_NONCE_RESULT:
+      handleSigned(CesQueryNonceResult{}, "nonce", nonceGen_, [&](auto& r) {
+        std::lock_guard<std::mutex> lk(nonceMutex_);
+        nonceResult_ = r;
       });
       break;
 
