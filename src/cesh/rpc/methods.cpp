@@ -33,6 +33,8 @@ constexpr uint64_t kDefaultLuaHttpMaxResponse = 8ull * 1024 * 1024;
 // Keep base64-encoded response + JSON envelope strictly under the 16 MiB line limit.
 constexpr uint64_t kMaxLuaHttpMaxResponse = kMaxInlineFile - 4096;
 constexpr size_t kMaxLuaAttachTargetLen = 512;
+constexpr size_t kMaxStorePath = 512;     // the server's limit for a file name
+constexpr size_t kMaxDestServer = 255;    // CesCrossTransfer has one byte for it
 
 [[noreturn]] void badParams(const std::string& why) {
   throw RpcError("BAD_PARAMS", true, why);
@@ -74,13 +76,18 @@ std::array<uint8_t, 32> sha256Param(Params& p, bool& given) {
 
 // A path in the store, as on the command line.
 std::string pathParam(Session& s, Params& p, const char* name = "path") {
+  std::string path;
   try {
-    return remoteFilePath(s.wallet(), s.signerHex(), p.str(name));
+    path = remoteFilePath(s.wallet(), s.signerHex(), p.str(name));
   } catch (const RpcError&) {
     throw;
   } catch (const std::exception& e) {
     badParams(e.what());
   }
+  // The answer that the server gives. A path that is much longer does not fit into a
+  // request, so the server never sees it.
+  if (path.size() > kMaxStorePath) fail(name, CES_ERROR_BAD_NAME, true);
+  return path;
 }
 
 // The path of a service: a full path, or a form that the server knows, such as
@@ -212,19 +219,18 @@ json::object mine(Session& s, Params& p) {
   struct Stopped {};   // the search has no other way to end early
   uint64_t shares = 0, credit = 0;
   bool submitted = false;
-  std::string stopped;
+  std::string stopped, why = "no share was mined";
   // The program ends, or nobody reads the reply any more. The end of stdin alone is no reason: a
   // script closes stdin and waits for the reply.
   auto ending = [] { return stopMining || platform::stdoutReaderGone(); };
   auto goOn = [&] { return !ending() && s.left() > Clock::duration::zero(); };
-  // The first request of a session builds the dataset. When its time is over, the
-  // build goes on, and the next request finds it.
-  if (!cc.preparePoWEngine(goOn))
-    stopped = ending() ? "SHUTDOWN" : goOn() ? "UNREACHABLE" : "TIMEOUT";
-  while (shares < count && stopped.empty()) {
-    MineResult r;
-    try {
-      r = mineOnce(
+  try {
+    // The first request of a session builds the dataset. When its time is over, the
+    // build goes on, and the next request finds it.
+    if (!cc.preparePoWEngine(goOn))
+      stopped = ending() ? "SHUTDOWN" : goOn() ? "UNREACHABLE" : "TIMEOUT";
+    while (shares < count && stopped.empty()) {
+      const MineResult r = mineOnce(
           cc, 1, {}, threads,
           [&](int status) {
             submitted = true;
@@ -234,20 +240,22 @@ json::object mine(Session& s, Params& p) {
             if (!goOn()) throw Stopped{};
           },
           window);
-    } catch (const Stopped&) {
-      stopped = ending() ? "SHUTDOWN" : "TIMEOUT";
-      break;
+      if (r.success) {
+        ++shares;
+        credit += r.credit;
+      } else {
+        stopped = r.status == minx::MINX_SOLUTION_UNTIMELY ? "UNTIMELY"
+                  : r.status < 0 ? "UNREACHABLE" : "NOT_VERIFIED";
+      }
     }
-    if (r.success) {
-      ++shares;
-      credit += r.credit;
-    } else {
-      stopped = r.status == minx::MINX_SOLUTION_UNTIMELY ? "UNTIMELY"
-                : r.status < 0 ? "UNREACHABLE" : "NOT_VERIFIED";
-    }
+  } catch (const Stopped&) {
+    stopped = ending() ? "SHUTDOWN" : "TIMEOUT";
+  } catch (const std::exception& e) {   // no memory for the engine, or no thread
+    stopped = "INTERNAL";
+    why = std::string("the search failed: ") + e.what();
   }
   if (shares == 0 && stopped != "SHUTDOWN")
-    throw RpcError(stopped, !submitted && stopped != "NOT_VERIFIED", "no share was mined");
+    throw RpcError(stopped, !submitted && stopped != "NOT_VERIFIED", why);
   json::object o{{"shares", shares}, {"credit", credit}};
   if (!stopped.empty()) o["stopped"] = stopped;
   return o;
@@ -271,6 +279,8 @@ json::object crossTransfer(Session& s, Params& p) {
   p.done();
   // A name of this server can be another key on the other one, so none here.
   if (to[0] != '@' && !is32ByteHex(to)) badParams("\"to\" must be 64 hex characters or @N");
+  if (server.size() > kMaxDestServer)
+    badParams("\"dest_server\" has at most " + std::to_string(kMaxDestServer) + " bytes");
   const minx::Hash dest = accountParam(s, to);
   int64_t left = 0;
   check("cross_transfer", s.main().crossTransfer(dest, amount, server, left));

@@ -105,7 +105,7 @@ bool parseServiceTier(const std::string& s, uint8_t& out) {
 }
 
 bool parseHex32(const std::string& hex, std::array<uint8_t, 32>& out) {
-  if (hex.size() != 64) return false;
+  if (!is32ByteHex(hex)) return false;   // parseHex throws for another character
   auto b = ces::parseHex(hex);
   if (b.size() != 32) return false;
   std::memcpy(out.data(), b.data(), 32);

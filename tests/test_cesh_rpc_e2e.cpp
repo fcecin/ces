@@ -650,6 +650,14 @@ BOOST_AUTO_TEST_CASE(InstancesByPidAndTheErrorsOfTheLedger) {
   rpc->ok("transfer", p({{"to", nobody}, {"amount", 1000000}, {"open", true}}));
   rpc->err("cross_transfer", p({{"to", "@1"}, {"amount", 5}, {"dest_server", "example.com:1"}}),
            "UNKNOWN_PEER", true);
+  // A wrong param is found before anything is sent, so it is no fault of the server.
+  rpc->err("service_create", p({{"path", "s@owner"}, {"code_path", "echo.lua"},
+                                {"sha256", std::string(63, 'a') + "l"}}), "BAD_PARAMS", true);
+  rpc->err("cross_transfer", p({{"to", "@1"}, {"amount", 5}, {"dest_server", std::string(256, 'a')}}),
+           "BAD_PARAMS", true);
+  for (const size_t n : {600u, 1300u})
+    rpc->err("file_put", p({{"path", std::string(n, 'a')}, {"data", "x"}, {"deposit", 1000000}}),
+             "BAD_NAME", true);
 
   BOOST_CHECK(rpc->ok("server_info", p()).contains("builtin"));
   BOOST_CHECK(rpc->ok("builtin_info", p({{"name", "file"}})).contains("feeFileRent"));
