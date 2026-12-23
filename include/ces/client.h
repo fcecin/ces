@@ -610,7 +610,6 @@ private:
   AssetData assetUnsignedQueryContent_;
   uint16_t assetUnsignedQueryBalance_ = 0;
   uint32_t assetUnsignedQueryPrice_ = 0;
-  uint8_t assetUnsignedQueryResultCode_ = 0;
   std::atomic<uint64_t> assetUnsignedQueryGen_ = 0;
 
   uint16_t peerQueryIndex_ = 0;

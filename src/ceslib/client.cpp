@@ -14,6 +14,7 @@ LOG_MODULE("ccl");
 #include <logkv/autoser/bytes.h>
 #include <logkv/autoser/associative.h>
 
+#include <algorithm>
 #include <limits>
 #include <thread>
 
