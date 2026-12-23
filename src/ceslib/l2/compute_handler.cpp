@@ -1761,17 +1761,18 @@ void handleChildFrame(std::shared_ptr<Instance> inst) {
       // Charge the program's source file_balance the full budget up front so a
       // non-/s/ program can't flood on the OPERATOR's PoW reserves without
       // bound. With too little balance nothing is debited, and we skip the
-      // originate. Its fee is the one of a client (CesServer::handleGossip),
-      // out of the budget, so a budget of 0 sends nothing. A program in /s/
-      // pays nothing, and a sink here gets nothing from it.
+      // originate. Each program here gets the message, so it costs the fee of a
+      // transfer, out of the budget. A budget of 0, or below the fee, sends
+      // nothing and costs nothing. A program in /s/ pays nothing, and a sink
+      // here gets nothing from it.
       const bool metered = !isServerZone(inst->sourceName);
-      if (metered &&
-          (budget == 0 || !fhPurchase(server, inst->sourceName, budget)))
+      const uint64_t fee = metered
+        ? server->discountFee(FeeKind::Tx, server->_config().feeTx)
+        : 0;
+      if (metered && (budget == 0 || budget < fee ||
+                      !fhPurchase(server, inst->sourceName, budget)))
         return;
       ces::Bytes m(body.data() + kMsgOff, body.data() + kMsgOff + mlen);
-      const uint64_t fee = metered
-        ? std::min(budget, server->discountFee(FeeKind::Tx, server->_config().feeTx))
-        : 0;
       const uint64_t rest = budget - fee;
       const uint64_t used =
         fee + server->originateGossip(m, rest, dest, metered ? rest : 0);

@@ -1734,15 +1734,15 @@ BOOST_AUTO_TEST_CASE(AServicePurchaseTakesAllOrNothing) {
 
 // The budget of `ces.gossip.send` is a purchase. A service whose wallet cannot
 // pay the budget and leave the reserve sends no gossip and keeps its credits.
-// A budget that the wallet can pay goes out. This server has no peer, so the
-// full budget comes back.
+// A budget that the wallet can pay goes out. This server has no peer, so all of
+// it but the fee comes back.
 BOOST_AUTO_TEST_CASE(AGossipBudgetThatAServiceCannotPayTakesNothing) {
   const std::string code = R"lua(
 local seen = {}
 function on_gossip(msg) seen[#seen + 1] = msg end
 function on_l2call(memo)
   if memo == "big" then ces.gossip.send("big", 1000000) return "sent" end
-  if memo == "small" then ces.gossip.send("small", 10000) return "sent" end
+  if memo == "small" then ces.gossip.send("small", 40000) return "sent" end
   return table.concat(seen, ",")
 end
 ces.run()
@@ -1762,7 +1762,9 @@ ces.run()
   auto walletNow = [&] { return wallet(cr.programPubkey); };
 
   // The wallet has 50'000 above the reserve. The budget of 1'000'000 is more
-  // than that, and the budget of 10'000 is less.
+  // than that, and the budget of 40'000 is less.
+  const uint64_t fee = server->_config().feeTx;
+  BOOST_REQUIRE_LT(fee, 40'000u);
   const uint64_t start = reserve() + 50'000;
   lowerWallet(cr.programPubkey, start);
   ces::Bytes rep;
@@ -1777,7 +1779,7 @@ ces.run()
     return cc.callByName("crier@alice", 0, {}, rep) == CES_OK && !rep.empty();
   }));
   BOOST_CHECK_EQUAL(strOf(rep), "small");
-  BOOST_CHECK_EQUAL(walletNow(), start - 10'000);   // the fee is more than this budget
+  BOOST_CHECK_EQUAL(walletNow(), start - fee);
   cc.disconnect();
 }
 

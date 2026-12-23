@@ -16,7 +16,8 @@ peers. Each program that runs on a server on the way gets it. The command
 - The program's balance pays `budget`, in raw. The server takes the fee of a
   transfer from it and gives the rest to some of its peers. They do the
   same, so a larger budget reaches more servers. What goes to no peer comes
-  back. With a budget of 0, or with too few credits, nothing goes out.
+  back. With a budget of 0 or below that fee, or with too few credits, nothing
+  goes out and nothing is paid. `ces.server_info().fee_tx` always covers the fee.
 - With no `dest`, the message goes to all. `dest` can be the key of a server
   or of a program that runs (32 raw bytes). The message then ends at the
   server that has it, and that key gets the rest of the budget there. The
