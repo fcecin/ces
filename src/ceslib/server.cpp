@@ -2678,6 +2678,9 @@ uint8_t CesServer::queryAccount(const minx::Hash& originKey,
   if (items >= CesQueryAccount::MAX_ITEMS) {
     throw std::runtime_error("too many items");
   }
+  // A longer page does not fit the reply. The client gets the first accounts of
+  // it, and pays for those.
+  items = std::min<uint8_t>(items, CesQueryAccountResult::MAX_ACCOUNTS - 1);
 
   queryFee = discountedFlatFee(queryFee, cfg_.feeQuery, FeeKind::Query);
   if (items > 0) {

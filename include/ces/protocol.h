@@ -524,6 +524,9 @@ struct CesQueryAccountResult {
   static constexpr size_t HEADER_SIZE =
     1 + sizeof(originId) + sizeof(reqNonce) + sizeof(queryId) + sizeof(items) +
     sizeof(rcode) + sizeof(sig);
+  // The most accounts that fit one reply.
+  static constexpr size_t MAX_ACCOUNTS =
+    (minx::MAX_DATA_SIZE - HEADER_SIZE) / AccountEntry::SIZE;
 
   size_t getPayloadSize() const {
     size_t sz = sizeof(originId) + sizeof(reqNonce) + sizeof(queryId) +

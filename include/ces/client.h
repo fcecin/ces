@@ -85,7 +85,9 @@ public:
                        uint32_t& nonce);
 
   /**
-   * Signed query for account details.
+   * Signed query for account details: the account, and up to `items` accounts that
+   * follow it in the table. A longer page than CesQueryAccountResult::MAX_ACCOUNTS
+   * (18) does not fit the reply, so it has only that many.
    * @return CES_OK, protocol error, or CES_ERROR_TIMEOUT/INTERNAL
    */
   uint8_t queryAccountSigned(const ces::HashPrefix& accountMapKey,

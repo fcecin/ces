@@ -887,4 +887,27 @@ BOOST_AUTO_TEST_CASE(APageThatIsTooLargeIsMalformed) {
   BOOST_CHECK_THROW(readAsset.fromBytes(withItems(asset, 4)), std::runtime_error);
 }
 
+// A page of accounts is one datagram, and 18 accounts fit. A client that asks for
+// more gets 18, and pays for 18.
+BOOST_AUTO_TEST_CASE(ALargePageOfAccountsGetsAReply) {
+  for (int i = 0; i < 30; ++i) {
+    KeyPair k;
+    server->_brr(k.getPublicKeyAsHash(), 10000);
+  }
+  server->_drainLogic();
+
+  const minx::Hash me = clientKey.getPublicKeyAsHash();
+  const auto priceOfPage = [&](uint8_t more) {
+    const int64_t before = server->_balanceOf(me);
+    std::vector<AccountEntry> page;
+    CES_REQUIRE_OK(client->queryAccountSigned(HashPrefix{}, more, page));
+    BOOST_CHECK_EQUAL(page.size(), 18u);
+    server->_drainLogic();
+    return before - server->_balanceOf(me);
+  };
+  const int64_t price = priceOfPage(17);
+  BOOST_CHECK_EQUAL(priceOfPage(18), price);
+  BOOST_CHECK_EQUAL(priceOfPage(23), price);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
