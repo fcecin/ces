@@ -2031,6 +2031,11 @@ int lua_ces_bucket_new(lua_State* L) {
   put_u32(args, static_cast<uint32_t>(maxB));
   return io_call(L, METHOD_BUCKET_NEW, args, [](lua_State* L, const Frame& reply) -> int {
     uint8_t st = reply.body[0];
+    if (st == STATUS_TOO_BIG) {
+      lua_pushnil(L);
+      lua_pushstring(L, "the buckets of the program are too large together");
+      return 2;
+    }
     if (st != STATUS_OK) return push_file_err(L, st);
     if (reply.body.size() < 5) return push_file_err(L, STATUS_INTERNAL);
     uint32_t id = get_u32(reply.body.data() + 1);

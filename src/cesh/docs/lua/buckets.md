@@ -20,6 +20,9 @@ hour", with no table that grows forever.
   in `max_entry_bytes`.
 - The program pays for `max_entries` × `max_entry_bytes` of memory while
   the bucket lives, also when it is empty. Ask only for what you need.
+- All buckets of a program together can take as much memory as the server gives
+  to one program, 256 MB as the default. Each entry counts there as two times
+  `max_entry_bytes` + 128 bytes. Over that, `bucket_new` gives `nil, error`.
 - A full bucket refuses new entries. It does not drop old ones.
 - `get` and `put` wait for the server, and other calls run meanwhile. So two
   calls can both find that a key is not there. The example keeps them apart.

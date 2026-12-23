@@ -593,6 +593,7 @@ struct Instance : std::enable_shared_from_this<Instance> {
     uint32_t maxEntries = 0;
     uint32_t maxEntryBytes = 0;     // klen + vlen cap per entry
     uint64_t committedBytes = 0;    // maxEntries × maxEntryBytes
+    uint64_t heldBytes = 0;         // the most memory of the server that it can take
   };
   std::map<uint32_t, LuaBucket> buckets;
   uint32_t nextBucketId = 1;
@@ -2291,8 +2292,19 @@ void handleChildApiCall(std::shared_ptr<Instance> inst,
         maxE > 1'000'000 || maxB > 65'536) {
       sendApiReply(inst, corr_id, kApiStatusInternal); return;
     }
+    // The entries are in the memory of the server, and not of the program. A full bucket
+    // has two generations of them, each one in a node of a map.
+    constexpr uint64_t kEntryOverhead = 128;
+    const uint64_t held = 2 * uint64_t{maxE} * (uint64_t{maxB} + kEntryOverhead);
+    uint64_t all = held;
+    for (const auto& [_id, b] : inst->buckets) all += b.heldBytes;
+    if (!isServerZone(inst->sourceName) &&
+        all > inst->owner->server_->_config().computeProcessMemMax) {
+      sendApiReply(inst, corr_id, kApiStatusTooBig); return;
+    }
     uint32_t id = inst->nextBucketId++;
     Instance::LuaBucket lb;
+    lb.heldBytes = held;
     lb.cache = std::make_shared<BucketCache<std::string, std::string>>(
       maxE, static_cast<int64_t>(ttl));
     lb.maxEntries = maxE;

@@ -268,6 +268,11 @@ struct ServiceMemoryBillFixture : ServiceFixture {
         }) {}
 };
 
+// Buckets cost nothing.
+struct FreeBucketFixture : ServiceFixture {
+  FreeBucketFixture() : ServiceFixture([](CesConfig& c) { c.feeBucketByteSec = 0; }) {}
+};
+
 // A server with room for two programs.
 struct TwoPlacesFixture : ServiceFixture {
   TwoPlacesFixture()
@@ -1022,6 +1027,65 @@ BOOST_AUTO_TEST_CASE(ResolveGivesTheCodeAndTheTierThatRun) {
   BOOST_CHECK_EQUAL(ri.tier, static_cast<uint8_t>(ServiceTier::Dedicated));
   BOOST_CHECK(ri.codeSha256 == zero);
   BOOST_CHECK(ri.runningCodeSha256 == shaOf(v1));
+  cc.disconnect();
+}
+
+// The buckets of a program are in the memory of the server. All of them together take at
+// most what the server gives one program, and an entry of 4 bytes takes more than 4.
+BOOST_FIXTURE_TEST_CASE(TheBucketsOfAProgramHaveOneLimit, FreeBucketFixture) {
+  uploadFile(alice, "/p/buckets.lua", R"lua(
+function on_l2call()
+  local a = ces.bucket_new(60, 1000000, 4)
+  local b, why = ces.bucket_new(60, 100000, 4)
+  local c = ces.bucket_new(60, 1000, 4)
+  return tostring(a ~= nil) .. "," .. tostring(b) .. "," .. tostring(why) .. "," ..
+         tostring(c ~= nil and c:put("k", "v")) .. "," .. tostring(c ~= nil and c:get("k"))
+end
+ces.run()
+)lua");
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", rpcPort, alice));
+  for (const ServiceTier tier : {ServiceTier::Micro, ServiceTier::Dedicated}) {
+    BOOST_TEST_CONTEXT("tier " << int(tier)) {
+      CesComputeClient::ServiceCreateParams p;
+      p.path = "buckets" + std::to_string(int(tier)) + "@alice";
+      p.codePath = "/p/buckets.lua";
+      p.initialDeposit = 20'000'000;
+      p.tier = static_cast<uint8_t>(tier);
+      CesComputeClient::ServiceCreateResult cr;
+      CES_REQUIRE_OK(cc.serviceCreate(p, cr));
+      ces::Bytes rep;
+      CES_REQUIRE_OK(cc.callByName(p.path, 0, {}, rep));
+      BOOST_CHECK_EQUAL(std::string(rep.begin(), rep.end()),
+                        "true,nil,the buckets of the program are too large together,true,v");
+    }
+  }
+  cc.disconnect();
+}
+
+// The manual names the limits of a paid call: 64 KB for the memo, and 64 KB for the reply.
+BOOST_AUTO_TEST_CASE(ALongReplyIsCutAtTheLimitOfTheManual) {
+  uploadFile(alice, "/p/long.lua",
+             "function on_l2call(memo) return #memo .. string.rep('x', 70000) end\nces.run()\n");
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", rpcPort, alice));
+  for (const ServiceTier tier : {ServiceTier::Micro, ServiceTier::Dedicated}) {
+    BOOST_TEST_CONTEXT("tier " << int(tier)) {
+      CesComputeClient::ServiceCreateParams p;
+      p.path = "long" + std::to_string(int(tier)) + "@alice";
+      p.codePath = "/p/long.lua";
+      p.initialDeposit = 20'000'000;
+      p.tier = static_cast<uint8_t>(tier);
+      CesComputeClient::ServiceCreateResult cr;
+      CES_REQUIRE_OK(cc.serviceCreate(p, cr));
+      ces::Bytes rep;
+      CES_REQUIRE_OK(cc.callByName(p.path, 0, ces::Bytes(65'536, 'm'), rep));
+      BOOST_CHECK_EQUAL(rep.size(), 65'536u);
+      BOOST_CHECK_EQUAL(std::string(rep.begin(), rep.begin() + 6), "65536x");
+      CES_CHECK_RC_EQ(cc.callByName(p.path, 0, ces::Bytes(65'537, 'm'), rep),
+                      CES_ERROR_BAD_INPUT);
+    }
+  }
   cc.disconnect();
 }
 
