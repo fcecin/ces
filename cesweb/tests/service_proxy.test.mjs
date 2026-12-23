@@ -36,6 +36,9 @@ function makeTempConfig(overrides = {}) {
   return { cfg, dir, cleanup: () => fs.rmSync(dir, { recursive: true, force: true }) };
 }
 
+// The real one, also in a test that stops the clock.
+const { setImmediate } = globalThis;
+
 // One turn of the event loop: each promise that waits for no I/O goes on.
 const turn = () => new Promise((resolve) => setImmediate(resolve));
 
@@ -634,6 +637,67 @@ test('Slowloris body timeout returns 408 Request Timeout with Connection: close'
     await gw.close();
     cleanup();
   }
+});
+
+test('an upload has max_body_seconds and 0 is no limit', async (t) => {
+  t.mock.timers.enable();
+  let body = '';
+  const fakeRpc = {
+    async serviceResolve() {
+      return { exists: true, isService: true, state: 'online', acceptsConn: true, canWake: true, path: '/p/up' };
+    },
+    async luaHttp(_node, params) {
+      body = Buffer.from(params.request_b64, 'base64').toString('utf8').split('\r\n\r\n')[1];
+      return { response_b64: httpResp('HTTP/1.1 200 OK', { 'Content-Length': '2' }, 'ok') };
+    },
+    async close() {},
+  };
+  const withGateway = async (overrides, fn) => {
+    const { cfg, cleanup } = makeTempConfig(overrides);
+    const gw = createGateway(cfg, { rpc: fakeRpc, log: () => {} });
+    const { port } = await gw.listen();
+    try {
+      await fn(gw, port);
+    } finally {
+      await gw.close();
+      cleanup();
+    }
+  };
+  // Sends the first 3 of 6 bytes. `status` is the answer of the gateway.
+  const startUpload = async (gw, port) => {
+    const came = requests(gw);
+    const req = http.request({
+      host: '127.0.0.1', port, method: 'POST', path: '/service/up/', headers: { 'Content-Length': '6' },
+    });
+    const status = new Promise((resolve, reject) => {
+      req.on('response', (res) => { res.resume(); resolve(res.statusCode); });
+      req.on('error', reject);
+    });
+    req.write('012');
+    await came;
+    return { req, status };
+  };
+
+  await withGateway({}, async (gw, port) => {
+    assert.ok(gw.server.requestTimeout > 180_000, 'Node must not end an upload before the gateway does');
+    const slow = await startUpload(gw, port);
+    t.mock.timers.tick(179_000);
+    slow.req.end('345');
+    assert.equal(await slow.status, 200);
+    assert.equal(body, '012345');
+
+    const stuck = await startUpload(gw, port);
+    t.mock.timers.tick(180_000);
+    assert.equal(await stuck.status, 408);
+  });
+
+  await withGateway({ max_body_seconds: 0 }, async (gw, port) => {
+    assert.equal(gw.server.requestTimeout, 0);
+    const slow = await startUpload(gw, port);
+    t.mock.timers.tick(3_600_000);
+    slow.req.end('345');
+    assert.equal(await slow.status, 200);
+  });
 });
 
 test('enforces 413 oversize body, strict upstream header/TE/CL validation -> 502, header allowlist, Location rewrite, and HEAD', async () => {

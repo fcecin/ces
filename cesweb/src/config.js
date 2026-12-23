@@ -18,6 +18,7 @@ export const DEFAULT_CONFIG = Object.freeze({
   mem_cache_mb: 64,
   max_body_bytes: 4194304,
   max_response_bytes: 8388608,
+  max_body_seconds: 180,
   legacy_pid: false,
   service_domain: '',
   node: '127.0.0.1:53830',
@@ -275,6 +276,7 @@ export function validateConfig(raw) {
     ['cache_mb', 1, 1024 * 1024],
     ['mem_cache_mb', 0, 65536],
     ['max_body_bytes', 0, MAX_BODY_BYTES_CAP],
+    ['max_body_seconds', 0, 86400],
     ['max_response_bytes', 1024, MAX_RESPONSE_BYTES_CAP],
     ['visitor_lookup_burst', 0, 1000000],
     ['visitor_lookup_rate', 0, 1000000],
@@ -327,6 +329,10 @@ mem_cache_mb = 64
 # Hard ceilings: max_body_bytes <= 8323072, max_response_bytes <= 12578816.
 max_body_bytes = 4194304
 max_response_bytes = 8388608
+
+# The time for a whole upload to a Compute Service, in seconds. 0 is no limit. With 180, a
+# line that sends 190 kbit/s can upload 4 MB.
+max_body_seconds = 180
 
 # Legacy /i/<pid>/ routes are disabled by default; enable only if required.
 legacy_pid = false

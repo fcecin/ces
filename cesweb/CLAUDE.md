@@ -27,8 +27,9 @@ src/url.js            Clean URL grammar with zero <host>-<port> parsing.
 src/service_proxy.js  Zero-fork Compute Service HTTP proxy: pre-dial truth gate,
                       singleflight wake coalescer, per-service concurrency queue,
                       64 MiB Cache-Control micro-cache + in-flight GET coalescing,
-                      strict 413 body limit, Content-Length verification, and
-                      browser security header allowlist.
+                      strict 413 body limit, 408 after `max_body_seconds`,
+                      Content-Length verification, and browser security header
+                      allowlist.
 src/file_cache.js     Instant zero-price static file cache: hard pricePerKb === 0
                       gate (STAT + atomic max_price_per_kb: 0), inline singleflight
                       cold fetches, bounded RAM+disk LRU, ETag/304/Range/If-Range,

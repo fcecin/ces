@@ -488,7 +488,8 @@ export class ServiceConcurrencyGate {
   }
 }
 
-function readRequestBody(req, maxBytes, timeoutMs = 15000) {
+// `timeoutMs` is the time for the whole body. 0 is no limit.
+function readRequestBody(req, maxBytes, timeoutMs) {
   return new Promise((resolve) => {
     const method = (req.method || 'GET').toUpperCase();
     const rawCl = req.headers['content-length'];
@@ -505,15 +506,15 @@ function readRequestBody(req, maxBytes, timeoutMs = 15000) {
     const chunks = [];
     let len = 0;
     let done = false;
-    const timer = setTimeout(() => {
-      finish({ ok: false, timedOut: true });
-    }, timeoutMs);
-    if (timer.unref) timer.unref();
+    const timer = timeoutMs > 0
+      ? setTimeout(() => finish({ ok: false, timedOut: true }), timeoutMs)
+      : null;
+    if (timer && timer.unref) timer.unref();
 
     const finish = (res) => {
       if (done) return;
       done = true;
-      clearTimeout(timer);
+      if (timer) clearTimeout(timer);
       resolve(res);
     };
 
@@ -541,7 +542,7 @@ export class ServiceProxy {
     this.now = opts.now || (() => Date.now());
     this.log = opts.log || (() => {});
     this.upstreamTimeoutMs = opts.upstreamTimeoutMs || 15000;
-    this.bodyTimeoutMs = opts.bodyTimeoutMs ?? 15000;
+    this.bodyTimeoutMs = opts.bodyTimeoutMs ?? this.config.max_body_seconds * 1000;
     this.maxWakesPerWindow = opts.maxWakesPerWindow ?? 2;
     this.wakeWindowMs = opts.wakeWindowMs ?? 10000;
     this.wakeFailBackoffMs = opts.wakeFailBackoffMs ?? 5000;

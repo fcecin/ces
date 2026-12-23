@@ -400,9 +400,11 @@ export function createGateway(config, deps = {}) {
     }
   });
 
-  // Slowloris and idle header protection.
+  // Slowloris and idle header protection. ServiceProxy ends a slow body with its own page, so
+  // the limit for the whole request comes a little later.
   server.headersTimeout = deps.headersTimeout ?? 10_000;
-  server.requestTimeout = deps.requestTimeout ?? 30_000;
+  server.requestTimeout = deps.requestTimeout ??
+    (config.max_body_seconds > 0 ? config.max_body_seconds * 1000 + 15_000 : 0);
 
   server.on('upgrade', async (req, socket, head) => {
     // Always attach an error listener first so mid-upgrade ECONNRESET never crashes Node.

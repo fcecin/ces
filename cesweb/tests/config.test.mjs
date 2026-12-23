@@ -32,6 +32,7 @@ test('generateConfigToml round-trips through parseToml and validateConfig', () =
   assert.equal(cfg.mem_cache_mb, 64);
   assert.equal(cfg.max_body_bytes, 4194304);
   assert.equal(cfg.max_response_bytes, 8388608);
+  assert.equal(parsed.max_body_seconds, 180);
   assert.equal(cfg.legacy_pid, false);
   assert.equal(cfg.service_domain, '');
   assert.equal(cfg.node, '127.0.0.1:53830');
@@ -85,6 +86,8 @@ test('validateConfig enforces cesh rpc body/response caps, non-empty paths, sing
   assert.equal(validateConfig({ max_response_bytes: MAX_RESPONSE_BYTES_CAP }).max_response_bytes, MAX_RESPONSE_BYTES_CAP);
   assert.throws(() => validateConfig({ max_body_bytes: MAX_BODY_BYTES_CAP + 1 }), /max_body_bytes/);
   assert.throws(() => validateConfig({ max_response_bytes: MAX_RESPONSE_BYTES_CAP + 1 }), /max_response_bytes/);
+  assert.equal(validateConfig({ max_body_seconds: 0 }).max_body_seconds, 0);
+  assert.throws(() => validateConfig({ max_body_seconds: -1 }), /max_body_seconds/);
 
   assert.throws(() => validateConfig({ bogus_key: 1 }), /unknown config key/);
   assert.throws(() => validateConfig({ nodes: ['127.0.0.1:53830'] }), /unknown config key 'nodes'/);
