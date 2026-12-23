@@ -1135,3 +1135,68 @@ test('one visitor with five slow services leaves places for the others', async (
     cleanup();
   }
 });
+
+test('a service has max_response_seconds for its page, and 0 is no limit', async () => {
+  const asked = [];
+  const fakeRpc = {
+    async serviceResolve() {
+      return { exists: true, isService: true, state: 'online', acceptsConn: true, canWake: true, path: '/p/plan' };
+    },
+    async luaHttp(_node, _params, opts) {
+      asked.push(opts.timeoutMs);
+      return { response_b64: httpResp('HTTP/1.1 200 OK', { 'Content-Length': '2' }, 'ok') };
+    },
+    async close() {},
+  };
+  for (const overrides of [{}, { max_response_seconds: 300 }, { max_response_seconds: 0 }]) {
+    const { cfg, cleanup } = makeTempConfig(overrides);
+    const gw = createGateway(cfg, { rpc: fakeRpc, log: () => {} });
+    const { port } = await gw.listen();
+    try {
+      assert.equal((await rawHttpRequest(port, { path: '/service/plan/' })).status, 200);
+    } finally {
+      await gw.close();
+      cleanup();
+    }
+  }
+  assert.deepEqual(asked, [60_000, 300_000, 3_600_000]);
+});
+
+test('the others behind a wake do not wait for the whole page of the first visitor', async () => {
+  const { cfg, cleanup } = makeTempConfig();
+  let finishPage;
+  const page = new Promise((r) => { finishPage = r; });
+  let bothCame;
+  const fakeRpc = {
+    async serviceResolve() {
+      return { exists: true, isService: true, state: 'hibernated', acceptsConn: false, canWake: true, path: '/p/w' };
+    },
+    async serviceStart() {
+      await bothCame;
+      throw new RpcError('NOT_OWNER', 'not owner', true);
+    },
+    async luaHttp(_node, params) {
+      const req = Buffer.from(params.request_b64, 'base64').toString('utf8');
+      if (req.startsWith('GET /slow ')) await page;
+      return { response_b64: httpResp('HTTP/1.1 200 OK', { 'Content-Length': '2' }, 'ok') };
+    },
+    async close() {},
+  };
+  const resolver = new NodeResolver({ node: cfg.node, rpc: fakeRpc });
+  const serviceProxy = new ServiceProxy({ config: cfg, resolver, rpc: fakeRpc, deferredWakeTimeoutMs: 1 });
+  const gw = createGateway(cfg, { rpc: fakeRpc, resolver, serviceProxy, log: () => {} });
+  const { port } = await gw.listen();
+  try {
+    const firstCame = requests(gw);
+    bothCame = requests(gw, 2);
+    const slow = rawHttpRequest(port, { path: '/service/w/slow' });
+    await firstCame;
+    const quick = rawHttpRequest(port, { path: '/service/w/' });
+    assert.equal((await quick).status, 200);
+    finishPage();
+    assert.equal((await slow).status, 200);
+  } finally {
+    await gw.close();
+    cleanup();
+  }
+});

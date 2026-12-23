@@ -19,6 +19,7 @@ export const DEFAULT_CONFIG = Object.freeze({
   page_sandbox: 'allow-downloads allow-popups allow-popups-to-escape-sandbox',
   max_body_bytes: 4194304,
   max_response_bytes: 8388608,
+  max_response_seconds: 60,
   max_requests_per_visitor: 8,
   max_unread_mb: 128,
   max_open_requests: 2000,
@@ -282,6 +283,7 @@ export function validateConfig(raw) {
     ['max_body_bytes', 0, MAX_BODY_BYTES_CAP],
     ['max_body_seconds', 0, 86400],
     ['max_response_bytes', 1024, MAX_RESPONSE_BYTES_CAP],
+    ['max_response_seconds', 0, 3600],
     ['max_requests_per_visitor', 0, 1000],
     ['max_unread_mb', 0, 65536],
     ['max_open_requests', 0, 1000000],
@@ -347,6 +349,10 @@ page_sandbox = "allow-downloads allow-popups allow-popups-to-escape-sandbox"
 # Hard ceilings: max_body_bytes <= 8323072, max_response_bytes <= 12578816.
 max_body_bytes = 4194304
 max_response_bytes = 8388608
+
+# The time that a service has for a page. A page that asks a language model can need more than
+# a minute. 0 = no limit (one hour).
+max_response_seconds = 60
 
 # The gateway runs 32 requests to services at a time. One visitor can have this many of
 # them open. The next ones wait for up to 5 s. 0 = no limit.

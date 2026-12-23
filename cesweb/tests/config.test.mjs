@@ -33,6 +33,7 @@ test('generateConfigToml round-trips through parseToml and validateConfig', () =
   assert.equal(parsed.page_sandbox, 'allow-downloads allow-popups allow-popups-to-escape-sandbox');
   assert.equal(cfg.max_body_bytes, 4194304);
   assert.equal(cfg.max_response_bytes, 8388608);
+  assert.equal(cfg.max_response_seconds, 60);
   assert.equal(cfg.max_requests_per_visitor, 8);
   assert.equal(parsed.max_body_seconds, 180);
   assert.equal(cfg.legacy_pid, false);

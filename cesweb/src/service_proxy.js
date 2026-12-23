@@ -542,7 +542,8 @@ export class ServiceProxy {
     this.openAnswers = opts.openAnswers || null;
     this.now = opts.now || (() => Date.now());
     this.log = opts.log || (() => {});
-    this.upstreamTimeoutMs = opts.upstreamTimeoutMs || 15000;
+    // 0 = no limit. An hour is the most that cesh rpc takes.
+    this.upstreamTimeoutMs = (this.config.max_response_seconds || 3600) * 1000;
     this.bodyTimeoutMs = opts.bodyTimeoutMs ?? this.config.max_body_seconds * 1000;
     this.maxWakesPerWindow = opts.maxWakesPerWindow ?? 2;
     this.wakeWindowMs = opts.wakeWindowMs ?? 10000;
@@ -676,7 +677,7 @@ export class ServiceProxy {
 
     return (async () => {
       try {
-        const res = await this.rpc.serviceStart(node, canon, { timeoutMs: this.upstreamTimeoutMs });
+        const res = await this.rpc.serviceStart(node, canon);
         invalidate();
         const out = { ok: true, pid: res.pid, wokeByStart: true, leaderResult: null };
         finishShared(out);
@@ -686,6 +687,12 @@ export class ServiceProxy {
         if (code === 'NOT_OWNER') {
           invalidate();
           if (typeof onNotOwnerWake === 'function') {
+            // The leader waits for its whole page. The others need only the start.
+            const timer = setTimeout(() => {
+              invalidate();
+              finishShared({ ok: true, wokeByAttach: true, leaderResult: null });
+            }, this.deferredWakeTimeoutMs);
+            if (timer.unref) timer.unref();
             try {
               const leaderResult = await onNotOwnerWake();
               invalidate();
@@ -717,6 +724,8 @@ export class ServiceProxy {
               };
               finishShared(failOut);
               return failOut;
+            } finally {
+              clearTimeout(timer);
             }
           }
 
