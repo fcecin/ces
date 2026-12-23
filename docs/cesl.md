@@ -78,7 +78,8 @@ return clamp(input_len, 64);  // top level: writes output, terminates
 ```
 
 Comments are `//` to end of line. Identifiers are `[A-Za-z_][A-Za-z0-9_]*`.
-Number literals are decimal or `0x` hex. There are no negative
+Number literals are decimal or `0x` hex. A zero in front does not make a
+number octal: `0500` is 500. There are no negative
 literals; unary minus is an operator (`-5` wraps to two's complement).
 
 ## 3. Values

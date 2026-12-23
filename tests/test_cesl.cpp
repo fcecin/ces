@@ -59,6 +59,16 @@ BOOST_AUTO_TEST_CASE(ArithmeticAndPrecedence) {
   BOOST_CHECK_EQUAL(b.outU64(), 1u + 1u + 3u + 16u);
 }
 
+// A zero in front does not make a number octal.
+BOOST_AUTO_TEST_CASE(NumbersAreDecimalOrHex) {
+  BOOST_CHECK_EQUAL(runSrc("return 0500;").outU64(), 500u);
+  BOOST_CHECK_EQUAL(runSrc("return 09;").outU64(), 9u);
+  BOOST_CHECK_EQUAL(runSrc("const FEE = 0100; return FEE * 2;").outU64(), 200u);
+  BOOST_CHECK_EQUAL(runSrc("return 0x1F;").outU64(), 31u);
+  BOOST_CHECK_THROW(ceslCompile("return 0x;"), CeslError);
+  BOOST_CHECK_THROW(ceslCompile("return 05a;"), CeslError);
+}
+
 BOOST_AUTO_TEST_CASE(CheckedVersusWrapping) {
   auto wrap = runSrc("let a = 0 -% 1; return a +% 1;");
   BOOST_CHECK_EQUAL(wrap.error, static_cast<uint64_t>(CESVM_OK));

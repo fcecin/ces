@@ -214,9 +214,12 @@ private:
         size_t j = i;
         while (j < n && std::isalnum(static_cast<unsigned char>(src_[j]))) j++;
         const std::string body(src_.substr(i, j - i));
+        // Digits alone are decimal. Base 0 would read 0500 as octal.
+        const bool decimal =
+          body.find_first_not_of("0123456789") == std::string::npos;
         char* end = nullptr;
         errno = 0;
-        uint64_t v = std::strtoull(body.c_str(), &end, 0);
+        uint64_t v = std::strtoull(body.c_str(), &end, decimal ? 10 : 0);
         if (errno != 0 || end == nullptr || *end != '\0') {
           throw CeslError("line " + std::to_string(line) +
                           ": bad number '" + body + "'");

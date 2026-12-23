@@ -189,9 +189,12 @@ private:
     for (char c : body) {
       if (!std::isalnum(static_cast<unsigned char>(c))) return false;
     }
+    // Digits alone are decimal. Base 0 would read 0500 as octal.
+    const bool decimal =
+      body.find_first_not_of("0123456789") == std::string::npos;
     char* end = nullptr;
     errno = 0;
-    uint64_t v = std::strtoull(body.c_str(), &end, 0);
+    uint64_t v = std::strtoull(body.c_str(), &end, decimal ? 10 : 0);
     if (errno != 0 || end == nullptr || *end != '\0') return false;
     out = negate ? (0 - v) : v;
     return true;

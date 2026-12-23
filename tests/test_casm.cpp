@@ -57,6 +57,18 @@ BOOST_AUTO_TEST_CASE(OutputAndComments) {
   BOOST_CHECK_EQUAL(r.outU64(), 42u);
 }
 
+// A zero in front does not make a number octal.
+BOOST_AUTO_TEST_CASE(NumbersAreDecimalOrHex) {
+  const auto number = [](const std::string& n) {
+    return runSrc("set output_len, 8\nset output, " + n + "\nterm\n").outU64();
+  };
+  BOOST_CHECK_EQUAL(number("0500"), 500u);
+  BOOST_CHECK_EQUAL(number("09"), 9u);
+  BOOST_CHECK_EQUAL(number("-0500"), uint64_t{0} - 500);
+  BOOST_CHECK_EQUAL(number("0x1F"), 31u);
+  BOOST_CHECK_THROW(casmAssemble("set g0, 0x\nterm\n"), CasmError);
+}
+
 BOOST_AUTO_TEST_CASE(LabelsAndLoop) {
   // sum 5+4+3+2+1 via a jt-terminated countdown
   auto r = runSrc(R"(
