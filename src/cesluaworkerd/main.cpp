@@ -401,6 +401,7 @@ struct LuaTimer {
   lua_State* resume_co = nullptr;
   bool active = true;
   lua_State* busy_co = nullptr;
+  uint64_t id = 0;  // what ces.every gave. Not `ref`: a later timer can get that again
 };
 
 struct ReadyCoro {
@@ -470,6 +471,7 @@ struct Isolate {
   // Per-isolate scheduler & IPC state
   uint16_t next_corr_id = 1;
   uint64_t conn_uid_next = 1;
+  uint64_t timer_next_id = 1;
   std::deque<Frame> inbox;
   lua_State* recv_waiter = nullptr;  // coroutine parked in ces.client_recv()
 
@@ -2931,15 +2933,16 @@ int lua_ces_every(lua_State* L) {
   int ref = luaL_ref(L, LUA_REGISTRYINDEX);
   uint64_t iv = lua_ms_to_us(ms);
   iso->timers.push_back({ces::getMonotonicMicros() + iv, iv, ref, nullptr, true, nullptr});
-  lua_pushinteger(L, ref);
+  iso->timers.back().id = iso->timer_next_id;
+  lua_pushnumber(L, static_cast<lua_Number>(iso->timer_next_id++));
   return 1;
 }
 
 int lua_ces_cancel(lua_State* L) {
   Isolate* iso = cur_iso();
-  int ref = static_cast<int>(luaL_checkinteger(L, 1));
+  const lua_Number id = luaL_checknumber(L, 1);
   for (auto& t : iso->timers) {
-    if (t.ref == ref && t.active && t.resume_co == nullptr) {
+    if (t.active && t.resume_co == nullptr && static_cast<lua_Number>(t.id) == id) {
       t.active = false;
       luaL_unref(L, LUA_REGISTRYINDEX, t.ref);
       break;

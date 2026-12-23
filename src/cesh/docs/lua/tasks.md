@@ -13,7 +13,7 @@ When a task waits, the other tasks run.
 | `ces.spawn(fn)` | Start `fn` as a new task, at the next turn of the loop |
 | `ces.sleep(ms)` | Wait `ms` milliseconds in this task. Only a task can wait: the main chunk cannot |
 | `ces.every(ms, fn)` | Call `fn()` every `ms` milliseconds. Returns an id |
-| `ces.cancel(id)` | Stop a timer of `ces.every` |
+| `ces.cancel(id)` | Stop a timer of `ces.every`. A second call with the same id does nothing |
 | `ces.now()` | The time, in microseconds since 1970 |
 | `ces.start_time()` | When this program started, in microseconds |
 | `ces.exit()` | End the program now. A paid call that runs then gets an empty reply, and its payment stays |

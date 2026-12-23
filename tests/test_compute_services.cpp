@@ -3804,6 +3804,42 @@ ces.run()
   }
 }
 
+// No later timer gets the id of a stopped one, so a second ces.cancel does nothing.
+BOOST_AUTO_TEST_CASE(ASecondCancelStopsNoOtherTimer) {
+  uploadFile(alice, "/p/cancel.lua", R"lua(
+local old = ces.every(1, function() end)
+ces.cancel(old)
+local ticks, turns = 0, 0
+ces.every(1, function() ticks = ticks + 1 end)
+ces.cancel(old)
+ces.every(1, function() turns = turns + 1 end)
+-- The timers fire in the order of their start.
+function on_l2call()
+  while turns < 5 do ces.sleep(1) end
+  return ticks > 0 and "ticks" or "stopped"
+end
+ces.run()
+)lua");
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", rpcPort, alice));
+  for (const ServiceTier tier : {ServiceTier::Micro, ServiceTier::Dedicated}) {
+    BOOST_TEST_CONTEXT("tier " << int(tier)) {
+      const std::string name = "cancel" + std::to_string(int(tier)) + "@alice";
+      CesComputeClient::ServiceCreateParams p;
+      p.path = name;
+      p.codePath = "/p/cancel.lua";
+      p.initialDeposit = 20'000'000;
+      p.tier = static_cast<uint8_t>(tier);
+      CesComputeClient::ServiceCreateResult cr;
+      CES_REQUIRE_OK(cc.serviceCreate(p, cr));
+      ces::Bytes rep;
+      CES_CHECK_OK(cc.callByName(name, 0, {}, rep));
+      BOOST_CHECK_EQUAL(strOf(rep), "ticks");
+    }
+  }
+  cc.disconnect();
+}
+
 // A program that owes more than it has ends at the next check of each second, and not
 // at the next bill. One that can pay sees no difference.
 BOOST_FIXTURE_TEST_CASE(AProgramThatCannotPayEndsAtTheNextCheck, ServiceBillFixture) {

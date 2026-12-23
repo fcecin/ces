@@ -12,8 +12,10 @@ struct LuaTimer {
   bool active;
   lua_State* busy_co = nullptr;  // periodic tick coroutine in flight, or nullptr.
                                  // Skip-if-busy: never lap a still-parked tick.
+  uint64_t id = 0;      // what ces.every gave. Not `ref`: a later timer can get that again
 };
 std::vector<LuaTimer> g_timers;
+uint64_t g_timer_next_id = 1;
 
 // Cooperative scheduler. spawn() runs a function as a coroutine; sleep() (and,
 // later, yielding I/O) suspends a coroutine so the run loop services everyone
@@ -158,15 +160,16 @@ int lua_ces_every(lua_State* L) {
   int ref = luaL_ref(L, LUA_REGISTRYINDEX);
   uint64_t iv = lua_ms_to_us(ms);
   g_timers.push_back({timer_now_us() + iv, iv, ref, nullptr, true});
-  lua_pushinteger(L, ref);
+  g_timers.back().id = g_timer_next_id;
+  lua_pushnumber(L, static_cast<lua_Number>(g_timer_next_id++));
   return 1;
 }
 
 // ces.cancel(id) — stop a timer created by ces.every.
 int lua_ces_cancel(lua_State* L) {
-  int ref = static_cast<int>(luaL_checkinteger(L, 1));
+  const lua_Number id = luaL_checknumber(L, 1);
   for (auto& t : g_timers) {
-    if (t.ref == ref && t.active && t.resume_co == nullptr) {
+    if (t.active && t.resume_co == nullptr && static_cast<lua_Number>(t.id) == id) {
       t.active = false;
       luaL_unref(L, LUA_REGISTRYINDEX, t.ref);
       break;
