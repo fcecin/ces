@@ -1375,7 +1375,9 @@ CesServer::CesServer(const CesConfig& config)
   // request that the earlier run applied cannot apply again. This holds if the
   // clock at boot is not more than one drift behind the clock of the earlier
   // run. A ledger with no earlier run applied nothing, and has no cutoff.
-  if (cfg_.noncelessDelaySecs > 0 && !accounts_->getObjects().empty()) {
+  const bool earlierRun = !accounts_->getObjects().empty();
+  if (earlierRun) gossipCutoffUs_ = getMicrosSinceEpoch();
+  if (cfg_.noncelessDelaySecs > 0 && earlierRun) {
     noncelessCutoffUs_.store(getMicrosSinceEpoch() +
                              cfg_.noncelessDelaySecs * 1000000);
     LOGINFO << "nonceless requests stamped before the restart cutoff are "
@@ -7406,13 +7408,14 @@ void CesServer::handleGossip(const CesGossip& req, const SockAddr& addr,
     };
 
     // gossipSeen_ forgets. Then the time and the signature stop a copy, as for
-    // the other CES_NONCELESS requests.
+    // the other CES_NONCELESS requests. A restart forgets the signatures too, so a
+    // message from before the boot can be a copy that the earlier run charged.
     uint64_t sigHash = 0;
     std::memcpy(&sigHash, req.sig.data(), sizeof(sigHash));
     if (!gossipSeen_.get(mid).has_value()) {
       const uint64_t now = getMicrosSinceEpoch();
       if (req.time > now + DEDUP_FUTURE_DRIFT_US ||
-          req.time + DEDUP_WINDOW_US < now) {
+          req.time + DEDUP_WINDOW_US < now || req.time < gossipCutoffUs_) {
         reply(CES_ERROR_WRONG_NONCE, 0);
         return;
       }

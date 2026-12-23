@@ -2895,6 +2895,9 @@ private:
   // earlier run, because the record of seen signatures does not survive a
   // restart. 0 means no cutoff.
   std::atomic<uint64_t> noncelessCutoffUs_{0};
+  // The same for a gossip: the boot, when the ledger has an earlier run. A gossip
+  // carries little, so it does not wait for the drift of the clocks.
+  uint64_t gossipCutoffUs_ = 0;
 
   // Auto-nonce dedup table
   std::mutex dedupMutex_;

@@ -810,6 +810,60 @@ BOOST_AUTO_TEST_CASE(AGossipOfAPersonPaysTheFee) {
   bfs::remove_all(dir, ec);
 }
 
+// A restart forgets which gossips were charged. So a copy of one from before the boot
+// takes nothing, and a new gossip works at once.
+BOOST_AUTO_TEST_CASE(ACopyAfterARestartTakesNothing) {
+  blog::init();
+  auto dir = makeUniqueTempDir("ces_gossip_restart");
+  minx::Hash priv;
+  priv.fill(0x9F);
+  ces::KeyPair person;
+  const minx::Hash key = person.getPublicKeyAsHash();
+  uint8_t id = 0;
+  const auto signedGossip = [&](CesServer& srv) {
+    CesGossip g;
+    g.originId = key;
+    g.serverId = Account::getMapKey(srv._serverKeyPair().getPublicKeyAsHash());
+    g.reqNonce = CES_NONCELESS;
+    g.authorId = key;
+    g.msgId.fill(++id);
+    g.budget = 5000;
+    g.time = ces::getMicrosSinceEpoch();
+    g.msg = {'h', 'i'};
+    return g.toBytes(person);
+  };
+  const auto paid = [&](CesServer& srv, const minx::Bytes& packet) {
+    const int64_t before = srv._balanceOf(key);
+    srv.incomingMessage(
+      minx::SockAddr(boost::asio::ip::address_v6::loopback(), 40000),
+      minx::MinxMessage{0, 0, 0, packet});
+    srv._drainLogic();
+    return before - srv._balanceOf(key);
+  };
+
+  minx::Bytes old;
+  {
+    CesServer srv(makeGossipConfig(dir, priv, /*feeTx=*/1000));
+    BOOST_REQUIRE(srv.start(0) > 0);
+    srv._brr(key, 1'000'000);
+    srv._drainLogic();
+    old = signedGossip(srv);
+    BOOST_CHECK_EQUAL(paid(srv, old), 1000);
+    BOOST_CHECK_EQUAL(paid(srv, old), 0);
+    srv.stop();
+  }
+  {
+    CesServer srv(makeGossipConfig(dir, priv, /*feeTx=*/1000));
+    BOOST_REQUIRE(srv.start(0) > 0);
+    BOOST_REQUIRE(srv._accountExists(key));
+    BOOST_CHECK_EQUAL(paid(srv, old), 0);
+    BOOST_CHECK_EQUAL(paid(srv, signedGossip(srv)), 1000);
+    srv.stop();
+  }
+  boost::system::error_code ec;
+  bfs::remove_all(dir, ec);
+}
+
 // A banned peer gets no gossip, and so no credits for one.
 BOOST_AUTO_TEST_CASE(ABannedPeerGetsNoGossip) {
   blog::init();
