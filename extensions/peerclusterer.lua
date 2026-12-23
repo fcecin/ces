@@ -674,45 +674,96 @@ return M
 end
 
 __mods["conf"] = function()
--- conf - load an operator-deployed config file for an L2 extension from the file
--- store. Format: "key = value" lines; "#" starts a comment; blank and malformed
--- lines are ignored. load() returns a string->string table ({} if the file is
--- absent or file ops are unavailable, so a program always has working defaults);
--- num() and list() coerce a value. The same extension reads the same path in
--- production and under test; only the deployed file differs.
+-- conf.lua - zero-pattern config parser for key = value files in CES /s/.
 
 local M = {}
 
-function M.load(path)
+local function is_ws(b)
+  return b == 32 or b == 9 or b == 13 or b == 10
+end
+
+local function trim(s)
+  local i, j = 1, #s
+  while i <= j and is_ws(s:byte(i)) do i = i + 1 end
+  while j >= i and is_ws(s:byte(j)) do j = j - 1 end
+  if i > j then return "" end
+  if i == 1 and j == #s then return s end
+  return s:sub(i, j)
+end
+
+local function is_key(s)
+  local n = #s
+  if n == 0 then return false end
+  for i = 1, n do
+    local b = s:byte(i)
+    local ok = (b >= 48 and b <= 57) or (b >= 65 and b <= 90)
+      or (b >= 97 and b <= 122) or b == 95
+    if not ok then return false end
+  end
+  return true
+end
+
+function M.parse(data)
   local out = {}
-  if not ces.file_read or not ces.file_stat then return out end
-  -- READ rejects a range past EOF, so size the read to the file (stat first).
-  local st = ces.file_stat(path)
-  if not st or not st.size or st.size == 0 then return out end
-  local n = st.size < 65536 and st.size or 65536
-  local data = ces.file_read(path, 0, n)
-  if not data or data == "" then return out end
-  for line in (data .. "\n"):gmatch("(.-)\n") do
-    local s = line:gsub("#.*$", "")
-    local k, v = s:match("^%s*([%w_]+)%s*=%s*(.-)%s*$")
-    if k then out[k] = v end
+  if type(data) ~= "string" or data == "" then return out end
+  local len = #data
+  local pos = 1
+  while pos <= len do
+    local nl = data:find("\n", pos, true)
+    local line
+    if nl then
+      line = data:sub(pos, nl - 1)
+      pos = nl + 1
+    else
+      line = data:sub(pos, len)
+      pos = len + 1
+    end
+    local hash = line:find("#", 1, true)
+    if hash then line = line:sub(1, hash - 1) end
+    local eq = line:find("=", 1, true)
+    if eq then
+      local k = trim(line:sub(1, eq - 1))
+      if is_key(k) then
+        out[k] = trim(line:sub(eq + 1))
+      end
+    end
   end
   return out
 end
 
--- Numeric value of key k, or default.
+function M.load(path)
+  if not ces or not ces.file_read or not ces.file_stat then return {} end
+  local st = ces.file_stat(path)
+  if not st or not st.size or st.size == 0 then return {} end
+  local n = st.size < 65536 and st.size or 65536
+  local data = ces.file_read(path, 0, n)
+  if not data or data == "" then return {} end
+  return M.parse(data)
+end
+
 function M.num(t, k, default)
   local n = t[k] and tonumber(t[k])
   return n or default
 end
 
--- Comma-separated value of key k as a list of trimmed, non-empty strings ({}).
 function M.list(t, k)
   local out = {}
-  if t[k] then
-    for item in (t[k] .. ","):gmatch("%s*([^,]-)%s*,") do
-      if item ~= "" then out[#out + 1] = item end
+  local raw = t[k]
+  if type(raw) ~= "string" or raw == "" then return out end
+  local len = #raw
+  local pos = 1
+  while pos <= len do
+    local comma = raw:find(",", pos, true)
+    local part
+    if comma then
+      part = raw:sub(pos, comma - 1)
+      pos = comma + 1
+    else
+      part = raw:sub(pos, len)
+      pos = len + 1
     end
+    local item = trim(part)
+    if item ~= "" then out[#out + 1] = item end
   end
   return out
 end

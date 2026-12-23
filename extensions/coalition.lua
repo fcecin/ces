@@ -352,6 +352,15 @@ end
 local function bcast_members(S, payload)
   for _, m in ipairs(S) do if m ~= me then send_payload(m, payload) end end
 end
+-- Send my confirm to every other member of S (withhold_selective: to the first one only).
+local function bcast_confirm(S, payload)
+  for _, m in ipairs(S) do
+    if m ~= me then
+      send_payload(m, payload)
+      if opts.withhold_selective then return end
+    end
+  end
+end
 -- Relay a received attestation to my peers, skipping the immediate sender and self.
 local function relay(payload, from)
   for k in pairs(peer_set) do if k ~= me and k ~= from then send_payload(k, payload) end end
@@ -514,7 +523,9 @@ local function resend_committed(to)
   answered[to] = true
   ensure_coal_payloads()
   if coal and coal.vouch_payload then send_payload(to, coal.vouch_payload) end
-  if coal and coal.confirm_payload then send_payload(to, coal.confirm_payload) end
+  if coal and coal.confirm_payload and not opts.withhold_selective then
+    send_payload(to, coal.confirm_payload)
+  end
 end
 
 -- After recording a vouch or confirm: send CONFIRM once all vouches are held, and
@@ -553,11 +564,8 @@ local function advance()
       for _, m in ipairs(Slist) do
         if m ~= me then i = i + 1; send_payload(m, (i % 2 == 0) and att.confirm_payload or p2) end
       end
-    elseif opts.withhold_selective then
-      -- test-only: send my confirm to exactly one member; relay must carry it to the rest.
-      for _, m in ipairs(Slist) do if m ~= me then send_payload(m, att.confirm_payload); break end end
     else
-      bcast_members(Slist, att.confirm_payload)
+      bcast_confirm(Slist, att.confirm_payload)
     end
     if opts.frameup then
       -- test-only: forge a CONFIRM "from" the first other member, with a different vhash,
@@ -821,12 +829,7 @@ local function drive(mypubs)
     -- retransmit my cached signed attestations to paper over mesh loss (idempotent).
     if att.vouch_payload then bcast_members(att.S, att.vouch_payload) end
     if att.sent_confirm and att.confirm_payload then
-      if opts.withhold_selective then
-        -- stay selective on retransmit too, so relay is the only path to the others.
-        for _, m in ipairs(att.S) do if m ~= me then send_payload(m, att.confirm_payload); break end end
-      else
-        bcast_members(att.S, att.confirm_payload)
-      end
+      bcast_confirm(att.S, att.confirm_payload)
     end
     return
   end
@@ -1318,45 +1321,96 @@ return M
 end
 
 __mods["conf"] = function()
--- conf - load an operator-deployed config file for an L2 extension from the file
--- store. Format: "key = value" lines; "#" starts a comment; blank and malformed
--- lines are ignored. load() returns a string->string table ({} if the file is
--- absent or file ops are unavailable, so a program always has working defaults);
--- num() and list() coerce a value. The same extension reads the same path in
--- production and under test; only the deployed file differs.
+-- conf.lua - zero-pattern config parser for key = value files in CES /s/.
 
 local M = {}
 
-function M.load(path)
+local function is_ws(b)
+  return b == 32 or b == 9 or b == 13 or b == 10
+end
+
+local function trim(s)
+  local i, j = 1, #s
+  while i <= j and is_ws(s:byte(i)) do i = i + 1 end
+  while j >= i and is_ws(s:byte(j)) do j = j - 1 end
+  if i > j then return "" end
+  if i == 1 and j == #s then return s end
+  return s:sub(i, j)
+end
+
+local function is_key(s)
+  local n = #s
+  if n == 0 then return false end
+  for i = 1, n do
+    local b = s:byte(i)
+    local ok = (b >= 48 and b <= 57) or (b >= 65 and b <= 90)
+      or (b >= 97 and b <= 122) or b == 95
+    if not ok then return false end
+  end
+  return true
+end
+
+function M.parse(data)
   local out = {}
-  if not ces.file_read or not ces.file_stat then return out end
-  -- READ rejects a range past EOF, so size the read to the file (stat first).
-  local st = ces.file_stat(path)
-  if not st or not st.size or st.size == 0 then return out end
-  local n = st.size < 65536 and st.size or 65536
-  local data = ces.file_read(path, 0, n)
-  if not data or data == "" then return out end
-  for line in (data .. "\n"):gmatch("(.-)\n") do
-    local s = line:gsub("#.*$", "")
-    local k, v = s:match("^%s*([%w_]+)%s*=%s*(.-)%s*$")
-    if k then out[k] = v end
+  if type(data) ~= "string" or data == "" then return out end
+  local len = #data
+  local pos = 1
+  while pos <= len do
+    local nl = data:find("\n", pos, true)
+    local line
+    if nl then
+      line = data:sub(pos, nl - 1)
+      pos = nl + 1
+    else
+      line = data:sub(pos, len)
+      pos = len + 1
+    end
+    local hash = line:find("#", 1, true)
+    if hash then line = line:sub(1, hash - 1) end
+    local eq = line:find("=", 1, true)
+    if eq then
+      local k = trim(line:sub(1, eq - 1))
+      if is_key(k) then
+        out[k] = trim(line:sub(eq + 1))
+      end
+    end
   end
   return out
 end
 
--- Numeric value of key k, or default.
+function M.load(path)
+  if not ces or not ces.file_read or not ces.file_stat then return {} end
+  local st = ces.file_stat(path)
+  if not st or not st.size or st.size == 0 then return {} end
+  local n = st.size < 65536 and st.size or 65536
+  local data = ces.file_read(path, 0, n)
+  if not data or data == "" then return {} end
+  return M.parse(data)
+end
+
 function M.num(t, k, default)
   local n = t[k] and tonumber(t[k])
   return n or default
 end
 
--- Comma-separated value of key k as a list of trimmed, non-empty strings ({}).
 function M.list(t, k)
   local out = {}
-  if t[k] then
-    for item in (t[k] .. ","):gmatch("%s*([^,]-)%s*,") do
-      if item ~= "" then out[#out + 1] = item end
+  local raw = t[k]
+  if type(raw) ~= "string" or raw == "" then return out end
+  local len = #raw
+  local pos = 1
+  while pos <= len do
+    local comma = raw:find(",", pos, true)
+    local part
+    if comma then
+      part = raw:sub(pos, comma - 1)
+      pos = comma + 1
+    else
+      part = raw:sub(pos, len)
+      pos = len + 1
     end
+    local item = trim(part)
+    if item ~= "" then out[#out + 1] = item end
   end
   return out
 end
