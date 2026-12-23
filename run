@@ -12,6 +12,7 @@ BUILD_CONFIGS=(
     "relwithdebinfo"
     "release"
     "minsizerel"
+    "client"
 )
 
 # Check if the binary name is provided
