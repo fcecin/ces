@@ -111,7 +111,8 @@ constexpr uint64_t DEFAULT_MIN_ALIAS       = 131072;
 constexpr uint64_t DEFAULT_MAX_ALIAS       = 16777216;
 constexpr uint64_t DEFAULT_MIN_KEYNAME     = 131072;
 constexpr uint64_t DEFAULT_MAX_KEYNAME     = 16777216;
-constexpr uint8_t  DEFAULT_MIN_DIFF        = 10;
+// A solution at this difficulty pays for a new account (static_assert in server.cpp).
+constexpr uint8_t  DEFAULT_MIN_DIFF        = 11;
 constexpr uint64_t DEFAULT_POW_DELAY       = 0;
 // Seconds after the boot in which a ledger with an earlier run refuses each
 // CES_NONCELESS time (CesServer::noncelessCutoffUs_). Two future drifts: the

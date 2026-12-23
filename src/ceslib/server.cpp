@@ -221,6 +221,8 @@ constexpr uint64_t POW_QUEUE_REFRESH_SECS = 3;
 
 // PoW mining reward base: amount = (1 << (difficulty - 1)) * POW_REWARD_BASE.
 constexpr uint64_t POW_REWARD_BASE = 1000;
+static_assert((uint64_t{1} << (DEFAULT_MIN_DIFF - 1)) * POW_REWARD_BASE >= BASE_FEE_ACCOUNT,
+              "a solution at the default minimum difficulty must pay for a new account");
 // Ceiling on the difficulty used for the mint reward. (1<<(D-1))*POW_REWARD_BASE
 // must not overflow uint64 (and the shift must stay < 64). With base≈2^10, D=54
 // gives (1<<53)*1000 ≈ 9.0e18, well under 2^64; D≥56 overflows and D≥65
