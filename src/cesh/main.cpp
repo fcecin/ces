@@ -752,6 +752,10 @@ int ceshRun(int argc, char* argv[]) {
   cmd_dfg->add_option("remote", df_remote_arg, "Remote path")->required();
   cmd_dfg->add_option("local", df_local_arg,
                       "Local destination path ('-' or omit = stdout)");
+  uint64_t df_max_price_arg = std::numeric_limits<uint64_t>::max();
+  cmd_dfg->add_option("--max-price", df_max_price_arg,
+                      "Refuse a file that costs more for each KB, in raw units "
+                      "(1 credit = 100000000 raw)");
 
   auto* cmd_dfs = cmd_dfile->add_subcommand("stat", "Show file metadata");
   cmd_dfs->add_option("remote", df_remote_arg, "Remote path")->required();
@@ -2821,6 +2825,17 @@ int ceshRun(int argc, char* argv[]) {
           return 1;
         }
 
+        // The price that cesh shows holds for each read, because its owner can change
+        // it at any time. The owner pays no price, and in /s/ nobody does.
+        std::optional<uint64_t> maxPrice;
+        if (info.ownerPubkey != actorKey.getPublicKeyAsHash() && remote.rfind("/s/", 0) != 0) {
+          maxPrice = std::min(df_max_price_arg, info.pricePerKb);
+          if (info.pricePerKb > 0)
+            std::cerr << "This file costs " << info.pricePerKb
+                      << " raw for each KB (1 credit = 100000000 raw), and it has "
+                      << info.size / 1024 + (info.size % 1024 != 0) << " KB.\n";
+        }
+
         // To stdout (the data-pipe / cesweb form), write chunks as they arrive:
         // the file grows, so a watcher can stat it for live progress. On failure
         // exit nonzero so the caller discards its own partial.
@@ -2832,8 +2847,8 @@ int ceshRun(int argc, char* argv[]) {
                           std::cout.write(reinterpret_cast<const char*>(chunk.data()),
                                           static_cast<std::streamsize>(chunk.size()));
                           return static_cast<bool>(std::cout);
-                        })
-          : getDiskFileTo(cfc, remote, info.size, df_local_arg);
+                        }, maxPrice)
+          : getDiskFileTo(cfc, remote, info.size, df_local_arg, maxPrice);
         if (!got.ok()) {
           std::cerr << "Error: " << got.what
                     << (got.rc != CES_OK ? std::string(": ") + errorString(got.rc) : "") << "\n";

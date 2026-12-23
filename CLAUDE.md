@@ -237,7 +237,7 @@ Three-cost model:
 - `feeFileWrite`: per KB; drains `file_balance` at WRITE/APPEND.
 - `feeFileRead`: per KB; drains the reader's account (burned; even the owner pays).
 
-Plus `feeQuery` from the bound signer on every signed op. READ also pays the owner's `price_per_kb` into `file_balance` (waived for owner reads). CREATE has no per-byte cost (sparse). `/s/` is exempt and lives outside `cesFileStoreMaxBytes`.
+Plus `feeQuery` from the bound signer on every signed op. READ also pays the owner's `price_per_kb` into `file_balance` (waived for owner reads). A READ can carry a limit for that price, and above it the server answers `PRICE_TOO_HIGH` before any charge. `cesh file get` shows the price on stderr, and sends it as the limit of each READ, or `--max-price` when that is lower. CREATE has no per-byte cost (sparse). `/s/` is exempt and lives outside `cesFileStoreMaxBytes`.
 
 On-disk: paths mirror the filesystem under `cesFileStoreDir`. Each file is content at `<path>` plus a TOML sidecar at `<path>.sidecar.toml` (owner_pubkey, program_pubkey, program_privkey, price_per_kb, size, timestamps, the rent mark; written atomically). The `file_balance` is in the ledger, in the account of `program_pubkey`. The sidecar has the private key of that account, so nobody else may read the store directory. A global `.store.toml` holds `total_files`/`total_bytes`/`last_gc_us`, guarded by one process-wide mutex.
 

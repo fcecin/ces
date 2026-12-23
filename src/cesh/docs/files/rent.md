@@ -37,4 +37,5 @@ pays:
   `CES_ERROR_INSUFFICIENT_BALANCE` and takes nothing.
 - A reader pays a read fee per KB, and the owner's price per KB if the
   owner set one (`cesh file set-price`). The owner does not pay its own
-  price.
+  price. `cesh file get` shows the price before it pays (see
+  [File commands](commands.md)).

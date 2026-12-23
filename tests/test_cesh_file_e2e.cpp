@@ -326,6 +326,81 @@ BOOST_AUTO_TEST_CASE(OwnerReadDoesNotCreditFileBalance) {
   BOOST_CHECK_LE(balAfter, balBefore);
 }
 
+// `file get` shows a price that the reader pays, on stderr. --max-price refuses a
+// higher one before anything is paid.
+BOOST_AUTO_TEST_CASE(GetShowsThePriceAndTakesALimit) {
+  const std::string body = "paid content";
+  auto local = writeTempFile(tempDir, "shown.txt", body);
+  BOOST_REQUIRE_EQUAL(
+    runShell(cmd("file put " + local + " /p/shown.txt --deposit 5000000")).exitCode, 0);
+  auto balance = [&] {
+    return std::stoull(extractField(runShell(cmd("file stat /p/shown.txt")).out, "Balance"));
+  };
+  // With no price there is nothing to show, and each limit is high enough.
+  BOOST_CHECK_EQUAL(
+    runShell(cmdW(secondWalletHex, "file get /p/shown.txt --max-price 0")).out, body);
+
+  BOOST_REQUIRE_EQUAL(runShell(cmd("file set-price /p/shown.txt 500000")).exitCode, 0);
+  const uint64_t before = balance();
+  const std::string dst = (tempDir / "shown.out").string();
+  auto dear = runShell(cmdW(secondWalletHex, "file get /p/shown.txt " + dst + " --max-price 499999"));
+  BOOST_CHECK_EQUAL(dear.exitCode, 1);
+  assertContains(dear.out, "CES_ERROR_PRICE_TOO_HIGH");
+  BOOST_CHECK(!fs::exists(dst));
+  BOOST_CHECK_LE(balance(), before);   // a price that is paid goes there
+
+  auto fair = runShell(cmdW(secondWalletHex, "file get /p/shown.txt --max-price 500000") +
+                       " 2> shown.err");
+  BOOST_CHECK_EQUAL(fair.exitCode, 0);
+  BOOST_CHECK_EQUAL(fair.out, body);
+  assertContains(readFileStr((tempDir / "shown.err").string()), "500000 raw for each KB");
+
+  // The owner pays no price, and in /s/ nobody does.
+  BOOST_CHECK_EQUAL(runShell(cmd("file get /p/shown.txt --max-price 0")).out, body);
+  CesFileClient op;
+  op.setServerPubkey(server->_serverKeyPair().getPublicKeyAsHash());
+  CES_REQUIRE_OK(op.connect("localhost", rpcPort, server->_serverKeyPair()));
+  uint64_t bal = 0, cost = 0;
+  CES_REQUIRE_OK(op.create("/s/shown.txt", body.size(), /*pricePerKb=*/500000, 0, bal, cost));
+  CES_REQUIRE_OK(op.write("/s/shown.txt", 0, ces::Bytes(body.begin(), body.end()), bal));
+  op.disconnect();
+  BOOST_CHECK_EQUAL(
+    runShell(cmdW(secondWalletHex, "file get /s/shown.txt --max-price 0")).out, body);
+}
+
+// The price that `file get` showed holds. When the owner raises it before the next
+// read, the download ends and pays nothing more.
+BOOST_AUTO_TEST_CASE(TheShownPriceHolds) {
+  auto local = writeTempFile(tempDir, "held.txt", "paid content");
+  BOOST_REQUIRE_EQUAL(
+    runShell(cmd("file put " + local + " /p/held.txt --deposit 5000000")).exitCode, 0);
+  BOOST_REQUIRE_EQUAL(runShell(cmd("file set-price /p/held.txt 5")).exitCode, 0);
+  auto balance = [&] {
+    return std::stoull(extractField(runShell(cmd("file stat /p/held.txt")).out, "Balance"));
+  };
+
+  // cesh opens the pipe after it showed the price and before the first read. It
+  // waits there until somebody opens the other end.
+  const std::string pipe = (tempDir / "held.pipe").string();
+  BOOST_REQUIRE_EQUAL(::mkfifo(pipe.c_str(), 0600), 0);
+  ChildProcess get("env " + ceshCmd(serverPort, secondWalletHex, ceshBin) + " --rpc-port " +
+                     std::to_string(rpcPort) + " file get /p/held.txt " + pipe +
+                     " --max-price 900000",
+                   (tempDir / "held.log").string());
+  auto shown = [&] { return get.output().find("costs 5 raw") != std::string::npos; };
+  waitUntil([&] { return shown() || get.ended(); });
+  BOOST_REQUIRE_MESSAGE(shown(), get.output());
+
+  BOOST_REQUIRE_EQUAL(runShell(cmd("file set-price /p/held.txt 800000")).exitCode, 0);
+  const uint64_t before = balance();
+  const int otherEnd = ::open(pipe.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+  BOOST_REQUIRE_GE(otherEnd, 0);
+  BOOST_CHECK(waitUntil([&] { return get.ended(); }));
+  ::close(otherEnd);
+  assertContains(get.output(), "CES_ERROR_PRICE_TOO_HIGH");
+  BOOST_CHECK_LE(balance(), before);
+}
+
 BOOST_AUTO_TEST_CASE(RmRefundsAndRemoves) {
   auto local = writeTempFile(tempDir, "doomed.txt", "bye");
   auto r = runShell(cmd("file put " + local +

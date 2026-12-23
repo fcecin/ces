@@ -9,7 +9,7 @@ The file commands use the server's rpc port (see [Servers](../basics/servers.md)
 | Command | What it does | Who |
 | --- | --- | --- |
 | `cesh file put <local> <remote> [--deposit RAW]` | Upload a local file; `-` reads stdin. On an existing file, `--deposit` is added as a top-up | Owner |
-| `cesh file get <remote> [<local>]` | Download; no `<local>` or `-` writes to stdout | Anyone |
+| `cesh file get <remote> [<local>] [--max-price RAW]` | Download; no `<local>` or `-` writes to stdout. `--max-price` refuses a file that costs more per KB | Anyone |
 | `cesh file stat <remote>` | Owner, size, balance, price, times | Anyone |
 | `cesh file deposit <remote> <raw>` | Add credits to the file balance | Anyone |
 | `cesh file withdraw <remote> <raw>` | Take credits from the file balance | Owner |
@@ -23,6 +23,12 @@ The file commands use the server's rpc port (see [Servers](../basics/servers.md)
 run cesh. `file put` reads it and `file get` writes it. `file stat` and the
 other commands look only at the server: they cannot check a local file, and
 you do not need to check it first.
+
+The owner of a file can set a price per KB, and each other reader pays it.
+`file get` shows the price on stderr before it pays, and this price holds for
+the whole download. When the owner raises it in that time, the download ends
+with `CES_ERROR_PRICE_TOO_HIGH`, and the part that it read before stays paid.
+With `--max-price 0`, `file get` takes only a file with no price.
 
 `file put -` reads the content from stdin, which must be a pipe or a file,
 not a terminal. A file has at least 1 byte, so an empty input is an error.
