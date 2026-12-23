@@ -5117,19 +5117,25 @@ void dispatchHeadPut(std::shared_ptr<ReqCtx> ctx, ces::Bytes pre) {
   }
   ces::PublicKey signer = ctx->bound.boundPubkey;
   minx::Hash callerHash = signer.getHash();
-  uint32_t reqNonce = ctx->reqNonce;
   uint64_t sigHash = ctx->reqSigHash;
   int64_t errFee = static_cast<int64_t>(reqServer(ctx)->_config().getFeeError());
   auto body = std::make_shared<ces::Bytes>(payloadLen);
 
   boost::asio::async_read(
       *ctx->stream, boost::asio::buffer(*body),
-      [ctx, name, seqMs, deposit, targetBalance, sig, signer, callerHash, reqNonce, sigHash, errFee, body]
+      [ctx, name, seqMs, deposit, targetBalance, sig, signer, callerHash, sigHash, errFee, body]
       (const boost::system::error_code& ec, std::size_t) {
         if (ec) return;
+        // headPutCore writes and syncs the text before it charges. A copy pays nothing,
+        // and a wrong number pays nothing, so this verb takes no number.
+        bool copy = false;
+        reqServer(ctx)->_l2Transact([&](ces::LedgerTxn& t) {
+          copy = t.isReplay(sigHash);
+        });
+        if (copy) { sendErrorAndLoop(ctx, CES_ERROR_WRONG_NONCE); return; }
         HeadPutOutcome out = headPutCore(
             reqServer(ctx), name, seqMs, deposit, targetBalance, sig, *body,
-            callerHash, signerBilling(signer, reqNonce, sigHash, errFee));
+            callerHash, signerBilling(signer, CES_NONCELESS, sigHash, errFee));
         if (out.status != CES_OK) { sendErrorAndLoop(ctx, out.status); return; }
         ces::Bytes resp;
         ces::Buffer::put<uint8_t>(resp, out.updated ? uint8_t{1} : uint8_t{0});

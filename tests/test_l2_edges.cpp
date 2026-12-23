@@ -13,6 +13,7 @@
 #include <ces/l2/file_handler.h>
 #include <ces/cesplex/mux.h>
 #include <ces/cesplex/session.h>
+#include <ces/ramfilestore.h>
 #include <ces/server.h>
 
 #include <chrono>
@@ -233,6 +234,66 @@ BOOST_FIXTURE_TEST_CASE(ACopyOfAReadGetsNoData, L2EdgeFixture) {
   BOOST_CHECK(copy.empty());
   cpc.disconnect();
   fc.disconnect();
+}
+
+constexpr uint8_t kVerbHeadPut = 0x14;
+
+// The first part of a HEAD_PUT of the head "site" of a key.
+static ces::Bytes headRequest(const KeyPair& owner, uint32_t number, const std::string& text) {
+  const std::string pub = owner.getPublicKeyHexStr();
+  const std::string head = "/p/key/" + pub + "/site";
+  const uint64_t seq = getMicrosSinceEpoch() / 1000;
+  const minx::Hash sha = ces::sha256(reinterpret_cast<const uint8_t*>(text.data()), text.size());
+  const std::string canon = "CESH1|" + pub + "|site|" + std::to_string(seq) + "|" + minx::hashToString(sha);
+  const Signature sig = owner.signData(canon.data(), canon.size());
+  ces::Bytes pre;
+  ces::Buffer::put<uint32_t>(pre, number);
+  ces::Buffer::put<uint64_t>(pre, seq);
+  ces::Buffer::put<uint64_t>(pre, /*deposit=*/1'000'000'000ull);
+  ces::Buffer::put<uint64_t>(pre, /*targetBalance=*/0);
+  ces::Buffer::put<uint32_t>(pre, static_cast<uint32_t>(text.size()));
+  pre.insert(pre.end(), sig.begin(), sig.end());
+  ces::Buffer::put<uint16_t>(pre, static_cast<uint16_t>(head.size()));
+  pre.insert(pre.end(), head.begin(), head.end());
+  return pre;
+}
+
+// A copy of a HEAD_PUT pays nothing, so the server writes nothing for it. The head
+// is gone here, or the copy would find its own text.
+BOOST_FIXTURE_TEST_CASE(ACopyOfAHeadIsNotWritten, L2EdgeFixture) {
+  const std::string text = "version 1";
+  CesPlexClient cpc;
+  cpc.setServerPubkey(server->_serverKeyPair().getPublicKeyAsHash());
+  CES_REQUIRE_OK(cpc.connect("localhost", rpcPort, "/ces/file/1", ownerKey));
+  const auto env = cpc.buildEnvelope(kVerbHeadPut, headRequest(ownerKey, CES_NONCELESS, text));
+  auto send = [&] {
+    ces::Bytes resp, body;
+    return cpc.driveVerb(kVerbHeadPut, env, /*fixedPre=*/1 + 8 + 8, nullptr, nullptr,
+                         ces::Bytes(text.begin(), text.end()), resp, body);
+  };
+  CES_REQUIRE_OK(send());
+  fs::remove_all(fs::path(server->_config().cesFileStoreDir) / "p/key");
+  CES_CHECK_RC_EQ(send(), CES_ERROR_WRONG_NONCE);
+  CES_CHECK_RC_EQ(send(), CES_ERROR_WRONG_NONCE);   // the channel stays in step
+  cpc.disconnect();
+}
+
+// A wrong number costs nothing, and this verb writes before it charges. So it takes no
+// number, and each request pays.
+BOOST_FIXTURE_TEST_CASE(AHeadWithAWrongNumberPays, L2EdgeFixture) {
+  const std::string text = "version 1";
+  const minx::Hash owner = ownerKey.getPublicKeyAsHash();
+  CesPlexClient cpc;
+  cpc.setServerPubkey(server->_serverKeyPair().getPublicKeyAsHash());
+  CES_REQUIRE_OK(cpc.connect("localhost", rpcPort, "/ces/file/1", ownerKey));
+  const int64_t before = server->_balanceOf(owner);
+  ces::Bytes resp, body;
+  CES_CHECK_OK(cpc.driveVerb(kVerbHeadPut,
+                             cpc.buildEnvelope(kVerbHeadPut, headRequest(ownerKey, server->_nonceOf(owner) + 1000, text)),
+                             /*fixedPre=*/1 + 8 + 8, nullptr, nullptr,
+                             ces::Bytes(text.begin(), text.end()), resp, body));
+  BOOST_CHECK_LE(server->_balanceOf(owner), before - 1'000'000'000);
+  cpc.disconnect();
 }
 
 // A body that a client promises and does not send takes no memory of the server.
