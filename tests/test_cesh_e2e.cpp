@@ -2023,8 +2023,12 @@ BOOST_AUTO_TEST_CASE(CescoLiveSnapshot) {
     assertContains(r.out, "Snapshot");
   }
 
-  // Give the async forkSave a moment to complete
-  std::this_thread::sleep_for(std::chrono::milliseconds(500));
+  // The snapshot runs in processes of its own. The log says when they are done.
+  BOOST_CHECK(waitUntil([&] {
+    std::ifstream f(logPath);
+    const std::string log(std::istreambuf_iterator<char>(f), {});
+    return log.find("snapshot written") != std::string::npos;
+  }));
 
   // Verify snapshot files exist for accounts
   {

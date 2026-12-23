@@ -1832,6 +1832,7 @@ public:
 
 private:
   bool doSnapshot(const char* reason); // strand-only
+  void logSnapshotResults();           // strand-only
   void _brrInner(const minx::Hash& accountKey, int64_t amount);
   void _burnInner(const minx::Hash& accountKey, int64_t amount);
 

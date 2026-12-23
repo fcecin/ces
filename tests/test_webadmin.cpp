@@ -8,6 +8,7 @@
  */
 
 #include "test_common.h"
+#include "test_compute_wait.h"
 #include "test_http.h"
 
 #include <ces/l2/file_client.h>
@@ -20,6 +21,8 @@
 #include <climits>
 #include <cstdlib>
 #include <filesystem>
+#include <iomanip>
+#include <sstream>
 #include <utility>
 
 #include <sys/stat.h>
@@ -678,6 +681,25 @@ BOOST_AUTO_TEST_CASE(ApplyFeesSendsOnlyWhatChanged) {
 // operator.
 BOOST_AUTO_TEST_CASE(NoFrameForTheDashboard) {
   BOOST_CHECK(has(httpReq(port, "GET", "/").raw, "\r\nX-Frame-Options: DENY\r\n"));
+}
+
+// "Write snapshot now" only starts the processes that write. The log says for
+// how many tables it worked and for how many it did not.
+BOOST_AUTO_TEST_CASE(TheLogSaysHowASnapshotEnded) {
+  // Directories at the next names in the accounts table stand for a full disk.
+  const fs::path dir = fs::path(server->_config().dataDir) / "accounts";
+  for (int i = 1; i < 10; ++i) {
+    std::ostringstream name;
+    name << std::setw(20) << std::setfill('0') << i << ".snapshot";
+    if (!fs::exists(dir / name.str()))
+      fs::create_directories(dir / name.str() / "busy");
+  }
+  BOOST_CHECK(has(httpReq(port, "POST", "/api/snapshot", "").body, "Snapshot started"));
+  BOOST_CHECK(waitUntil([&] {
+    const std::string log = httpReq(port, "GET", "/api/logs?since=0").body;
+    return has(log, "snapshot failed") && has(log, "tables=1 ") &&
+           has(log, "snapshot written") && has(log, "tables=3 ");
+  }));
 }
 
 // Send, Mint and Burn are off while their request is open, so a second click

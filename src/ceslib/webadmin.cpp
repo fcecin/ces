@@ -2907,7 +2907,7 @@ R"DASH(  <!-- CONFIG -->
     <div class="section" style="flex:1;min-width:300px;margin:0">
       <h2>Maintenance <span class="sub">ledger snapshot</span></h2>
       <button class="ghost" onclick="snapshot()" id="snapBtn">Write snapshot now</button>
-      <p class="hint">Forks and writes a full ledger snapshot, compacting the event log.</p>
+      <p class="hint">Forks and writes a full ledger snapshot, compacting the event log. The Logs tab says when it is written, or if it fails.</p>
     </div>
     </div>
     <div class="section">

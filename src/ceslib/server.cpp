@@ -2195,6 +2195,27 @@ bool CesServer::doSnapshot(const char* reason) {
   return true;
 }
 
+void CesServer::logSnapshotResults() {
+  int written = 0, failed = 0;
+  const auto add = [&](auto& table) {
+    const auto r = table.takeSnapshotResults();
+    written += r.written;
+    failed += r.failed;
+  };
+  add(*accounts_);
+  add(*aliases_);
+  add(*keyNames_);
+  add(*assets_);
+  if (written > 0) {
+    LOGINFO << "snapshot written" << VAL("tables", written);
+  }
+  if (failed > 0) {
+    LOGERROR << "snapshot failed. Is the disk full? The old snapshot and the "
+                "event logs stay"
+             << VAL("tables", failed);
+  }
+}
+
 void CesServer::checkAutoSnapshot() {
   if (cfg_.maxLogBytes == 0)
     return;
@@ -5658,6 +5679,7 @@ void CesServer::metricsCompute() {
 
   // l1memac, l1memas: store sizes — must be read on logicStrand_.
   postLogic([this]() {
+    logSnapshotResults();
     if (cfg_.maxAcc > 0) {
       uint64_t sz = static_cast<uint64_t>(accounts_->getObjects().size());
       l1memacBp_.store(clampBp(sz * 10000ULL / cfg_.maxAcc));
@@ -6890,7 +6912,7 @@ void CesServer::liveSnapshot(std::function<void(bool ok, std::string msg)> cb) {
   postLogic( [this, cb]() {
     try {
       if (doSnapshot("cesco")) {
-        if (cb) cb(true, "Snapshot written.");
+        if (cb) cb(true, "Snapshot started. The log says when it is written, or if it fails.");
       } else {
         if (cb) cb(true, "Snapshot debounced (cooldown).");
       }
