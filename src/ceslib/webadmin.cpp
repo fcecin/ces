@@ -497,12 +497,16 @@ std::string buildPeers(CesServer& s) {
   appendMinerActivityJson(o, s);
   o << ",\"peers\":[";
   bool first = true;
+  size_t banned = 0;
   for (size_t i = 0; i < peers.size(); ++i) {
     const auto& p = peers[i];
     // A banned peer is a RAM-only tombstone; it is hidden everywhere else
-    // (ces.peers(), dial, bind), so omit it from the dashboard too. The maintenance
-    // pass removes it when the ban expires.
-    if (p.bannedUntil != 0 && minx::getSecsSinceEpoch() < p.bannedUntil) continue;
+    // (ces.peers(), dial, bind), so omit it from the dashboard too, and give only
+    // the number. The maintenance pass removes it when the ban expires.
+    if (p.bannedUntil != 0 && minx::getSecsSinceEpoch() < p.bannedUntil) {
+      ++banned;
+      continue;
+    }
     if (!first) o << ",";
     first = false;
     o << "{\"key\":" << jstr(hexOfHash(p.ckey))
@@ -528,7 +532,7 @@ std::string buildPeers(CesServer& s) {
       linked ? "up" : (p.rpcPort == 0 ? "none" : "down");
     o << ",\"rpcLink\":" << jstr(rpcLink) << "}";
   }
-  o << "]}";
+  o << "],\"banned\":" << banned << "}";
   return o.str();
 }
 

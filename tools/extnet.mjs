@@ -279,7 +279,7 @@ async function mon() {
     let npeers = '-', banned = '-', grief = '-';
     if (pe && pe.peers) {
       npeers = pe.peers.length;
-      banned = pe.peers.filter(p => p.banned).length;
+      banned = pe.banned;
       grief = pe.peers.reduce((a, p) => a + (p.grief || 0), 0);
     }
     rows.push(`n${String(node.i).padStart(2)} c${m.cl.of[node.i]} | ${String(state).padEnd(8)} m=${String(members).padEnd(3)} flt=${String(faults).padStart(3)} cmt=${String(commits).padStart(2)} pk=${String(npeers).padStart(2)} grf=${String(grief).padStart(3)} ban=${String(banned).padStart(2)} | ${(last || '').slice(0, 28)}`);

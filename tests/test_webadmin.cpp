@@ -795,4 +795,16 @@ BOOST_AUTO_TEST_CASE(OneClickMovesTheCreditsOneTime) {
   BOOST_CHECK(!has(page, "await post('/api/'+kind,"));
 }
 
+// A banned peer is not in the list, and the answer says how many there are.
+BOOST_AUTO_TEST_CASE(PeersGiveTheNumberOfBans) {
+  minx::Hash bad{};
+  bad.fill(0x53);
+  server->_upsertPeerForTest(bad, "peer-bad.example:53830", 100);
+  BOOST_CHECK(has(httpReq(port, "GET", "/api/peers").body, "\"banned\":0"));
+  server->banPeer(bad);
+  auto list = httpReq(port, "GET", "/api/peers");
+  BOOST_CHECK(has(list.body, "\"banned\":1"));
+  BOOST_CHECK(!has(list.body, "peer-bad.example"));
+}
+
 BOOST_AUTO_TEST_SUITE_END()
