@@ -103,7 +103,7 @@ its file must fit the server's input limit.
 server, as the program's own key (see [Other servers](servers.md)).
 `tc:think(prompt [, file])` returns the same values as `ces.think`, with no
 pieces. The program key's account on that server pays, so send it credit
-there first.
+there first. In a [service](services.md) it needs the tier `dedicated`.
 
 ```lua
 -- Asks the model of another server (memo: its host:port). The program key's

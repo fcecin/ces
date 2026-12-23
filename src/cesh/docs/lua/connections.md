@@ -120,7 +120,9 @@ does `compute_client:resolve(name)` for a `dedicated` service that runs.
 It returns a connection, or nil and an error. The replies come to the
 program's own `on_data`, so the program needs a listener. The key of the
 program pays on the other program's server for the connection, so it needs
-credit there. With none, the connection ends at once.
+credit there. With none, the connection ends at once. A
+[service](services.md) that dials needs the tier `dedicated`, and so does a
+service that is dialed this way.
 
 ```lua
 -- Dials another program of this server and sends it a line: memo is its pid.

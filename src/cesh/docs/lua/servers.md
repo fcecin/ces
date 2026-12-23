@@ -86,7 +86,7 @@ The compute handle:
 | `cc:resolve(target)` | Where a name leads now. A table: `path`, `is_service`, `state` (`"online"`, `"hibernated"` or `"offline"`), `pid` (0 when it does not run), `rpc_port` (its own port, or 0), `plex_port` (the rpc port of the server), and for a service `program_pubkey`. When the name leads to another server, `redirect` has the address. It starts nothing |
 
 In a service, the calls of this page need the tier `dedicated` (see
-[Compute](../compute.md)).
+[Services](services.md)).
 
 ## Call another program
 

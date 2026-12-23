@@ -11,6 +11,10 @@ is no `//` and no `&`, `|`, `~`, `<<` or `>>`. Use `math.floor(a / b)` and
 `bit.band`, `bit.bor`, `bit.bxor`, `bit.lshift` and `bit.rshift`. The API is
 the global table `ces`.
 
+These pages describe a program that you start with `cesh compute launch`. A
+[service](services.md) sleeps when nobody uses it. By default it has small
+limits, and it cannot reach other servers.
+
 ## The smallest program
 
 ```lua
@@ -80,3 +84,4 @@ name that lasts (see [Compute](../compute.md)).
 - [Keys and server facts](info.md): the program's keys, key names and facts about the server.
 - [Errors](errors.md): failed calls, `ces.err` and `ces.on_error`.
 - [Loadables](loadables.md): `ces.load` and VS1, screens for programs that people dial.
+- [Services](services.md): programs that keep their name, how they sleep and wake, and the limits of the two tiers.

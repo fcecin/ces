@@ -100,4 +100,5 @@ its own operations with that key.
 
 Programs are LuaJIT with `base`, `string`, `table`, `math` and `bit`. There is
 no `os`, `io`, `require`, `load` or `debug`. The API is the global `ces`. A
-program that serves must end with `ces.run()`.
+program that serves must end with `ces.run()`. A service sleeps when nobody uses
+it, and has small limits by default (see [Services](lua/services.md)).

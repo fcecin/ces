@@ -3359,6 +3359,52 @@ BOOST_AUTO_TEST_CASE(TheScoresOfTheManualComeBackAfterAnEmptyDay) {
   cc.disconnect();
 }
 
+// The table of `cesh man services` is right about the micro tier. The test takes the
+// calls that do not work there from the page.
+BOOST_AUTO_TEST_CASE(TheServicesPageKnowsTheMicroTier) {
+  std::ifstream f(std::string(CES_SOURCE_DIR) + "/src/cesh/docs/lua/services.md");
+  const std::string page((std::istreambuf_iterator<char>(f)), {});
+  auto says = [&](const std::string& s) { return page.find(s) != std::string::npos; };
+  BOOST_CHECK(says("| Memory | " + std::to_string(DEFAULT_COMPUTE_MICRO_MEM_MAX >> 20) +
+                   " MB | " + std::to_string(DEFAULT_COMPUTE_PROCESS_MEM_MAX >> 20) + " MB |"));
+  BOOST_CHECK(says("| " + std::to_string(DEFAULT_COMPUTE_MICRO_QUANTUM_MS) + " ms, and " +
+                   std::to_string(4 * DEFAULT_COMPUTE_MICRO_QUANTUM_MS) + " ms for the first"));
+  const size_t row = page.find("| `ces.ping`");
+  BOOST_REQUIRE(row != std::string::npos);
+  const std::string names = page.substr(row, page.find(" | ", row) - row);
+
+  uploadFile(alice, "/p/lacks.lua", R"lua(
+function on_l2call(names)
+  local n, works = 0, {}
+  for name in names:gmatch("`([%w_%.]+)`") do
+    local fn = _G
+    for part in name:gmatch("[^%.]+") do fn = fn[part] end
+    local v, why = fn("127.0.0.1:1", string.rep("k", 32), 1)
+    n = n + 1
+    if v ~= nil or not tostring(why):find("tier=dedicated", 1, true) then
+      works[#works + 1] = name
+    end
+  end
+  return n .. " [" .. table.concat(works, " ") .. "] " .. ces.rpc_port() .. " " .. tostring(coroutine)
+end
+ces.run()
+)lua");
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", rpcPort, alice));
+  CesComputeClient::ServiceCreateParams p;
+  p.path = "lacks@alice";
+  p.codePath = "/p/lacks.lua";
+  p.initialDeposit = 20'000'000;
+  p.autoStart = true;
+  CesComputeClient::ServiceCreateResult cr;
+  CES_REQUIRE_OK(cc.serviceCreate(p, cr));
+  BOOST_REQUIRE(server->computeHandler()->testInstanceOnWorker(cr.pid));
+  ces::Bytes rep;
+  CES_REQUIRE_OK(cc.callByName(p.path, 0, bytesOf(names), rep));
+  BOOST_CHECK_EQUAL(strOf(rep), "9 [] 0 nil");
+  cc.disconnect();
+}
+
 // The reply is the first string or number that on_l2call returns, on both tiers.
 BOOST_AUTO_TEST_CASE(TheReplyIsTheFirstValue) {
   uploadFile(alice, "/p/values.lua", R"lua(

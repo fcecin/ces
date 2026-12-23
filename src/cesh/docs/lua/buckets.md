@@ -28,7 +28,9 @@ hour", with no table that grows forever.
 - A full bucket refuses new entries. It does not drop old ones.
 - `get` and `put` wait for the server, and other calls run meanwhile. So two
   calls can both find that a key is not there. The example keeps them apart.
-- The buckets end with the program.
+- The buckets end with the program. A [service](services.md) ends each time that
+  it sleeps, so a visitor who waits for that gets the gift below again. There,
+  keep the times in `ces.kv`.
 
 ## One gift per hour
 

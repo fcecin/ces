@@ -16,6 +16,9 @@ order: 12
 | `ces.peer_info(addr, i)` | Entry `i` of the peer table of the server at `addr`: `{count, found, pubkey, address}` |
 | `ces.rpc_port()` | This program's own rpc port, where other programs dial it (see [Connections](connections.md)) |
 
+In a [service](services.md), `ces.ping` and `ces.peer_info` need the tier
+`dedicated`, and without it `ces.rpc_port()` is 0.
+
 ## Who is it
 
 A call gives the caller's key in `info.payer`, and a connection gives it in
