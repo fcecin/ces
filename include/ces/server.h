@@ -1985,11 +1985,13 @@ private:
                           uint64_t allowance, const ces::Bytes& input,
                           uint64_t time_us)> scheduleAliasFn;
 
-    // Invoked by VmHost::creditDest when a program's SYS_TRANSFER credits an
+    // Invoked by VmHost::creditDest when a transfer of a program credits an
     // account: lets executeVmRun record a deferred XFER_VM hook to fire after
     // the run commits (a program transfer cannot be gated; the hook is a
-    // watch). Empty = no hooks recorded.
-    std::function<void(const minx::Hash& dest, uint64_t amount)> creditHookFn;
+    // watch). `payer` is the account that the credits came from. Empty = no
+    // hooks recorded.
+    std::function<void(const HashPrefix& payer, const minx::Hash& dest,
+                       uint64_t amount)> creditHookFn;
 
     // true = real signature verification; false = always return false.
     bool enableVerifySig = false;

@@ -717,14 +717,14 @@ public:
   uint8_t transfer(const minx::Hash& dest, uint64_t amount) override {
     if (uint8_t rc = checkCredit(dest, amount); rc != CES_OK) return rc;
     if (uint8_t rc = debitCaller(amount); rc != CES_OK) return rc;
-    creditDest(dest, amount);
+    creditDest(caller_, dest, amount);
     return CES_OK;
   }
 
   uint8_t ownerTransfer(const minx::Hash& dest, uint64_t amount) override {
     if (uint8_t rc = checkCredit(dest, amount); rc != CES_OK) return rc;
     if (uint8_t rc = debitProgramOwner(amount); rc != CES_OK) return rc;
-    creditDest(dest, amount);
+    creditDest(programOwnerPrefix_, dest, amount);
     return CES_OK;
   }
 
@@ -1153,7 +1153,8 @@ private:
                         const ces::Bytes&, uint64_t)>    scheduleSink_;
   std::function<uint8_t(uint32_t, uint64_t, uint64_t,
                         const ces::Bytes&, uint64_t)>    scheduleAliasSink_;
-  std::function<void(const minx::Hash&, uint64_t)>      creditHookSink_;
+  std::function<void(const HashPrefix&, const minx::Hash&,
+                     uint64_t)>                          creditHookSink_;
   bool enableVerifySig_;
 
   // A run for later takes its budget from the account of the caller when it
@@ -1222,8 +1223,10 @@ private:
   }
 
   // Credit-side of any transfer. Both transfer (caller-as-source) and
-  // ownerTransfer (programOwner-as-source) credit through here.
-  void creditDest(const minx::Hash& dest, uint64_t amount) {
+  // ownerTransfer (programOwner-as-source) credit through here. `payer` is the
+  // source.
+  void creditDest(const HashPrefix& payer, const minx::Hash& dest,
+                  uint64_t amount) {
     HashPrefix destPrefix = Account::getMapKey(dest);
     maybeSaveAccount(destPrefix);
     auto destIt = server_.accounts_->find(destPrefix);
@@ -1234,7 +1237,7 @@ private:
       server_.accounts_->getObjects().emplace(destPrefix, newAcc);
     }
     // Record a deferred XFER_VM hook (fires as a watch after the run commits).
-    if (creditHookSink_) creditHookSink_(dest, amount);
+    if (creditHookSink_) creditHookSink_(payer, dest, amount);
   }
 
   // Debit programOwner's account directly. No allowance check — the owner
@@ -4782,12 +4785,17 @@ CesServer::VmRunResult CesServer::executeVmRun(const VmRunRequest& req) {
   setup.l2CallFn = [&](PendingL2Call p) {
     newL2Calls.push_back(std::make_shared<PendingL2Call>(std::move(p)));
   };
-  // A program's SYS_TRANSFER to a hooked account: record it to fire the dest's
-  // WATCH after this run commits (XFER_VM). Counterparty is this run's caller
-  // (the account whose program moved the credit).
-  setup.creditHookFn = [&](const minx::Hash& dest, uint64_t amount) {
-    if (creditFiresWatch(dest, amount))
-      deferredHooks.push_back({dest, req.callerKey, amount});
+  // A program's transfer to a hooked account: record it to fire the dest's WATCH
+  // after this run commits (XFER_VM). The counterparty is the account that paid.
+  // A program can name the dest by its first 8 bytes, so the keys come from the
+  // rows. Both exist: the transfer changed them just now.
+  setup.creditHookFn = [&](const HashPrefix& payer, const minx::Hash& dest,
+                           uint64_t amount) {
+    if (!creditFiresWatch(dest, amount)) return;
+    const auto keyOf = [&](const HashPrefix& id) {
+      return accounts_.get(id).data().getKey(id);
+    };
+    deferredHooks.push_back({keyOf(Account::getMapKey(dest)), keyOf(payer), amount});
   };
   // SYS_SCHEDULE: enqueue synchronously (so the program sees the real
   // QUEUE_FULL/OK rc) but record the enqueue in the undo log, so a later VM

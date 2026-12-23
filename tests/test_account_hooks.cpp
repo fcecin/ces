@@ -597,6 +597,47 @@ BOOST_AUTO_TEST_CASE(ProgramPaysTheGrantOfTheWatchesItStarts) {
   BOOST_CHECK_EQUAL(costOfRun() - plain, 10 * 36'000);   // the grant at the full price
 }
 
+// The watch of `recv` sends each payment back to the account that the event names:
+// the caller for SYS_TRANSFER, the owner of the program for SYS_OWNER_TRANSFER. So
+// the payer has the amount again, and the run costs only its gas.
+BOOST_AUTO_TEST_CASE(AProgramPaymentNamesTheAccountThatPaid) {
+  VmProgram back;
+  back.sysRefill({Imm(100'000)});
+  back.sysOwnerTransfer({Imm(CESVM_IO_INPUT), Ref(CESVM_IO_INPUT + 4)});
+  back.term();
+  installGate(back.buildBootBlock(), ALIAS_OP_HOOK_WATCH, /*ceiling=*/100'000);
+
+  KeyPair runner;
+  const minx::Hash runnerKey = runner.getPublicKeyAsHash();
+  const minx::Hash owner = send.getPublicKeyAsHash(), to = recv.getPublicKeyAsHash();
+  server->_brr(runnerKey, 10'000'000'000);
+  server->_drainLogic();
+
+  // `runner` runs a program of `send`, which pays the key in its input.
+  const auto payWith = [&](uint64_t syscall, size_t keyBytes, uint8_t progByte) {
+    VmProgram p;
+    Region dest = p.allocHash();
+    p.copyFromInput(dest, 0);
+    p.hostxv(syscall, {dest, Imm(kAbove)});
+    p.term();
+    minx::Hash prog;
+    prog.fill(progByte);
+    CES_REQUIRE_OK(server->createAsset(owner, Account::getMapKey(owner), prog,
+                                       p.buildBootBlock(), /*days=*/2, 0));
+    const int64_t ownerHad = bal(send), runnerHad = bal(runner);
+    BOOST_REQUIRE(server->_executeScheduledRunSync(
+      Account::getMapKey(runnerKey), prog, /*budget=*/1'000'000, /*allowance=*/kAbove,
+      ces::Bytes(to.begin(), to.begin() + keyBytes)));
+    BOOST_CHECK_EQUAL(bal(send), ownerHad);
+    BOOST_CHECK_LT(bal(runner), runnerHad);
+    BOOST_CHECK_GT(bal(runner), runnerHad - static_cast<int64_t>(kAbove));
+  };
+  payWith(SYS_TRANSFER, 32, 0x6C);
+  payWith(SYS_OWNER_TRANSFER, 32, 0x6D);
+  // SYS_READ_ASSET gives only 8 bytes of the owner. A payment to them runs the watch.
+  payWith(SYS_TRANSFER, 8, 0x6E);
+}
+
 // Only a signed request moves the nonce of an account. The gas of a hook and the
 // budget of a scheduled run do not, so a request that is on its way stays good.
 BOOST_AUTO_TEST_CASE(HookGasAndScheduledRunKeepTheNonce) {
