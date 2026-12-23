@@ -1284,6 +1284,17 @@ BOOST_AUTO_TEST_CASE(RegionAllocatorExhaustionThrows) {
   BOOST_CHECK_THROW(pgm.allocCell(), VmProgramError);
 }
 
+// A count near 2^64 (a size below 0) is too large too. It does not move the
+// cursor back over the cells of other regions.
+BOOST_AUTO_TEST_CASE(RegionAllocatorHugeCountThrows) {
+  VmProgram pgm;
+  (void)pgm.alloc(4);
+  BOOST_CHECK_THROW(pgm.alloc(UINT64_MAX), VmProgramError);
+  BOOST_CHECK_EQUAL(pgm.allocCell().cell, 20u);
+  pgm.setScratchBase(800);   // past the end of the range
+  BOOST_CHECK_THROW(pgm.allocCell(), VmProgramError);
+}
+
 // ---------------------------------------------------------------------------
 // 41g. Region implicitly converts to VmVal as Imm(cell). Encoding it
 //      as an OP_SET source produces the same bytes as Imm(cell).

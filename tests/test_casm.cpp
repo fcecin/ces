@@ -193,6 +193,8 @@ BOOST_AUTO_TEST_CASE(ErrorsCarryLineNumbers) {
   BOOST_CHECK_THROW(casmAssemble("set g0, bogus\n"), CasmError);
   // duplicate label
   BOOST_CHECK_THROW(casmAssemble("a:\na:\nterm\n"), CasmError);
+  // a size below 0
+  BOOST_CHECK_THROW(casmAssemble(".equ N 4\n.alloc buf N-5\nterm\n"), CasmError);
 }
 
 // Every shipped lang/examples/*.casm assembles - pins the demos against

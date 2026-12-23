@@ -170,6 +170,7 @@ BOOST_AUTO_TEST_CASE(RegionsStaticAndDynamicIndex) {
   BOOST_CHECK_EQUAL(r.outU64(), 16u);
 
   BOOST_CHECK_THROW(ceslCompile("let a[2]; a[2] = 1;"), CeslError);
+  BOOST_CHECK_THROW(ceslCompile("let a[-1];"), CeslError);
 }
 
 BOOST_AUTO_TEST_CASE(ConstFolding) {

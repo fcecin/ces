@@ -106,7 +106,9 @@ Region VmProgram::alloc(uint64_t count) {
   if (count == 0) {
     throw VmProgramError("vmprogram: alloc(0) is not allowed");
   }
-  if (scratchTop_ + count > CESVM_IO_INPUT_LEN) {
+  // No sum here: a count near 2^64 (a size below 0) would wrap it.
+  if (scratchTop_ > CESVM_IO_INPUT_LEN ||
+      count > CESVM_IO_INPUT_LEN - scratchTop_) {
     throw VmProgramError(
       "vmprogram: scratch region exhausted — requested " +
       std::to_string(count) + " cells at top=" +
