@@ -30,6 +30,7 @@
 
 #include <array>
 #include <chrono>
+#include <csignal>
 #include <cstdio>
 #include <cstring>
 #include <future>
@@ -393,6 +394,20 @@ BOOST_FIXTURE_TEST_CASE(InstanceCleanShutdownNoCrash, LuaRpcFixture) {
   });
   BOOST_REQUIRE_MESSAGE(reaped, "instance never exited / was reaped");
   BOOST_CHECK_EQUAL(server->computeHandler()->crashedCount(), 0u);
+}
+
+// A crash of the real runtime counts too. Its crash handler prints a trace and then
+// exits, so no signal ends the process.
+BOOST_FIXTURE_TEST_CASE(ACrashOfTheRuntimeIsCounted, LuaRpcFixture) {
+  const std::string path = "/h/" + ownerKey.getPublicKeyHexStr() + "/crash.bin";
+  deploy(path, "ces.conn.set_listener({ on_data = function(c, b) end })\nces.run()\n");
+  const uint64_t id = launch(path);
+  BOOST_REQUIRE(waitInstanceListening(*server, id));
+  const int osPid = server->computeHandler()->testInstanceOsPid(id);
+  BOOST_REQUIRE_GT(osPid, 0);
+  ::kill(osPid, SIGSEGV);
+  BOOST_REQUIRE(waitInstanceGone(*server, id));
+  BOOST_CHECK_EQUAL(server->computeHandler()->crashedCount(), 1u);
 }
 
 BOOST_FIXTURE_TEST_CASE(PeerMeshDeniedForUserProgram, LuaRpcFixture) {

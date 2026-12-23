@@ -1029,11 +1029,18 @@ void regenerateInstanceCatalog(ComputeHandler& H) {
   fh->writeServerFile("/s/instances.idx", idx);
 }
 
-// A dedicated child ended by a signal that the server did not send.
-void noteInstanceCrash(ComputeHandler& H, const Instance& inst, int status) {
+// The signal that ended a child, or 0. The crash handlers of ceslib print a trace and
+// exit with the number of the signal. cesluajitd itself exits with 0, 1 or 2.
+int crashSignal(int status) {
+  if (WIFSIGNALED(status)) return WTERMSIG(status);
+  const int code = WEXITSTATUS(status);
+  return code == SIGABRT || code == SIGSEGV ? code : 0;
+}
+
+void noteInstanceCrash(ComputeHandler& H, const Instance& inst, int signal) {
   ++H.crashedInstances_;
   LOGWARNING << "compute instance crashed" << VAR(inst.pid)
-             << " signal=" << WTERMSIG(status) << SVAR(inst.sourceName);
+             << " signal=" << signal << SVAR(inst.sourceName);
 }
 
 // Kill an instance by pid, remove from registries, clean up resources.
@@ -1132,8 +1139,8 @@ void killByPid(ComputeHandler& H, uint64_t pid) {
     // not to the tick. SIGKILL is the signal of this server.
     int status = 0;
     endProcess(H, inst->ospid, &status);
-    if (WIFSIGNALED(status) && WTERMSIG(status) != SIGKILL)
-      noteInstanceCrash(H, *inst, status);
+    if (const int sig = crashSignal(status); sig != 0 && sig != SIGKILL)
+      noteInstanceCrash(H, *inst, sig);
     teardownInstance(*inst);
   }
   releaseComputePort(H, inst->clientPort);
@@ -5096,8 +5103,8 @@ void supervisorTick(ComputeHandler& H, bool forceFlush = false) {
       int status = 0;
       pid_t r = ::waitpid(inst->ospid, &status, WNOHANG);
       if (r == inst->ospid) {
-        if (WIFSIGNALED(status)) {
-          noteInstanceCrash(H, *inst, status);
+        if (const int sig = crashSignal(status)) {
+          noteInstanceCrash(H, *inst, sig);
         } else {
           LOGDEBUG << "child exited" << VAR(pid) << VAR(status);
         }
