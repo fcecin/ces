@@ -1408,6 +1408,8 @@ ces::Bytes buildBootstrapBody(const Instance& inst,
   body.insert(body.end(), effectiveCode.begin(), effectiveCode.end());
   body.insert(body.end(), inst.codeSha256.begin(), inst.codeSha256.end());
   body.push_back(inst.isService ? 1 : 0);
+  if (inst.owner->hurryPrograms_ > 1)
+    ces::Buffer::put<uint16_t>(body, inst.owner->hurryPrograms_);
   return body;
 }
 

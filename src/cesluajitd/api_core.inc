@@ -41,6 +41,8 @@ std::string g_self_path;
 std::string g_code_path;
 uint8_t g_code_sha256[32] = {0};
 bool g_is_service = false;
+// How many times faster the own timers of this process run (testHurryPrograms).
+int g_hurry = 1;
 
 // The server's own ed25519 secret, delivered in the bootstrap ONLY to a /s/
 // (operator-write-only) instance on an ed25519 server; zero otherwise. Consumed
@@ -244,7 +246,7 @@ void luarpc_drop_slow(uint64_t id, std::shared_ptr<LuaRpcConn> c) {
   // shutdown() waits for the write in flight, and a reader that takes nothing never
   // ends that one. So close the stream in any case after the same time.
   auto timer = std::make_shared<boost::asio::steady_timer>(
-      *g_luarpc_io, ces::kRudpStreamCloseTimeout);
+      *g_luarpc_io, std::chrono::milliseconds(ces::kRudpStreamCloseTimeout) / g_hurry);
   timer->async_wait([timer, c](const boost::system::error_code&) { c->stream->close(); });
 }
 

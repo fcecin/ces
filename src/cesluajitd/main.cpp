@@ -251,7 +251,7 @@ int main(int argc, char** argv) {
 
   // Optional v2 bootstrap tail:
   //   [u16 self_path_len][self_path][u16 code_path_len][code_path]
-  //   [32B code_sha256][u8 is_service]
+  //   [32B code_sha256][u8 is_service][u16 hurry, only from a test]
   {
     size_t off = BS_HEADER + src_len;
     if (off + 2 <= bs.body.size()) {
@@ -268,6 +268,9 @@ int main(int argc, char** argv) {
           std::memcpy(g_code_sha256, bs.body.data() + off, 32);
           off += 32;
           g_is_service = bs.body[off] != 0;
+          off += 1;
+          if (off + 2 <= bs.body.size())
+            g_hurry = std::max<int>(1, get_u16(bs.body.data() + off));
         }
       }
     }

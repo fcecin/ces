@@ -372,6 +372,9 @@ public:
   void testSetWorkerStatsTimeout(std::chrono::microseconds t) {
     workerStatsTimeoutUs_ = static_cast<uint64_t>(t.count());
   }
+  // The own timers of each dedicated program process run `by` times faster, from
+  // the next launch on. Set it on the rpc strand.
+  void testHurryPrograms(uint16_t by) { hurryPrograms_ = by; }
   // The pause between two looks of a program at its watched panel, in ms (0 = its own).
   // The next watch frame carries it. Any thread.
   void testSetPanelCheckMs(uint32_t ms) { panelCheckMs_.store(ms); }
@@ -433,6 +436,7 @@ public:
   uint64_t watchdogRunUs_ = 0;
   uint64_t watchdogFromUs_ = 0;
   uint64_t workerStatsTimeoutUs_ = 10'000'000;
+  uint16_t hurryPrograms_ = 1;   // testHurryPrograms
   std::atomic<uint64_t> workerReports_{0};
   std::atomic<uint32_t> panelCheckMs_{0};   // testSetPanelCheckMs
   uint32_t workerReportMs_ = 500;

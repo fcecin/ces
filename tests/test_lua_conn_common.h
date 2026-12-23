@@ -60,6 +60,7 @@
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/write.hpp>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -69,6 +70,7 @@
 #include <future>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -76,12 +78,6 @@
 using namespace ces;
 
 namespace {
-
-uint64_t nowMicros() {
-  return static_cast<uint64_t>(
-    std::chrono::duration_cast<std::chrono::microseconds>(
-      std::chrono::system_clock::now().time_since_epoch()).count());
-}
 
 // All BE serialization goes through ces::Buffer (see ces/buffer.h).
 
@@ -119,14 +115,18 @@ public:
         .trustLoopback = true});
 
     rudpListener_.setMinx(minx_.get());
-    rudp_ = std::make_unique<minx::Rudp>(&rudpListener_);
+    // As CesPlexClient: with the clock, a write on a quiet channel leaves at once.
+    minx::RudpConfig rcfg{};
+    rcfg.baseTickInterval = std::chrono::milliseconds(1);
+    rcfg.clock = getMonotonicMicros;
+    rudp_ = std::make_unique<minx::Rudp>(&rudpListener_, rcfg);
 
     minx::MinxStdExtensions stdExt;
     stdExt.registerExtension(
       minx::Rudp::KEY_V0,
       [this](const minx::SockAddr& peer, uint64_t key,
              const minx::Bytes& payload) {
-        if (rudp_) rudp_->onPacket(peer, key, payload, nowMicros());
+        if (rudp_) rudp_->onPacket(peer, key, payload, getMonotonicMicros());
       });
     minx_->setExtensionHandler(std::move(stdExt).build());
 
@@ -169,8 +169,7 @@ public:
   // (and the underlying RudpStream via stream()).
   bool bind(uint16_t targetPort, const KeyPair& signer,
             ces::BindDigest& bindDigest,
-            std::chrono::milliseconds timeout =
-              std::chrono::seconds(3),
+            std::chrono::milliseconds timeout = kTestWaitLimit,
             const std::string& name = "/ces/lua/1") {
     currentPeer_ = minx::SockAddr(
       boost::asio::ip::address_v6::loopback(), targetPort);
@@ -183,7 +182,7 @@ public:
     auto cv = std::make_shared<std::condition_variable>();
 
     boost::asio::post(taskIO_, [this, signer, name, done, ok, got, mu, cv]() {
-      rudp_->tick(nowMicros());
+      rudp_->tick(getMonotonicMicros());
       stream_ = std::make_shared<minx::RudpStream>(
         taskIO_.get_executor());
       if (!rudp_->registerChannel(
@@ -215,15 +214,14 @@ public:
   // Returns how the bind ended (None if the endpoint took it).
   ces::BindError bindFor(uint16_t targetPort, const KeyPair& signer,
                          const std::string& name, const minx::Hash& serverKey,
-                         std::chrono::milliseconds timeout =
-                           std::chrono::seconds(3)) {
+                         std::chrono::milliseconds timeout = kTestWaitLimit) {
     currentPeer_ = minx::SockAddr(
       boost::asio::ip::address_v6::loopback(), targetPort);
     currentChannel_ = 1;
     auto result = std::make_shared<std::promise<ces::BindError>>();
     auto fut = result->get_future();
     boost::asio::post(taskIO_, [this, signer, name, serverKey, result]() {
-      rudp_->tick(nowMicros());
+      rudp_->tick(getMonotonicMicros());
       stream_ = std::make_shared<minx::RudpStream>(taskIO_.get_executor());
       if (!rudp_->registerChannel(currentPeer_, currentChannel_, stream_)) {
         result->set_value(ces::BindError::Unreachable);
@@ -237,7 +235,7 @@ public:
           ces::ServerHello signFor = hello;
           signFor.serverPubkey = serverKey;
           ces::asyncFinishBind(stream,
-            ces::buildBindRequest(name, nowMicros(), signer, signFor), hello,
+            ces::buildBindRequest(name, getMicrosSinceEpoch(), signer, signFor), hello,
             [result](ces::BindError e, ces::BindDigest) { result->set_value(e); });
         });
     });
@@ -257,8 +255,7 @@ public:
   AttachResult attach(const KeyPair& signer,
                       const ces::BindDigest& bindDigest,
                       uint64_t pid,
-                      std::chrono::milliseconds timeout =
-                        std::chrono::seconds(3)) {
+                      std::chrono::milliseconds timeout = kTestWaitLimit) {
     // Build preamble = [u64 pid].
     ces::Bytes preamble;
     ces::Buffer::put<uint64_t>(preamble, pid);
@@ -352,6 +349,52 @@ public:
   std::shared_ptr<minx::RudpStream> stream() const { return stream_; }
   boost::asio::io_context& taskIO() { return taskIO_; }
 
+  // The next bytes of the channel: at least `atLeast` and at most `atMost`, or
+  // none when the channel ends or `timeout` passes before. A read that runs out
+  // of time loses nothing: the bytes that come later are for the next one.
+  ces::Bytes read(std::size_t atLeast, std::size_t atMost,
+                  std::chrono::milliseconds timeout) {
+    const auto until = std::chrono::steady_clock::now() + timeout;
+    std::unique_lock<std::mutex> lk(inMu_);
+    want_ = atLeast;
+    while (in_.size() < atLeast && !ended_) {
+      if (!reading_) {
+        reading_ = true;
+        boost::asio::post(taskIO_, [this] { readMore(); });
+      }
+      if (inCv_.wait_until(lk, until) == std::cv_status::timeout) break;
+    }
+    if (in_.size() < atLeast) return {};
+    const auto end = in_.begin() + std::min(atMost, in_.size());
+    ces::Bytes out(in_.begin(), end);
+    in_.erase(in_.begin(), end);
+    return out;
+  }
+
+  // The channel ends, and gives no byte before that.
+  bool ends() {
+    if (!read(1, 1, kTestWaitLimit).empty()) return false;
+    std::lock_guard<std::mutex> lk(inMu_);
+    return ended_;
+  }
+
+  bool isOpen() {
+    return runSync(taskIO_.get_executor(), [this] { return stream_->is_open(); });
+  }
+
+  // The bytes that came and that no read took.
+  std::size_t unread() {
+    return runSync(taskIO_.get_executor(), [this] { return stream_->available(); });
+  }
+
+  // The transport counters of the channel, all 0 when it is gone.
+  minx::Rudp::TransportStats stats() {
+    return runSync(taskIO_.get_executor(), [this] {
+      return rudp_->transportStatsFor(currentPeer_, currentChannel_)
+        .value_or(minx::Rudp::TransportStats{});
+    });
+  }
+
   // Explicitly close the bound stream from the user side. Emits
   // HS_CLOSE so the server's read loop errors out promptly (instead
   // of waiting for RUDP's 60-second idle GC). Must be called before
@@ -370,12 +413,26 @@ private:
 
   void scheduleTick() {
     if (!tickTimer_ || !rudp_) return;
-    tickTimer_->expires_after(std::chrono::milliseconds(20));
+    tickTimer_->expires_after(std::chrono::milliseconds(10));
     tickTimer_->async_wait(
       [this](const boost::system::error_code& ec) {
         if (ec || !rudp_) return;
-        rudp_->tick(nowMicros());
+        rudp_->tick(getMonotonicMicros());
         scheduleTick();
+      });
+  }
+
+  // On taskIO_: read until `in_` has `want_` bytes or the channel ends.
+  void readMore() {
+    stream_->async_read_some(
+      boost::asio::buffer(piece_),
+      [this](const boost::system::error_code& ec, std::size_t n) {
+        std::lock_guard<std::mutex> lk(inMu_);
+        in_.insert(in_.end(), piece_.begin(), piece_.begin() + n);
+        ended_ = ec.failed();
+        reading_ = !ended_ && in_.size() < want_;
+        if (reading_) readMore();
+        inCv_.notify_all();
       });
   }
 
@@ -411,6 +468,15 @@ private:
   minx::SockAddr currentPeer_;
   uint32_t currentChannel_ = 0;
   std::shared_ptr<minx::RudpStream> stream_;
+
+  // What came and that `read` did not give yet.
+  std::mutex inMu_;
+  std::condition_variable inCv_;
+  ces::Bytes in_;
+  std::size_t want_ = 0;   // readMore goes on until `in_` has this many
+  bool reading_ = false;   // a read is armed
+  bool ended_ = false;
+  std::array<uint8_t, 16 * 1024> piece_{};
 };
 
 // ---------------------------------------------------------------------------
@@ -500,12 +566,23 @@ struct LuaConnFixture {
     cc.disconnect();
     return instId;
   }
+
+  // Call `pid` with a payment of 0. The reply of its on_l2call as text.
+  std::string callText(uint64_t pid, const std::string& memo) {
+    CesComputeClient cc;
+    cc.setServerPubkey(server->_serverKeyPair().getPublicKeyAsHash());
+    CES_REQUIRE_OK(cc.connect("localhost", rpcPort, ownerKey));
+    ces::Bytes reply;
+    CES_REQUIRE_OK(cc.call(pid, 0, ces::Bytes(memo.begin(), memo.end()), reply));
+    cc.disconnect();
+    return std::string(reply.begin(), reply.end());
+  }
 };
 
 // Async write/read helpers driven on the peer's taskIO.
 
 bool peerWrite(PlexLuaPeer& peer, const ces::Bytes& data,
-               std::chrono::milliseconds timeout = std::chrono::seconds(3)) {
+               std::chrono::milliseconds timeout = kTestWaitLimit) {
   auto done = std::make_shared<std::atomic<bool>>(false);
   auto ok = std::make_shared<std::atomic<bool>>(false);
   auto mu = std::make_shared<std::mutex>();
@@ -530,66 +607,31 @@ bool peerWrite(PlexLuaPeer& peer, const ces::Bytes& data,
   return ok->load();
 }
 
-bool peerReadExact(PlexLuaPeer& peer, ces::Bytes& out, std::size_t n,
-                   std::chrono::milliseconds timeout = std::chrono::seconds(3)) {
-  out.assign(n, 0);
-  auto done = std::make_shared<std::atomic<bool>>(false);
-  auto ok = std::make_shared<std::atomic<bool>>(false);
-  auto mu = std::make_shared<std::mutex>();
-  auto cv = std::make_shared<std::condition_variable>();
-  auto stream = peer.stream();
-  // Buffer pointer is stable for the duration of the wait, since out
-  // is not resized while async_read runs.
-  boost::asio::post(peer.taskIO(),
-    [stream, &out, n, done, ok, mu, cv]() {
-      boost::asio::async_read(
-        *stream, boost::asio::buffer(out.data(), n),
-        [done, ok, mu, cv]
-        (const boost::system::error_code& ec, std::size_t) {
-          if (!ec) ok->store(true);
-          {
-            std::lock_guard<std::mutex> lk(*mu);
-            done->store(true);
-          }
-          cv->notify_all();
-        });
-    });
-  std::unique_lock<std::mutex> lk(*mu);
-  cv->wait_for(lk, timeout, [&]() { return done->load(); });
-  return ok->load();
+// Write `data`, and wait until the other side has all of it.
+inline bool peerDeliver(PlexLuaPeer& peer, const ces::Bytes& data) {
+  const uint64_t sentBefore = peer.stats().txDataBytes;
+  return peerWrite(peer, data) && waitUntil([&] {
+    const auto s = peer.stats();
+    return s.bytesInFlight == 0 && s.txDataBytes >= sentBefore + data.size();
+  });
 }
 
-// Read whatever bytes are currently available (one async_read_some), up to
+// Read `n` bytes. False when the channel ends or `timeout` passes before.
+bool peerReadExact(PlexLuaPeer& peer, ces::Bytes& out, std::size_t n,
+                   std::chrono::milliseconds timeout = kTestWaitLimit) {
+  out = peer.read(n, n, timeout);
+  return out.size() == n;
+}
+
+// Read whatever bytes came, up to
 // maxN. Returns the count read (0 on timeout/error). Unlike peerReadExact it
 // does not block for a fixed length — used to drive a line-oriented reader
 // over a program that emits variable-length text (greeting + command replies).
 inline std::size_t peerReadSome(
     PlexLuaPeer& peer, ces::Bytes& out, std::size_t maxN,
     std::chrono::milliseconds timeout = std::chrono::seconds(3)) {
-  auto buf = std::make_shared<ces::Bytes>(maxN, 0);
-  auto done = std::make_shared<std::atomic<bool>>(false);
-  auto got = std::make_shared<std::atomic<std::size_t>>(0);
-  auto mu = std::make_shared<std::mutex>();
-  auto cv = std::make_shared<std::condition_variable>();
-  auto stream = peer.stream();
-  boost::asio::post(peer.taskIO(), [stream, buf, maxN, done, got, mu, cv]() {
-    stream->async_read_some(
-      boost::asio::buffer(buf->data(), maxN),
-      [buf, done, got, mu, cv]
-      (const boost::system::error_code& ec, std::size_t n) {
-        if (!ec) got->store(n);
-        {
-          std::lock_guard<std::mutex> lk(*mu);
-          done->store(true);
-        }
-        cv->notify_all();
-      });
-  });
-  std::unique_lock<std::mutex> lk(*mu);
-  cv->wait_for(lk, timeout, [&]() { return done->load(); });
-  std::size_t n = got->load();
-  out.assign(buf->begin(), buf->begin() + n);
-  return n;
+  out = peer.read(1, maxN, timeout);
+  return out.size();
 }
 
 // Line-buffered reader over a PlexLuaPeer in DATA mode. Accumulates raw bytes
@@ -601,38 +643,36 @@ struct PlexLineReader {
 
   explicit PlexLineReader(PlexLuaPeer& p) : peer(p) {}
 
-  // Next complete line (newline stripped), or "" on timeout.
-  std::string nextLine(std::chrono::milliseconds timeout =
-                         std::chrono::seconds(5)) {
-    using clk = std::chrono::steady_clock;
-    const auto deadline = clk::now() + timeout;
+  // Next complete line (newline stripped), or "" when the channel ends or
+  // `timeout` passes.
+  std::string nextLine(std::chrono::milliseconds timeout = kTestWaitLimit) {
+    return lineBefore(std::chrono::steady_clock::now() + timeout).value_or("");
+  }
+
+  // Read lines until one contains `needle`; return that line (or "" as
+  // nextLine). Lets a test skip the greeting and land on the reply it cares
+  // about.
+  std::string lineContaining(const std::string& needle,
+                             std::chrono::milliseconds timeout = kTestWaitLimit) {
+    const auto until = std::chrono::steady_clock::now() + timeout;
+    while (const auto line = lineBefore(until))
+      if (line->find(needle) != std::string::npos) return *line;
+    return "";
+  }
+
+private:
+  std::optional<std::string> lineBefore(std::chrono::steady_clock::time_point until) {
     for (;;) {
-      auto nl = buf.find('\n');
-      if (nl != std::string::npos) {
+      if (const auto nl = buf.find('\n'); nl != std::string::npos) {
         std::string line = buf.substr(0, nl);
         buf.erase(0, nl + 1);
         return line;
       }
-      if (clk::now() >= deadline) return "";
       ces::Bytes chunk;
-      std::size_t n = peerReadSome(peer, chunk, 4096,
-                                   std::chrono::milliseconds(500));
-      if (n) buf.append(reinterpret_cast<const char*>(chunk.data()), n);
-    }
-  }
-
-  // Read lines until one contains `needle`; return that line (or "" on
-  // timeout). Lets a test skip the greeting and land on the reply it cares
-  // about.
-  std::string lineContaining(const std::string& needle,
-                             std::chrono::milliseconds timeout =
-                               std::chrono::seconds(5)) {
-    using clk = std::chrono::steady_clock;
-    const auto deadline = clk::now() + timeout;
-    for (;;) {
-      std::string line = nextLine(timeout);
-      if (line.find(needle) != std::string::npos) return line;
-      if (line.empty() && clk::now() >= deadline) return "";
+      const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+        until - std::chrono::steady_clock::now());
+      if (peerReadSome(peer, chunk, 4096, left) == 0) return std::nullopt;
+      buf.append(chunk.begin(), chunk.end());
     }
   }
 };

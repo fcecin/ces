@@ -203,8 +203,7 @@ BOOST_AUTO_TEST_CASE(ProgramCloseTearsDownUserChannel) {
   BOOST_CHECK_EQUAL(std::string(got.begin(), got.end()), "bye");
 
   // Subsequent reads must fail — the channel is gone.
-  ces::Bytes after;
-  BOOST_CHECK(!peerReadExact(peer, after, 1, std::chrono::seconds(2)));
+  BOOST_CHECK(peer.ends());
 }
 
 struct SmallWindowLuaConnFixture : LuaConnFixture {
@@ -248,31 +247,21 @@ BOOST_FIXTURE_TEST_CASE(ProgramCloseDeliversEveryQueuedWrite, SmallWindowLuaConn
   BOOST_CHECK_EQUAL(std::string(got.end() - 3, got.end()), "END");
 }
 
-// Helper: poll a file's content via the file-handler client until it
-// reaches `expectedBytes` (up to `timeout`). Returns the final content.
-inline ces::Bytes pollFileContent(
-    LuaConnFixture& fx, const std::string& path,
-    std::size_t expectedBytes,
-    std::chrono::milliseconds timeout = std::chrono::seconds(5)) {
-  using clk = std::chrono::steady_clock;
-  const auto deadline = clk::now() + timeout;
+// Helper: a file's content via the file-handler client, once the file has
+// `expectedBytes`. Empty if it never gets them.
+inline ces::Bytes pollFileContent(LuaConnFixture& fx, const std::string& path,
+                                  std::size_t expectedBytes) {
   CesFileClient fc;
   fc.setServerPubkey(fx.server->_serverKeyPair().getPublicKeyAsHash());
   CES_REQUIRE_OK(fc.connect("localhost", fx.rpcPort, fx.ownerKey));
   ces::Bytes data;
-  while (clk::now() < deadline) {
+  waitUntil([&] {
     CesFileClient::StatInfo info;
-    if (fc.stat(path, info) == CES_OK && info.size >= expectedBytes) {
-      minx::Hash _h{};
-      uint8_t rc = fc.read(path, /*offset=*/0,
-                           static_cast<uint32_t>(info.size), data, _h);
-      if (rc == CES_OK) {
-        fc.disconnect();
-        return data;
-      }
-    }
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-  }
+    minx::Hash hash{};
+    return fc.stat(path, info) == CES_OK && info.size >= expectedBytes &&
+           fc.read(path, /*offset=*/0, static_cast<uint32_t>(info.size), data,
+                   hash) == CES_OK;
+  });
   fc.disconnect();
   return data;
 }
@@ -295,19 +284,16 @@ BOOST_AUTO_TEST_CASE(OnCloseFiresOnUserClose) {
   BOOST_REQUIRE(instId > 0);
   BOOST_REQUIRE(waitInstanceListening(*server, instId));
 
-  {
-    PlexLuaPeer peer;
-    BOOST_REQUIRE(peer.start() != 0);
-    ces::BindDigest bindDigest{};
-    BOOST_REQUIRE(peer.bind(rpcPort, userKey, bindDigest));
-    auto r = peer.attach(userKey, bindDigest, instId);
-    CES_REQUIRE_RC_EQ(r.status, CES_OK);
-    // Explicit close emits HS_CLOSE so the server's dataReadLoop
-    // errors out immediately (instead of waiting for RUDP idle GC),
-    // which fires computeSendConnClosed → on_close in the program.
-    peer.closeStream();
-    std::this_thread::sleep_for(std::chrono::milliseconds(200));
-  }
+  PlexLuaPeer peer;
+  BOOST_REQUIRE(peer.start() != 0);
+  ces::BindDigest bindDigest{};
+  BOOST_REQUIRE(peer.bind(rpcPort, userKey, bindDigest));
+  auto r = peer.attach(userKey, bindDigest, instId);
+  CES_REQUIRE_RC_EQ(r.status, CES_OK);
+  // Explicit close emits HS_CLOSE so the server's dataReadLoop
+  // errors out immediately (instead of waiting for RUDP idle GC),
+  // which fires computeSendConnClosed → on_close in the program.
+  peer.closeStream();
 
   auto data = pollFileContent(*this, logPath,
                               /*expectedBytes=*/1024 + 6);
@@ -348,9 +334,8 @@ BOOST_AUTO_TEST_CASE(InstanceDyingCascadesToUser) {
     cc.disconnect();
   }
 
-  // The user's stream must error within a reasonable window.
-  ces::Bytes after;
-  BOOST_CHECK(!peerReadExact(peer, after, 1, std::chrono::seconds(3)));
+  // The user's stream ends.
+  BOOST_CHECK(peer.ends());
 }
 
 // Two independent ATTACHes from the same user → distinct conn_ids,
@@ -460,7 +445,7 @@ BOOST_AUTO_TEST_CASE(AttachUnknownInstance) {
 }
 
 // Bad sig on ATTACH → handler silently tears down the channel without
-// replying. The user side observes timeout (no reply byte), confirming
+// replying. The user side sees the end and no reply byte, confirming
 // the verifyPerOp path on the server actually rejects forged sigs and
 // drops the channel instead of admitting it.
 BOOST_AUTO_TEST_CASE(AttachBadSigDropsChannel) {
@@ -489,10 +474,8 @@ BOOST_AUTO_TEST_CASE(AttachBadSigDropsChannel) {
   wire.insert(wire.end(), badSig.begin(), badSig.end());
 
   BOOST_REQUIRE(peerWrite(peer, wire));
-  // No reply: the handler tears down silently. Reading any byte
-  // within 1 s must fail.
-  ces::Bytes out;
-  BOOST_CHECK(!peerReadExact(peer, out, 1, std::chrono::seconds(1)));
+  // No reply: the handler tears down silently.
+  BOOST_CHECK(peer.ends());
 }
 
 // set_listener(nil) flips the per-instance accept gate OFF. New
@@ -513,8 +496,10 @@ BOOST_AUTO_TEST_CASE(SetListenerNilFlipsGateOff) {
     "    else\n"
     "      conn:write(data)\n"
     "    end\n"
+    "    kept = conn\n"
     "  end,\n"
     "})\n"
+    "function on_l2call(memo) kept:write(memo) return 'sent' end\n"
     "ces.conn.run()\n";
   uploadScript(scriptPath, src);
   uint64_t instId = launchScript(scriptPath);
@@ -550,9 +535,12 @@ BOOST_AUTO_TEST_CASE(SetListenerNilFlipsGateOff) {
 
   // Existing conn is alive but silent — write succeeds, but no
   // callback fires (listener registry slot is nil), so no echo.
-  BOOST_REQUIRE(peerWrite(p1, {'!', '!'}));
+  BOOST_REQUIRE(peerDeliver(p1, {'!', '!'}));
+  // The call comes behind them, so an echo would come before its answer.
+  BOOST_REQUIRE_EQUAL(callText(instId, "later"), "sent");
   ces::Bytes g3;
-  BOOST_CHECK(!peerReadExact(p1, g3, 2, std::chrono::seconds(1)));
+  BOOST_REQUIRE(peerReadExact(p1, g3, 5));
+  BOOST_CHECK_EQUAL(std::string(g3.begin(), g3.end()), "later");
 }
 
 // The compute payout at a factor of 2, and no supervisor tick in the test, so
@@ -652,10 +640,10 @@ BOOST_FIXTURE_TEST_CASE(ADirectDialPaysAtTheCloseAndPaysTheProgram, PayoutLuaCon
   PlexLuaPeer peer;
   BOOST_REQUIRE(peer.start() != 0);
   ces::BindDigest bindDigest{};
-  BOOST_REQUIRE(peer.bind(childPort, caller, bindDigest, std::chrono::seconds(3), "/ces/luarpc/1"));
+  BOOST_REQUIRE(peer.bind(childPort, caller, bindDigest, kTestWaitLimit, "/ces/luarpc/1"));
   BOOST_REQUIRE(peerWrite(peer, ces::Bytes(4096, 'x')));
   ces::Bytes got;
-  BOOST_REQUIRE(peerReadExact(peer, got, 4096, std::chrono::seconds(10)));
+  BOOST_REQUIRE(peerReadExact(peer, got, 4096));
   peer.closeStream();
   // The bill and the payout land in one logic task, so once the caller paid,
   // the program's balance is final.
@@ -832,14 +820,17 @@ ces.run()
     return std::stoull(line);
   };
 
-  peerWrite(flood, ces::Bytes(8'000'000, '?'));   // with the fix it does not end
+  // All of the flood is at the server. When the server reads it, the program gets
+  // more of it before each question, and `got` stays the same only at the end.
+  constexpr std::size_t kFlood = 2'000'000;   // fits into the window of the server
+  BOOST_REQUIRE(peerDeliver(flood, ces::Bytes(kFlood, '?')));
   uint64_t before = 0, now = got();
-  for (int i = 0; i < 40 && (now == 0 || now != before); ++i) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+  while (now != before) {
     before = now;
     now = got();
   }
-  BOOST_CHECK_LT(now, 4'000'000u);
+  BOOST_CHECK_GT(now, 0u);
+  BOOST_CHECK_LT(now, kFlood / 2);
   flood.closeStream();
   ask.closeStream();
 }
@@ -883,6 +874,7 @@ BOOST_FIXTURE_TEST_CASE(AVisitorThatReadsNothingIsDropped, SmallBudgetLuaConnFix
   const auto log = pollFileContent(*this, logPath, 1024 + 6);
   BOOST_REQUIRE_GE(log.size(), 1024u + 6u);
   BOOST_CHECK_EQUAL(std::string(log.end() - 6, log.end()), "closed");
+  BOOST_CHECK(waitUntil([&] { return !deaf.isOpen(); }));
 
   BOOST_REQUIRE(peerWrite(other, ces::Bytes{'p', 'i', 'n', 'g'}));
   ces::Bytes got;
@@ -895,14 +887,18 @@ BOOST_FIXTURE_TEST_CASE(AVisitorThatReadsNothingIsDropped, SmallBudgetLuaConnFix
 BOOST_FIXTURE_TEST_CASE(ADirectCallerWhoTakesNothingIsDropped, PayoutLuaConnFixture) {
   const std::string path = "/h/" + ownerKey.getPublicKeyHexStr() + "/direct_flood.lua";
   uploadScript(path,
-    "local mb = string.rep('x', 1048576)\n"
+    "local mb, go = string.rep('x', 1048576), ces.chan()\n"
     "ces.conn.set_listener({ on_data = function(conn, data)\n"
+    "  if data == 'more' then go:send(true) return end\n"
     "  if data ~= 'flood' then conn:write(data) return end\n"
     "  for _ = 1, 7 do conn:write(mb) end\n"
-    "  ces.sleep(700)\n"              // now a write waits for the caller
+    "  go:recv(60000)\n"              // until a write waits for the caller
     "  for _ = 1, 7 do conn:write(mb) end\n"
     "end })\n"
     "ces.run()\n");
+  // The program gives the caller 3 s to take the last bytes. Here it is 60 ms.
+  runSync(server->_rpcTaskIOExecutor(),
+          [&] { server->computeHandler()->testHurryPrograms(50); });
   const uint64_t instId = launchScript(path);
   BOOST_REQUIRE(waitInstanceListening(*server, instId));
   const uint16_t port = server->computeHandler()->testInstanceRpcPort(instId);
@@ -912,19 +908,21 @@ BOOST_FIXTURE_TEST_CASE(ADirectCallerWhoTakesNothingIsDropped, PayoutLuaConnFixt
   ces::BindDigest d1{}, d2{};
   BOOST_REQUIRE(deaf.start() != 0);
   BOOST_REQUIRE(other.start() != 0);
-  BOOST_REQUIRE(deaf.bind(port, userKey, d1, std::chrono::seconds(3), "/ces/luarpc/1"));
-  BOOST_REQUIRE(other.bind(port, userKey, d2, std::chrono::seconds(3), "/ces/luarpc/1"));
+  BOOST_REQUIRE(deaf.bind(port, userKey, d1, kTestWaitLimit, "/ces/luarpc/1"));
+  BOOST_REQUIRE(other.bind(port, userKey, d2, kTestWaitLimit, "/ces/luarpc/1"));
 
   BOOST_REQUIRE(peerWrite(deaf, ces::Bytes{'f', 'l', 'o', 'o', 'd'}));
-  // Nobody reads from `deaf`. Its stream sees the end of the channel by itself.
-  BOOST_CHECK(waitUntil([&] {
-    return runSync(deaf.taskIO().get_executor(),
-                   [&] { return !deaf.stream()->is_open(); });
-  }, std::chrono::seconds(20)));
+  // Nobody reads from `deaf`. With its window full, the write in flight cannot end.
+  const std::size_t window = minx::RudpConfig{}.maxReorderBytesPerChannel;
+  BOOST_REQUIRE(waitUntil(
+    [&] { return deaf.unread() + minx::Rudp::MAX_MESSAGE_SIZE > window; }));
+  BOOST_REQUIRE(peerWrite(other, ces::Bytes{'m', 'o', 'r', 'e'}));
+  // Its stream sees the end of the channel by itself.
+  BOOST_CHECK(waitUntil([&] { return !deaf.isOpen(); }, std::chrono::seconds(20)));
 
   BOOST_REQUIRE(peerWrite(other, ces::Bytes{'p', 'i', 'n', 'g'}));
   ces::Bytes got;
-  BOOST_REQUIRE(peerReadExact(other, got, 4, std::chrono::seconds(10)));
+  BOOST_REQUIRE(peerReadExact(other, got, 4));
   BOOST_CHECK_EQUAL(std::string(got.begin(), got.end()), "ping");
 }
 
@@ -963,15 +961,15 @@ BOOST_FIXTURE_TEST_CASE(AProgramThatEndsDeliversEveryQueuedWrite, SmallWindowLua
   BOOST_CHECK(waitInstanceGone(*server, instId));
 
   // The connection ends after the reply.
-  ces::Bytes after;
-  BOOST_CHECK(!peerReadExact(peer, after, 1, std::chrono::seconds(5)));
+  BOOST_CHECK(peer.ends());
 }
 
 // A direct dial keeps a service awake, as an ATTACH does. The service goes to
 // sleep after the connection ends.
 BOOST_FIXTURE_TEST_CASE(ADirectDialKeepsAServiceAwake, PayoutLuaConnFixture) {
   const std::string home = "/h/" + ownerKey.getPublicKeyHexStr();
-  uploadScript(home + "/awake.lua", kEcho);
+  uploadScript(home + "/awake.lua",
+               std::string("function on_l2call() return 'up' end\n") + kEcho);
 
   CesComputeClient cc;
   cc.setServerPubkey(server->_serverKeyPair().getPublicKeyAsHash());
@@ -981,7 +979,6 @@ BOOST_FIXTURE_TEST_CASE(ADirectDialKeepsAServiceAwake, PayoutLuaConnFixture) {
   p.codePath = home + "/awake.lua";
   p.initialDeposit = 100'000'000;
   p.tier = static_cast<uint8_t>(ServiceTier::Dedicated);
-  p.idleSleepS = 3;
   p.autoStart = true;
   CesComputeClient::ServiceCreateResult r;
   CES_REQUIRE_OK(cc.serviceCreate(p, r));
@@ -994,17 +991,25 @@ BOOST_FIXTURE_TEST_CASE(ADirectDialKeepsAServiceAwake, PayoutLuaConnFixture) {
   PlexLuaPeer peer;
   BOOST_REQUIRE(peer.start() != 0);
   ces::BindDigest digest{};
-  BOOST_REQUIRE(peer.bind(port, userKey, digest, std::chrono::seconds(3), "/ces/luarpc/1"));
-  // Well past the idle time and the 1 s cadence of its check.
-  for (int i = 0; i < 8; ++i) {
-    std::this_thread::sleep_for(std::chrono::seconds(1));
-    BOOST_REQUIRE(peerWrite(peer, ces::Bytes(16, 'x')));
+  BOOST_REQUIRE(peer.bind(port, userKey, digest, kTestWaitLimit, "/ces/luarpc/1"));
+  const auto echoes = [&] {
     ces::Bytes got;
-    BOOST_REQUIRE_MESSAGE(peerReadExact(peer, got, 16, std::chrono::seconds(5)),
-                          "the service slept under a direct dial, round " << i);
-  }
+    return peerWrite(peer, ces::Bytes(16, 'x')) && peerReadExact(peer, got, 16);
+  };
+  BOOST_REQUIRE(echoes());
+  // The program tells the server of the dial before it answers this call.
+  BOOST_REQUIRE_EQUAL(callText(r.pid, ""), "up");
+
+  // Its idle time is over. Is it still there?
+  const auto staysAwake = [&] {
+    server->computeHandler()->testMakeIdle(r.pid);
+    return runSync(server->_rpcTaskIOExecutor(),
+                   [&] { return server->computeHandler()->instanceExists(r.pid); });
+  };
+  BOOST_REQUIRE_MESSAGE(staysAwake(), "the service slept under a direct dial");
+  BOOST_CHECK(echoes());
   peer.closeStream();
-  BOOST_CHECK(waitInstanceGone(*server, r.pid));
+  BOOST_CHECK(waitUntil([&] { return !staysAwake(); }));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

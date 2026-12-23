@@ -139,6 +139,15 @@ struct LuaRpcFixture {
     return id;
   }
 
+  // Launch a program that listens. Its endpoint is open when this gives its rpc port.
+  uint16_t launchListener(const std::string& path) {
+    const uint64_t pid = launch(path);
+    BOOST_REQUIRE(waitInstanceListening(*server, pid));
+    const uint16_t port = server->computeHandler()->testInstanceRpcPort(pid);
+    BOOST_REQUIRE_MESSAGE(port != 0, "the program got no rpc port: " + path);
+    return port;
+  }
+
   // Call `pid` with a payment of 0. The reply of its on_l2call as text.
   std::string callText(uint64_t pid, const std::string& memo) {
     CesComputeClient cc;
@@ -203,14 +212,9 @@ BOOST_FIXTURE_TEST_CASE(ProgramToProgramEcho, LuaRpcFixture) {
     "ces.conn.set_listener({ on_data = function(c, b) c:write(b) end })\n"
     "ces.conn.run()\n";
   const auto serverPk = deploy(serverPath, serverSrc);
-  const uint64_t serverId = launch(serverPath);
 
-  // 2. The server's rpc port (server-side allocation is immediate); then a
-  //    grace period for the child to actually bind its endpoint.
-  uint16_t serverRpc = 0;
-  waitUntil([&] { serverRpc = server->computeHandler()->testInstanceRpcPort(serverId); return serverRpc != 0; });
-  BOOST_REQUIRE_MESSAGE(serverRpc != 0, "echo server got no rpc port");
-  std::this_thread::sleep_for(std::chrono::seconds(2));  // endpoint bind
+  // 2. The server's rpc port, once the child has its endpoint open.
+  const uint16_t serverRpc = launchListener(serverPath);
 
   // 3. Client program: dial the server, write PINGPONG, and on receiving the
   //    echo back transfer 7 to the beacon.
@@ -248,11 +252,7 @@ BOOST_FIXTURE_TEST_CASE(DirectCloseDeliversEveryQueuedWrite, LuaRpcFixture) {
     "end })\n"
     "ces.conn.run()\n";
   const auto serverPk = deploy(serverPath, serverSrc);
-  const uint64_t serverId = launch(serverPath);
-  uint16_t serverRpc = 0;
-  waitUntil([&] { serverRpc = server->computeHandler()->testInstanceRpcPort(serverId); return serverRpc != 0; });
-  BOOST_REQUIRE_MESSAGE(serverRpc != 0, "burst server got no rpc port");
-  std::this_thread::sleep_for(std::chrono::seconds(2));
+  const uint16_t serverRpc = launchListener(serverPath);
 
   std::string want;
   for (int i = 1; i <= 50; ++i) {
@@ -289,50 +289,33 @@ BOOST_FIXTURE_TEST_CASE(DirectCloseDeliversEveryQueuedWrite, LuaRpcFixture) {
 // it pays for nothing there. A second dial with the right key, to the same
 // endpoint, opens: so the first one failed for the key only.
 BOOST_FIXTURE_TEST_CASE(ConnectWithAnotherKeyOpensNothing, LuaRpcFixture) {
-  KeyPair beacon;
-  const auto beaconPk = beacon.getPublicKeyAsHash();
-  server->_brr(beaconPk, 1);
-  const std::string ownerHex = ownerKey.getPublicKeyHexStr();
-  const std::string beaconLua = luaBytes(beaconPk.data(), 32);
+  const std::string home = "/h/" + ownerKey.getPublicKeyHexStr();
+  const minx::Hash otherPk = KeyPair().getPublicKeyAsHash();
 
-  // The server program pays the beacon 100 on each channel that opens.
-  const std::string serverPath = "/h/" + ownerHex + "/watched.bin";
-  const std::string serverSrc =
+  // The server program answers with the number of channels that opened so far.
+  const auto serverPk = deploy(home + "/watched.bin",
+    "local opens = 0\n"
     "ces.conn.set_listener({\n"
-    "  on_open = function(c) ces.transfer('" + beaconLua + "', 100) end,\n"
-    "  on_data = function(c, b) c:write(b) end })\n"
-    "ces.conn.run()\n";
-  const auto serverPk = deploy(serverPath, serverSrc);
-  server->_brr(serverPk, 1'000'000'000);
-  const uint64_t serverId = launch(serverPath);
-  uint16_t serverRpc = 0;
-  waitUntil([&] { serverRpc = server->computeHandler()->testInstanceRpcPort(serverId); return serverRpc != 0; });
-  BOOST_REQUIRE_MESSAGE(serverRpc != 0, "watched server got no rpc port");
-  std::this_thread::sleep_for(std::chrono::seconds(2));  // endpoint bind
+    "  on_open = function(c) opens = opens + 1 end,\n"
+    "  on_data = function(c, b) c:write(opens .. ' open') end })\n"
+    "ces.conn.run()\n");
+  const std::string addr =
+    "'127.0.0.1:" + std::to_string(launchListener(home + "/watched.bin")) + "'";
 
-  // First the beacon's key at that address (3 for the "wrong peer" error),
-  // then the server's own key (7 for a conn).
-  const std::string addr = "'127.0.0.1:" + std::to_string(serverRpc) + "'";
-  const std::string clientSrc =
-    "ces.conn.set_listener({ on_data = function(c, b) end })\n"
-    "local bad, err = ces.conn.connect(" + addr + ", '" + beaconLua + "')\n"
-    "if bad == nil and err == 'bind rejected or wrong peer' then\n"
-    "  ces.transfer('" + beaconLua + "', 3)\n"
-    "end\n"
+  // First another key at that address, then the server's own key. A channel of the
+  // first dial opens before the second one asks, so the answer counts it.
+  deploy(home + "/wrongkey.bin",
+    "local answer = ces.chan()\n"
+    "ces.conn.set_listener({ on_data = function(c, b) answer:send(b) end })\n"
+    "local bad, err = ces.conn.connect(" + addr + ", '" + luaBytes(otherPk.data(), 32) + "')\n"
     "local good = ces.conn.connect(" + addr + ", '" + luaBytes(serverPk.data(), 32) + "')\n"
-    "if good then ces.transfer('" + beaconLua + "', 7) end\n"
-    "ces.conn.run()\n";
-  const std::string clientPath = "/h/" + ownerHex + "/wrongkey.bin";
-  const auto clientPk = deploy(clientPath, clientSrc);
-  server->_brr(clientPk, 1'000'000'000);
-  launch(clientPath);
-
-  // 1 + 3 (wrong key refused) + 7 (right key opens) + 100 (its open). A
-  // wrong-key channel that opened would add 100 more.
-  int64_t bal = 0;
-  waitUntil([&] { bal = balanceOf(beaconPk); return bal >= 111; });
-  std::this_thread::sleep_for(std::chrono::seconds(2));   // a late open shows
-  BOOST_CHECK_EQUAL(balanceOf(beaconPk), 111);
+    "if good then good:write('how many') end\n"
+    "function on_l2call()\n"
+    "  return tostring(bad) .. ', ' .. tostring(err) .. ', ' .. tostring(answer:recv(60000))\n"
+    "end\n"
+    "ces.conn.run()\n");
+  BOOST_CHECK_EQUAL(callText(launch(home + "/wrongkey.bin"), ""),
+                    "nil, bind rejected or wrong peer, 1 open");
 }
 
 // Regression: a program that opens a /ces/luarpc/1 endpoint and then returns (no
@@ -405,31 +388,19 @@ BOOST_FIXTURE_TEST_CASE(RequestFundsDeniedForUserProgram, LuaRpcFixture) {
 }
 
 BOOST_FIXTURE_TEST_CASE(GossipBudgetBeyondInt64NeverMints, LuaRpcFixture) {
-  KeyPair beacon;
-  const auto beaconPk = beacon.getPublicKeyAsHash();
-  server->_brr(beaconPk, 1);
-  const std::string ownerHex = ownerKey.getPublicKeyHexStr();
-  const std::string b = luaBytes(beaconPk.data(), 32);
-
-  const std::string path = "/h/" + ownerHex + "/gossipmint.bin";
-  const std::string src =
-    "local me = ces.program_pubkey()\n"
-    "local before = ces.account_read(me).balance\n"
-    "local gap = (2^47 - 1) - before - 65536\n"
-    "pcall(ces.gossip.send, 'x', 2^64 - gap)\n"
-    "ces.spawn(function()\n"
-    "  ces.sleep(1000)\n"
-    "  local acc = ces.account_read(me)\n"
-    "  if acc and acc.balance > before then ces.transfer('" + b + "', 7)\n"
-    "  else ces.transfer('" + b + "', 3) end\n"
-    "end)\n"
-    "ces.run()\n";
-  deploy(path, src);
-  launch(path);
-
-  int64_t bal = 0;
-  waitUntil([&] { bal = balanceOf(beaconPk); return bal >= 4; });
-  BOOST_CHECK(bal != 8);
+  const std::string path = "/h/" + ownerKey.getPublicKeyHexStr() + "/gossipmint.bin";
+  // The server takes the requests of a program in order, so the second read sees
+  // what the gossip did.
+  deploy(path,
+    "function on_l2call()\n"
+    "  local me = ces.program_pubkey()\n"
+    "  local before = ces.account_read(me).balance\n"
+    "  local gap = (2^47 - 1) - before - 65536\n"
+    "  pcall(ces.gossip.send, 'x', 2^64 - gap)\n"
+    "  return ces.account_read(me).balance > before and 'minted' or 'same'\n"
+    "end\n"
+    "ces.run()\n");
+  BOOST_CHECK_EQUAL(callText(launch(path), ""), "same");
 }
 
 // serverSign is only for /s/ programs: a user program (here under /h/) does not have it, so
@@ -481,8 +452,12 @@ BOOST_FIXTURE_TEST_CASE(LaunchTakesOnlyAValidPath, LuaRpcFixture) {
     BOOST_CHECK_MESSAGE(cc.launch(path, pid, started) == CES_ERROR_BAD_NAME, path);
   }
   cc.disconnect();
-  std::this_thread::sleep_for(std::chrono::seconds(2));
-  BOOST_CHECK_EQUAL(balanceOf(beaconPk), 1);   // 8 for a program with operator calls
+  BOOST_CHECK(server->computeHandler()->snapshot().empty());
+  // Its true path starts it, with no operator calls: 1 + 3, and 1 + 7 with them.
+  launch(ownPath);
+  int64_t bal = 0;
+  waitUntil([&] { bal = balanceOf(beaconPk); return bal >= 4; });
+  BOOST_CHECK_EQUAL(bal, 4);
 }
 
 // Gossip consumer: a program that defines a global on_gossip receives flooded
@@ -505,10 +480,8 @@ BOOST_FIXTURE_TEST_CASE(GossipDeliveredToProgram, LuaRpcFixture) {
   server->_brr(progPk, 1'000'000'000);   // fund the program's transfer
   launch(path);
 
-  // Let the child start and reach the run loop before originating.
-  std::this_thread::sleep_for(std::chrono::seconds(1));
-
-  // Originate one gossip from this node; self-delivery routes it to on_gossip.
+  // Originate one gossip from this node; self-delivery routes it to on_gossip. It
+  // waits in the socket of the child until the program runs.
   ces::Bytes payload{'h', 'i'};
   server->originateGossip(payload, 1'000'000, Hash{});
 
@@ -569,7 +542,6 @@ BOOST_FIXTURE_TEST_CASE(GossipMetadataDelivered, LuaRpcFixture) {
   const auto progPk = deploy(path, src);
   server->_brr(progPk, 1'000'000'000);
   launch(path);
-  std::this_thread::sleep_for(std::chrono::seconds(1));
 
   ces::Bytes payload{'t', 'a', 'g'};
   server->originateGossip(payload, 1'000'000, Hash{});
@@ -589,9 +561,7 @@ BOOST_FIXTURE_TEST_CASE(GossipSinkCreditsProgramAccount, LuaRpcFixture) {
   const std::string src = "ces.conn.run()\n";  // stay alive; key stays registered
   const auto progPk = deploy(path, src);
   launch(path);
-  // Let the child reach the run loop and the launch-time sink registration
-  // (posted to the logic strand) land before we address a gossip to it.
-  std::this_thread::sleep_for(std::chrono::seconds(1));
+  server->_drainLogic();   // the launch posted the sink registration there
 
   // The program account already holds the file's deposit; the sink TOPS IT UP
   // (a gossip-payment funds the very account the supervisor bills and the
@@ -626,12 +596,7 @@ BOOST_FIXTURE_TEST_CASE(ConnectFromCoroutineYields, LuaRpcFixture) {
     "ces.conn.set_listener({ on_data = function(c, b) c:write(b) end })\n"
     "ces.conn.run()\n";
   const auto serverPk = deploy(serverPath, serverSrc);
-  const uint64_t serverId = launch(serverPath);
-
-  uint16_t serverRpc = 0;
-  waitUntil([&] { serverRpc = server->computeHandler()->testInstanceRpcPort(serverId); return serverRpc != 0; });
-  BOOST_REQUIRE_MESSAGE(serverRpc != 0, "echo server got no rpc port");
-  std::this_thread::sleep_for(std::chrono::seconds(2));
+  const uint16_t serverRpc = launchListener(serverPath);
 
   const std::string clientSrc =
     "ces.conn.set_listener({ on_data = function(c, b)\n"
@@ -655,7 +620,7 @@ BOOST_FIXTURE_TEST_CASE(ConnectFromCoroutineYields, LuaRpcFixture) {
 }
 
 // ces.conn.connect bounds the bind at the SOURCE: dialing a dead /ces/luarpc/1
-// target (the server's MAIN port speaks no luarpc) with a 300ms timeout must
+// target (the server's MAIN port speaks no luarpc) with a 50ms timeout must
 // fail in ~that time, not park ~60s for RUDP idle-GC. The coroutine ships the
 // sentinel only on the timeout error, so a failure of another kind (such as
 // the end of the RUDP handshake) does not pass.
@@ -670,7 +635,7 @@ BOOST_FIXTURE_TEST_CASE(ConnectTimeoutFailsFast, LuaRpcFixture) {
     "local B = '" + luaBytes(beaconPk.data(), 32) + "'\n"
     "ces.spawn(function()\n"
     "  local c, err = ces.conn.connect('127.0.0.1:" + std::to_string(mainPort)
-      + "', string.rep('\\0', 32), 300)\n"
+      + "', string.rep('\\0', 32), 50)\n"
     "  if c == nil and err == 'connect timeout' then ces.transfer(B, 13) end\n"
     "end)\n"
     "ces.conn.run()\n";
@@ -678,7 +643,7 @@ BOOST_FIXTURE_TEST_CASE(ConnectTimeoutFailsFast, LuaRpcFixture) {
   server->_brr(progPk, 1'000'000'000);
   launch(path);
 
-  // The bind ends at its own 300 ms limit, long before the 60 s idle GC.
+  // The bind ends at its own 50 ms limit, long before the 60 s idle GC.
   int64_t bal = 0;
   const auto t0 = std::chrono::steady_clock::now();
   waitUntil([&] { bal = balanceOf(beaconPk); return bal >= 14; });
@@ -741,9 +706,9 @@ BOOST_FIXTURE_TEST_CASE(MainPortVerbsToNoServerAreUnreachable, LuaRpcFixture) {
     "local A, K = '" + addr + "', ces.program_pubkey()\n"
     "local function codes()\n"
     "  local out = {}\n"
-    "  out[1] = select(2, ces.remote_account_read(A, K, 100))\n"
-    "  out[2] = select(2, ces.remote_transfer(A, K, 1, 100))\n"
-    "  out[3] = select(2, ces.remote_cross_transfer(A, K, 1, 'localhost:1', 100))\n"
+    "  out[1] = select(2, ces.remote_account_read(A, K, 5))\n"
+    "  out[2] = select(2, ces.remote_transfer(A, K, 1, 5))\n"
+    "  out[3] = select(2, ces.remote_cross_transfer(A, K, 1, 'localhost:1', 5))\n"
     "  for i = 1, 3 do out[i] = out[i] == ces.err.UNREACHABLE and 'U' or tostring(out[i]) end\n"
     "  return table.concat(out, ' ')\n"
     "end\n"
@@ -808,13 +773,14 @@ BOOST_FIXTURE_TEST_CASE(ADialToAProgramWithNoListenerEnds, LuaRpcFixture) {
   const std::string serverSrc =
     "ces.conn.set_listener({ on_data = function(c, b) end })\n"
     "ces.conn.set_listener(nil)\n"
+    "function on_l2call() return 'deaf' end\n"
     "ces.conn.run()\n";
   const auto serverPk = deploy(serverPath, serverSrc);
   const uint64_t serverId = launch(serverPath);
-  uint16_t serverRpc = 0;
-  waitUntil([&] { serverRpc = server->computeHandler()->testInstanceRpcPort(serverId); return serverRpc != 0; });
+  const uint16_t serverRpc = server->computeHandler()->testInstanceRpcPort(serverId);
   BOOST_REQUIRE_MESSAGE(serverRpc != 0, "deaf server got no rpc port");
-  std::this_thread::sleep_for(std::chrono::seconds(2));   // endpoint bind
+  // A program answers a call only after its main chunk.
+  BOOST_REQUIRE_EQUAL(callText(serverId, ""), "deaf");
 
   // 7 for a connection that ends.
   const std::string clientSrc =
@@ -878,8 +844,7 @@ BOOST_FIXTURE_TEST_CASE(AGossipToAProgramOnTheSameServerPaysIt, LuaRpcFixture) {
   const std::string home = "/h/" + ownerKey.getPublicKeyHexStr();
   const auto payeePk = deploy(home + "/payee.bin", "ces.conn.run()\n");
   launch(home + "/payee.bin");
-  // The launch-time sink registration is posted to the logic strand.
-  std::this_thread::sleep_for(std::chrono::seconds(1));
+  server->_drainLogic();   // the launch posted the sink registration there
   const int64_t before = balanceOf(payeePk);
   BOOST_REQUIRE_GT(before, 0);
 
@@ -913,11 +878,7 @@ BOOST_FIXTURE_TEST_CASE(AProgramThatEndsDeliversItsLastDirectWrite, LuaRpcFixtur
     "end })\n"
     "ces.conn.run()\n";
   const auto serverPk = deploy(serverPath, serverSrc);
-  const uint64_t serverId = launch(serverPath);
-  uint16_t serverRpc = 0;
-  waitUntil([&] { serverRpc = server->computeHandler()->testInstanceRpcPort(serverId); return serverRpc != 0; });
-  BOOST_REQUIRE_MESSAGE(serverRpc != 0, "the program got no rpc port");
-  std::this_thread::sleep_for(std::chrono::seconds(2));   // endpoint bind
+  const uint16_t serverRpc = launchListener(serverPath);
 
   const std::string beaconLua = luaBytes(beaconPk.data(), 32);
   const std::string clientSrc =
@@ -1022,6 +983,9 @@ BOOST_FIXTURE_TEST_CASE(AListenerOpensItsBusyPortLater, LuaRpcFixture) {
     "ces.conn.set_listener{on_data = function() end}\n"
     "function on_l2call() return 'up' end\n"
     "ces.run()\n");
+  // A program tries its port again each second. Here it is each 20 ms.
+  runSync(server->_rpcTaskIOExecutor(),
+          [&] { server->computeHandler()->testHurryPrograms(50); });
   // An instance takes the two lowest free ports of the range.
   const uint16_t port = server->_config().computePortBase + 1;
   {
@@ -1130,17 +1094,15 @@ BOOST_FIXTURE_TEST_CASE(SharedHandleConcurrentVerbAndCloseNoUAF, LuaRpcFixture) 
     "if not fc then ces.transfer(B, 2); return end\n"
     "if not fc:create('/p/uaf', 5, 0, 100000000) then ces.transfer(B, 3); return end\n"
     "if not fc:write('/p/uaf', 0, 'hello') then ces.transfer(B, 4); return end\n"
-    "local readResult, busySeen = nil, false\n"
-    "ces.spawn(function() readResult = fc:read('/p/uaf', 0, 5) end)\n"
+    "local busySeen = false\n"
+    "ces.spawn(function()\n"
+    "  local got = fc:read('/p/uaf', 0, 5)\n"
+    "  ces.transfer(B, got == 'hello' and busySeen and 55 or 9)\n"
+    "end)\n"
     "ces.spawn(function()\n"
     "  local r, err = fc:read('/p/uaf', 0, 5)\n"   // A still in flight -> "busy"
     "  if r == nil and err == 'busy' then busySeen = true end\n"
     "  fc:close()\n"                                // close while A in flight -> deferred
-    "end)\n"
-    "ces.spawn(function()\n"
-    "  ces.sleep(800)\n"
-    "  if readResult == 'hello' and busySeen then ces.transfer(B, 55)\n"
-    "  else ces.transfer(B, 9) end\n"
     "end)\n"
     "ces.conn.run()\n";
   const auto progPk = deploy(path, src);
@@ -1148,7 +1110,7 @@ BOOST_FIXTURE_TEST_CASE(SharedHandleConcurrentVerbAndCloseNoUAF, LuaRpcFixture) 
   launch(path);
 
   int64_t bal = 0;
-  waitUntil([&] { bal = balanceOf(beaconPk); return bal >= 56; });
+  waitUntil([&] { bal = balanceOf(beaconPk); return bal > 1; });
   BOOST_CHECK_EQUAL(bal, 56);
 }
 
@@ -1267,26 +1229,35 @@ BOOST_FIXTURE_TEST_CASE(ProgramCallsProgram, LuaRpcFixture) {
 // call ends with CONNECTION_LOST, and a call that had not started gives back its credits.
 BOOST_FIXTURE_TEST_CASE(ClosingAHandleHangsUpOnACall, LuaRpcFixture) {
   const std::string home = "/h/" + ownerKey.getPublicKeyHexStr() + "/";
+  // Its main chunk never ends, so it takes no call.
   deploy(home + "busy2.bin",
-    "local t = ces.now()\nwhile ces.now() - t < 4000000 do end\n"
+    "while ces.client_recv() do end\n"
     "function on_l2call() return 'late' end\nces.run()\n");
   const auto callerPk = deploy(home + "hanger.bin",
     "local ADDR = '127.0.0.1:" + std::to_string(rpcPort) + "'\n"
+    "local cc, err\n"
+    "local ended = ces.chan()\n"
     "function on_l2call(memo)\n"
-    "  local cc, err = ces.compute_client(ADDR)\n"
+    "  if memo == 'hang up' then cc:close() return ended:recv(60000) end\n"
+    "  cc, err = ces.compute_client(ADDR)\n"
     "  if not cc then return 'no client: ' .. tostring(err) end\n"
-    "  ces.spawn(function() ces.sleep(700) cc:close() end)\n"
-    "  local ok, reply, why = pcall(cc.call, cc, tonumber(memo), 5000000, 'x')\n"
-    "  for k, v in pairs(ces.err) do if v == why then why = k end end\n"
-    "  return tostring(ok) .. ' ' .. tostring(reply) .. ' ' .. tostring(why)\n"
+    "  ces.spawn(function()\n"
+    "    local ok, reply, why = pcall(cc.call, cc, tonumber(memo), 5000000, 'x')\n"
+    "    for k, v in pairs(ces.err) do if v == why then why = k end end\n"
+    "    ended:send(tostring(ok) .. ' ' .. tostring(reply) .. ' ' .. tostring(why))\n"
+    "  end)\n"
+    "  return 'calling'\n"
     "end\nces.run()\n");
   server->_brr(callerPk, 1'000'000'000);
   const uint64_t busy = launch(home + "busy2.bin");
   const uint64_t caller = launch(home + "hanger.bin");
+  server->_drainLogic();
   const int64_t before = balanceOf(callerPk);
-  const auto t0 = std::chrono::steady_clock::now();
-  BOOST_CHECK_EQUAL(callText(caller, std::to_string(busy)), "true nil CONNECTION_LOST");
-  BOOST_CHECK_LT(std::chrono::steady_clock::now() - t0, std::chrono::seconds(4));
+  BOOST_REQUIRE_EQUAL(callText(caller, std::to_string(busy)), "calling");
+  // The call waits at the server, and it is paid.
+  BOOST_REQUIRE(waitUntil([&] { return server->computeHandler()->testOpenCalls() == 1; }));
+  BOOST_CHECK_LE(balanceOf(callerPk), before - 5'000'000);
+  BOOST_CHECK_EQUAL(callText(caller, "hang up"), "true nil CONNECTION_LOST");
   waitUntil([&] { return balanceOf(callerPk) >= before - 1'000'000; });
   BOOST_CHECK_GE(balanceOf(callerPk), before - 1'000'000);   // fees only: the 5000000 came back
 }

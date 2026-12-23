@@ -667,13 +667,14 @@ int luarpc_reopen_ms() {
   if (!g_luarpc_listening.load(std::memory_order_relaxed) ||
       g_luarpc_endpoint || g_rpc_port == 0)
     return -1;
+  const int every_ms = 1000 / g_hurry;
   static uint64_t next_us = 0;
   const uint64_t now = timer_now_us();
   if (now >= next_us) {
-    next_us = now + 1'000'000;
+    next_us = now + static_cast<uint64_t>(every_ms) * 1000;
     luarpc_ensure_endpoint();
   }
-  return g_luarpc_endpoint ? -1 : 1000;
+  return g_luarpc_endpoint ? -1 : every_ms;
 }
 
 int lua_ces_run(lua_State* L) {
