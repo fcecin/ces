@@ -169,8 +169,9 @@ using namespace cesluajitd;
 static int run_after_error(lua_State* L) {
   static const char kRun[] = "ces.run()\n";
   if (luaL_loadbufferx(L, kRun, sizeof kRun - 1, "=ces.run", "t") != 0) return 1;
-  if (lua_pcall(L, 0, 0, 0) == 0) return 0;
-  host_log(4, std::string("run failed: ") + lua_err_str(L));
+  const int rc = lua_pcall(L, 0, 0, 0);
+  if (rc == 0) return 0;
+  host_log(4, std::string("run failed: ") + lua_err_str(L, rc));
   return 1;
 }
 
@@ -327,7 +328,7 @@ int main(int argc, char** argv) {
   // With no handler, or out of memory, the program ends.
   int rc = 0;
   if (int pr = lua_pcall(L, 0, 0, 0); pr != 0) {
-    std::string err = lua_err_str(L);
+    std::string err = lua_err_str(L, pr);
     lua_settop(L, 0);
     if (pr != LUA_ERRMEM && deliver_error(L, err)) {
       rc = run_after_error(L);

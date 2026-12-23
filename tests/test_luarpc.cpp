@@ -23,6 +23,7 @@
 #include <ces/l2/compute_handler.h>   // _computeTestInstanceRpcPort
 #include <ces/l2/file_client.h>
 #include <ces/l2/file_handler.h>      // FileHandler::readProgramPubkey
+#include <ces/webadmin.h>             // LogRing
 
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/ip/udp.hpp>
@@ -1267,6 +1268,37 @@ BOOST_FIXTURE_TEST_CASE(FileClientFitsASmallCap, LuaSmallCapFixture) {
   int64_t bal = 1;
   waitUntil([&] { bal = balanceOf(beaconPk); return bal != 1; });
   BOOST_CHECK_EQUAL(bal, 34);
+}
+
+// The reply of a call does not fit into the memory of its waiting task. The error value
+// is then on the stack of the task, where the log did not look. Only the programs in /s/
+// write to the log of the server.
+BOOST_FIXTURE_TEST_CASE(TheLogNamesAnEndForLackOfMemory, LuaSmallCapFixture) {
+  blog::set_level("compute", blog::error);
+  boost::asio::io_context io;
+  ces::WebAdmin web(io, *server);   // it keeps the lines of the log
+  BOOST_REQUIRE(web.listen("127.0.0.1", 0));
+  const auto said = [](const std::string& words) {
+    uint64_t next = 0;
+    for (const auto& l : ces::LogRing::instance().since(0, next))
+      if (l.text.find(words) != std::string::npos) return true;
+    return false;
+  };
+  std::string data;   // each offset gives another text, and Lua keeps equal texts one time
+  for (int i = 0; data.size() < 50'000; ++i) data += std::to_string(i);
+  auto* files = server->fileHandler();
+  BOOST_REQUIRE(files->writeServerFile("/s/data", data));
+  BOOST_REQUIRE(files->writeServerFile("/s/full.lua",
+    "ces.spawn(function()\n"
+    "  local t = {}\n"
+    "  while true do t[#t + 1] = assert(ces.file_read('/s/data', #t, 40000)) end\n"
+    "end)\n"
+    "ces.run()\n"));
+  CES_REQUIRE_OK(runSync(server->_rpcTaskIOExecutor(), [&] {
+    return server->computeHandler()->launchInternal("/s/full.lua");
+  }));
+  BOOST_REQUIRE(waitUntil([&] { return said("/s/full.lua pid"); }));
+  BOOST_CHECK(said("run failed: not enough memory"));
 }
 
 // A worker starts when a call needs one, so a large pool takes no memory that the

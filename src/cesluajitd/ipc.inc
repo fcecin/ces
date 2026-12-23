@@ -314,8 +314,11 @@ void host_log(uint8_t level, const std::string& msg) {
   write_frame(TAG_HOST_LOG, 0, body.data(), body.size());
 }
 
-// Safe-stringify the Lua error value on top of `s`'s stack, for host_log.
-std::string lua_err_str(lua_State* s) {
+// Safe-stringify the Lua error value on top of `s`'s stack, for host_log. Give the result
+// `rc` of the call that failed: when the memory ends while the host writes a reply on the
+// stack of a waiting task, the error value is there and not on `s`.
+std::string lua_err_str(lua_State* s, int rc = LUA_ERRRUN) {
+  if (rc == LUA_ERRMEM) return "not enough memory";
   const char* m = lua_tostring(s, -1);
   return m ? std::string(m) : std::string("(non-string error)");
 }

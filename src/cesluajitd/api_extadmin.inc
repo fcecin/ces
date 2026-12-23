@@ -326,11 +326,11 @@ static void resume_coro(lua_State* mainL, lua_State* co, int nargs) {
   int r = lua_resume(co, nargs);
   if (r == LUA_YIELD) return;                  // parked again; nothing to do
   if (co == g_sleep_co) {                      // on_sleep() is done, so the program ends
-    if (r != 0) host_log(3, "on_sleep error: " + lua_err_str(co));
+    if (r != 0) host_log(3, "on_sleep error: " + lua_err_str(co, r));
     end_process(1);
   }
   if (r != 0) {
-    std::string err = lua_err_str(co);
+    std::string err = lua_err_str(co, r);
     bool handler = g_error_co.count(co) > 0;
     if (handler || r == LUA_ERRMEM || !deliver_error(mainL, err)) {
       host_log(4, std::string(handler ? "error handler: " : "uncaught: ") + err);
