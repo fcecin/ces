@@ -1225,6 +1225,56 @@ BOOST_AUTO_TEST_CASE(ACrashInASealOrAHeadLeavesTheNameFree) {
   BOOST_CHECK(updated);
 }
 
+// The files of a store in /s/ are its data. The public list does not name them,
+// nobody reads them, and none gets an account of its own, before a restart and
+// after it. A directory that took the place of a flat file is no store.
+BOOST_AUTO_TEST_CASE(TheFilesOfAStoreAreNoFilesOfTheServerZone) {
+  const std::string store = "/s/desk.kv";
+  auto r = req(KV_CREATE, store);
+  r.ownerPubkey = toArr(serverKey.getPublicKeyAsHash());
+  CES_REQUIRE_OK(exec(r).status);
+  r = req(KV_PUT, store);
+  r.ownerPubkey = toArr(serverKey.getPublicKeyAsHash());
+  r.key = b_("note");
+  r.value = b_("a private note");
+  r.amount = 1'000'000'000'000ull;
+  CES_REQUIRE_OK(exec(r).status);
+  const std::string log = store + "/00000000000000000000.events";
+  BOOST_REQUIRE(fs::exists(contentPath(log)));
+
+  auto body = [&](CesFileClient& fc, const std::string& name) {
+    CesFileClient::StatInfo si;
+    ces::Bytes out;
+    minx::Hash h;
+    CES_REQUIRE_OK(fc.stat(name, si));
+    CES_REQUIRE_OK(fc.read(name, 0, static_cast<uint32_t>(si.size), out, h));
+    return s_(out);
+  };
+  for (const bool restarted : {false, true}) {
+    BOOST_TEST_CONTEXT(restarted) {
+      if (restarted) {
+        fs::create_directory(contentPath("/s/tools"));
+        fs::copy_file(sidecarPath("/s/kvsrc.lua"), sidecarPath("/s/tools"));
+        std::ofstream(contentPath("/s/tools/a.lua").string()) << "return 1";
+        restartServer();
+      }
+      CesFileClient fc;
+      fc.setServerPubkey(server->_serverKeyPair().getPublicKeyAsHash());
+      CES_REQUIRE_OK(fc.connect("localhost", rpcPort, ownerKey));
+      CesFileClient::StatInfo si;
+      ces::Bytes out;
+      minx::Hash h;
+      CES_CHECK_RC_EQ(fc.stat(log, si), CES_ERROR_FILE_NOT_FOUND);
+      CES_CHECK_RC_EQ(fc.read(log, 0, 10, out, h), CES_ERROR_FILE_NOT_FOUND);
+      BOOST_CHECK(!fs::exists(sidecarPath(log)));
+      if (restarted) BOOST_CHECK_EQUAL(body(fc, "/s/tools/a.lua"), "return 1");
+      const std::string list = body(fc, "/s/index.html");
+      BOOST_CHECK(list.find("desk.kv/") == std::string::npos);
+      BOOST_CHECK(list.find("/s/kvsrc.lua") != std::string::npos);
+    }
+  }
+}
+
 // The /m/ zone is private, for a store as for a flat file. A program of another
 // owner reads nothing there, and does not learn which stores exist.
 BOOST_AUTO_TEST_CASE(AStoreInThePrivateZoneIsPrivate) {

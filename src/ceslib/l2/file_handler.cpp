@@ -383,18 +383,6 @@ std::filesystem::path resolveSidecarPath(const std::string& dir,
   return p;
 }
 
-// True when a parent of `name` is the directory of a kv store or a service. Such a
-// directory has a sidecar next to it, and all files in it belong to logkv: it
-// takes the snapshot with the highest number for the store.
-bool insideKvStore(const std::string& dir, const std::string& name) {
-  std::error_code ec;
-  for (size_t at = name.find('/', 1); at != std::string::npos;
-       at = name.find('/', at + 1))
-    if (std::filesystem::exists(resolveSidecarPath(dir, name.substr(0, at)), ec))
-      return true;
-  return false;
-}
-
 std::filesystem::path storeMetaPath(const std::string& dir) {
   return std::filesystem::path(dir) / kStoreMetaName;
 }
@@ -653,6 +641,8 @@ inline logkv::Bytes kvCellBuild(uint64_t balance, uint64_t lastChargedUs,
   if (userLen) std::memcpy(v.data() + kKvHeaderLen, user, userLen);
   return v;
 }
+
+bool insideKvStore(const std::string& dir, const std::string& name);
 
 // Verify that a CES name doesn't collide with an existing path.
 // Specifically: every prefix of the name's directory chain must
@@ -1197,6 +1187,23 @@ bool readSidecar(const std::filesystem::path& path, Sidecar& s) {
   return true;
 }
 
+// True when a parent of `name` is the directory of a kv store or a service. Such a
+// directory has a sidecar next to it, and all files in it belong to logkv: it
+// takes the snapshot with the highest number for the store. In /s/ the operator
+// can put a directory where a flat file was, and its old sidecar stays.
+bool insideKvStore(const std::string& dir, const std::string& name) {
+  std::error_code ec;
+  for (size_t at = name.find('/', 1); at != std::string::npos;
+       at = name.find('/', at + 1)) {
+    const auto sPath = resolveSidecarPath(dir, name.substr(0, at));
+    Sidecar sc{};
+    if (std::filesystem::exists(sPath, ec) &&
+        (!readSidecar(sPath, sc) || isKvBacked(sc.type)))
+      return true;
+  }
+  return false;
+}
+
 // ---------------------------------------------------------------------------
 // Global store metadata (.store.toml)
 // ---------------------------------------------------------------------------
@@ -1636,6 +1643,9 @@ bool reconcileOneServerZoneFile(CesServer* server, const std::string& dir,
 bool loadSidecar(CesServer* server, const std::string& dir,
                  const std::string& name, Sidecar& sc) {
   auto sPath = resolveSidecarPath(dir, name);
+  // The files of a store are its data, and not files of /s/. An older server made
+  // sidecars for some of them.
+  if (isServerZone(name) && insideKvStore(dir, name)) return false;
   const bool have = readSidecar(sPath, sc);
   if (!server || !isServerZone(name)) return have;
   if (name == kServerIndexName || isBuiltinSitePath(name)) return have;
@@ -1984,6 +1994,7 @@ void regenerateServerIndex(CesServer* server, const std::string& dir) {
     if (ec) { ec.clear(); continue; }
     std::string nm = "/" + rel.generic_string();
     if (nm == kServerIndexName) continue;         // never list the index itself
+    if (insideKvStore(dir, nm)) continue;         // the data of a store
     names.push_back(std::move(nm));
   }
   std::sort(names.begin(), names.end());
@@ -6739,6 +6750,7 @@ void reconcileServerZone(CesServer* server, const std::string& dir) {
     // program account.
     if (name == kServerIndexName) continue;
     if (isBuiltinSitePath(name)) continue;
+    if (insideKvStore(dir, name)) continue;   // the data of a store
 
     // Same per-file mint the on-access lazy path uses: one mechanism, two
     // callers. Boot eagerly walks the whole zone so already-deployed programs
