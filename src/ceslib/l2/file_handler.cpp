@@ -7150,6 +7150,13 @@ bool FileHandler::attachmentSize(const std::string& name, uint64_t& outSize) {
   return true;
 }
 
+bool FileHandler::hasPriceFor(const std::string& name, const minx::Hash& reader) {
+  Sidecar sc{};
+  return server_ && validateCesFileName(name) == CES_OK &&
+         readSidecar(resolveSidecarPath(server_->_config().cesFileStoreDir, name), sc) &&
+         sc.price_per_kb > 0 && !isOwnerMatch(sc.owner_pubkey, reader);
+}
+
 uint8_t FileHandler::readAttachment(const std::string& name, uint64_t maxBytes,
                                     ces::Bytes& out) {
   CesServer* server = server_;

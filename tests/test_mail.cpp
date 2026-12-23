@@ -240,83 +240,153 @@ BOOST_AUTO_TEST_CASE(ARefusedTextKeepsTheChannel) {
 }
 BOOST_AUTO_TEST_SUITE_END()
 
+namespace {
+
+// A server that runs programs. It notes the address of each mail, and the name of
+// its attachment.
+struct ProgramMailFixture {
+  fs::path dir = makeUniqueTempDir("mailprog");
+  std::unique_ptr<CesServer> server;
+  uint16_t port = 0;
+  const KeyPair user, other;
+  std::vector<std::string> sent;
+  std::mutex mu;
+
+  explicit ProgramMailFixture(uint64_t feePerMB) {
+    blog::init();
+    blog::set_level(blog::fatal);
+    minx::Hash priv;
+    priv.fill(0xE5);
+    CesConfig cfg = makeTestConfig(dir, priv, std::numeric_limits<uint64_t>::max());
+    cfg.rpcAutoPort = true;
+    cfg.cesplexMounts = {
+      {"/ces/file/1", "builtin:file"},
+      {"/ces/compute/1", "builtin:compute"},
+      {"/ces/mail/1", "builtin:mail"},
+    };
+    cfg.cesFileStoreMaxBytes = 16ull * 1024 * 1024;
+    cfg.computeMaxInstances = 4;
+    cfg.cesComputeChildBinary = ces::e2e::findBinary("cesluajitd");
+    cfg.cesComputeWorkDir = (dir / "cescompute").string();
+    cfg.mailFeePerMB = feePerMB;
+    server = std::make_unique<CesServer>(cfg);
+    server->_testSetMailSink([this](const CesServer::MailMessage& m) {
+      std::lock_guard<std::mutex> lk(mu);
+      sent.push_back(m.to + (m.attachmentName.empty() ? "" : "+" + m.attachmentName));
+    });
+    BOOST_REQUIRE(server->start(0) > 0);
+    port = server->_rpcBoundPort();
+    for (const KeyPair* k : {&user, &other})
+      server->_brr(k->getPublicKeyAsHash(), 100'000'000'000);
+  }
+  ~ProgramMailFixture() {
+    server->stop();
+    server.reset();
+    boost::system::error_code ec;
+    fs::remove_all(dir, ec);
+  }
+
+  // Each call sends one mail to the address in it, with this file.
+  static std::string poster(const std::string& attach = "") {
+    return "function on_l2call(to) ces.mail.send{to=to, subject='s', body='b'" +
+           (attach.empty() ? "" : ", attach='" + attach + "'") + "} return 'sent' end ces.run()";
+  }
+  void upload(const KeyPair& who, const std::string& path, const std::string& body,
+              uint64_t price = 0) {
+    CesFileClient fc;
+    CES_REQUIRE_OK(fc.connect("localhost", port, who));
+    uint64_t bal = 0, cost = 0;
+    CES_REQUIRE_OK(fc.create(path, body.size(), price, 10'000'000'000, bal, cost));
+    CES_REQUIRE_OK(fc.write(path, 0, ces::Bytes(body.begin(), body.end()), bal));
+  }
+  uint64_t launch(const KeyPair& who, const std::string& path) {
+    CesComputeClient cc;
+    uint64_t pid = 0, startedAt = 0;
+    CES_REQUIRE_OK(cc.connect("localhost", port, who));
+    CES_REQUIRE_OK(cc.launch(path, pid, startedAt));
+    return pid;
+  }
+  // The frames of a program arrive in order, so its mail is there before the answer.
+  void call(uint64_t pid, const std::string& to) {
+    CesComputeClient cc;
+    ces::Bytes reply;
+    CES_REQUIRE_OK(cc.connect("localhost", port, user));
+    CES_REQUIRE_OK(cc.call(pid, 0, ces::Bytes(to.begin(), to.end()), reply));
+    BOOST_CHECK_EQUAL(std::string(reply.begin(), reply.end()), "sent");
+  }
+  std::string mails() {
+    std::lock_guard<std::mutex> lk(mu);
+    return boost::algorithm::join(sent, " ");
+  }
+};
+
+struct FreeMailFixture : ProgramMailFixture { FreeMailFixture() : ProgramMailFixture(0) {} };
+struct PaidMailFixture : ProgramMailFixture { PaidMailFixture() : ProgramMailFixture(1000) {} };
+
+}  // namespace
+
 // With no price, no user sends through the relay of the operator, by a program
 // neither. The programs in /s/ do.
 BOOST_AUTO_TEST_SUITE(MailFreeTests)
-BOOST_AUTO_TEST_CASE(WithNoPriceOnlyTheServerSends) {
-  blog::init();
-  blog::set_level(blog::fatal);
-  const fs::path dir = makeUniqueTempDir("mailfree");
-  minx::Hash priv;
-  priv.fill(0xE5);
-  CesConfig cfg = makeTestConfig(dir, priv, std::numeric_limits<uint64_t>::max());
-  cfg.rpcAutoPort = true;
-  cfg.cesplexMounts = {
-    {"/ces/file/1", "builtin:file"},
-    {"/ces/compute/1", "builtin:compute"},
-    {"/ces/mail/1", "builtin:mail"},
-  };
-  cfg.cesFileStoreMaxBytes = 16ull * 1024 * 1024;
-  cfg.computeMaxInstances = 4;
-  cfg.cesComputeChildBinary = ces::e2e::findBinary("cesluajitd");
-  cfg.cesComputeWorkDir = (dir / "cescompute").string();
-  cfg.mailFeePerMB = 0;
-  auto server = std::make_unique<CesServer>(cfg);
-  std::vector<std::string> sent;
-  std::mutex mu;
-  server->_testSetMailSink([&](const CesServer::MailMessage& m) {
-    std::lock_guard<std::mutex> lk(mu);
-    sent.push_back(m.to);
-  });
-  BOOST_REQUIRE(server->start(0) > 0);
-  const uint16_t port = server->_rpcBoundPort();
-  const KeyPair user;
-  server->_brr(user.getPublicKeyAsHash(), 100'000'000'000);
-
+BOOST_FIXTURE_TEST_CASE(WithNoPriceOnlyTheServerSends, FreeMailFixture) {
   CesMailClient mc;
   CES_REQUIRE_OK(mc.connect("127.0.0.1", port, user));
   CES_CHECK_RC_EQ(mc.send("user@example.com", "Hi", ces::Bytes{'x'}, ""), CES_ERROR_DISABLED);
   mc.disconnect();
 
-  // A program that mails its name, and then answers the call.
-  const auto program = [](const std::string& to) {
-    return "function on_l2call() ces.mail.send{to='" + to + "', subject='s', body='b'} return 'sent' end "
-           "ces.run()";
-  };
   const std::string theirs = "/h/" + user.getPublicKeyHexStr() + "/poster.lua";
-  const std::string src = program("program@example.com");
-  CesFileClient fc;
-  CES_REQUIRE_OK(fc.connect("localhost", port, user));
-  uint64_t bal = 0, cost = 0, startedAt = 0, own = 0, ours = 0;
-  CES_REQUIRE_OK(fc.create(theirs, src.size(), 0, 10'000'000'000, bal, cost));
-  CES_REQUIRE_OK(fc.write(theirs, 0, ces::Bytes(src.begin(), src.end()), bal));
-  fc.disconnect();
-  BOOST_REQUIRE(server->fileHandler()->writeServerFile("/s/poster.lua", program("server@example.com")));
+  upload(user, theirs, poster());
+  BOOST_REQUIRE(server->fileHandler()->writeServerFile("/s/poster.lua", poster()));
   CES_REQUIRE_OK(runSync(server->_rpcTaskIOExecutor(), [&] {
     return server->computeHandler()->launchInternal("/s/poster.lua");
   }));
   CesComputeClient cc;
   CES_REQUIRE_OK(cc.connect("localhost", port, user));
-  CES_REQUIRE_OK(cc.launch(theirs, own, startedAt));
   std::vector<CesComputeClient::InstanceInfo> live;
   CES_REQUIRE_OK(cc.instances("/s/poster.lua", live));
   BOOST_REQUIRE_EQUAL(live.size(), 1u);
-  ours = live[0].pid;
-  for (const uint64_t pid : {own, ours}) {
-    ces::Bytes reply;
-    CES_REQUIRE_OK(cc.call(pid, 0, {}, reply));
-    BOOST_CHECK_EQUAL(std::string(reply.begin(), reply.end()), "sent");
-  }
   cc.disconnect();
-  {
-    std::lock_guard<std::mutex> lk(mu);
-    BOOST_CHECK_EQUAL(boost::algorithm::join(sent, " "), "server@example.com");
-  }
-  server->stop();
-  server.reset();
-  boost::system::error_code ec;
-  fs::remove_all(dir, ec);
+  call(launch(user, theirs), "program@example.com");
+  call(live[0].pid, "server@example.com");
+  BOOST_CHECK_EQUAL(mails(), "server@example.com");
 }
+
+// A mail pays no price for a file. So a file with a price goes out for its owner
+// and for the programs of its owner, and for nobody else.
+BOOST_FIXTURE_TEST_CASE(APricedFileGoesOnlyToItsOwner, PaidMailFixture) {
+  const std::string book = "/p/shop/book.pdf", leaflet = "/p/shop/leaflet.txt";
+  upload(user, book, "BOOK", 1'000'000);
+  upload(user, leaflet, "LEAFLET");
+
+  const auto send = [&](const KeyPair& who, const std::string& to, const std::string& file) {
+    CesMailClient mc;
+    CES_REQUIRE_OK(mc.connect("127.0.0.1", port, who));
+    return mc.send(to, "Hi", ces::Bytes{'x'}, file);
+  };
+  CES_CHECK_OK(send(user, "a@example.com", book));
+  CES_CHECK_RC_EQ(send(other, "b@example.com", book), CES_ERROR_NOT_OWNER);
+  CES_CHECK_OK(send(other, "c@example.com", leaflet));
+
+  for (const auto& [who, to] : {std::pair{&user, "d@example.com"}, std::pair{&other, "e@example.com"}}) {
+    const std::string path = "/h/" + who->getPublicKeyHexStr() + "/poster.lua";
+    upload(*who, path, poster(book));
+    call(launch(*who, path), to);
+  }
+  BOOST_CHECK_EQUAL(mails(), "a@example.com+book.pdf c@example.com+leaflet.txt d@example.com+book.pdf");
+}
+// A program owns the files that it makes with its own key.
+BOOST_FIXTURE_TEST_CASE(AProgramMailsItsOwnPricedFile, PaidMailFixture) {
+  const std::string path = "/h/" + user.getPublicKeyHexStr() + "/poster.lua";
+  upload(user, path, poster("/p/shop/own.txt"));
+  minx::Hash secret{};
+  BOOST_REQUIRE(server->fileHandler()->readProgramPrivkey(path, secret));
+  const KeyPair program(secret);
+  server->_brr(program.getPublicKeyAsHash(), 100'000'000'000);
+  upload(program, "/p/shop/own.txt", "OWN", 1'000'000);
+  call(launch(user, path), "a@example.com");
+  BOOST_CHECK_EQUAL(mails(), "a@example.com+own.txt");
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 BOOST_FIXTURE_TEST_SUITE(MailBrokeTests, MailBrokeFixture)

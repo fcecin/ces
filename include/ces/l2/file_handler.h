@@ -308,6 +308,9 @@ public:
   // Read a file's size in bytes (for mail-attachment cost estimation, before
   // any read work). Returns false if the file doesn't exist.
   bool attachmentSize(const std::string& name, uint64_t& outSize);
+  // True when `reader` must pay a price to read the file. A mail pays none, so it
+  // takes such a file from its owner only.
+  bool hasPriceFor(const std::string& name, const minx::Hash& reader);
   // Read a file's content for a mail attachment, bounded by maxBytes. Returns
   // CES_OK, CES_ERROR_FILE_NOT_FOUND, or CES_ERROR_BAD_INPUT (over maxBytes).
   uint8_t readAttachment(const std::string& name, uint64_t maxBytes,

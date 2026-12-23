@@ -96,7 +96,7 @@ the next request connects again.
 | `compute_kill` | yes | `pid` | `pid`, `killed` |
 | `lua_http` | yes | `target` or `pid`, `request` or `request_b64`, `max_response_bytes` | `response_b64`, `bytes` |
 | `think` | yes | `prompt`, `file` | `text`, `charged`, `usage`, `limits`, and `file_error` with a file |
-| `mail_send` | yes | `to`, `subject`, `body` or `body_b64`, `attach` | `sent` |
+| `mail_send` | yes | `to`, `subject`, `body` or `body_b64`, `attach` (a file with a price: its owner only) | `sent` |
 
 - A path is as on the command line. `a.txt` is `/h/<signer>/a.txt`, and
   `/h/@1/a.txt` is in the home of key 1.

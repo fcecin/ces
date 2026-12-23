@@ -137,7 +137,7 @@ uint8_t MailHandler::mailSubmit(const minx::Hash& payer, const std::string& to,
                                 const std::string& subject,
                                 const std::string& text,
                                 const std::string& attachmentPath,
-                                uint64_t keep) {
+                                uint64_t keep, const minx::Hash* reader) {
   const auto& cfg = server_->_config();
   // smtpSend refuses a line break in a header field, so say it here, before
   // the fee.
@@ -154,6 +154,11 @@ uint8_t MailHandler::mailSubmit(const minx::Hash& payer, const std::string& to,
     if (!server_->fileHandler() ||
         !server_->fileHandler()->attachmentSize(attachmentPath, attSize))
       return CES_ERROR_FILE_NOT_FOUND;
+    // As for the code of a service: a mail pays no price for the file. A program
+    // sends its own files and those of its owner.
+    if (server_->fileHandler()->hasPriceFor(attachmentPath, payer) &&
+        (!reader || server_->fileHandler()->hasPriceFor(attachmentPath, *reader)))
+      return CES_ERROR_NOT_OWNER;
   }
   const uint64_t encoded = estimateEncoded(text.size(), attSize, hasAtt);
   if (encoded > cfg.mailMaxEncodedBytes) return CES_ERROR_BAD_INPUT;  // too big

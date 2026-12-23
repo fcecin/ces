@@ -1667,7 +1667,8 @@ void handleChildFrame(std::shared_ptr<Instance> inst) {
         (isServerZone(inst->sourceName) || sv->mailHandler()->openToUsers())) {
       minx::Hash payer;
       std::memcpy(payer.data(), inst->programPubkey.data(), 32);
-      sv->mailHandler()->mailSubmit(payer, to, subj, bdy, path, purchaseReserve(*inst));
+      sv->mailHandler()->mailSubmit(payer, to, subj, bdy, path, purchaseReserve(*inst),
+                                    &inst->ownerPk);
     }
     return;
   }

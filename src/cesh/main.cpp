@@ -966,7 +966,8 @@ int ceshRun(int argc, char* argv[]) {
                         "Body (repeatable): text, text:T, hex:XX, file:path")
     ->each(mailInAppender)->take_all();
   cmd_msend->add_option("--attach", mail_attach_arg,
-                        "One attachment by store path (e.g. /m/<hex>/note.pdf)");
+                        "One attachment by store path (e.g. /m/<hex>/note.pdf). "
+                        "A file with a price goes out for its owner only");
 
   // ---- think (L2 text in, text out, via --rpc-port) ----
   auto* cmd_think = app.add_subcommand(
