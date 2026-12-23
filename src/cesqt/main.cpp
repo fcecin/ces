@@ -4792,6 +4792,19 @@ int main(int argc, char* argv[]) {
   QLockFile lockFile(lockDir + "/cesqt.lock");
   lockFile.setStaleLockTime(0);
   if (!lockFile.tryLock(0)) {
+    if (lockFile.error() != QLockFile::LockFailedError) {
+      const QString text =
+        QString("cesqt cannot write to its directory:\n%1\n\n"
+                "The disk is full, or the directory belongs to another user.")
+          .arg(lockDir);
+      std::cerr << text.toStdString() << "\n";
+      // Inside the event loop, so that SIGTERM ends the program here too.
+      QTimer::singleShot(0, &app, [&] {
+        QMessageBox::critical(nullptr, "CES Wallet", text);
+        app.exit(1);
+      });
+      return app.exec();
+    }
     qint64 pid = 0;
     QString hostname, appname;
     lockFile.getLockInfo(&pid, &hostname, &appname);
