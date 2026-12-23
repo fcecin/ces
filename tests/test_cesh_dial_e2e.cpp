@@ -81,7 +81,8 @@ DialChild spawnCeshDial(const std::string& ceshBin,
                         uint16_t rpcPort,
                         uint64_t instId,
                         bool verbose,
-                        uint64_t keepAliveMs = 0) {
+                        uint64_t keepAliveMs = 0,
+                        const std::vector<std::string>& more = {}) {
   int sin[2]{-1, -1}, sout[2]{-1, -1}, serr[2]{-1, -1};
   BOOST_REQUIRE_EQUAL(::pipe(sin),  0);
   BOOST_REQUIRE_EQUAL(::pipe(sout), 0);
@@ -117,6 +118,7 @@ DialChild spawnCeshDial(const std::string& ceshBin,
       argv.push_back(aliveStr.c_str());
     }
     argv.push_back(idStr.c_str());
+    for (const std::string& a : more) argv.push_back(a.c_str());
     argv.push_back(nullptr);
 
     ::execvp(ceshBin.c_str(),
@@ -1191,6 +1193,37 @@ BOOST_AUTO_TEST_CASE(ADialThatWaitsForItsLineSendsProbes) {
   }));
   dial("--line go --timeout 50");   // the program answers the first dial
   BOOST_CHECK_EQUAL(slow.get().out, "done\n");
+}
+
+// A signal also ends a dial that waits for the reply to its line.
+BOOST_AUTO_TEST_CASE(ASignalEndsADialThatWaitsForItsLine) {
+  const std::string path = "/h/" + ownerKey.getPublicKeyHexStr() + "/waits.lua";
+  uploadScript(path,
+    "local waits = 0\n"
+    "ces.conn.set_listener({ on_data = function(c, d)\n"
+    "  if d == 'count\\n' then c:write(waits .. '\\n') else waits = waits + 1 end\n"
+    "end })\n"
+    "ces.run()\n");
+  const uint64_t pid = launchScript(path);
+  BOOST_REQUIRE(ces::waitInstanceListening(*server, pid));
+  DialChild ch = spawnCeshDial(ces::e2e::findCeshBinary(), ownerWalletInline(ownerKey), rpcPort,
+                               pid, /*verbose=*/false, /*keepAliveMs=*/0,
+                               {"--line", "wait", "--timeout", "600000"});
+  // The program has the line, so the dial waits for the reply now.
+  BOOST_REQUIRE(ces::waitUntil([&] {
+    return ces::e2e::runShell(
+      "CESH_WALLET=" + ownerWalletInline(ownerKey) + " " + ces::e2e::findCeshBinary() +
+      " -l fatal --server localhost --rpc-port " + std::to_string(rpcPort) + " dial " +
+      std::to_string(pid) + " --line count < /dev/null", 60).out == "1\n";
+  }));
+
+  ::kill(ch.pid, SIGTERM);
+  int status = 0;
+  BOOST_REQUIRE_MESSAGE(waitForExit(ch.pid, status, std::chrono::seconds(5)),
+                        "the dial forgot the signal");
+  ch.pid = -1;
+  BOOST_CHECK(WIFEXITED(status));
+  killScript(pid);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

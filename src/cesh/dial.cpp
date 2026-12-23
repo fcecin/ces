@@ -851,8 +851,8 @@ public:
           run->set_value(ec ? ("write: " + ec.message()) : std::string());
         });
     });
-    if (fut.wait_for(std::chrono::seconds(15)) != std::future_status::ready)
-      return "write timeout";
+    if (!waitReady(fut, std::chrono::seconds(15)))
+      return ces::interrupted() ? "stopped by a signal" : "write timeout";
     return fut.get();
   }
 
@@ -875,7 +875,8 @@ public:
           run->set_value({std::string(), line});
         });
     });
-    if (fut.wait_for(timeout) != std::future_status::ready) return "read timeout";
+    if (!waitReady(fut, timeout))
+      return ces::interrupted() ? "stopped by a signal" : "read timeout";
     auto pr = fut.get();
     if (!pr.first.empty()) return pr.first;
     out = pr.second;
