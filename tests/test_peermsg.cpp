@@ -150,11 +150,7 @@ struct Node {
 };
 
 bool pollLinked(CesServer* s, const minx::Hash& k) {
-  for (int i = 0; i < 200; ++i) {
-    if (s->peerHandler() && s->peerHandler()->isLinked(k)) return true;
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-  }
-  return s->peerHandler() && s->peerHandler()->isLinked(k);
+  return waitUntil([&] { return s->peerHandler() && s->peerHandler()->isLinked(k); });
 }
 
 }  // namespace
@@ -202,8 +198,8 @@ BOOST_AUTO_TEST_CASE(PeerSendListenRoundTrip) {
   b.deploy(echoPath, echoSrc);
   b.launch(echoPath);
 
-  // A: probe program. Retry PING every 300ms (fire-and-forget; covers link or
-  // listener not yet ready), pay the beacon once on the first PONG back.
+  // A: probe program. Retry PING every 5ms until the PONG (fire-and-forget; covers link
+  // or listener not yet ready), pay the beacon once on the first PONG back.
   const std::string probeSrc =
     "local done = false\n"
     "ces.peer.listen('mesh', function(from, msg)\n"
@@ -212,7 +208,8 @@ BOOST_AUTO_TEST_CASE(PeerSendListenRoundTrip) {
     "    ces.transfer('" + luaBytes(beaconPk.data(), 32) + "', 7)\n"
     "  end\n"
     "end)\n"
-    "ces.every(300, function()\n"
+    "ces.every(5, function()\n"
+    "  if done then return end\n"
     "  ces.peer.send('" + luaBytes(b.serverPub.data(), 32) + "', 'mesh', 'PING')\n"
     "end)\n"
     "ces.run()\n";

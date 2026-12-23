@@ -468,6 +468,7 @@ public:
   void cancel() { cancelled_.store(true); }
   void setNopEvery(std::chrono::milliseconds every) { nopEvery_ = every; }
   void setVerbTimeout(std::chrono::milliseconds t) { verbTimeout_ = t; }
+  void setConnectTimeout(std::chrono::milliseconds t) { connectTimeout_ = t; }
   void setDeadline(std::chrono::steady_clock::time_point at,
                    std::chrono::steady_clock::duration step) {
     deadline_ = at;
@@ -900,7 +901,7 @@ private:
           });
       });
     closeBefore_.reset();
-    if (fut.wait_for(stepLimit(kConnectTimeout)) != std::future_status::ready) {
+    if (fut.wait_for(stepLimit(connectTimeout_)) != std::future_status::ready) {
       LOGWARNING << "cesplexclient: bind handshake timed out" << SVAR(peer_)
                  << SVAR(protocol_);
       // Close the stream of this attempt: the pending read fails, and a late
@@ -957,6 +958,7 @@ private:
   std::atomic<bool> cancelled_{false};
   std::chrono::milliseconds nopEvery_ = kNopEvery;
   std::chrono::milliseconds verbTimeout_ = kVerbTimeout;   // of one step
+  std::chrono::milliseconds connectTimeout_ = kConnectTimeout;   // of one bind
   std::chrono::steady_clock::time_point deadline_ =
     std::chrono::steady_clock::time_point::max();
   std::chrono::steady_clock::duration step_ = std::chrono::steady_clock::duration::max();
@@ -1022,6 +1024,10 @@ void CesPlexChannel::_testSetNopEvery(std::chrono::milliseconds every) {
 
 void CesPlexChannel::_testSetVerbTimeout(std::chrono::milliseconds t) {
   impl_->setVerbTimeout(t);
+}
+
+void CesPlexChannel::_testSetConnectTimeout(std::chrono::milliseconds t) {
+  impl_->setConnectTimeout(t);
 }
 
 uint8_t CesPlexChannel::driveVerb(
@@ -1117,6 +1123,7 @@ public:
     rcfg.maxChannelsPerPeer = 8;
     rcfg.baseTickInterval = std::chrono::milliseconds(1);
     rcfg.clock = getMonotonicMicros;
+    rcfg.handshakeRetryInterval = handshakeRetry_;
     rudpListener_.setMinx(minx_.get());
     rudp_ = std::make_unique<minx::Rudp>(&rudpListener_, rcfg);
 
@@ -1215,6 +1222,7 @@ public:
     deadline_ = at;
     if (chan_) chan_->setDeadline(at);
   }
+  void setHandshakeRetry(std::chrono::milliseconds t) { handshakeRetry_ = t; }
   minx::Bytes buildEnvelope(uint8_t verb, std::span<const uint8_t> preamble) {
     return chan_ ? chan_->buildEnvelope(verb, preamble) : minx::Bytes{};
   }
@@ -1265,6 +1273,7 @@ private:
   uint16_t boundPort_ = 0;
   bool hasPendingServerPk_ = false;
   minx::Hash pendingServerPk_{};
+  std::chrono::microseconds handshakeRetry_ = minx::RudpConfig{}.handshakeRetryInterval;
   std::chrono::steady_clock::time_point deadline_ =
     std::chrono::steady_clock::time_point::max();
   // Declared last → destroyed first, before the taskIO_/rudp_ it borrows.
@@ -1286,6 +1295,10 @@ void CesPlexClient::disconnect() { impl_->disconnect(); }
 
 void CesPlexClient::setDeadline(std::chrono::steady_clock::time_point at) {
   impl_->setDeadline(at);
+}
+
+void CesPlexClient::_testSetHandshakeRetry(std::chrono::milliseconds t) {
+  impl_->setHandshakeRetry(t);
 }
 
 CesPlexChannel* CesPlexClient::channel() { return impl_->channel(); }

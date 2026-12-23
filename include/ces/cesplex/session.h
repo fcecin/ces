@@ -240,6 +240,9 @@ public:
   // default is 60 s. A test makes it short.
   void _testSetVerbTimeout(std::chrono::milliseconds t);
 
+  // How long an open waits for its bind. The default is 10 s. A test makes it short.
+  void _testSetConnectTimeout(std::chrono::milliseconds t);
+
   // Provide the server pubkey so response signatures verify (else each
   // response logs one LOGERROR and is treated as unverifiable).
   void setServerPubkey(const minx::Hash& pk);
@@ -354,6 +357,10 @@ public:
 
   // CesPlexChannel::setDeadline. Before connect() it also limits the bind.
   void setDeadline(std::chrono::steady_clock::time_point at);
+
+  // Before connect(): how long the Rudp waits for the accept of the channel before it
+  // asks again. A test makes it short.
+  void _testSetHandshakeRetry(std::chrono::milliseconds t);
 
   // The bound channel (valid after connect()), so a verb client can ride
   // this client's transport instead of opening its own.

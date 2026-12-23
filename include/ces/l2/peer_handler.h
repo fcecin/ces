@@ -118,6 +118,15 @@ public:
       std::chrono::milliseconds keepaliveTimeout,
       std::chrono::milliseconds reconcileInterval = std::chrono::milliseconds(0));
 
+  // Test hook: how many channels of the link to `ckey` are up, and the longest time
+  // that one of them got no byte, after that time grows by `older` on each one.
+  struct LinkAge {
+    int up = 0;
+    std::chrono::milliseconds silence{0};
+  };
+  LinkAge _testAgeLink(const minx::Hash& ckey,
+                       std::chrono::milliseconds older = std::chrono::milliseconds(0));
+
 private:
   // `bulk` selects which of a link's two channels a per-channel op acts on.
   void teardownLink(std::shared_ptr<PeerLink> link);

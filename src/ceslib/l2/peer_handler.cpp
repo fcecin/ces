@@ -449,8 +449,7 @@ void PeerHandler::scheduleReconcile() {
 
 std::chrono::milliseconds PeerHandler::keepaliveTickInterval() const {
   auto base = std::min(keepaliveInterval_, keepaliveTimeout_);
-  auto step = base / 3;
-  return step.count() >= 50 ? step : std::chrono::milliseconds(50);
+  return std::max(base / 3, std::chrono::milliseconds(1));
 }
 
 void PeerHandler::keepaliveTick() {
@@ -629,6 +628,25 @@ void PeerHandler::_testSetTimings(std::chrono::milliseconds keepaliveInterval,
       scheduleKeepalive();
       if (reconcileInterval.count() > 0) scheduleReconcile();
     }
+  });
+}
+
+PeerHandler::LinkAge PeerHandler::_testAgeLink(const minx::Hash& ckey,
+                                               std::chrono::milliseconds older) {
+  return runSync(server_->_rpcTaskIOExecutor(), [&] {
+    LinkAge age;
+    auto it = links_.find(ckey);
+    if (it == links_.end()) return age;
+    const auto now = std::chrono::steady_clock::now();
+    for (PeerChannel* ch : {&it->second->ctrl, &it->second->bulk}) {
+      if (!ch->up()) continue;
+      ch->lastRx -= older;
+      ++age.up;
+      age.silence = std::max(
+        age.silence,
+        std::chrono::duration_cast<std::chrono::milliseconds>(now - ch->lastRx));
+    }
+    return age;
   });
 }
 

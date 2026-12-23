@@ -35,6 +35,7 @@
 #include <ces/ramfilestore.h>
 #include <ces/cesplex/wire.h>
 #include <ces/server.h>
+#include <ces/util/sync_call.h>
 
 #include <minx/minx.h>
 #include <minx/rudp/rudp.h>
@@ -48,14 +49,17 @@
 #include <boost/asio/read.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/write.hpp>
+#include <toml++/toml.hpp>
 
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
+#include <fstream>
 #include <functional>
 #include <future>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -68,6 +72,10 @@ namespace {
 // test_echo_handler.h so this suite and the channel-meter suite each mount
 // their own instance. gEchoHandler is mounted by the fixture as an object.
 ces::EchoHandler gEchoHandler;
+
+// A wait for the end of a channel. The idle time of a channel, 60 s, and the time
+// for its bind, 30 s, end one too.
+constexpr std::chrono::seconds kEndLimit{10};
 
 } // namespace
 
@@ -130,13 +138,17 @@ public:
         .instanceName = "peer",
         .randomXVMsToKeep = 0,
         .randomXInitThreads = 0,
-        .trustLoopback = true});
+        .trustLoopback = true,
+        .recvBuffersSize = 1024,
+        .spamFilterWidth = 1024});
 
     rudpListener_.setMinx(minx_.get());
     // Room for a few channels to one server: the replay tests hold a bound
     // channel open while they open another one.
     minx::RudpConfig rcfg;
     rcfg.maxChannelsPerPeer = 4;
+    rcfg.baseTickInterval = std::chrono::milliseconds(1);
+    rcfg.clock = [this] { return rudpNow(); };
     rudp_ = std::make_unique<minx::Rudp>(&rudpListener_, rcfg);
 
     {
@@ -145,8 +157,10 @@ public:
         minx::Rudp::KEY_V0,
         [this](const minx::SockAddr& peer, uint64_t key,
                const minx::Bytes& payload) {
-          packetsIn_.fetch_add(1);
-          if (rudp_) rudp_->onPacket(peer, key, payload, nowMicros());
+          if (payload.size() >= sizeof(uint32_t))   // it starts with the channel
+            ++packetsIn_[ces::Buffer::peek<uint32_t>(
+              reinterpret_cast<const uint8_t*>(payload.data()))];
+          if (rudp_) rudp_->onPacket(peer, key, payload, rudpNow());
         });
       minx_->setExtensionHandler(std::move(stdExt).build());
     }
@@ -236,8 +250,24 @@ public:
   boost::asio::io_context& taskIO() { return taskIO_; }
   minx::Rudp* rudp() { return rudp_.get(); }
 
-  // RUDP packets that this peer got.
-  size_t packetsIn() const { return packetsIn_.load(); }
+  // RUDP packets that this peer got for `channel`.
+  size_t packetsIn(uint32_t channel) {
+    return ces::runSync(taskIO_.get_executor(), [&] { return packetsIn_[channel]; });
+  }
+
+  // How many addresses the Rudp of this peer has a channel to.
+  size_t rudpPeers() {
+    return ces::runSync(taskIO_.get_executor(), [&] { return rudp_->peerCount(); });
+  }
+
+  // From now on the clock of the Rudp runs `by` times as fast, so its retries end
+  // soon. For a server that is gone.
+  void hurry(uint64_t by) {
+    ces::runSync(taskIO_.get_executor(), [&] {
+      rudpNow();
+      speed_ = by;
+    });
+  }
 
   // Open a channel to (loopback, targetPort) and say nothing on it.
   // Returns false if the channel could not be registered.
@@ -245,7 +275,7 @@ public:
     std::promise<bool> done;
     auto fut = done.get_future();
     boost::asio::post(taskIO_, [this, targetPort, channel, &done]() {
-      rudp_->tick(nowMicros());
+      rudp_->tick(rudpNow());
       silent_ = std::make_shared<minx::RudpStream>(taskIO_.get_executor());
       done.set_value(rudp_->registerChannel(
         minx::SockAddr(boost::asio::ip::address_v6::loopback(), targetPort),
@@ -322,7 +352,7 @@ public:
     boost::asio::post(taskIO_,
       [this, protoName, signer, opts, done, result, mu, cv]() {
       // Seed Rudp's clock before registerChannel (avoid idle-GC).
-      rudp_->tick(nowMicros());
+      rudp_->tick(rudpNow());
       stream_ = std::make_shared<minx::RudpStream>(
         taskIO_.get_executor());
       if (!rudp_->registerChannel(
@@ -375,13 +405,21 @@ public:
 private:
   void scheduleTick() {
     if (!tickTimer_ || !rudp_) return;
-    tickTimer_->expires_after(std::chrono::milliseconds(20));
+    tickTimer_->expires_after(std::chrono::milliseconds(1));
     tickTimer_->async_wait(
       [this](const boost::system::error_code& ec) {
         if (ec || !rudp_) return;
-        rudp_->tick(nowMicros());
+        rudp_->tick(rudpNow());
         scheduleTick();
       });
+  }
+
+  // The clock of the Rudp. It never jumps, and only the task thread reads it.
+  uint64_t rudpNow() {
+    const uint64_t real = ces::getMonotonicMicros();
+    clockUs_ += (real - realUs_) * speed_;
+    realUs_ = real;
+    return clockUs_;
   }
 
   void finish(std::shared_ptr<std::atomic<bool>> done,
@@ -401,7 +439,11 @@ private:
     cv->notify_all();
   }
 
-  std::atomic<size_t> packetsIn_{0};
+  // On the task thread: the packets of each channel, and the clock (see rudpNow).
+  std::map<uint32_t, size_t> packetsIn_;
+  uint64_t realUs_ = ces::getMonotonicMicros();
+  uint64_t clockUs_ = realUs_;
+  uint64_t speed_ = 1;
   std::shared_ptr<minx::RudpStream> silent_;   // see openSilent
   NoopMinxListener listener_;
   PlexPeerRudpListener rudpListener_;
@@ -495,13 +537,9 @@ size_t serverRudpPeers(CesServer& s) {
   return f.get();
 }
 
-// Wait at most 2 s for the server's rpc Rudp to hold no peer.
+// Wait for the server's rpc Rudp to hold no peer.
 bool serverRudpEmpties(CesServer& s) {
-  for (int i = 0; i < 200; ++i) {
-    if (serverRudpPeers(s) == 0) return true;
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
-  }
-  return false;
+  return ces::waitUntil([&] { return serverRudpPeers(s) == 0; }, kEndLimit);
 }
 
 // A STAT of a file that does not exist, over `ch`.
@@ -661,9 +699,14 @@ struct CountingHandler : ces::CesPlexHandler {
 
 // serve() runs on the server's thread; wait for it to show.
 bool waitServed(const CountingHandler& h, int n) {
-  for (int i = 0; i < 100 && h.served.load() < n; ++i)
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
-  return h.served.load() == n;
+  return ces::waitUntil([&] { return h.served.load() >= n; }) && h.served.load() == n;
+}
+
+// The serve() calls for the binds that have their reply. The rpc thread makes such a
+// call right behind the reply, so it comes before this empty task.
+int servedNow(CesServer& s, const CountingHandler& h) {
+  ces::runSync(s._rpcTaskIOExecutor(), [] {});
+  return h.served.load();
 }
 
 constexpr const char* kCountProto = "/ces/test/count/1";
@@ -699,8 +742,7 @@ BOOST_AUTO_TEST_CASE(BindReplayOnNewChannelIsRejected) {
   auto fromSame = victim.selectWith(fx.rpcPort, kCountProto, signer, replay);
   BOOST_CHECK_EQUAL(int(fromSame.status), 0x00);
 
-  std::this_thread::sleep_for(std::chrono::milliseconds(100));
-  BOOST_CHECK_EQUAL(counter.served.load(), 1);
+  BOOST_CHECK_EQUAL(servedNow(*fx.server, counter), 1);
 
   // The server meters (and so bills) the signer's own channel only: the
   // replays never reach track().
@@ -717,7 +759,19 @@ BOOST_AUTO_TEST_CASE(AnOpenThatNeverSpeaksGetsOnlyTheAccept) {
   PlexTestPeer peer;
   BOOST_REQUIRE(peer.start() != 0);
   BOOST_REQUIRE(peer.openSilent(fx.rpcPort, 7));
-  std::this_thread::sleep_for(std::chrono::seconds(2));
+  BOOST_REQUIRE(ces::waitUntil([&] { return serverRudpPeers(*fx.server) == 1; }));
+  // Two seconds pass for the Rudp of the server, so what it would send again goes out.
+  ces::runSync(fx.server->_rpcTaskIOExecutor(), [&] {
+    const uint64_t now = ces::getMonotonicMicros();
+    for (uint64_t t = 0; t <= 2'000'000; t += 10'000)
+      fx.server->_rpcRudp()->tick(now + t);
+  });
+  // The packets of a bind on another channel come the same way, behind all those.
+  ces::KeyPair signer;
+  PlexTestPeer::BindOptions o;
+  o.channel = 8;
+  BOOST_REQUIRE_EQUAL(
+    int(peer.selectWith(fx.rpcPort, kCountProto, signer, o).status), 0x01);
   // The accept came: the channel is ESTABLISHED. And the server sent no
   // byte on it: a server that wrote its hello first would have put 40 bytes
   // in this stream.
@@ -725,11 +779,10 @@ BOOST_AUTO_TEST_CASE(AnOpenThatNeverSpeaksGetsOnlyTheAccept) {
   BOOST_CHECK(established);
   BOOST_CHECK_EQUAL(bytes, 0u);
   // The accept, and at most a few small RUDP packets. A server that wrote
-  // its hello first sends it here too: 12 packets with this peer, which acks
-  // it. A forged address acks nothing, so that server would send it again
-  // in each pulse until the channel idles out.
-  BOOST_CHECK_LE(peer.packetsIn(), 4u);
-  BOOST_CHECK_EQUAL(counter.served.load(), 0);
+  // its hello first sends it here too. A forged address acks nothing, so that
+  // server would send it again in each pulse until the channel idles out.
+  BOOST_CHECK_LE(peer.packetsIn(7), 4u);
+  BOOST_CHECK_EQUAL(servedNow(*fx.server, counter), 1);   // the bind on channel 8
 }
 
 // A bind for the key of another server fails, with the true challenge of this
@@ -789,8 +842,7 @@ BOOST_AUTO_TEST_CASE(BindWithAWrongSignatureIsRejected) {
   };
   auto r = peer.selectWith(fx.rpcPort, kCountProto, signer, o);
   BOOST_CHECK_EQUAL(int(r.status), 0x00);
-  std::this_thread::sleep_for(std::chrono::milliseconds(100));
-  BOOST_CHECK_EQUAL(counter.served.load(), 0);
+  BOOST_CHECK_EQUAL(servedNow(*fx.server, counter), 0);
 }
 
 // A name length of 0, or above CES_PLEX_MAX_NAME_LEN, ends the channel with
@@ -805,9 +857,7 @@ BOOST_AUTO_TEST_CASE(ABadNameLengthEndsTheChannelWithNoReply) {
     minx::Bytes prefix(2);
     ces::Buffer::poke<uint16_t>(reinterpret_cast<uint8_t*>(prefix.data()), len);
     peer.writeSilent(prefix);
-    for (int i = 0; i < 400 && peer.silentOpen(); ++i)
-      std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    BOOST_CHECK(!peer.silentOpen());
+    BOOST_CHECK(ces::waitUntil([&] { return !peer.silentOpen(); }, kEndLimit));
     BOOST_CHECK_EQUAL(peer.silentState(fx.rpcPort, 9).second, 0u);
   }
   BOOST_CHECK_EQUAL(counter.served.load(), 0);
@@ -827,8 +877,7 @@ BOOST_AUTO_TEST_CASE(BindWithWrongChallengeIsRejected) {
   o.changeHello = [](ces::ServerHello& h) { h.challenge += 1; };
   auto r = peer.selectWith(fx.rpcPort, kCountProto, signer, o);
   BOOST_CHECK_EQUAL(int(r.status), 0x00);
-  std::this_thread::sleep_for(std::chrono::milliseconds(100));
-  BOOST_CHECK_EQUAL(counter.served.load(), 0);
+  BOOST_CHECK_EQUAL(servedNow(*fx.server, counter), 0);
 }
 
 // The hello has the server's key, and each channel gets its own challenge.
@@ -902,7 +951,7 @@ struct LyingEndpoint {
   // Answers a verb on the bound channel, from its byte and the sigDedupHash of
   // its request. None = the endpoint reads no verb.
   std::function<ces::Bytes(uint8_t, uint64_t)> onVerb;
-  std::atomic<bool> gotBytes{false};    // a byte of a request came
+  std::atomic<int> requests{0};         // the requests that sent a byte
   std::atomic<bool> gotSigned{false};   // the signed part of a request came
   std::atomic<bool> sawEnd{false};      // the client ended the channel
 
@@ -931,7 +980,7 @@ struct LyingEndpoint {
       boost::asio::async_read(*stream, boost::asio::buffer(lenBuf),
         [self](const boost::system::error_code& ec, std::size_t) {
           if (ec) { self->ep->sawEnd = true; return; }
-          self->ep->gotBytes = true;
+          ++self->ep->requests;
           self->name.resize(ces::Buffer::peek<uint16_t>(self->lenBuf.data()));
           boost::asio::async_read(*self->stream, boost::asio::buffer(self->name),
             [self](const boost::system::error_code& ec2, std::size_t) {
@@ -1071,9 +1120,7 @@ BOOST_AUTO_TEST_CASE(PinnedClientSignsNothingForAnotherKey) {
     if (pinned) {
       CES_CHECK_RC_EQ(rc, CES_ERROR_INTERNAL);
       // The refusal closes the channel, so the endpoint sees its end.
-      for (int i = 0; i < 100 && !ep.sawEnd.load(); ++i)
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-      BOOST_CHECK(ep.sawEnd.load());
+      BOOST_CHECK(ces::waitUntil([&] { return ep.sawEnd.load(); }, kEndLimit));
       BOOST_CHECK(!ep.gotSigned.load());
     } else {
       CES_CHECK_OK(rc);
@@ -1087,22 +1134,28 @@ BOOST_AUTO_TEST_CASE(PinnedClientSignsNothingForAnotherKey) {
 BOOST_AUTO_TEST_CASE(SelectTimeoutClosesTheChannel) {
   using Lie = LyingEndpoint::Lie;
   for (Lie lie : {Lie::NoHello, Lie::NoReply}) {
-    LyingEndpoint ep;
-    ep.lie = lie;
-    PlexTestPeer server;
-    server.setAcceptor([&ep, &server] { return ep.accept(server.taskIO()); });
-    const uint16_t port = server.start();
-    BOOST_REQUIRE(port != 0);
-    PlexTestPeer client;
-    BOOST_REQUIRE(client.start() != 0);
-    const minx::SockAddr to(boost::asio::ip::address_v6::loopback(), port);
-    ces::KeyPair signer;
-    ces::CesPlexChannel ch(client.taskIO(), client.rudp());
-    CES_CHECK_RC_EQ(ch.select(to, kCountProto, signer), CES_ERROR_UNREACHABLE);
-    for (int i = 0; i < 200 && !ep.sawEnd.load(); ++i)
-      std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    BOOST_CHECK(ep.sawEnd.load());
-    BOOST_CHECK_EQUAL(ep.gotSigned.load(), lie == Lie::NoReply);
+    // The timeout doubles until the bind gets to the step that has no answer.
+    bool waits = false;
+    for (std::chrono::milliseconds timeout(20); !waits; timeout *= 2) {
+      BOOST_REQUIRE(timeout < ces::kTestWaitLimit);
+      LyingEndpoint ep;
+      ep.lie = lie;
+      PlexTestPeer server;
+      server.setAcceptor([&ep, &server] { return ep.accept(server.taskIO()); });
+      const uint16_t port = server.start();
+      BOOST_REQUIRE(port != 0);
+      PlexTestPeer client;
+      BOOST_REQUIRE(client.start() != 0);
+      const minx::SockAddr to(boost::asio::ip::address_v6::loopback(), port);
+      ces::KeyPair signer;
+      ces::CesPlexChannel ch(client.taskIO(), client.rudp());
+      ch._testSetConnectTimeout(timeout);
+      CES_CHECK_RC_EQ(ch.select(to, kCountProto, signer), CES_ERROR_UNREACHABLE);
+      waits = lie == Lie::NoReply ? ep.gotSigned.load() : ep.requests.load() > 0;
+      if (!waits) continue;
+      BOOST_CHECK(ces::waitUntil([&] { return ep.sawEnd.load(); }, kEndLimit));
+      BOOST_CHECK_EQUAL(ep.gotSigned.load(), lie == Lie::NoReply);
+    }
   }
 }
 
@@ -1121,8 +1174,9 @@ BOOST_AUTO_TEST_CASE(AClientRefusesATooLongNameBeforeItWrites) {
   ces::CesPlexChannel ch(client.taskIO(), client.rudp());
   const std::string name(ces::CES_PLEX_MAX_NAME_LEN + 1, 'n');
   CES_CHECK_RC_EQ(ch.select(to, name, signer), CES_ERROR_PROTO_REJECTED);
-  std::this_thread::sleep_for(std::chrono::milliseconds(200));
-  BOOST_CHECK(!ep.gotBytes.load());
+  // The bytes of an honest bind go the same way, behind those of the first one.
+  CES_CHECK_OK(ch.select(to, kCountProto, signer));
+  BOOST_CHECK_EQUAL(ep.requests.load(), 1);
 }
 
 // A verb takes an answer only when the server signed it for this request. An
@@ -1160,9 +1214,7 @@ BOOST_AUTO_TEST_CASE(AnAnswerThatTheServerDidNotSignFails) {
 
   CES_CHECK_OK(ask(kHonest));
   CES_CHECK_RC_EQ(ask(kOtherSigner), CES_ERROR_INTERNAL);
-  for (int i = 0; i < 200 && !ep.sawEnd.load(); ++i)
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
-  BOOST_CHECK(ep.sawEnd.load());
+  BOOST_CHECK(ces::waitUntil([&] { return ep.sawEnd.load(); }, kEndLimit));
   CES_CHECK_RC_EQ(ask(kOtherRequest), CES_ERROR_INTERNAL);
   const int size = 1 + int(data.size()) + int(ces::CES_PLEX_RESP_TRAILER_SIZE);
   for (int i = 0; i < size; ++i)
@@ -2417,13 +2469,26 @@ BOOST_AUTO_TEST_CASE(FileResizeGrowAndShrink) {
   BOOST_CHECK_EQUAL(s2.size, 50u);
 }
 
+// Move the last rent charge of the file `name` back by `ageUs`, as if that time had
+// passed at the full rent (10000 bp).
+static void ageRent(CesServer& server, const std::string& name, uint64_t ageUs) {
+  const std::string sidecar = (fs::path(server._config().cesFileStoreDir) /
+                               (name.substr(1) + ".sidecar.toml")).string();
+  toml::table t = toml::parse_file(sidecar);
+  const auto last = t["last_rent_us"].value<int64_t>();
+  const auto index = t["rent_index"].value<int64_t>();
+  BOOST_REQUIRE(last && index);
+  t.insert_or_assign("last_rent_us", *last - static_cast<int64_t>(ageUs));
+  t.insert_or_assign("rent_index", *index - static_cast<int64_t>(ageUs / 1000 * 10000));
+  std::ofstream(sidecar, std::ios::trunc) << t << '\n';
+}
+
 BOOST_AUTO_TEST_CASE(FileRentKillsBrokeFile) {
   // With upfront rent enforcement, CREATE requires deposit ≥ 15 min
   // of rent on the reserved bytes. To exercise the lazy rent kill
-  // path we CREATE at minimum upfront, immediately WITHDRAW down to
-  // a tiny balance, then wait long enough for the accrued rent to
-  // eat what's left. The next STAT triggers rent collection and
-  // the file dies.
+  // path we CREATE at minimum upfront, which leaves a tiny balance,
+  // and age the file until the accrued rent eats what's left. The
+  // next STAT triggers rent collection and the file dies.
   //
   // size = 1 MB, feeFileRent = 1 (fixture default).
   //   upfront(15 min) = 1 MB × 1 × 900 / 86400 = 10922 credits
@@ -2448,7 +2513,7 @@ BOOST_AUTO_TEST_CASE(FileRentKillsBrokeFile) {
                       name);
   CES_REQUIRE_RC_EQ(c.status, CES_OK);
 
-  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  ageRent(*fx.server, name, 300'000);
 
   auto s = fileStat(peer.taskIO(), sel.stream, signer, sel.bindDigest, name);
   CES_CHECK_RC_EQ(s.status, CES_ERROR_FILE_NOT_FOUND);
@@ -2772,8 +2837,10 @@ BOOST_AUTO_TEST_CASE(DestroyingAChannelSendsNothing) {
     ces::CesPlexChannel ch(peer.taskIO(), peer.rudp());
     CES_REQUIRE_OK(ch.select(to, "/ces/file/1", signer));
   }
-  std::this_thread::sleep_for(std::chrono::milliseconds(200));
-  BOOST_CHECK_EQUAL(serverRudpPeers(*fx.server), 1u);
+  // The next bind goes out from the same port, so a close would get there before it.
+  ces::CesPlexChannel next(peer.taskIO(), peer.rudp());
+  CES_REQUIRE_OK(next.select(to, "/ces/file/1", signer));
+  BOOST_CHECK_EQUAL(fx.server->_channelMeter()->snapshot().size(), 2u);
 }
 
 // A client that disconnects sends HS_CLOSE, so the server frees its slot at
@@ -2801,6 +2868,7 @@ BOOST_AUTO_TEST_CASE(NoServerIsUnreachable) {
   }
   ces::KeyPair signer;
   ces::CesPlexClient c;
+  c._testSetHandshakeRetry(std::chrono::milliseconds(5));
   CES_CHECK_RC_EQ(c.connect("127.0.0.1", port, "/ces/file/1", signer),
                   CES_ERROR_UNREACHABLE);
 }
@@ -2838,6 +2906,7 @@ BOOST_AUTO_TEST_CASE(VerbWithNoServerLeftIsUnreachable) {
   CES_CHECK_RC_EQ(statMissing(ch), CES_ERROR_CONNECTION_LOST);
   fx.server->stop(false);
   fx.server.reset();
+  peer.hurry(100);
   CES_CHECK_RC_EQ(statMissing(ch), CES_ERROR_UNREACHABLE);
 }
 
@@ -2865,7 +2934,10 @@ BOOST_AUTO_TEST_CASE(AVerbIsNotSentOnAChannelThatItsEnvelopeDoesNotSign) {
   // The channel ended, and the open for the envelope has no time to finish.
   ch.markDirty();
   ch.setDeadline(std::chrono::steady_clock::now());
+  std::promise<void> go;   // the open waits behind this on the task thread
+  boost::asio::post(peer.taskIO(), [gate = go.get_future().share()] { gate.wait(); });
   const auto env = ch.buildEnvelope(kVerbStat, pre);
+  go.set_value();
   // The verb has time.
   ch.setDeadline(std::chrono::steady_clock::time_point::max());
   ces::Bytes resp;
@@ -2879,12 +2951,12 @@ BOOST_AUTO_TEST_CASE(AVerbIsNotSentOnAChannelThatItsEnvelopeDoesNotSign) {
 BOOST_AUTO_TEST_CASE(AChannelThatDoesNotBindEnds) {
   boost::asio::io_context io;
   ces::CesPlex plex(io, /*host=*/nullptr, /*meter=*/nullptr);
-  plex._testSetBindDeadline(std::chrono::milliseconds(50));
+  plex._testSetBindDeadline(std::chrono::milliseconds(1));
 
   minx::SockAddr peer(boost::asio::ip::make_address_v6("::1"), 40000);
   BOOST_REQUIRE(plex.acceptInbound(peer, 7) != nullptr);
   BOOST_CHECK_EQUAL(plex._pendingSessionCount(), 1u);
-  io.run_for(std::chrono::milliseconds(300));
+  io.run_for(ces::kTestWaitLimit);   // it returns when no timer is left
   BOOST_CHECK_EQUAL(plex._pendingSessionCount(), 0u);
 
   // The same coordinates are free again.
@@ -2897,15 +2969,15 @@ BOOST_AUTO_TEST_CASE(AChannelThatDoesNotBindEnds) {
 BOOST_AUTO_TEST_CASE(ABindDeadlineThatMeetsAReadEndsTheChannel) {
   boost::asio::io_context io;
   ces::CesPlex plex(io, /*host=*/nullptr, /*meter=*/nullptr);
-  plex._testSetBindDeadline(std::chrono::milliseconds(20));
+  plex._testSetBindDeadline(std::chrono::milliseconds(0));
+  boost::asio::steady_timer first(io, std::chrono::steady_clock::now());
+  first.async_wait([](const boost::system::error_code&) {});
 
   minx::SockAddr peer(boost::asio::ip::make_address_v6("::1"), 40000);
   auto stream = plex.acceptInbound(peer, 7);
   BOOST_REQUIRE(stream != nullptr);
-  io.poll();
-  std::this_thread::sleep_for(std::chrono::milliseconds(40));
-  boost::asio::post(io, [] {});
-  io.poll_one();                      // runs the task, and queues the timer
+  // Both timers are over, so they come out of the reactor together, in their order.
+  io.run_one();                       // runs `first`, and leaves the deadline queued
   BOOST_REQUIRE_EQUAL(plex._pendingSessionCount(), 1u);
   minx::Bytes name;                   // the length of a name, then its bytes
   for (char c : std::string("\x00\x01x", 3)) name.push_back(c);
@@ -2996,7 +3068,8 @@ BOOST_AUTO_TEST_CASE(AVerbAfterAChannelEndedAtRestOpensANewOne) {
                       s->_rpcRudp()->closeChannel(at, id);
                     });
   BOOST_REQUIRE(serverRudpEmpties(*fx.server));
-  std::this_thread::sleep_for(std::chrono::milliseconds(200));   // the close gets here
+  // The close gets here.
+  BOOST_REQUIRE(ces::waitUntil([&] { return peer.rudpPeers() == 0; }, kEndLimit));
   CES_CHECK_RC_EQ(statMissing(ch), CES_ERROR_FILE_NOT_FOUND);
   BOOST_CHECK_EQUAL(serverRudpPeers(*fx.server), 1u);
 }

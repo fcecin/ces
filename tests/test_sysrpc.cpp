@@ -145,11 +145,16 @@ public:
       &listener_, minx::MinxConfig{
         .instanceName = "mock",
         .randomXVMsToKeep = 0,
-        .trustLoopback = true});
+        .trustLoopback = true,
+        .recvBuffersSize = 1024,
+        .spamFilterWidth = 1024});
 
     rudpListener_.setMinx(minx_.get());
     rudpListener_.setOwner(this);
-    rudp_ = std::make_unique<minx::Rudp>(&rudpListener_);
+    minx::RudpConfig rcfg;
+    rcfg.baseTickInterval = std::chrono::milliseconds(1);
+    rcfg.clock = ces::getMonotonicMicros;
+    rudp_ = std::make_unique<minx::Rudp>(&rudpListener_, rcfg);
 
     {
       minx::MinxStdExtensions stdExt;
@@ -157,7 +162,7 @@ public:
         minx::Rudp::KEY_V0,
         [this](const minx::SockAddr& peer, uint64_t key,
                const minx::Bytes& payload) {
-          if (rudp_) rudp_->onPacket(peer, key, payload, mockNowMicros());
+          if (rudp_) rudp_->onPacket(peer, key, payload, ces::getMonotonicMicros());
         });
       minx_->setExtensionHandler(std::move(stdExt).build());
     }
@@ -425,12 +430,12 @@ private:
 
   void scheduleTick() {
     if (!tickTimer_ || !rudp_) return;
-    tickTimer_->expires_after(std::chrono::milliseconds(20));
+    tickTimer_->expires_after(std::chrono::milliseconds(1));
     auto timer = tickTimer_;
     timer->async_wait(
       [this, timer](const boost::system::error_code& ec) {
         if (ec || !rudp_) return;
-        rudp_->tick(mockNowMicros());
+        rudp_->tick(ces::getMonotonicMicros());
         scheduleTick();
       });
   }
@@ -676,15 +681,6 @@ AssetData buildObservableGatewayProgram() {
   return pgm.buildBootBlock();
 }
 
-// Transform that sleeps before replying. Used by the TimeoutAsync
-// test: the CesServer's per-session timer (rpcResponseTimeoutMs=200) should
-// fire while the mock is still asleep, delivering CES_ERROR_TIMEOUT. 600ms is
-// well past the 200ms timeout while keeping the test fast.
-ces::Bytes slowTransform(const ces::Bytes& in) {
-  std::this_thread::sleep_for(std::chrono::milliseconds(600));
-  return in;
-}
-
 } // anonymous namespace
 
 BOOST_FIXTURE_TEST_SUITE(SysRpcTests, SysRpcFixture)
@@ -736,14 +732,11 @@ BOOST_AUTO_TEST_CASE(SmallRpc_Rot13Double) {
 
   ces::Bytes got;
   RamfileHeader hdr;
-  bool matched = false;
-  for (int i = 0; i < 60; ++i) {  // up to ~6 seconds
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  const bool matched = waitUntil([&] {
     got.clear();
-    rc = ramfileGet(*client, fileKey, got, &hdr, nullptr);
-    if (rc != CES_OK) continue;
-    if (got == expected) { matched = true; break; }
-  }
+    return ramfileGet(*client, fileKey, got, &hdr, nullptr) == CES_OK &&
+           got == expected;
+  });
 
   BOOST_CHECK_MESSAGE(matched, "Response did not match expected. "
                       "got.size()=" << got.size()
@@ -807,14 +800,11 @@ BOOST_AUTO_TEST_CASE(LargeRpc_Rot13Double) {
 
   ces::Bytes got;
   RamfileHeader hdr;
-  bool matched = false;
-  for (int i = 0; i < 100; ++i) {  // up to ~10 seconds
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  const bool matched = waitUntil([&] {
     got.clear();
-    rc = ramfileGet(*client, fileKey, got, &hdr, nullptr);
-    if (rc != CES_OK) continue;
-    if (got == expected) { matched = true; break; }
-  }
+    return ramfileGet(*client, fileKey, got, &hdr, nullptr) == CES_OK &&
+           got == expected;
+  });
 
   BOOST_CHECK_MESSAGE(matched, "Response did not match expected. "
                       "got.size()=" << got.size()
@@ -845,14 +835,12 @@ BOOST_AUTO_TEST_CASE(SmallRpc_Ipv4Host) {
   BOOST_REQUIRE_EQUAL(vmError, CESVM_OK);
 
   const ces::Bytes expected = rot13DoubleTransform(requestBody);
-  bool matched = false;
-  for (int i = 0; i < 60 && !matched; ++i) {   // up to about 6 seconds
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  const bool matched = waitUntil([&] {
     ces::Bytes got;
     RamfileHeader hdr;
-    matched = ramfileGet(*client, fileKey, got, &hdr, nullptr) == CES_OK &&
-              got == expected;
-  }
+    return ramfileGet(*client, fileKey, got, &hdr, nullptr) == CES_OK &&
+           got == expected;
+  });
   BOOST_CHECK_MESSAGE(matched, "no response from an IPv4 host");
 }
 
@@ -880,7 +868,7 @@ struct TinyResponseCapFixture : SysRpcFixture {
 
 struct ShortTimeoutFixture : SysRpcFixture {
   ShortTimeoutFixture() : SysRpcFixture(
-    [](CesConfig& c) { c.rpcResponseTimeoutMs = 200; }) {}
+    [](CesConfig& c) { c.rpcResponseTimeoutMs = 50; }) {}
 };
 
 BOOST_AUTO_TEST_SUITE(SysRpcFlowControlTests)
@@ -1000,12 +988,16 @@ BOOST_FIXTURE_TEST_CASE(ResponseTooBigFailsAsync,
   BOOST_CHECK_EQUAL((int)status, (int)CES_ERROR_INTERNAL);
 }
 
-// rpcResponseTimeoutMs=200 with a mock that sleeps 3 seconds. The
-// RpcSession's asio timer fires first and delivers CES_ERROR_TIMEOUT
-// into completeRpc.
+// rpcResponseTimeoutMs=50 with a mock that does not answer before the
+// status is there. The RpcSession's asio timer fires and delivers
+// CES_ERROR_TIMEOUT into completeRpc.
 BOOST_FIXTURE_TEST_CASE(ShortTimeoutFailsAsync, ShortTimeoutFixture) {
-  // Swap the mock for one with the blocking transform.
-  restartMockWith(&slowTransform);
+  // Swap the mock for one that answers when `hold` is gone, at the end of this case.
+  std::promise<void> hold;
+  restartMockWith([gate = hold.get_future().share()](const ces::Bytes& in) {
+    gate.wait();
+    return in;
+  });
 
   std::promise<uint8_t> doneP;
   auto doneF = doneP.get_future();
@@ -1039,9 +1031,7 @@ BOOST_FIXTURE_TEST_CASE(ShortTimeoutFailsAsync, ShortTimeoutFixture) {
   BOOST_REQUIRE_EQUAL(rc, CES_OK);
   BOOST_REQUIRE_EQUAL(vmError, CESVM_OK);
 
-  // 200ms timeout + some slack. Observer must fire well before the
-  // mock's 3-second transform returns.
-  auto waitRes = doneF.wait_for(std::chrono::seconds(5));
+  auto waitRes = doneF.wait_for(ces::kTestWaitLimit);
   BOOST_REQUIRE_MESSAGE(waitRes == std::future_status::ready,
                         "completion observer never fired");
   uint8_t status = doneF.get();

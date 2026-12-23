@@ -46,12 +46,6 @@ namespace {
 // every fixture instance, so the server's raw pointer stays valid.
 ces::EchoHandler gNbEchoHandler;
 
-uint64_t nbNowMicros() {
-  return static_cast<uint64_t>(
-    std::chrono::duration_cast<std::chrono::microseconds>(
-      std::chrono::system_clock::now().time_since_epoch()).count());
-}
-
 class NoopMinxListener : public minx::MinxListener {};
 
 // Outbound-only Rudp::Listener — copies the pattern from
@@ -85,16 +79,21 @@ public:
         .instanceName = "nbpeer",
         .randomXVMsToKeep = 0,
         .randomXInitThreads = 0,
-        .trustLoopback = true});
+        .trustLoopback = true,
+        .recvBuffersSize = 1024,
+        .spamFilterWidth = 1024});
     rudpListener_.setMinx(minx_.get());
-    rudp_ = std::make_unique<minx::Rudp>(&rudpListener_);
+    minx::RudpConfig rcfg;
+    rcfg.baseTickInterval = std::chrono::milliseconds(1);
+    rcfg.clock = ces::getMonotonicMicros;
+    rudp_ = std::make_unique<minx::Rudp>(&rudpListener_, rcfg);
     {
       minx::MinxStdExtensions stdExt;
       stdExt.registerExtension(
         minx::Rudp::KEY_V0,
         [this](const minx::SockAddr& peer, uint64_t key,
                const minx::Bytes& payload) {
-          if (rudp_) rudp_->onPacket(peer, key, payload, nbNowMicros());
+          if (rudp_) rudp_->onPacket(peer, key, payload, ces::getMonotonicMicros());
         });
       minx_->setExtensionHandler(std::move(stdExt).build());
     }
@@ -151,7 +150,7 @@ public:
     auto cv = std::make_shared<std::condition_variable>();
     boost::asio::post(taskIO_,
       [this, protoName, signer, done, status, mu, cv]() {
-      rudp_->tick(nbNowMicros());
+      rudp_->tick(ces::getMonotonicMicros());
       stream_ = std::make_shared<minx::RudpStream>(
         taskIO_.get_executor());
       if (!rudp_->registerChannel(
@@ -236,11 +235,11 @@ public:
 private:
   void scheduleTick() {
     if (!tickTimer_ || !rudp_) return;
-    tickTimer_->expires_after(std::chrono::milliseconds(20));
+    tickTimer_->expires_after(std::chrono::milliseconds(1));
     tickTimer_->async_wait(
       [this](const boost::system::error_code& ec) {
         if (ec || !rudp_) return;
-        rudp_->tick(nbNowMicros());
+        rudp_->tick(ces::getMonotonicMicros());
         scheduleTick();
       });
   }
@@ -359,7 +358,6 @@ BOOST_FIXTURE_TEST_CASE(DeltasResetEachTick, NetBillFixture) {
 
   BOOST_REQUIRE_EQUAL(peer.echo(stream, std::string(64, 'a')),
                       std::string(64, 'a'));
-  std::this_thread::sleep_for(std::chrono::milliseconds(100));
   server->_channelMeter()->_runTick();
   auto rows1 = server->_channelMeter()->snapshot();
   BOOST_REQUIRE_EQUAL(rows1.size(), 1u);
@@ -369,9 +367,8 @@ BOOST_FIXTURE_TEST_CASE(DeltasResetEachTick, NetBillFixture) {
   const uint64_t brAfterTick1 = rows1[0].metrics.bytesReceived;
 
   // Second tick without new traffic. Cumulative metrics may grow
-  // slightly from idle keep-alive ticks RUDP runs internally, but
-  // deltas should be small relative to the first tick's measurement.
-  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  // slightly from a last ACK, but deltas should be small relative
+  // to the first tick's measurement.
   server->_channelMeter()->_runTick();
   auto rows2 = server->_channelMeter()->snapshot();
   BOOST_REQUIRE_EQUAL(rows2.size(), 1u);
@@ -396,7 +393,6 @@ BOOST_FIXTURE_TEST_CASE(ReusedChannelDoesNotUnderflowDelta, NetBillFixture) {
   BOOST_REQUIRE(stream != nullptr);
   BOOST_REQUIRE_EQUAL(peer.echo(stream, std::string(64, 'a')),
                       std::string(64, 'a'));
-  std::this_thread::sleep_for(std::chrono::milliseconds(100));
   server->_channelMeter()->_runTick();
 
   auto rows0 = server->_channelMeter()->snapshot();

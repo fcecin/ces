@@ -23,9 +23,11 @@
 #include <ces/cesplex/session.h>
 #include <ces/cesplex/meter.h>
 #include <ces/server.h>
+#include <ces/util/sync_call.h>
 
 #include <boost/asio/ip/address.hpp>
 
+#include <array>
 #include <chrono>
 #include <set>
 #include <thread>
@@ -56,12 +58,9 @@ PeerLinkTarget tgt(const minx::Hash& k, bool dialable) {
 }
 
 bool pollLinked(CesServer* server, const minx::Hash& k, bool want) {
-  for (int i = 0; i < 100; ++i) {
-    if (server->peerHandler() && server->peerHandler()->isLinked(k) == want)
-      return true;
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-  }
-  return server->peerHandler() && server->peerHandler()->isLinked(k) == want;
+  return waitUntil([&] {
+    return server->peerHandler() && server->peerHandler()->isLinked(k) == want;
+  });
 }
 
 } // namespace
@@ -262,7 +261,7 @@ BOOST_AUTO_TEST_CASE(GateAcceptsPeerUnmeteredAndLinks) {
   // Reconcile tears the live link down once the peer leaves the table.
   server->_removePeer(peerHash);
   server->peerHandler()->reconcileNow();
-  BOOST_CHECK(pollLinked(server.get(), peerHash, false));
+  BOOST_CHECK(!server->peerHandler()->isLinked(peerHash));
 
   c.disconnect();
 }
@@ -323,15 +322,23 @@ BOOST_AUTO_TEST_SUITE_END()
 
 namespace {
 
-bool pollLinkedMs(CesServer* server, const minx::Hash& k, bool want,
-                  int timeoutMs) {
-  const int steps = timeoutMs / 25;
-  for (int i = 0; i < steps; ++i) {
-    if (server->peerHandler() && server->peerHandler()->isLinked(k) == want)
-      return true;
-    std::this_thread::sleep_for(std::chrono::milliseconds(25));
-  }
-  return server->peerHandler() && server->peerHandler()->isLinked(k) == want;
+// The ping and the reconcile are fast. The dead time is longer than any wait here, so
+// it passes only when _testAgeLink says so, and never on a slow machine.
+constexpr std::chrono::milliseconds kPing{10};
+constexpr std::chrono::seconds      kDead{600};
+constexpr std::chrono::milliseconds kRec{10};
+
+// The link to `k` has both its channels, and each one got a byte not long ago.
+bool waitFresh(CesServer& s, const minx::Hash& k) {
+  return waitUntil([&] {
+    const auto age = s.peerHandler()->_testAgeLink(k);
+    return age.up == 2 && age.silence < kDead / 2;
+  });
+}
+
+// How many addresses the rpc Rudp of `s` has a channel to.
+size_t rudpPeers(CesServer& s) {
+  return runSync(s._rpcTaskIOExecutor(), [&] { return s._rpcRudp()->peerCount(); });
 }
 
 CesConfig makeKeepaliveServerConfig(const fs::path& dir, const minx::Hash& priv,
@@ -345,6 +352,8 @@ CesConfig makeKeepaliveServerConfig(const fs::path& dir, const minx::Hash& priv,
   cfg.rpcPort = rpcPort;
   cfg.rpcAutoPort = (rpcPort == 0);
   cfg.cesplexMounts["/ces/peer/1"] = "builtin:peer";
+  // Room for the two channels of one link, so dead ones are in the way of the next.
+  cfg.rpcRudpMaxChannelsPerPeer = 2;
   return cfg;
 }
 
@@ -400,20 +409,23 @@ BOOST_AUTO_TEST_CASE(IdleLinkHealsAfterAcceptorRestart) {
   };
   wirePeers(dialer.get(), acceptor.get());
 
-  // Short timings for fast deterministic tests: 200ms ping, 600ms dead timeout,
-  // 200ms reconcile.
-  const auto kPing = std::chrono::milliseconds(200);
-  const auto kDead = std::chrono::milliseconds(600);
-  const auto kRec  = std::chrono::milliseconds(200);
   dialer->peerHandler()->_testSetTimings(kPing, kDead, kRec);
   acceptor->peerHandler()->_testSetTimings(kPing, kDead, kRec);
   dialer->peerHandler()->reconcileNow();
 
-  BOOST_REQUIRE(pollLinkedMs(dialer.get(), acceptorPub, true, 3000));
-  BOOST_REQUIRE(pollLinkedMs(acceptor.get(), dialerPub, true, 3000));
+  BOOST_REQUIRE(waitFresh(*dialer, acceptorPub));
+  BOOST_REQUIRE(waitFresh(*acceptor, dialerPub));
 
-  // Idle link stays alive well past kDead (proves ping/pong keeps both sides up).
-  std::this_thread::sleep_for(std::chrono::milliseconds(900));
+  // Idle link stays alive well past kDead: each time that most of it passes, a
+  // ping/pong on each channel makes both sides fresh again.
+  for (int i = 0; i < 3; ++i) {
+    BOOST_REQUIRE_EQUAL(
+        dialer->peerHandler()->_testAgeLink(acceptorPub, kDead * 2 / 3).up, 2);
+    BOOST_REQUIRE_EQUAL(
+        acceptor->peerHandler()->_testAgeLink(dialerPub, kDead * 2 / 3).up, 2);
+    BOOST_REQUIRE(waitFresh(*dialer, acceptorPub));
+    BOOST_REQUIRE(waitFresh(*acceptor, dialerPub));
+  }
   BOOST_CHECK(dialer->peerHandler()->isLinked(acceptorPub));
   BOOST_CHECK(acceptor->peerHandler()->isLinked(dialerPub));
 
@@ -430,14 +442,18 @@ BOOST_AUTO_TEST_CASE(IdleLinkHealsAfterAcceptorRestart) {
   acceptor->_testAddPeerWithRpc(dialerPub, dialerMainAddr, v6lo, dialerRpcPort);
   BOOST_REQUIRE(!acceptor->peerHandler()->isLinked(dialerPub));
 
+  // The dialer still has its two dead channels. Now their dead time passes.
+  BOOST_REQUIRE_EQUAL(
+      dialer->peerHandler()->_testAgeLink(acceptorPub, kDead).up, 2);
+
   // No reconcileNow(), no app traffic on dialer: keepalive alone heals the link.
   // Poll both sides: the acceptor establishes on bind msg 3 before msg 4 lands
   // back on the dialer.
   BOOST_REQUIRE_MESSAGE(
-      pollLinkedMs(acceptor.get(), dialerPub, true, 3000),
+      waitFresh(*acceptor, dialerPub),
       "idle peer link did not self-heal on acceptor after restart");
   BOOST_REQUIRE_MESSAGE(
-      pollLinkedMs(dialer.get(), acceptorPub, true, 3000),
+      waitFresh(*dialer, acceptorPub),
       "idle peer link did not self-heal on dialer after restart");
 
   // Verify a cross-server transfer from dialer to restarted acceptor succeeds.
@@ -463,23 +479,16 @@ BOOST_AUTO_TEST_CASE(IdleLinkHealsAfterAcceptorRestart) {
     client.stop();
   }
 
-  int64_t bobBal = 0;
-  for (int i = 0; i < 120; ++i) {
-    uint32_t nonce = 0, xt = 0;
-    HashPrefix xd{};
-    uint64_t xa = 0;
-    acceptor->unsignedQueryAccount(
-        Account::getMapKey(bob.getPublicKeyAsHash()), bobBal, nonce, xd, xa, xt);
-    if (bobBal == 4000) break;
-    std::this_thread::sleep_for(std::chrono::milliseconds(25));
-  }
-  BOOST_CHECK_EQUAL(bobBal, 4000);
+  BOOST_REQUIRE(waitUntilSettled(std::array{dialer.get(), acceptor.get()}));
+  acceptor->_drainLogic();
+  BOOST_CHECK_EQUAL(acceptor->_balanceOf(bob.getPublicKeyAsHash()), 4000);
 
   // Stop acceptor and leave it down: dialer drops isLinked to false cleanly.
   acceptor->stop(false);
   acceptor.reset();
+  dialer->peerHandler()->_testAgeLink(acceptorPub, kDead);
   BOOST_CHECK_MESSAGE(
-      pollLinkedMs(dialer.get(), acceptorPub, false, 3000),
+      pollLinked(dialer.get(), acceptorPub, false),
       "dialer did not drop dead link after acceptor stopped");
 
   dialer->stop(false);
@@ -489,9 +498,9 @@ BOOST_AUTO_TEST_CASE(IdleLinkHealsAfterAcceptorRestart) {
   fs::remove_all(dirB, ec);
 }
 
-// Dialer restarts on the exact same rpcPort (with default maxChannelsPerPeer=2):
-// acceptor's keepalive clears the dead inbound channels so the new dialer
-// reconnects automatically.
+// Dialer restarts on the exact same rpcPort, and acceptor has no room beside the
+// dead inbound channels: its keepalive clears them so the new dialer reconnects
+// automatically.
 BOOST_AUTO_TEST_CASE(IdleLinkHealsAfterDialerRestartOnSamePort) {
   blog::init();
   blog::set_level(blog::fatal);
@@ -533,15 +542,12 @@ BOOST_AUTO_TEST_CASE(IdleLinkHealsAfterDialerRestartOnSamePort) {
   dialer->_testAddPeerWithRpc(acceptorPub, acceptorMainAddr, v6lo, acceptorRpcPort);
   acceptor->_testAddPeerWithRpc(dialerPub, dialerMainAddr, v6lo, dialerRpcPort);
 
-  const auto kPing = std::chrono::milliseconds(200);
-  const auto kDead = std::chrono::milliseconds(600);
-  const auto kRec  = std::chrono::milliseconds(200);
   dialer->peerHandler()->_testSetTimings(kPing, kDead, kRec);
   acceptor->peerHandler()->_testSetTimings(kPing, kDead, kRec);
   dialer->peerHandler()->reconcileNow();
 
-  BOOST_REQUIRE(pollLinkedMs(dialer.get(), acceptorPub, true, 3000));
-  BOOST_REQUIRE(pollLinkedMs(acceptor.get(), dialerPub, true, 3000));
+  BOOST_REQUIRE(waitFresh(*dialer, acceptorPub));
+  BOOST_REQUIRE(waitFresh(*acceptor, dialerPub));
 
   // Restart dialer on the exact same ports.
   dialer->stop(false);
@@ -551,13 +557,21 @@ BOOST_AUTO_TEST_CASE(IdleLinkHealsAfterDialerRestartOnSamePort) {
   BOOST_REQUIRE_EQUAL(dialer->start(dialerMainPort), dialerMainPort);
   BOOST_REQUIRE_EQUAL(dialer->_rpcBoundPort(), dialerRpcPort);
   dialer->_testAddPeerWithRpc(acceptorPub, acceptorMainAddr, v6lo, acceptorRpcPort);
-  dialer->peerHandler()->_testSetTimings(kPing, kDead, kRec);
 
+  // The dead channels have both places at acceptor, so a dial is refused.
+  dialer->peerHandler()->reconcileNow();
+  BOOST_REQUIRE(waitUntil([&] { return rudpPeers(*dialer) == 0; }));
+  BOOST_REQUIRE(!dialer->peerHandler()->isLinked(acceptorPub));
+
+  // Their dead time passes. Acceptor closes them, and a later dial gets in.
+  dialer->peerHandler()->_testSetTimings(kPing, kDead, kRec);
+  BOOST_REQUIRE_EQUAL(
+      acceptor->peerHandler()->_testAgeLink(dialerPub, kDead).up, 2);
   BOOST_REQUIRE_MESSAGE(
-      pollLinkedMs(dialer.get(), acceptorPub, true, 4000),
+      waitFresh(*dialer, acceptorPub),
       "dialer did not reconnect after restarting on the same rpcPort");
   BOOST_REQUIRE_MESSAGE(
-      pollLinkedMs(acceptor.get(), dialerPub, true, 3000),
+      waitFresh(*acceptor, dialerPub),
       "acceptor did not link after dialer restarted on the same rpcPort");
 
   dialer->stop(false);
