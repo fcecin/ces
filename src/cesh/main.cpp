@@ -508,7 +508,7 @@ int ceshRun(int argc, char* argv[]) {
 
   auto* cmd_af =
     cmd_asset->add_subcommand("fast", "Fast content-only update (in memory: a "
-                                      "restart before the next snapshot loses it)");
+                                      "crash before the next snapshot loses it)");
   cmd_af->add_option("id", asset_id_arg, "Asset ID or name")->required();
   cmd_af->add_option("--content", asset_content_arg,
                      "Content (text string; 64 hex characters are stored as 32 bytes)");

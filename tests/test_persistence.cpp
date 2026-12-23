@@ -149,6 +149,38 @@ BOOST_AUTO_TEST_CASE(Test_FastUpdate_Persist_On_Snapshot) {
   fs::remove_all(pDir);
 }
 
+// A clean stop writes a snapshot, so a fast update is there after a restart.
+BOOST_AUTO_TEST_CASE(Test_FastUpdate_SurvivesACleanStop) {
+  const fs::path dir = makeUniqueTempDir("ces_fast_stop");
+  minx::Hash priv;
+  priv.fill(0xAF);
+  const CesConfig cfg = makeTestConfig(dir, priv, 0);
+  const minx::Hash owner = KeyPair().getPublicKeyAsHash();
+  const minx::Hash key = makeHash("fastcell");
+  AssetData before{}, after{};
+  before[0] = 'a';
+  after[0] = 'b';
+  {
+    CesServer srv(cfg);
+    srv._brr(owner, 1'000'000'000);
+    CES_REQUIRE_OK(srv.createAsset(owner, Account::getMapKey(owner), key, before,
+                                   assetBalance(30, false, false, false), 0));
+    CES_REQUIRE_OK(srv.updateAssetFast(owner, key, after, 0));
+    BOOST_REQUIRE(srv.start(0) != 0);
+    srv.stop();
+  }
+  CesServer again(cfg);
+  HashPrefix gotOwner{};
+  AssetData content{};
+  uint16_t balance = 0;
+  uint32_t price = 0;
+  again.unsignedQueryAsset(key, gotOwner, content, balance, price);
+  BOOST_CHECK_EQUAL(content[0], 'b');
+
+  boost::system::error_code ec;
+  fs::remove_all(dir, ec);
+}
+
 BOOST_AUTO_TEST_CASE(Test_MetaUpdate_PartialPersistence) {
   LOGINFO << "TEST: Starting MetaUpdate_PartialPersistence";
 

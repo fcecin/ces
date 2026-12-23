@@ -2074,6 +2074,13 @@ void CesServer::stop(bool flushEvents) {
     aliases_.flushLog(true);
     keyNames_.flushLog(true);
     LOGINFO << "event logs flushed";
+    // A fast asset update and the daily rent are only in RAM until a snapshot.
+    try {
+      _save();
+      LOGINFO << "snapshot written";
+    } catch (const std::exception& e) {
+      LOGERROR << "no snapshot at the stop" << SVAR(e.what());
+    }
   }
   LOGDEBUG << "destroying minx";
   minx_.reset();
