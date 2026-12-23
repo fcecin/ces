@@ -1431,6 +1431,20 @@ BOOST_AUTO_TEST_CASE(ContentMonitorDataAndControlPlaneSeparation) {
         Stage0Result::kFlag);
   }
 
+  // max_scan_bytes counts also when it is more than 16 pages.
+  {
+    ContentMonitorConfig wCfg = cfg;
+    wCfg.workDir = (dir / "wide_scan").string();
+    wCfg.maxScanBytes = 64 * 1024;
+    wCfg.chunkBytes = 1024;
+    ContentMonitor wMon(wCfg, bk);
+    wMon._testSetTools(ToolCapabilities{});
+    std::string longText(40 * 1024, 'a');
+    longText.replace(30 * 1024, 13, "PHISHING_BAIT");
+    bk.files["/p/long_wide.txt"] = {longText, 0};
+    BOOST_CHECK_EQUAL(wMon.scanFileNow("/p/long_wide.txt").actionTaken, "quarantine");
+  }
+
   fs::remove_all(dir);
 }
 

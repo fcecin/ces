@@ -1672,8 +1672,8 @@ void ContentMonitor::scanTextPayload(const ScanCtx& ctx,
                                      const std::string& fileKind,
                                      const std::string& text,
                                      ScanRecord& rec) {
-  const uint32_t maxCalls = std::clamp<uint32_t>(
-      (ctx.maxScanBytes + ctx.chunkBytes - 1) / ctx.chunkBytes, 1u, 16u);
+  const uint32_t maxCalls = std::max<uint32_t>(
+      1u, (ctx.maxScanBytes + ctx.chunkBytes - 1) / ctx.chunkBytes);
   uint32_t bestScore = 0;
   std::string bestCategory = "clean";
   std::string bestReason = "no policy violations detected";
