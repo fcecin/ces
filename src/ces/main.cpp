@@ -409,11 +409,13 @@ fee_file_read  = -1   # when -1: fee_file_rent / 8       (read, per KB)
 # compute_cpu_budget_pct   = 0
 #
 # Linux cgroup v2: ces makes a child cgroup for its compute processes and sets
-# memory.max, memory.high and cpu.max there. Under systemd, set Delegate=yes in
-# the [Service] section of the unit, so that ces can make that cgroup. Without
-# the delegation (a non-root shell, an unprivileged container) ces logs a
-# WARNING at startup and relies on the memory ceiling of each isolate, the
-# admission limit of each worker, and oom_score_adj = 500.
+# memory.max, memory.high and cpu.max there. Under systemd, a unit that does not
+# run as root needs Delegate=yes and DelegateSubgroup=main (systemd 254 or later)
+# in its [Service] section. Delegate=yes alone is not enough, because a cgroup
+# with a process of its own cannot limit its children. Without them (an older
+# systemd, a non-root shell, an unprivileged container) ces logs a WARNING at
+# startup and relies on the memory ceiling of each isolate, the admission limit
+# of each worker, and oom_score_adj = 500.
 )"
 #ifdef CES_MAIL
        << R"(#
