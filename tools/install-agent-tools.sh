@@ -7,7 +7,7 @@
 #   - Inline multimodal vision (PNG / JPEG / GIF / WebP <= 4 MiB)
 #
 # Installed by default (lightweight, zero resident RAM):
-#   - ffmpeg + ffprobe : 3x2 video keyframe sheets, image resize (>4 MiB), 256-bit dHash
+#   - ffmpeg + ffprobe : 3x2 video keyframe sheets, image resize (>4 MiB)
 #   - poppler-utils    : pdftotext + pdftoppm (2x2 PDF page renders)
 #
 # Optional (--with-clamav, uses ~1.5 GiB resident RAM for clamd):

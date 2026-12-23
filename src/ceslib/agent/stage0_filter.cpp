@@ -68,16 +68,6 @@ std::string buildTextScanBuffer(const ces::Bytes& bytes) {
   return out;
 }
 
-// A plain picture (one colour, or a line of text on white) has few set bits in
-// its hash, so all plain pictures are near each other. Such a hash does not name
-// one picture. 40 is more than two times the match distance of 18.
-constexpr int kMinPHashSetBits = 40;
-
-bool phashNamesOnePicture(const std::string& phashHex) {
-  static const std::string kZero(64, '0');
-  return hammingDistanceHex256(phashHex, kZero) >= kMinPHashSetBits;
-}
-
 }  // namespace
 
 bool isLikelyText(const ces::Bytes& bytes) {
@@ -213,19 +203,6 @@ bool Stage0Filter::loadFile(const std::string& path) {
         }
         rules_.push_back(std::move(r));
       }
-    }
-  }
-  flaggedPHashes_.clear();
-  if (const auto* ph = o.if_contains("flagged_phashes"); ph && ph->is_array()) {
-    for (const auto& item : ph->as_array()) {
-      if (!item.is_object()) continue;
-      const auto& po = item.as_object();
-      FlaggedPHash fp;
-      fp.phashHex = detail::jStr(po, "phash");
-      fp.score = static_cast<uint32_t>(
-          std::clamp<int64_t>(detail::jI64(po, "score", 900), 0, 1000));
-      fp.category = detail::jStr(po, "category", "policy");
-      if (fp.phashHex.size() == 64) flaggedPHashes_.push_back(std::move(fp));
     }
   }
   return true;
@@ -519,7 +496,6 @@ void Stage0Filter::clearCache() {
   ++cacheWritesSinceSave_;
   cacheLru_.clear();
   cacheIdx_.clear();
-  flaggedPHashes_.clear();
 }
 
 bool Stage0Filter::loadCacheFile(const std::string& path,
@@ -603,43 +579,7 @@ uint64_t Stage0Filter::cacheWritesSinceSave() const {
   return cacheWritesSinceSave_;
 }
 
-bool Stage0Filter::lookupFlaggedPHash(const std::string& phashHex,
-                                      CachedVerdict& out,
-                                      int maxHammingDist) const {
-  if (phashHex.size() != 64) return false;
-  std::lock_guard<std::mutex> lk(mu_);
-  for (const auto& fp : flaggedPHashes_) {
-    // An older rules.json can hold such a hash.
-    if (!phashNamesOnePicture(fp.phashHex)) continue;
-    if (hammingDistanceHex256(phashHex, fp.phashHex) <= maxHammingDist) {
-      out.score = fp.score;
-      out.category = fp.category;
-      out.reason = "Matched previously flagged image (perceptual hash)";
-      out.flagged = true;
-      return true;
-    }
-  }
-  return false;
-}
-
-void Stage0Filter::storeFlaggedPHash(const std::string& phashHex,
-                                     uint32_t score,
-                                     const std::string& category) {
-  if (phashHex.size() != 64) return;
-  if (!phashNamesOnePicture(phashHex)) return;
-  std::lock_guard<std::mutex> lk(mu_);
-  for (const auto& fp : flaggedPHashes_) {
-    if (fp.phashHex == phashHex) return;
-  }
-  if (flaggedPHashes_.size() >= 1024)
-    flaggedPHashes_.erase(flaggedPHashes_.begin());
-  flaggedPHashes_.push_back(
-      FlaggedPHash{phashHex, std::min<uint32_t>(score, 1000u),
-                   detail::sanitizeSingleLine(category, 32)});
-}
-
-bool Stage0Filter::allowOperatorReleased(const std::string& sha256Hex,
-                                         const std::string& phashHex) {
+bool Stage0Filter::allowOperatorReleased(const std::string& sha256Hex) {
   bool modifiedRules = false;
   std::lock_guard<std::mutex> lk(mu_);
   if (!sha256Hex.empty()) {
@@ -684,16 +624,6 @@ bool Stage0Filter::allowOperatorReleased(const std::string& sha256Hex,
           "Released by operator"});
       modifiedRules = true;
     }
-  }
-  if (phashHex.size() == 64) {
-    auto oldSz = flaggedPHashes_.size();
-    flaggedPHashes_.erase(
-        std::remove_if(flaggedPHashes_.begin(), flaggedPHashes_.end(),
-                       [&](const FlaggedPHash& fp) {
-                         return hammingDistanceHex256(phashHex, fp.phashHex) <= 18;
-                       }),
-        flaggedPHashes_.end());
-    if (flaggedPHashes_.size() != oldSz) modifiedRules = true;
   }
   return modifiedRules;
 }
@@ -832,7 +762,6 @@ json::object Stage0Filter::controlSummaryJson() const {
   o["flag_public_executables"] = flagPublicExecutables_;
   if (persistedThreshold_) o["score_threshold"] = *persistedThreshold_;
   o["cache_entries"] = cacheLru_.size();
-  o["flagged_phash_count"] = flaggedPHashes_.size();
   json::array arr;
   for (const auto& r : rules_) {
     json::object ro;
@@ -865,13 +794,6 @@ json::object Stage0Filter::diskJsonLocked() const {
     arr.push_back(std::move(ro));
   }
   o["rules"] = std::move(arr);
-  json::array phArr;
-  for (const auto& fp : flaggedPHashes_) {
-    phArr.push_back(json::object{{"phash", fp.phashHex},
-                                 {"score", fp.score},
-                                 {"category", fp.category}});
-  }
-  o["flagged_phashes"] = std::move(phArr);
   return o;
 }
 

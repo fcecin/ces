@@ -1540,9 +1540,9 @@ void WebAdminSession::route(const std::string& method, const std::string& path,
             held = held || f.name == name;
           if (held) {
 #ifdef CES_AGENT
-            // Run ContentMonitor first so image pHash cleanup, rules.json
-            // persistence, and activity log execute before AuditHandler clears
-            // any remaining cross-zone / local audit_flag_* rules.
+            // Run ContentMonitor first so rules.json persistence and activity log
+            // execute before AuditHandler clears any remaining cross-zone / local
+            // audit_flag_* rules.
             if (auto* cm = server.contentMonitor()) cm->onOperatorRelease(name);
 #endif
             if (auto* ah = server.auditHandler()) ah->onOperatorRelease(name);
@@ -3830,15 +3830,14 @@ function renderAgents(d){
   const pipeEl=$('#agPipe');
   if(pipeEl&&d.pipeline){
     const rules=(d.pipeline.rules||[]).length;
-    const ph=d.pipeline.flagged_phash_count||0;
-    pipeEl.textContent='stage0 rules: '+rules+' · cache: '+(d.pipeline.cache_entries||0)+' · phash: '+ph+' · threshold: '+(d.score_threshold!=null?d.score_threshold:700)+'/1000';
+    pipeEl.textContent='stage0 rules: '+rules+' · cache: '+(d.pipeline.cache_entries||0)+' · threshold: '+(d.score_threshold!=null?d.score_threshold:700)+'/1000';
   }
   const toolsEl=$('#agTools');
   if(toolsEl&&d.tools){
     const t=d.tools;
     const pill=(lbl,on)=>`<span class="badge" style="color:${on?'var(--accent)':'var(--muted)'};border-color:${on?'var(--accent)':'var(--bd)'}">${esc(lbl)}: ${on?'ON':'OFF'}</span>`;
     const missing=!t.ffmpeg||(!t.pdftotext&&!t.pdftoppm);
-    toolsEl.innerHTML='<span>Extractors:</span>'+pill('zip/gzip',true)+pill('vision',!!t.vision_inline)+pill('video/resize/phash (ffmpeg)',!!t.ffmpeg)+pill('pdf (poppler)',!!(t.pdftotext||t.pdftoppm))+pill('av (clamav)',!!t.clamav)+(missing?'<span class="muted"> — install optional tools via <code>./tools/install-agent-tools.sh</code></span>':'');
+    toolsEl.innerHTML='<span>Extractors:</span>'+pill('zip/gzip',true)+pill('vision',!!t.vision_inline)+pill('video/resize (ffmpeg)',!!t.ffmpeg)+pill('pdf (poppler)',!!(t.pdftotext||t.pdftoppm))+pill('av (clamav)',!!t.clamav)+(missing?'<span class="muted"> — install optional tools via <code>./tools/install-agent-tools.sh</code></span>':'');
   }
   $('#agQuarTbl').innerHTML=renderQuarTable(q,'loadAgents',d.quarantine_total);
 }

@@ -9,7 +9,6 @@
 #include <cryptopp/zinflate.h>
 
 #include <algorithm>
-#include <array>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
@@ -368,7 +367,7 @@ std::string ToolCapabilities::summary(bool visionEnabled) const {
   std::ostringstream o;
   o << "zip:builtin";
   o << " · vision:" << (visionEnabled ? "on" : "off");
-  o << " · video/resize/phash:" << (hasFfmpeg() ? "ffmpeg" : "off");
+  o << " · video/resize:" << (hasFfmpeg() ? "ffmpeg" : "off");
   o << " · pdf:" << ((hasPdfText() || hasPdfRender()) ? "poppler" : "off");
   o << " · av:"
     << ((!clamdscan.empty() && clamdSocketReady)
@@ -377,92 +376,31 @@ std::string ToolCapabilities::summary(bool visionEnabled) const {
   return o.str();
 }
 
-std::string computeDHash256FromGray17x16(const uint8_t* gray272) {
-  std::array<uint8_t, 32> bits{};
-  size_t bitIdx = 0;
-  for (int y = 0; y < 16; ++y) {
-    const uint8_t* row = gray272 + y * 17;
-    for (int x = 0; x < 16; ++x) {
-      if (row[x] > row[x + 1]) {
-        bits[bitIdx >> 3] |= static_cast<uint8_t>(1u << (7 - (bitIdx & 7)));
-      }
-      ++bitIdx;
-    }
-  }
-  return ces::bytesToHex(std::span<const uint8_t>(bits.data(), bits.size()));
-}
-
-int hammingDistanceHex256(const std::string& hexA, const std::string& hexB) {
-  if (hexA.size() != 64 || hexB.size() != 64) return 256;
-  auto nib = [](char c) -> int {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
-    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
-    return -1;
-  };
-  int dist = 0;
-  for (size_t i = 0; i < 64; ++i) {
-    int a = nib(hexA[i]);
-    int b = nib(hexB[i]);
-    if (a < 0 || b < 0) return 256;
-    dist += __builtin_popcount(static_cast<unsigned>(a ^ b));
-  }
-  return dist;
-}
-
-PreparedImage prepareImageWithFfmpeg(const ToolCapabilities& tools,
-                                     const ces::Bytes& rawBytes,
-                                     const std::string& fileKind,
-                                     bool needResize, uint32_t maxDim) {
-  PreparedImage res;
-  if (!tools.hasFfmpeg() || rawBytes.empty()) return res;
+ces::Bytes resizeImageWithFfmpeg(const ToolCapabilities& tools,
+                                 const ces::Bytes& rawBytes,
+                                 const std::string& fileKind,
+                                 uint32_t maxDim) {
+  ces::Bytes jpeg;
+  if (!tools.hasFfmpeg() || rawBytes.empty()) return jpeg;
   TempWorkDir tmp;
-  if (!tmp.ok()) return res;
+  if (!tmp.ok()) return jpeg;
   auto inPath = tmp.dir / (std::string("in") + extForKind(fileKind));
-  if (!writeBytesFile(inPath, rawBytes)) return res;
-
-  if (!needResize) {
-    // Only need the 17x16 grayscale thumbnail for 256-bit dHash.
-    std::vector<std::string> args = {
-        "-nostdin", "-hide_banner", "-loglevel", "error",
-        "-threads", "2",            "-filter_threads", "2",
-        "-i",       inPath.string(),
-        "-vf",      "scale=17:16:flags=area,format=gray",
-        "-frames:v", "1",           "-f", "rawvideo",
-        "-pix_fmt", "gray",         "pipe:1"};
-    auto r = runSandboxedTool(tools.ffmpeg, args, /*timeoutMs=*/8000,
-                              /*maxStdoutBytes=*/1024,
-                              /*memLimitBytes=*/2048ULL * 1024 * 1024);
-    if (r.launched && !r.timedOut && r.exitCode == 0 && r.out.size() >= 272) {
-      res.phashHex = computeDHash256FromGray17x16(r.out.data());
-    }
-    return res;
-  }
-
-  // Single-pass ffmpeg split: emits 17x16 raw gray on stdout AND <=maxDim JPEG
-  // to out.jpg from a single decode of the input file!
+  if (!writeBytesFile(inPath, rawBytes)) return jpeg;
   auto outPath = tmp.dir / "out.jpg";
-  std::string fc =
-      "[0:v]split=2[a][b];"
-      "[a]scale=17:16:flags=area,format=gray[g];"
-      "[b]scale='min(" + std::to_string(maxDim) + ",iw)':'min(" +
-      std::to_string(maxDim) + ",ih)':force_original_aspect_ratio=decrease[img]";
   std::vector<std::string> args = {
       "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
       "-threads", "2",            "-filter_threads", "2",
       "-i",       inPath.string(),
-      "-filter_complex", fc,
-      "-map", "[g]",   "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "gray", "pipe:1",
-      "-map", "[img]", "-frames:v", "1", "-q:v", "4", outPath.string()};
+      "-vf",
+      "scale='min(" + std::to_string(maxDim) + ",iw)':'min(" +
+          std::to_string(maxDim) + ",ih)':force_original_aspect_ratio=decrease",
+      "-frames:v", "1", "-q:v", "4", outPath.string()};
   auto r = runSandboxedTool(tools.ffmpeg, args, /*timeoutMs=*/12000,
                             /*maxStdoutBytes=*/1024,
                             /*memLimitBytes=*/2048ULL * 1024 * 1024);
-  if (r.launched && !r.timedOut && r.exitCode == 0) {
-    if (r.out.size() >= 272)
-      res.phashHex = computeDHash256FromGray17x16(r.out.data());
-    readBytesFile(outPath, res.jpegBytes, 4u * 1024 * 1024);
-  }
-  return res;
+  if (r.launched && !r.timedOut && r.exitCode == 0)
+    readBytesFile(outPath, jpeg, 4u * 1024 * 1024);
+  return jpeg;
 }
 
 int gifPictures(const ces::Bytes& gif) {

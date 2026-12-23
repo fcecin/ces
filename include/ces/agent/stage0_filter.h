@@ -96,23 +96,10 @@ class Stage0Filter {
   bool cacheDirty() const;
   uint64_t cacheWritesSinceSave() const;
 
-  // Perceptual 256-bit dHash cache for flagged images (Hamming <= maxDist).
-  // Deliberately stores NO untrusted LLM text — only hash, score, category.
-  struct FlaggedPHash {
-    std::string phashHex;
-    uint32_t score = 0;
-    std::string category;
-  };
-  bool lookupFlaggedPHash(const std::string& phashHex, CachedVerdict& out,
-                          int maxHammingDist = 18) const;
-  void storeFlaggedPHash(const std::string& phashHex, uint32_t score,
-                         const std::string& category);
-
   // Called when the operator Releases a quarantined file in WebAdmin:
-  // evicts cached SHA-256 & matching pHashes and adds a sha256_allow rule
-  // so subsequent scans never re-quarantine the operator-released content.
-  bool allowOperatorReleased(const std::string& sha256Hex,
-                             const std::string& phashHex = "");
+  // evicts the cached SHA-256 and adds a sha256_allow rule so subsequent scans
+  // never re-quarantine the operator-released content.
+  bool allowOperatorReleased(const std::string& sha256Hex);
 
   // Rule & persisted threshold management (Control Plane).
   std::string addRule(Stage0Rule rule);
@@ -131,9 +118,8 @@ class Stage0Filter {
   uint64_t scanAskedUs() const;
   void setScanAskedUs(uint64_t us);
 
-  // Safe summary for WebAdmin & Control Plane: omits flagged_phashes array
-  // (and never exposes untrusted Data-Plane text) — includes only rule list
-  // plus integer counts.
+  // Safe summary for WebAdmin & Control Plane: never exposes untrusted
+  // Data-Plane text — includes only rule list plus integer counts.
   boost::json::object controlSummaryJson() const;
 
  private:
@@ -155,8 +141,6 @@ class Stage0Filter {
       cacheIdx_;
   bool cacheDirty_ = false;
   uint64_t cacheWritesSinceSave_ = 0;
-
-  std::vector<FlaggedPHash> flaggedPHashes_;
 };
 
 }  // namespace ces::agent

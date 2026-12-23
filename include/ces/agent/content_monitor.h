@@ -121,7 +121,7 @@ struct ScanRecord {
   std::string path;
   std::string sha256;
   std::string fileKind;
-  std::string stage;        // stage0 | stage0_av | stage0_phash | stage0_archive | cache | stage2* | skip_binary | error
+  std::string stage;        // stage0 | stage0_av | stage0_archive | cache | stage2* | skip_binary | error
   uint32_t score = 0;
   std::string category;
   std::string actionTaken;  // pass | report | quarantine | delete | skip
@@ -255,11 +255,10 @@ class ContentMonitor {
   bool classifyVisionImage(const std::string& labelPath,
                            const std::string& fileKind,
                            const ces::Bytes& imgBytes,
-                           const std::string& policyText, uint32_t threshold,
-                           const std::string& userContext,
-                           bool usePerceptualHash, uint32_t& outScore,
+                           const std::string& policyText,
+                           const std::string& userContext, uint32_t& outScore,
                            std::string& outCategory, std::string& outReason,
-                           bool& outPerceptualHit, std::string& outError);
+                           std::string& outError);
 
   std::string applyAction(const ScanCtx& ctx, uint32_t score,
                           const std::string& category,

@@ -5,7 +5,7 @@
 //   - Independent ThinkHttpsBackend factory (shared infrastructure, separate
 //     instances & configs for builtin:think vs [agent])
 //   - AgentBudgetTracker enforcement and persistence
-//   - Stage-0 filter, LRU cache, perceptual dHash, operator-release allowlist,
+//   - Stage-0 filter, LRU cache, operator-release allowlist,
 //     UTF-8 truncation, balanced-brace verdict parser, bounded archives
 //   - ContentMonitor Data-Plane vs Control-Plane isolation, KV prompt caching,
 //     and deduplicated uniform-random pending audit bag
@@ -808,44 +808,14 @@ BOOST_AUTO_TEST_CASE(Stage0ExtractorsLruAndParsers) {
   BOOST_CHECK_EQUAL(rBin.decision, Stage0Result::kSkipBinary);
   BOOST_CHECK_EQUAL(rBin.fileKind, "binary");
 
-  // 256-bit perceptual dHash + Hamming distance matching + Control-Plane
-  // summary omission + operator-release eviction.
-  uint8_t gradA[17 * 16];
-  uint8_t gradB[17 * 16];
-  uint8_t gradInv[17 * 16];
-  for (int y = 0; y < 16; ++y) {
-    for (int x = 0; x < 17; ++x) {
-      gradA[y * 17 + x] = static_cast<uint8_t>(255 - x * 14);
-      gradB[y * 17 + x] = static_cast<uint8_t>(255 - x * 14 + ((x == 0 && y == 0) ? -20 : 0));
-      gradInv[y * 17 + x] = static_cast<uint8_t>(x * 14);
-    }
-  }
-  std::string hA = computeDHash256FromGray17x16(gradA);
-  std::string hB = computeDHash256FromGray17x16(gradB);
-  std::string hInv = computeDHash256FromGray17x16(gradInv);
-  BOOST_CHECK_EQUAL(hA.size(), 64u);
-  BOOST_CHECK_LE(hammingDistanceHex256(hA, hB), 2);
-  BOOST_CHECK_GE(hammingDistanceHex256(hA, hInv), 200);
-
-  f.storeFlaggedPHash(hA, 950, "policy");
-  CachedVerdict phOut;
-  BOOST_CHECK(f.lookupFlaggedPHash(hB, phOut));
-  BOOST_CHECK_EQUAL(phOut.score, 950u);
-  BOOST_CHECK(!f.lookupFlaggedPHash(hInv, phOut));
-
-  // controlSummaryJson MUST NOT expose flagged_phashes entries.
-  auto csum = f.controlSummaryJson();
-  BOOST_CHECK(!csum.contains("flagged_phashes"));
-  BOOST_CHECK_EQUAL(csum["flagged_phash_count"].to_number<uint64_t>(), 1u);
-
-  // Operator release evicts cached SHA-256 + matching pHash, removes matching
-  // sha256_block, and overrides builtin:eicar so Release always sticks.
+  // Operator release evicts cached SHA-256, removes matching sha256_block, and
+  // overrides builtin:eicar so Release always sticks.
   const std::string imgSha(64, 'a');
   f.addRule(Stage0Rule{"", "sha256_block", imgSha, "policy", 950, "prior block"});
   f.storeCache(imgSha, CachedVerdict{950, "policy", "bad", true});
-  BOOST_REQUIRE(f.allowOperatorReleased(imgSha, hB));
-  BOOST_CHECK(!f.lookupCache(imgSha, phOut));
-  BOOST_CHECK(!f.lookupFlaggedPHash(hA, phOut));
+  BOOST_REQUIRE(f.allowOperatorReleased(imgSha));
+  CachedVerdict kept;
+  BOOST_CHECK(!f.lookupCache(imgSha, kept));
   auto rAllowed = f.evaluate("/p/pic.png", imgSha, png, png.size());
   BOOST_CHECK_EQUAL(rAllowed.decision, Stage0Result::kClean);
   auto rEicarAllowed = f.evaluate("/p/eicar.txt", imgSha, eicar, eicar.size());
@@ -1457,33 +1427,75 @@ BOOST_AUTO_TEST_CASE(ContentMonitorDataAndControlPlaneSeparation) {
   fs::remove_all(dir);
 }
 
-// A flagged picture with a plain background must not match other plain pictures.
-BOOST_AUTO_TEST_CASE(APlainPictureIsNoPerceptualMatch) {
+// A bad line on a copy of a picture says nothing about the picture itself.
+BOOST_AUTO_TEST_CASE(ABadCopyDoesNotHideThePicture) {
   using namespace ces::agent;
-  uint8_t lineOnWhite[17 * 16];
-  uint8_t plain[17 * 16];
-  uint8_t detail[17 * 16];
-  std::memset(lineOnWhite, 255, sizeof(lineOnWhite));
-  std::memset(plain, 128, sizeof(plain));
-  for (int x = 0; x < 17; ++x) {
-    if (x % 2 == 0) lineOnWhite[x] = 200;   // one line of text, in the first row
-    for (int y = 0; y < 16; ++y)
-      detail[y * 17 + x] = ((x + y) % 2) ? 200 : 40;
+  struct Fake : AgentBackend {
+    std::map<std::string, std::string> files;
+    std::vector<std::string> hidden;
+    std::string verdict;
+    ThinkCallResult think(const std::string&, uint32_t) override {
+      ThinkCallResult r;
+      r.ok = true;
+      r.content = verdict;
+      return r;
+    }
+    bool hasBackend() const override { return true; }
+    std::string serverName() const override { return "unit.test"; }
+    std::string modelName() const override { return "mock"; }
+    std::string baseUrl() const override { return ""; }
+    bool fileList(const std::vector<std::string>&, bool,
+                  std::vector<AdminFileInfo>& out) override {
+      out.clear();
+      return true;
+    }
+    bool fileRead(const std::string& name, uint64_t, ces::Bytes& out,
+                  uint64_t& total, std::string& sha, uint8_t& type) override {
+      const std::string& s = files.at(name);
+      out.assign(s.begin(), s.end());
+      total = s.size();
+      sha = "sha_" + name;
+      type = 0;
+      return true;
+    }
+    bool fileQuarantine(const std::string& name, const std::string&,
+                        const std::string&) override {
+      hidden.push_back(name);
+      return true;
+    }
+    bool fileDelete(const std::string&) override { return true; }
+  };
+
+  // It stands for ffmpeg: each picture gets the same 17 x 16 grey cells.
+  const auto dir = makeUniqueTempDir("ces_agent_copy_");
+  const std::string grey = (dir / "grey").string();
+  const std::string tool = (dir / "ffmpeg").string();
+  {
+    std::ofstream cells(grey, std::ios::binary);
+    for (int i = 0; i < 17 * 16; ++i)
+      cells.put(static_cast<char>((i % 17 + i / 17) % 2 ? 200 : 40));
+    std::ofstream script(tool);
+    script << "#!/bin/sh\ncat '" << grey << "'\n";
   }
-  const std::string hLine = computeDHash256FromGray17x16(lineOnWhite);
-  const std::string hPlain = computeDHash256FromGray17x16(plain);
-  const std::string hDetail = computeDHash256FromGray17x16(detail);
-  BOOST_REQUIRE_LE(hammingDistanceHex256(hLine, hPlain), 18);
+  fs::permissions(tool, fs::owner_all);
 
-  Stage0Filter f;
-  CachedVerdict out;
-  f.storeFlaggedPHash(hLine, 950, "policy");
-  BOOST_CHECK(!f.lookupFlaggedPHash(hPlain, out));
+  Fake bk;
+  const std::string png("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR", 16);
+  bk.files["/p/copy.png"] = png + "a street with a bad line";
+  bk.files["/p/street.png"] = png + "a street";
+  ContentMonitor mon(ContentMonitorConfig{}, bk);
+  ToolCapabilities tools;
+  tools.ffmpeg = tool;
+  mon._testSetTools(tools);
 
-  // A picture with detail still matches.
-  f.storeFlaggedPHash(hDetail, 950, "policy");
-  BOOST_CHECK(f.lookupFlaggedPHash(hDetail, out));
-  BOOST_CHECK(!f.lookupFlaggedPHash(hPlain, out));
+  bk.verdict = R"({"score":950,"category":"policy","reason":"bad line"})";
+  BOOST_CHECK_EQUAL(mon.scanFileNow("/p/copy.png").actionTaken, "quarantine");
+  bk.verdict = R"({"score":10,"category":"clean","reason":"a street"})";
+  const auto rec = mon.scanFileNow("/p/street.png");
+  BOOST_CHECK_EQUAL(rec.stage, "stage2_vision");
+  BOOST_CHECK_EQUAL(rec.actionTaken, "pass");
+  BOOST_CHECK_EQUAL(bk.hidden.size(), 1u);
+  fs::remove_all(dir);
 }
 
 // The model is down when the file comes. The file must stay in the bag, and get

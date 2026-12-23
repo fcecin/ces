@@ -779,24 +779,9 @@ void ContentMonitor::onOperatorRelease(const std::string& path) {
   uint64_t totalSz = 0;
   std::string sha;
   uint8_t ftype = 0;
-  // Read enough for SHA-256 + image pHash if applicable.
   if (!backend_->fileRead(path, kMaxExtractorBytes, data, totalSz, sha, ftype))
     return;
-  std::string phash;
-  if (ftype == 0 && tools_.hasFfmpeg()) {
-    std::string kind = detectFileKind(path, data);
-    if (kind == "png" || kind == "jpeg" || kind == "gif" || kind == "webp" ||
-        kind == "bmp" || kind == "tiff") {
-      auto prep = prepareImageWithFfmpeg(tools_, data, kind, /*needResize=*/false);
-      phash = prep.phashHex;
-    }
-  }
-  if (stage0_.allowOperatorReleased(sha, phash)) {
-    saveRulesFile();
-    logActivity("operator released " + detail::sanitizeSingleLine(path, 96) +
-                " (allowlisted sha256)");
-    notifyChanged();
-  }
+  allowOperatorReleasedSha256(sha, path);
 }
 
 void ContentMonitor::allowOperatorReleasedSha256(const std::string& sha256Hex,
@@ -1026,13 +1011,11 @@ bool ContentMonitor::classifyTextPages(const std::string& labelPath,
 bool ContentMonitor::classifyVisionImage(
     const std::string& labelPath, const std::string& fileKind,
     const ces::Bytes& imgBytes, const std::string& policyText,
-    uint32_t threshold, const std::string& userContext, bool usePerceptualHash,
-    uint32_t& outScore, std::string& outCategory, std::string& outReason,
-    bool& outPerceptualHit, std::string& outError) {
+    const std::string& userContext, uint32_t& outScore, std::string& outCategory,
+    std::string& outReason, std::string& outError) {
   outScore = 0;
   outCategory = "clean";
   outReason = "no visual policy violations detected";
-  outPerceptualHit = false;
   outError.clear();
 
   const char* mime = imageMimeForKind(fileKind);
@@ -1040,27 +1023,10 @@ bool ContentMonitor::classifyVisionImage(
       !mime || imgBytes.size() > 300ULL * 1024 ||
       fileKind == "bmp" || fileKind == "tiff";
 
-  // Single-pass ffmpeg preparation: computes 256-bit perceptual dHash AND
-  // downscales >300 KiB / non-web images in ONE decode pass!
-  std::string phash;
   ces::Bytes sendBytes;
-  if (tools_.hasFfmpeg() && (usePerceptualHash || needsResize)) {
-    auto prep = prepareImageWithFfmpeg(tools_, imgBytes, fileKind, needsResize, 1280);
-    if (usePerceptualHash && !prep.phashHex.empty()) {
-      phash = prep.phashHex;
-      CachedVerdict phHit;
-      if (stage0_.lookupFlaggedPHash(phash, phHit)) {
-        outScore = phHit.score;
-        outCategory = phHit.category;
-        outReason = phHit.reason;
-        outPerceptualHit = true;
-        return true;
-      }
-    }
-    if (needsResize && !prep.jpegBytes.empty()) {
-      sendBytes = std::move(prep.jpegBytes);
-      mime = "image/jpeg";
-    }
+  if (needsResize) {
+    sendBytes = resizeImageWithFfmpeg(tools_, imgBytes, fileKind, 1280);
+    if (!sendBytes.empty()) mime = "image/jpeg";
   }
 
   if (sendBytes.empty()) {
@@ -1128,17 +1094,6 @@ bool ContentMonitor::classifyVisionImage(
   outScore = cv.score;
   outCategory = cv.category;
   outReason = cv.reason;
-  if (!phash.empty() && cv.score >= threshold) {
-    // A new policy sets policy_ and then empties the hashes. Under mu_, a scan
-    // of the old policy cannot put its hash back after that.
-    bool kept = false;
-    {
-      std::lock_guard<std::mutex> lk(mu_);
-      kept = (policy_ == policyText);
-      if (kept) stage0_.storeFlaggedPHash(phash, cv.score, cv.category);
-    }
-    if (kept) saveRulesFile();
-  }
   return true;
 }
 
@@ -1232,11 +1187,8 @@ bool ContentMonitor::scanImage(const ScanCtx& ctx, const Stage0Result& s0,
   }
   uint32_t score = 0;
   std::string category, reason, err;
-  bool phashHit = false;
   if (!classifyVisionImage(ctx.path, s0.fileKind, data, ctx.policyText,
-                           ctx.threshold, /*userContext=*/"",
-                           /*usePerceptualHash=*/true, score, category, reason,
-                           phashHit, err)) {
+                           /*userContext=*/"", score, category, reason, err)) {
     if (err != "budget_exceeded" &&
         (isLikelyText(data) || hasTextExtension(ctx.path))) {
       logActivity("image vision fallback to text scan on polyglot " + ctx.path);
@@ -1248,11 +1200,7 @@ bool ContentMonitor::scanImage(const ScanCtx& ctx, const Stage0Result& s0,
     logModelError("stage2_vision error on " + ctx.path + ": " + err);
     return true;
   }
-  if (phashHit) {
-    std::lock_guard<std::mutex> lk(mu_);
-    ++stage0FilteredCount_;
-  }
-  rec.stage = phashHit ? "stage0_phash" : "stage2_vision";
+  rec.stage = "stage2_vision";
   rec.score = score;
   rec.category = category;
   rec.reason = reason;
@@ -1262,8 +1210,6 @@ bool ContentMonitor::scanImage(const ScanCtx& ctx, const Stage0Result& s0,
   if (rec.actionTaken == "pass") {
     logActivity("stage2_vision clean " + ctx.path + " (score=" +
                 std::to_string(score) + ")");
-  } else if (phashHit) {
-    logActivity("stage0 perceptual image match on " + ctx.path + " (0 tokens)");
   }
   return true;
 }
@@ -1300,13 +1246,11 @@ bool ContentMonitor::scanVideo(const ScanCtx& ctx, const Stage0Result& s0,
   }
   uint32_t score = 0;
   std::string category, reason, err;
-  bool phHit = false;
   const std::string uctx =
       "Context: Chronological contact sheet (" + std::to_string(vx.frameCount) +
       " keyframes tiled from one video). Flag the video if ANY panel violates policy.";
   if (!classifyVisionImage(ctx.path, "jpeg", vx.contactSheetJpeg, ctx.policyText,
-                           ctx.threshold, uctx, /*usePerceptualHash=*/false,
-                           score, category, reason, phHit, err)) {
+                           uctx, score, category, reason, err)) {
     rec.stage = "error";
     rec.actionTaken = "skip";
     rec.reason = "video vision failed: " + err;
@@ -1431,14 +1375,11 @@ bool ContentMonitor::scanPdf(const ScanCtx& ctx, const ces::Bytes& data,
       !px.pagesJpeg.empty()) {
     uint32_t sc = 0;
     std::string cat, rsn, err;
-    bool phHit = false;
     const std::string uctx =
         "Context: Rendered page(s) (" + std::to_string(px.renderedPages) +
         " page(s)) of an uploaded PDF. Inspect both visuals and text on all pages.";
     if (classifyVisionImage(ctx.path + " [pdf-pages]", "jpeg", px.pagesJpeg,
-                            ctx.policyText, ctx.threshold, uctx,
-                            /*usePerceptualHash=*/false, sc, cat, rsn, phHit,
-                            err)) {
+                            ctx.policyText, uctx, sc, cat, rsn, err)) {
       anyEval = true;
       if (sc >= bestScore) {
         bestScore = sc;
@@ -1628,12 +1569,10 @@ bool ContentMonitor::scanArchive(const ScanCtx& ctx, const Stage0Result& s0,
     if (bestScore >= ctx.threshold || !lastErr.empty()) break;
     uint32_t sc = 0;
     std::string cat, rsn, err;
-    bool phHit = false;
     if (classifyVisionImage(ctx.path + ":" + safeEntryName, kindAndBytes.first,
-                            kindAndBytes.second, ctx.policyText, ctx.threshold,
+                            kindAndBytes.second, ctx.policyText,
                             "Context: Image extracted from an uploaded archive.",
-                            /*usePerceptualHash=*/true, sc, cat, rsn, phHit,
-                            err)) {
+                            sc, cat, rsn, err)) {
       anyEval = true;
       if (sc >= bestScore) {
         bestScore = sc;
@@ -1933,9 +1872,9 @@ ScanRecord ContentMonitor::scanFileNow(const std::string& path) {
   return finishScan(std::move(rec));
 }
 
-// Strictly static Control-Plane system prompt (NO changing counters, NO
-// flagged_phashes, NO untrusted Data-Plane reason strings -> 100% prompt-injection
-// isolated and maximizes multi-turn KV prefix caching!).
+// Strictly static Control-Plane system prompt (NO changing counters, NO untrusted
+// Data-Plane reason strings -> 100% prompt-injection isolated and maximizes
+// multi-turn KV prefix caching!).
 std::string ContentMonitor::buildControlSystemPrompt() const {
   std::string pol;
   uint32_t th = 700;

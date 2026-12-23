@@ -48,24 +48,12 @@ struct TempWorkDir {
 
 bool writeBytesFile(const std::filesystem::path& p, const ces::Bytes& data);
 
-// Pure C++ 256-bit perceptual difference hash (64 lowercase hex chars).
-// Computes horizontal gradient comparisons across a 17x16 grayscale grid.
-std::string computeDHash256FromGray17x16(const uint8_t* gray272);
-int hammingDistanceHex256(const std::string& hexA, const std::string& hexB);
-
-// Single-pass sandboxed image preparation (via ffmpeg when present):
-// Computes the 256-bit perceptual dHash AND optionally resizes the image to
-// <= maxDim px JPEG in ONE single ffmpeg invocation (avoiding double /tmp
-// writes and double process spawns).
-struct PreparedImage {
-  std::string phashHex;   // empty if ffmpeg unavailable or failed
-  ces::Bytes jpegBytes;   // populated when needResize=true and ffmpeg succeeded
-};
-
-PreparedImage prepareImageWithFfmpeg(const ToolCapabilities& tools,
-                                     const ces::Bytes& rawBytes,
-                                     const std::string& fileKind,
-                                     bool needResize, uint32_t maxDim = 1280);
+// The picture as a JPEG of at most maxDim pixels on each side. Empty when ffmpeg
+// is not there or fails.
+ces::Bytes resizeImageWithFfmpeg(const ToolCapabilities& tools,
+                                 const ces::Bytes& rawBytes,
+                                 const std::string& fileKind,
+                                 uint32_t maxDim = 1280);
 
 // The number of pictures in a GIF, counted up to 2. Two mean an animation.
 int gifPictures(const ces::Bytes& gif);
