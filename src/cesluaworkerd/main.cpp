@@ -4522,8 +4522,9 @@ bool drop_privileges_if_root(const char* user_name) {
 int main(int argc, char** argv) {
   using namespace cesluaworkerd;
   ::signal(SIGPIPE, SIG_IGN);
-  // Ctrl+C and systemd signal the whole group of processes. The server ends its
-  // programs itself.
+  // Ctrl+C, a terminal that closes, and systemd signal the whole group of
+  // processes. The server ends its programs itself.
+  ::signal(SIGHUP, SIG_IGN);
   ::signal(SIGINT, SIG_IGN);
   ::signal(SIGTERM, SIG_IGN);
   if (argc < 2) {

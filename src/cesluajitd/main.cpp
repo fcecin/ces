@@ -183,8 +183,9 @@ int main(int argc, char** argv) {
                  argc > 0 ? argv[0] : "cesluajitd");
     return 2;
   }
-  // Ctrl+C and systemd signal the whole group of processes. The server ends its
-  // programs itself.
+  // Ctrl+C, a terminal that closes, and systemd signal the whole group of
+  // processes. The server ends its programs itself.
+  ::signal(SIGHUP, SIG_IGN);
   ::signal(SIGINT, SIG_IGN);
   ::signal(SIGTERM, SIG_IGN);
   const char* sock_path = argv[1];

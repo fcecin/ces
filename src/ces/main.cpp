@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cerrno>
 #include <cmath>
+#include <csignal>
 #include <filesystem>
 #include <set>
 #include <thread>
@@ -595,6 +596,10 @@ channel_idle_secs = )" << DEFAULT_RPC_RUDP_CHANNEL_IDLE_SECS << R"(
 }
 
 int main(int argc, char* argv[]) {
+  // A terminal that closes stops the server as SIGTERM does. Under `nohup` the
+  // signal is ignored, and stays so.
+  if (std::signal(SIGHUP, [](int) { std::raise(SIGTERM); }) == SIG_IGN)
+    std::signal(SIGHUP, SIG_IGN);
   blog::enable("minx");
   blog::enable("powengine");
 

@@ -1951,11 +1951,21 @@ BOOST_AUTO_TEST_SUITE_END()
 
 namespace {
 
+// Does the process ignore the signal?
+bool ignoresSignal(pid_t pid, int signal) {
+  std::ifstream status("/proc/" + std::to_string(pid) + "/status");
+  for (std::string line; std::getline(status, line);)
+    if (line.starts_with("SigIgn:"))
+      return (std::stoull(line.substr(7), nullptr, 16) >> (signal - 1)) & 1;
+  return false;
+}
+
 // A ces server in its own process.
 class CesProcess : public ChildProcess {
 public:
-  CesProcess(const std::string& args, const std::string& log)
-    : ChildProcess(findCesBinary() + " " + args, log) {}
+  CesProcess(const std::string& args, const std::string& log,
+             const std::string& prefix = "")
+    : ChildProcess(prefix + findCesBinary() + " " + args, log) {}
 
   // Wait until the server serves. False when it ended before that.
   bool serves() {
@@ -2425,6 +2435,30 @@ BOOST_AUTO_TEST_CASE(AProgramInALoopEndsWithAKilledServer) {
   };
   BOOST_CHECK(waitUntil([&] { return !runs(); }, std::chrono::seconds(5)));
   if (runs()) ::kill(pid, SIGKILL);
+  boost::system::error_code ec;
+  fs::remove_all(dir, ec);
+}
+
+// A terminal that closes (SIGHUP) is a clean stop. Under nohup the signal stays ignored.
+BOOST_AUTO_TEST_CASE(AHangupIsACleanStop) {
+  const fs::path dir = makeUniqueTempDir("ces_hangup");
+  const std::string cfg = (dir / "c.toml").string();
+  { std::ofstream(cfg) << "data_dir = \"" << (dir / "data").string() << "\"\n"
+      << "server_key = \"" << std::string(63, '1') << "2\"\n"
+      << "port = 0\nthreads = 1\nno_pow_engine = true\n"
+      << "min_accounts = 100\nmin_assets = 100\nmin_aliases = 100\n"; }
+  {
+    CesProcess server("--config " + cfg, (dir / "a.log").string());
+    BOOST_REQUIRE_MESSAGE(server.serves(), server.output());
+    BOOST_CHECK(!ignoresSignal(server.pid(), SIGHUP));
+    BOOST_CHECK(server.stop(SIGHUP));
+    assertContains(server.output(), "ces exit");
+  }
+  {
+    CesProcess server("--config " + cfg, (dir / "b.log").string(), "nohup ");
+    BOOST_REQUIRE_MESSAGE(server.serves(), server.output());
+    BOOST_CHECK(ignoresSignal(server.pid(), SIGHUP));
+  }
   boost::system::error_code ec;
   fs::remove_all(dir, ec);
 }
