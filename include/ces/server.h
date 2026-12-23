@@ -2385,6 +2385,8 @@ private:
   // by metricsTick from the gauge each FeeKind is mapped to. Reads are
   // lock-free from any thread; the writer is the metrics tick.
   std::array<std::atomic<uint16_t>, kFeeKindCount> feeMult_;
+  // The pins of _testSetFeeMult: bp + 1, or 0 for no pin.
+  std::array<std::atomic<uint16_t>, kFeeKindCount> feeMultPin_{};
 
   std::shared_ptr<boost::asio::steady_timer> metricsTimer_;
   std::shared_ptr<boost::asio::system_timer> dailyTimer_;
@@ -2607,8 +2609,9 @@ private:
   // Look up the discount multiplier (bp 0..10000) for a fee kind.
   // Pinned to 10000 when cfg_.feeDiscountEnabled is false.
   uint16_t getFeeMult(FeeKind k) const {
-    return feeMult_[static_cast<std::size_t>(k)].load(
-             std::memory_order_relaxed);
+    const auto i = static_cast<std::size_t>(k);
+    const uint16_t pin = feeMultPin_[i].load(std::memory_order_relaxed);
+    return pin ? pin - 1 : feeMult_[i].load(std::memory_order_relaxed);
   }
 
   // Apply the discount: raw fee × FeeKind's multiplier / 10000. Use
@@ -2621,10 +2624,10 @@ private:
                       : static_cast<uint64_t>(static_cast<__uint128_t>(raw) * bp / 10000);
   }
 
-  // Test hook: pin the live multiplier of one fee kind. With the fee
-  // discount off, the metrics pulse never writes it back.
+  // Test hook: pin the multiplier of one fee kind. The metrics pulse does not
+  // change a pinned one.
   void _testSetFeeMult(FeeKind k, uint16_t bp) {
-    feeMult_[static_cast<std::size_t>(k)].store(bp, std::memory_order_relaxed);
+    feeMultPin_[static_cast<std::size_t>(k)].store(bp + 1, std::memory_order_relaxed);
   }
 
   // Convenience: resolveFee + flat discount in one. Prepay-days fees

@@ -152,6 +152,14 @@ BOOST_AUTO_TEST_CASE(FeeMultiplierPinnedWhenDiscountDisabled) {
   BOOST_CHECK_EQUAL(server->getFeeMult(FeeKind::ComputeSlot), 10000);
 }
 
+// A multiplier that a test pins stays, also after the pulse that comes each second.
+BOOST_AUTO_TEST_CASE(APinnedMultiplierStaysAfterThePulse) {
+  server->_testSetFeeMult(FeeKind::Net, 0);
+  server->runMetricsTickOnce();
+  BOOST_CHECK_EQUAL(server->getFeeMult(FeeKind::Net), 0);
+  BOOST_CHECK_EQUAL(server->getFeeMult(FeeKind::Tx), 10000);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 // ----------------------------------------------------------------------------

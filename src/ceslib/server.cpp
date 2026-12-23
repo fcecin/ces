@@ -1360,8 +1360,8 @@ CesServer::CesServer(const CesConfig& config)
   }
 
   // Default every fee multiplier to full price (10000 bp). The metrics
-  // pulse overwrites these once a tick from the gauge each kind is
-  // mapped to — but only when feeDiscountEnabled is true.
+  // pulse sets them once a tick: from the gauge of each kind, or to the full
+  // price when feeDiscountEnabled is false.
   for (auto& m : feeMult_)
     m.store(10000, std::memory_order_relaxed);
 
