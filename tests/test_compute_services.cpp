@@ -4553,4 +4553,47 @@ BOOST_AUTO_TEST_CASE(ThePinIsForTheBytesThatRun) {
   cc.disconnect();
 }
 
+// An error in a string function names the line of the program, on both tiers.
+BOOST_AUTO_TEST_CASE(AnErrorInAStringFunctionNamesTheLineOfTheProgram) {
+  uploadFile(alice, "/p/lines.lua",
+             "local function why(fn) local _, e = pcall(fn) return e end\n"
+             "function on_l2call(memo)\n"
+             "  local text, word = 'a b', nil\n"
+             "  if memo == 'find' then return why(function()\n"
+             "    local at = text:find(word)\n"
+             "  end) end\n"
+             "  if memo == 'rep' then return why(function()\n"
+             "    local more = text:rep({})\n"
+             "  end) end\n"
+             "  return why(function()\n"
+             "    local at = ('a'):rep(300):find('a*a*a*a*a*a*b')\n"
+             "  end)\n"
+             "end\n"
+             "ces.run()\n");
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", rpcPort, alice));
+  for (const ServiceTier tier : {ServiceTier::Micro, ServiceTier::Dedicated}) {
+    BOOST_TEST_CONTEXT("tier " << int(tier)) {
+      CesComputeClient::ServiceCreateParams p;
+      p.path = "lines" + std::to_string(int(tier)) + "@alice";
+      p.codePath = "/p/lines.lua";
+      p.initialDeposit = 20'000'000;
+      p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::Manual);
+      p.tier = static_cast<uint8_t>(tier);
+      p.autoStart = true;
+      CesComputeClient::ServiceCreateResult cr;
+      CES_REQUIRE_OK(cc.serviceCreate(p, cr));
+      auto line = [&](const std::string& memo) {
+        ces::Bytes rep;
+        CES_REQUIRE_OK(cc.callByName(p.path, 0, bytesOf(memo), rep));
+        return strOf(rep).substr(0, 11);
+      };
+      BOOST_CHECK_EQUAL(line("find"), "program:5: ");
+      BOOST_CHECK_EQUAL(line("rep"), "program:8: ");
+      if (tier == ServiceTier::Micro) BOOST_CHECK_EQUAL(line("slow"), "program:11:");
+    }
+  }
+  cc.disconnect();
+}
+
 BOOST_AUTO_TEST_SUITE_END()

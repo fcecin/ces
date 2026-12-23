@@ -1165,13 +1165,24 @@ size_t start_of(lua_Integer init, size_t slen) {
   return init < 0 && back < slen ? slen - static_cast<size_t>(back) : 0;
 }
 
+// An error of a check that a wrapper of kWrapSandboxLua calls, with the line of
+// the program.
+int program_error(lua_State* L, const char* msg) {
+  luaL_where(L, 2);
+  lua_pushstring(L, msg);
+  lua_concat(L, 2);
+  return lua_error(L);
+}
+
 // Let a pattern reach the library only when it ends soon. Arguments: the
 // subject, the pattern, init (find and match), and the kind: 0 for find and
-// match, 1 for gmatch, 2 for gsub.
+// match, 1 for gmatch, 2 for gsub. A wrong argument gets its error from the
+// library.
 int lua_check_pattern_args(lua_State* L) {
+  if (!lua_isstring(L, 1) || !lua_isstring(L, 2)) return 0;
   size_t slen = 0, plen = 0;
-  const char* s = luaL_checklstring(L, 1, &slen);
-  const char* pat = luaL_checklstring(L, 2, &plen);
+  const char* s = lua_tolstring(L, 1, &slen);
+  const char* pat = lua_tolstring(L, 2, &plen);
   const lua_Integer kind = lua_tointeger(L, 4);
   if (pattern_is_cheap(pat, plen, slen, kind != 0)) return 0;
   Isolate* iso = cur_iso();
@@ -1179,12 +1190,12 @@ int lua_check_pattern_args(lua_State* L) {
   PatternRun run(s, slen, std::min(iso->slice_deadline_ns,
       thread_cpu_ns() + iso->quantum_ns / 10 + 16 * static_cast<uint64_t>(slen)));
   if (kind == 0) {
-    run.first(s + start_of(luaL_optinteger(L, 3, 1), slen), pat);
+    run.first(s + start_of(lua_isnumber(L, 3) ? lua_tointeger(L, 3) : 1, slen), pat);
   } else {
     const bool anchor = kind == 2 && pat[0] == '^';
     run.all(anchor ? pat + 1 : pat, anchor);
   }
-  if (run.late()) return luaL_error(L, "string pattern takes too long");
+  if (run.late()) return program_error(L, "string pattern takes too long");
   return 0;
 }
 
@@ -1225,14 +1236,15 @@ int lua_table_insert(lua_State* L) {
 }
 
 int lua_check_rep_args(lua_State* L) {
+  if (!lua_isstring(L, 1) || !lua_isnumber(L, 2)) return 0;   // the library says it
   Isolate* iso = cur_iso();
   size_t slen = 0;
-  luaL_checklstring(L, 1, &slen);
-  lua_Integer n = luaL_checkinteger(L, 2);
+  lua_tolstring(L, 1, &slen);
+  lua_Integer n = lua_tointeger(L, 2);
   if (n <= 0 || slen == 0) return 0;
   size_t limit = iso ? (iso->budget.max_bytes / 2) : (1024u * 1024u);
   if (static_cast<uint64_t>(n) > limit / slen) {
-    return luaL_error(L, "string.rep result exceeds isolate memory limit");
+    return program_error(L, "string.rep result exceeds isolate memory limit");
   }
   return 0;
 }
