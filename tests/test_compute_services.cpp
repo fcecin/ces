@@ -2274,19 +2274,21 @@ BOOST_FIXTURE_TEST_CASE(ShellRentIsOnFourKiBAndTheCellsPayTheirOwn, ServiceRentF
   const std::string code = R"lua(
 function on_l2call(memo)
   ces.kv:put("poor", "x", 1)
-  ces.kv:put("rich", string.rep("y", 60000), 2000000000)
+  ces.kv:put("rich", string.rep("y", 60000), 100000000000)
   ces.kv:put("gift", "z", 100)
   return "filled"
 end
 ces.run()
 )lua";
+  server->_brr(alice.getPublicKeyAsHash(), 1'000'000'000'000);
+  server->_drainLogic();
   uploadFile(alice, "/p/cells.lua", code, 1'000'000'000);
   CesComputeClient cc;
   CES_REQUIRE_OK(cc.connect("127.0.0.1", rpcPort, alice));
   CesComputeClient::ServiceCreateParams p;
   p.path = "cells@alice";
   p.codePath = "/p/cells.lua";
-  p.initialDeposit = 10'000'000'000ull;
+  p.initialDeposit = 200'000'000'000ull;
   p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::WakeOnCall);
   p.autoStart = true;
   CesComputeClient::ServiceCreateResult cr;
@@ -2317,27 +2319,29 @@ ces.run()
   // An owner KV_DEPOSIT goes to the cell from the owner account. The service
   // wallet does not move.
   const uint64_t w0 = walletNow();
+  CES_REQUIRE_OK(ownerFc.kvDeposit(svc, bytesOf("gift"), 1, cell));
+  const uint64_t gift = cell;   // the put paid until the next sweep
   const uint64_t a0 = static_cast<uint64_t>(
       server->_l2ProgramAccountBalanceSync(alice.getPublicKeyAsHash()));
   CES_REQUIRE_OK(ownerFc.kvDeposit(svc, bytesOf("gift"), 1'000'000'000, cell));
-  BOOST_CHECK_EQUAL(cell, 100u + 1'000'000'000u);
+  BOOST_CHECK_EQUAL(cell, gift + 1'000'000'000u);
   BOOST_CHECK_EQUAL(walletNow(), w0);
   BOOST_CHECK_GE(a0 - static_cast<uint64_t>(server->_l2ProgramAccountBalanceSync(
                           alice.getPublicKeyAsHash())),
                  1'000'000'000u);
 
-  // The sweep counts the rent of each cell down in its header. "poor" (21
-  // bytes, 1 prepaid) is dry after 4.2 ms and goes. The wallet does not move.
-  fh->sweepKvRent(filledUs + 5000);
+  // The sweep counts the rent of each cell down in its header. "poor" has nothing
+  // for the next day and goes. The wallet does not move.
+  fh->sweepKvRent(CesServer::nextMaintenanceUs(filledUs) + 5000);
   BOOST_CHECK_EQUAL(walletNow(), w0);
   CES_CHECK_RC_EQ(ownerFc.kvDeposit(svc, bytesOf("poor"), 1, cell),
                   CES_ERROR_FILE_NOT_FOUND);
   CES_REQUIRE_OK(ownerFc.kvDeposit(svc, bytesOf("rich"), 1, cell));
-  BOOST_CHECK_LT(cell, 2'000'000'000u);
-  BOOST_CHECK_GT(cell, 1'900'000'000u);
+  BOOST_CHECK_LT(cell, 100'000'000'000u);
+  BOOST_CHECK_GT(cell, 39'000'000'000u);   // less a day of 60 KB at most
   CES_REQUIRE_OK(ownerFc.kvDeposit(svc, bytesOf("gift"), 1, cell));
   BOOST_CHECK_GT(cell, 999'000'000u);
-  BOOST_CHECK_LE(cell, 1'000'000'101u);
+  BOOST_CHECK_LE(cell, 1'000'000'002u);
   BOOST_CHECK_EQUAL(walletNow(), w0);
   ownerFc.disconnect();
 

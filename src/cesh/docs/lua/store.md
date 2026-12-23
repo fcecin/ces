@@ -34,9 +34,12 @@ stops.
 - `ces.file_stat(path).size` is the bytes of the keys and values of an open
   store. For a closed one it is the bytes on the disk. They can have old values
   too, so this can be more.
-- Each key has a balance of its own that pays its rent. A key with a
-  balance of 0 goes at the next daily rent sweep. Give each key that must
-  stay a deposit, with `put` or `deposit`.
+- Each key has a balance of its own that pays its rent. Each day at 09:00 UTC
+  the server takes the rent and deletes the keys that cannot pay it. Give each
+  key that must stay a deposit, with `put` or `deposit`.
+- A `put` always pays the rent until the next 09:00 UTC. When the key's balance
+  and the `deposit` do not cover it, the program pays the rest, and it goes into
+  the key's balance. So a key with no deposit lives until 09:00 UTC.
 - The server deletes a store that has no key and no write for a day. Then each
   call on it fails with `FILE_NOT_FOUND`, until `create` makes it again. The
   store of a service (`ces.kv`) stays.

@@ -6271,21 +6271,18 @@ void CesServer::dailyTaskTick(const boost::system::error_code& ec) {
   dailyTaskStartTimer();
 }
 
+uint64_t CesServer::nextMaintenanceUs(uint64_t nowUs) {
+  constexpr uint64_t kDayUs = SECS_PER_DAY * 1'000'000;
+  constexpr uint64_t kHourUs = 3'600'000'000;
+  const uint64_t at = nowUs - nowUs % kDayUs + DAILY_MAINTENANCE_HOUR_UTC * kHourUs;
+  return nowUs < at ? at : at + kDayUs;
+}
+
 void CesServer::dailyTaskStartTimer() {
   if (!dailyTimer_)
     dailyTimer_ = std::make_shared<boost::asio::system_timer>(taskIO_);
-  auto now = std::chrono::system_clock::now();
-  uint64_t nowSec =
-    std::chrono::duration_cast<std::chrono::seconds>(now.time_since_epoch())
-      .count();
-  uint64_t secondsIntoDay = nowSec % SECS_PER_DAY;
-  uint64_t targetSeconds = DAILY_MAINTENANCE_HOUR_UTC * 3600;
-  uint64_t secondsToWait;
-  if (secondsIntoDay < targetSeconds)
-    secondsToWait = targetSeconds - secondsIntoDay;
-  else
-    secondsToWait = (SECS_PER_DAY - secondsIntoDay) + targetSeconds;
-  dailyTimer_->expires_after(std::chrono::seconds(secondsToWait));
+  dailyTimer_->expires_at(std::chrono::system_clock::time_point(
+    std::chrono::microseconds(nextMaintenanceUs(getMicrosSinceEpoch()))));
   dailyTimer_->async_wait(
     [this](const boost::system::error_code& ec) { dailyTaskTick(ec); });
 }

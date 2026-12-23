@@ -168,6 +168,14 @@ struct KvFixture {
     auto r = req(KV_PUT, name); r.key = b_(k); r.value = b_(v); r.amount = deposit;
     return exec(r).status;
   }
+  // A put pays until the next sweep. So a key that owes more than it has is one from
+  // the time before the rent went up. This makes such keys, with a balance of 1.
+  void putWhileRentIsFree(const std::vector<std::string>& names, const std::string& k,
+                          const std::string& v) {
+    BOOST_REQUIRE(server->_setConfigKnob("fee_file_rent", 0));
+    for (const auto& name : names) CES_REQUIRE_OK(put(name, k, v, 1));
+    BOOST_REQUIRE(server->_setConfigKnob("fee_file_rent", kRentFee));
+  }
   FileExecResp kvStat(const std::string& name, const std::string& k) {
     auto r = req(KV_STAT, name); r.key = b_(k);
     auto resp = exec(r);
@@ -669,10 +677,72 @@ BOOST_AUTO_TEST_CASE(TheMarkOfASweepSurvivesARestart) {
   BOOST_CHECK_EQUAL(server->fileHandler()->kvSweepState().atUs, mark.atUs);
 }
 
+BOOST_AUTO_TEST_CASE(TheDailyPassComesAtNine) {
+  constexpr uint64_t kNine = 20'000 * kDayUs + kDayUs / 24 * 9;
+  BOOST_CHECK_EQUAL(CesServer::nextMaintenanceUs(kNine - 1), kNine);
+  BOOST_CHECK_EQUAL(CesServer::nextMaintenanceUs(kNine), kNine + kDayUs);
+  BOOST_CHECK_EQUAL(CesServer::nextMaintenanceUs(kNine + kDayUs - 1), kNine + kDayUs);
+}
+
+// The sweep takes nothing from a key that has nothing. So a put pays the rent until the
+// next sweep, as far as the balance of the key and the deposit do not cover it. Else a
+// value with no deposit is stored for up to a day for nothing.
+BOOST_AUTO_TEST_CASE(APutPaysUntilTheNextSweep) {
+  server->_brr(ownerKey.getPublicKeyAsHash(), 100'000'000'000'000ull);
+  server->_drainLogic();
+  const std::string name = home() + "day.kv";
+  createStore(name);
+  FileHandler* fh = server->fileHandler();
+  fh->_testPinRentBp(5000);
+  const auto writeFee = static_cast<uint64_t>(server->_config().feeFileWrite);
+  // What a put costs on top of the write fee, and the first and the last moment of it.
+  struct Paid { uint64_t cost, from, to; };
+  const auto run = [&](const std::string& key, uint64_t deposit) {
+    auto r = req(KV_PUT, name);
+    r.key = b_(key);
+    r.value = b_(std::string(1000, 'x'));
+    r.amount = deposit;
+    Paid p{0, getMicrosSinceEpoch(), 0};
+    p.cost = static_cast<uint64_t>(costOf(r)) - writeFee;
+    p.to = getMicrosSinceEpoch();
+    return p;
+  };
+  // The rent of such a key from `us` until the sweep, at 5000 bp.
+  const auto untilSweep = [](uint64_t us) {
+    return rentForIndexSpan(4 + HDR + 1000, kRentFee,
+                            (CesServer::nextMaintenanceUs(us) - us) * 5);
+  };
+
+  for (const auto& [key, deposit] : {std::pair{"none", 0ull}, {"some", 1000ull}}) {
+    BOOST_TEST_CONTEXT(key) {
+      const Paid first = run(key, deposit);
+      BOOST_CHECK_LE(first.cost, untilSweep(first.from));
+      BOOST_CHECK_GE(first.cost, untilSweep(first.to));
+      BOOST_CHECK_EQUAL(kvStat(name, key).fileBalance, first.cost);
+      BOOST_CHECK_EQUAL(run(key, 0).cost, 0u);   // it paid for this day already
+    }
+  }
+  // Who gives a deposit for more than a day pays no more than it.
+  constexpr uint64_t kMuch = 2'000'000'000'000;
+  BOOST_CHECK_EQUAL(run("much", kMuch).cost, kMuch);
+  BOOST_CHECK_EQUAL(kvStat(name, "much").fileBalance, kMuch);
+
+  // The keys with no deposit for the next day go at the sweep, and not before it.
+  const uint64_t sweepUs = CesServer::nextMaintenanceUs(getMicrosSinceEpoch());
+  const auto left = [&] { return exec(req(KV_ITER, name)).keys.size(); };
+  fh->sweepKvRent();
+  BOOST_CHECK_EQUAL(left(), 3u);
+  fh->sweepKvRent(sweepUs + 1000);
+  BOOST_CHECK_EQUAL(left(), 1u);
+}
+
 // A key pays rent for the time that it was stored, also when a program writes it
 // again or erases it before the daily sweep. Its own balance pays first.
 BOOST_AUTO_TEST_CASE(AKeyPaysItsRentBeforeItGoes) {
+  server->_brr(ownerKey.getPublicKeyAsHash(), 100'000'000'000'000ull);
+  server->_drainLogic();
   const std::string name = home() + "trick.kv";
+  const std::string value(1000, 'x');
   createStore(name);
   server->fileHandler()->_testPinRentBp(10000);
   const minx::Hash payer = ownerKey.getPublicKeyAsHash();
@@ -682,7 +752,7 @@ BOOST_AUTO_TEST_CASE(AKeyPaysItsRentBeforeItGoes) {
   const auto run = [&](uint8_t verb, uint64_t deposit) {
     auto r = req(verb, name);
     r.key = b_("k");
-    if (verb == KV_PUT) r.value = b_(std::string(1000, 'x'));
+    if (verb == KV_PUT) r.value = b_(value);
     r.amount = deposit;
     r.payByAccount = true;
     r.payerAccount = toArr(payer);
@@ -697,18 +767,28 @@ BOOST_AUTO_TEST_CASE(AKeyPaysItsRentBeforeItGoes) {
     return rentForIndexSpan(1 + HDR + 1000, kRentFee, us * 10);
   };
 
-  const Paid first = run(KV_PUT, 1);
-  BOOST_CHECK_EQUAL(first.cost, writeFee + 1);
-  const Paid again = run(KV_PUT, 1);
-  BOOST_CHECK_GT(again.cost, writeFee + 1);
-  BOOST_CHECK_GE(again.cost + 1, writeFee + 1 + rent(again.from - first.to));
-  BOOST_CHECK_LE(again.cost, writeFee + 1 + rent(again.to - first.from));
+  // The key owes more than its balance of 1. The program pays the rest, less one unit
+  // for the balance and one for the rounding.
+  uint64_t from = getMicrosSinceEpoch();
+  putWhileRentIsFree({name}, "k", value);
+  uint64_t to = getMicrosSinceEpoch();
+  const Paid again = run(KV_PUT, 0);
+  const uint64_t past = again.cost - writeFee - kvStat(name, "k").fileBalance;
+  BOOST_CHECK_GT(past, 0u);
+  BOOST_CHECK_GE(past + 2, rent(again.from - to));
+  BOOST_CHECK_LE(past, rent(again.to - from));
+  BOOST_CHECK_EQUAL(run(KV_ERASE, 0).cost, 0u);   // the put paid for it
+
+  from = getMicrosSinceEpoch();
+  putWhileRentIsFree({name}, "k", value);
+  to = getMicrosSinceEpoch();
   const Paid gone = run(KV_ERASE, 0);
   BOOST_CHECK_GT(gone.cost, 0u);
-  BOOST_CHECK_LE(gone.cost, rent(gone.to - again.from));
+  BOOST_CHECK_GE(gone.cost + 2, rent(gone.from - to));
+  BOOST_CHECK_LE(gone.cost, rent(gone.to - from));
 
   // A key that can pay takes nothing from the program.
-  constexpr uint64_t kMuch = 50'000'000'000;
+  constexpr uint64_t kMuch = 2'000'000'000'000;
   const Paid rich = run(KV_PUT, kMuch);
   BOOST_CHECK_EQUAL(rich.cost, writeFee + kMuch);
   const Paid kept = run(KV_PUT, 0);
@@ -726,10 +806,8 @@ BOOST_AUTO_TEST_CASE(ADeletedStorePaysTheRentOfItsKeys) {
   server->fileHandler()->_testPinRentBp(10000);
   const minx::Hash payer = ownerKey.getPublicKeyAsHash();
   const uint64_t queryFee = server->_config().feeQuery;
-  // What it costs to delete a store with one key that has this deposit.
-  const auto deleteCost = [&](uint64_t deposit) {
-    createStore(name);
-    CES_REQUIRE_OK(put(name, "k", std::string(1000, 'x'), deposit));
+  const std::string value(1000, 'x');
+  const auto deleteCost = [&] {
     auto r = req(FLAT_DELETE, name);
     r.payByAccount = true;
     r.payerAccount = toArr(payer);
@@ -737,8 +815,12 @@ BOOST_AUTO_TEST_CASE(ADeletedStorePaysTheRentOfItsKeys) {
     CES_REQUIRE_OK(exec(r).status);
     return static_cast<uint64_t>(before - server->_l2ProgramAccountBalanceSync(payer));
   };
-  BOOST_CHECK_GT(deleteCost(1), queryFee);
-  BOOST_CHECK_EQUAL(deleteCost(50'000'000'000ull), queryFee);   // this key can pay
+  createStore(name);
+  putWhileRentIsFree({name}, "k", value);   // it owes more than it has
+  BOOST_CHECK_GT(deleteCost(), queryFee);
+  createStore(name);
+  CES_REQUIRE_OK(put(name, "k", value, 0));   // the put paid for this day
+  BOOST_CHECK_EQUAL(deleteCost(), queryFee);
 }
 
 // A deposit tops up a cell's balance so it survives a sweep it would otherwise
@@ -771,7 +853,7 @@ BOOST_AUTO_TEST_CASE(ADepositThatCannotSaveTheKeyIsRefused) {
   const std::string name = home() + "late.kv";
   createStore(name);
   server->fileHandler()->_testPinRentBp(10000);
-  CES_REQUIRE_OK(put(name, "k", std::string(1000, 'x'), 1));
+  putWhileRentIsFree({name}, "k", std::string(1000, 'x'));
   const minx::Hash payer = ownerKey.getPublicKeyAsHash();
   const auto deposit = [&](uint64_t amount) {
     auto r = req(KV_DEPOSIT, name);
@@ -812,6 +894,7 @@ BOOST_AUTO_TEST_CASE(AKeyOfTheServerZoneTakesNoDeposit) {
   r.key = b_("feed");
   r.value = b_("a story");
   CES_REQUIRE_OK(exec(r).status);
+  BOOST_CHECK_EQUAL(kvStat(store, "feed").fileBalance, 0u);
 
   const minx::Hash payer = ownerKey.getPublicKeyAsHash();
   const int64_t before = server->_l2ProgramAccountBalanceSync(payer);
@@ -1336,7 +1419,8 @@ BOOST_AUTO_TEST_CASE(RangeRejectsFlatAndMissing) {
 BOOST_AUTO_TEST_CASE(WireKvDepositFundsCell) {
   const std::string name = home() + "wire.kv";
   createStore(name);
-  CES_REQUIRE_OK(put(name, "k", "v", 1000));   // cell balance 1000
+  CES_REQUIRE_OK(put(name, "k", "v", 0));
+  const uint64_t had = kvStat(name, "k").fileBalance;
 
   CesFileClient fc;
   fc.setServerPubkey(server->_serverKeyPair().getPublicKeyAsHash());
@@ -1345,7 +1429,7 @@ BOOST_AUTO_TEST_CASE(WireKvDepositFundsCell) {
   uint64_t cellBal = 0;
   BOOST_REQUIRE_EQUAL((int)fc.kvDeposit(name, b_("k"), 5'000'000ull, cellBal),
                       (int)CES_OK);
-  BOOST_CHECK_EQUAL(cellBal, 1000ull + 5'000'000ull);
+  BOOST_CHECK_EQUAL(cellBal, had + 5'000'000ull);
 
   // Funding a key that doesn't exist fails cleanly.
   uint64_t tmp = 0;
@@ -1452,12 +1536,13 @@ BOOST_AUTO_TEST_CASE(AFullDiskDoesNotCutTheLaterValues) {
 // The daily pass takes one store at a time, so the other work of the rpc thread
 // runs between two stores. In the end all stores are swept.
 BOOST_AUTO_TEST_CASE(TheDailyPassLetsOtherWorkRun) {
+  server->fileHandler()->_testPinRentBp(10000);
   std::vector<std::string> names;
   for (int i = 0; i < 4; ++i) {
     names.push_back(home() + "turn" + std::to_string(i) + ".kv");
     createStore(names.back());
-    CES_REQUIRE_OK(put(names.back(), "poor", "x", 1));   // the pass erases it
   }
+  putWhileRentIsFree(names, "poor", "x");   // the pass erases them
   auto left = [&] {
     size_t n = 0;
     for (const auto& name : names) {

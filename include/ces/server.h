@@ -1400,6 +1400,9 @@ public:
                                               const std::vector<uint64_t>& caps,
                                               uint64_t& pocket);
 
+  // The time of the first daily maintenance (09:00 UTC) after `nowUs`.
+  static uint64_t nextMaintenanceUs(uint64_t nowUs);
+
   std::vector<PeerInfo> _peerSnapshot();
   // Vostro balances: for each peer pubkey, the balance of THAT peer's account on
   // THIS server (what we owe them) — the other half of the nostro/vostro pair

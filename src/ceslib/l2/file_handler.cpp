@@ -3404,10 +3404,11 @@ void dispatchResize(std::shared_ptr<ReqCtx> ctx, ces::Bytes pre) {
 // (sweepKvRent, run from CesServer::dailyTaskTick) charges every cell its
 // per-byte rent and erases zero-balance keys. Between two sweeps a PUT on a cell, an
 // ERASE and a DELETE of the store charge it (settleCellRent). A PUT pays the
-// per-KB write cost (feeFileWrite; 0 in the /s/ zone) and its deposit. Both are
-// burned, and the cell header records the deposit. On growth it runs the cap/GC
-// check (checkCapAndMaybeGc) -- there is no 15-min upfront rent on kv puts. Each
-// verb that loads a closed store pays for the load (kvOpenPaidLocked). The
+// per-KB write cost (feeFileWrite; 0 in the /s/ zone) and its deposit, and the rent
+// until the next sweep when the balance of the cell does not cover it
+// (rentToNextSweep). All are burned, and the cell header records the deposit and the
+// rent. On growth it runs the cap/GC check (checkCapAndMaybeGc). Each verb that loads
+// a closed store pays for the load (kvOpenPaidLocked). The
 // sidecar `size` is an estimate of the disk use. The logkv store is accessed under the
 // kv cache mutex; the ledger transaction is taken while holding it (no path takes
 // the store-meta mutex then the kv mutex, so the brief store-meta acquisitions
@@ -3531,25 +3532,34 @@ uint64_t kvOnMutationLocked(CesServer* server, const std::string& dir,
   return live;
 }
 
-// The rent that a cell owes at `nowUs`, at the price `rate`.
-uint64_t kvOwedRent(uint64_t bytes, int64_t feeRent, const KvCell& c,
+// The rent that a cell charged at `chargedUs` owes at `nowUs`, at the price `rate`.
+uint64_t kvOwedRent(uint64_t bytes, int64_t feeRent, uint64_t chargedUs,
                     uint64_t nowUs, const RentRate& rate) {
-  if (nowUs <= c.lastChargedUs) return 0;
-  return rentForIndexSpan(bytes, feeRent, rate.over(nowUs - c.lastChargedUs));
+  if (nowUs <= chargedUs) return 0;
+  return rentForIndexSpan(bytes, feeRent, rate.over(nowUs - chargedUs));
 }
 
 // The rent of a cell of `bytes` until `nowUs`, when a put or an erase ends its
 // value before the daily sweep. Its prepaid balance pays, and the caller owes
-// `unpaid`. Rent below one unit stays owed.
-struct KvRent { uint64_t balance, chargedUs, unpaid; };
+// `unpaid`.
+struct KvRent { uint64_t balance, unpaid; };
 KvRent settleCellRent(CesServer* server, const std::string& name,
                       const KvCell& c, uint64_t bytes, uint64_t nowUs) {
   const uint64_t owed = isServerZone(name) ? 0
-    : kvOwedRent(bytes, server->_config().feeFileRent, c, nowUs,
+    : kvOwedRent(bytes, server->_config().feeFileRent, c.lastChargedUs, nowUs,
                  server->fileHandler()->kvRentRate(nowUs));
-  if (owed == 0) return { c.balance, c.lastChargedUs, 0 };
   const uint64_t paid = std::min(owed, c.balance);
-  return { c.balance - paid, nowUs, owed - paid };
+  return { c.balance - paid, owed - paid };
+}
+
+// What a cell of `bytes` that starts at `nowUs` owes at the next daily sweep, when
+// the multiplier stays as it is.
+uint64_t rentToNextSweep(CesServer* server, const std::string& name,
+                         uint64_t bytes, uint64_t nowUs) {
+  if (isServerZone(name)) return 0;
+  const uint64_t sweepUs = CesServer::nextMaintenanceUs(nowUs);
+  return kvOwedRent(bytes, server->_config().feeFileRent, nowUs, sweepUs,
+                    server->fileHandler()->kvRentRate(sweepUs));
 }
 
 uint64_t unpaidKeyRent(CesServer* server, const std::string& name) {
@@ -3571,7 +3581,9 @@ uint64_t unpaidKeyRent(CesServer* server, const std::string& name) {
 // Store (or overwrite) a key's record, adding `deposit` to the cell's prepaid
 // rent (burned to the server, recorded in the cell header). The funder pays a
 // one-time write cost. An overwrite charges the rent of the old value, and keeps
-// the rest of the cell balance, so funding survives content updates.
+// the rest of the cell balance, so funding survives content updates. A deposit that
+// leaves the cell short of the rent until the next sweep grows to cover it, because
+// the sweep cannot charge a cell that has nothing.
 KvPutOutcome kvPutCore(CesServer* server, const std::string& name,
                        const ces::Bytes& key, const ces::Bytes& value,
                        const minx::Hash& caller, uint64_t deposit,
@@ -3593,15 +3605,17 @@ KvPutOutcome kvPutCore(CesServer* server, const std::string& name,
 
   const bool serverZone = isServerZone(name);
   logkv::Bytes k = toLogkvBytes(key);
-  uint64_t now = getMicrosSinceEpoch();
 
-  uint64_t cellBalance = 0, lastCharged = now, oldStored = 0, live = 0;
+  uint64_t cellBalance = 0, oldStored = 0, live = 0;
   uint64_t unpaidRent = 0;
   {
     std::lock_guard<std::mutex> kvLk(server->fileHandler()->kv_->mutex);
     KvStore* st = nullptr;
     rc = kvOpenPaidLocked(server, name, bill, st);
     if (rc != CES_OK) return { rc, 0, 0 };
+    // The sweep of this store waits for the lock, so it comes before this time or after
+    // the put.
+    const uint64_t now = getMicrosSinceEpoch();
 
     { auto it = st->find(k);
       if (it != st->end()) {
@@ -3609,7 +3623,7 @@ KvPutOutcome kvPutCore(CesServer* server, const std::string& name,
         KvCell c{};
         if (kvCellParse(it->second, c)) {
           const KvRent r = settleCellRent(server, name, c, oldStored, now);
-          cellBalance = r.balance; lastCharged = r.chargedUs; unpaidRent = r.unpaid;
+          cellBalance = r.balance; unpaidRent = r.unpaid;
         }
       } }
     uint64_t newStored = key.size() + kKvHeaderLen + value.size();
@@ -3628,11 +3642,14 @@ KvPutOutcome kvPutCore(CesServer* server, const std::string& name,
       if (capRc != CES_OK) return { capRc, 0, 0 };
     }
     uint64_t writeCost = serverZone ? 0 : kbCeil(value.size()) * uint64_t(cfg.feeFileWrite);
+    const uint64_t funded = std::max(addAmounts(cellBalance, deposit),
+                                     rentToNextSweep(server, name, newStored, now));
 
     uint8_t status = CES_ERROR_INTERNAL;
     bool duplicate = false;
     server->_l2Transact([&](ces::LedgerTxn& t) {
-      L2ChargeResult c = bill(t, addAmounts(addAmounts(writeCost, unpaidRent), deposit));
+      L2ChargeResult c = bill(t, addAmounts(addAmounts(writeCost, unpaidRent),
+                                            funded - cellBalance));
       if (c.rc != CES_OK) { status = c.rc; return; }
       if (c.duplicate) { duplicate = true; status = CES_OK; return; }
       // The deposit is burned here (charged via bill, never credited to any
@@ -3643,8 +3660,8 @@ KvPutOutcome kvPutCore(CesServer* server, const std::string& name,
     if (status != CES_OK) return { status, 0, 0 };
     if (duplicate) return { CES_OK, cellBalance, sc.size };
 
-    cellBalance = addAmounts(cellBalance, deposit);
-    logkv::Bytes nv = kvCellBuild(cellBalance, lastCharged,
+    cellBalance = funded;
+    logkv::Bytes nv = kvCellBuild(cellBalance, now,
         reinterpret_cast<const char*>(value.data()), value.size());
     // The first change after a check takes the mark away. The next puts find none, and
     // write no sidecar for it.
@@ -3711,7 +3728,8 @@ KvDepositOutcome kvDepositCore(CesServer* server, const std::string& name,
   // not cover it takes nothing, as in depositCore.
   const uint64_t now = getMicrosSinceEpoch();
   const uint64_t owed = kvOwedRent(key.size() + it->second.size(), cfg.feeFileRent,
-                                   c, now, server->fileHandler()->kvRentRate(now));
+                                   c.lastChargedUs, now,
+                                   server->fileHandler()->kvRentRate(now));
   if (owed > 0 && funded <= owed) return { CES_ERROR_INSUFFICIENT_BALANCE, 0 };
   // The log gets the full value again, as for a put.
   const uint64_t writeCost = kbCeil(c.userLen) * uint64_t(cfg.feeFileWrite);
@@ -3743,7 +3761,8 @@ uint64_t kvCellTtlSecs(FileHandler* fh, uint64_t bytes, int64_t feeRent,
                        const KvCell& c, uint64_t nowUs) {
   if (c.balance == 0) return 0;
   if (feeRent <= 0 || bytes == 0) return kKvNoExpiry;
-  const uint64_t owed = kvOwedRent(bytes, feeRent, c, nowUs, fh->kvRentRate(nowUs));
+  const uint64_t owed = kvOwedRent(bytes, feeRent, c.lastChargedUs, nowUs,
+                                   fh->kvRentRate(nowUs));
   if (owed >= c.balance) return 0;
   const __uint128_t secs = static_cast<__uint128_t>(c.balance - owed) *
                            (kUsecsPerDay / 1'000'000) * 10000u /
@@ -5618,7 +5637,7 @@ void FileHandler::sweepKvStore(const std::string& name, uint64_t now,
           KvCell c{};
           if (!kvCellParse(kv.second, c)) continue;
           uint64_t bytes = kv.first.size() + kv.second.size();
-          uint64_t owed = kvOwedRent(bytes, feeRent, c, now, rate);
+          uint64_t owed = kvOwedRent(bytes, feeRent, c.lastChargedUs, now, rate);
           uint64_t charge = owed < c.balance ? owed : c.balance;
           uint64_t nb = c.balance - charge;
           if (nb == 0) {
