@@ -27,7 +27,7 @@ uint8_t setAliasOpContent(CesServer& srv, const minx::Hash& k, uint16_t op,
   ces::Bytes b(sizeof(op) + content.size());
   std::memcpy(b.data(), &op, sizeof(op));
   std::memcpy(b.data() + sizeof(op), content.data(), content.size());
-  return srv.setAlias(k, 0, ces::ALIAS_OFF_OP, b, 0, outId);
+  return srv._onLogic([&] { return srv.setAlias(k, 0, ces::ALIAS_OFF_OP, b, 0, outId); });
 }
 
 // A gate program's asset content. buildBootBlock pads to the 210-byte block.
@@ -120,8 +120,8 @@ struct HookFixture {
     minx::Hash triggerKey;
     triggerKey.fill(keyByte);
     HashPrefix pfx = Account::getMapKey(owner.getPublicKeyAsHash());
-    uint8_t rc = server->createAsset(owner.getPublicKeyAsHash(), pfx,
-                                     triggerKey, code, /*days=*/2, 0);
+    uint8_t rc = server->_onLogic([&] { return server->createAsset(owner.getPublicKeyAsHash(), pfx,
+                                     triggerKey, code, /*days=*/2, 0); });
     server->_drainLogic();
     BOOST_REQUIRE_EQUAL(rc, static_cast<int>(CES_OK));
 
@@ -144,18 +144,18 @@ struct HookFixture {
 
   uint8_t sendBetween(KeyPair& from, KeyPair& to, uint64_t amount) {
     int64_t ob = 0;
-    uint8_t rc = server->transfer(from.getPublicKeyAsHash(),
+    uint8_t rc = server->_onLogic([&] { return server->transfer(from.getPublicKeyAsHash(),
                                   to.getPublicKeyAsHash(), amount,
-                                  CesServer::TransferMode::Safe, 0, 0, ob);
+                                  CesServer::TransferMode::Safe, 0, 0, ob); });
     server->_drainLogic();
     return rc;
   }
 
   uint8_t sendToRecv(uint64_t amount) {
     int64_t ob = 0;
-    uint8_t rc = server->transfer(send.getPublicKeyAsHash(),
+    uint8_t rc = server->_onLogic([&] { return server->transfer(send.getPublicKeyAsHash(),
                                   recv.getPublicKeyAsHash(), amount,
-                                  CesServer::TransferMode::Safe, 0, 0, ob);
+                                  CesServer::TransferMode::Safe, 0, 0, ob); });
     server->_drainLogic();
     return rc;
   }
@@ -279,8 +279,8 @@ BOOST_AUTO_TEST_CASE(SetTimeRejectsForeignMutableTarget) {
   minx::Hash foreign;
   foreign.fill(0x33);
   HashPrefix sendPfx = Account::getMapKey(send.getPublicKeyAsHash());
-  uint8_t rc = server->createAsset(send.getPublicKeyAsHash(), sendPfx, foreign,
-                                   gateAccept(), 2, 0);
+  uint8_t rc = server->_onLogic([&] { return server->createAsset(send.getPublicKeyAsHash(), sendPfx, foreign,
+                                   gateAccept(), 2, 0); });
   server->_drainLogic();
   BOOST_REQUIRE_EQUAL(rc, static_cast<int>(CES_OK));
 
@@ -301,19 +301,19 @@ BOOST_AUTO_TEST_CASE(AnEditorOfAHookSpendsTheGasOfTheAccount) {
   const minx::Hash editor = send.getPublicKeyAsHash();
   const HashPrefix editorPfx = Account::getMapKey(editor);
   uint32_t id = 0;
-  CES_REQUIRE_OK(server->setAlias(recv.getPublicKeyAsHash(), 0, ALIAS_OFF_EDITOR,
-                                  ces::Bytes(editorPfx.begin(), editorPfx.end()), 0, id));
+  CES_REQUIRE_OK(server->_onLogic([&] { return server->setAlias(recv.getPublicKeyAsHash(), 0, ALIAS_OFF_EDITOR,
+                                  ces::Bytes(editorPfx.begin(), editorPfx.end()), 0, id); }));
 
   minx::Hash program;
   program.fill(0x63);
-  CES_REQUIRE_OK(server->createAsset(
+  CES_REQUIRE_OK(server->_onLogic([&] { return server->createAsset(
     editor, editorPfx, program,
-    burnHook(/*iters=*/2000, /*refillReq=*/10'000'000, /*crash=*/false), /*days=*/2, 0));
+    burnHook(/*iters=*/2000, /*refillReq=*/10'000'000, /*crash=*/false), /*days=*/2, 0); }));
   ces::Bytes patch(program.begin(), program.end());
   patch.resize(KEY_SIZE + sizeof(uint64_t));
   ces::Buffer::pokeLE<uint64_t>(patch.data() + KEY_SIZE, 20'000'000);
   uint32_t patched = 0;
-  CES_REQUIRE_OK(server->setAlias(editor, id, ALIAS_OFF_CONTENT, patch, 0, patched));
+  CES_REQUIRE_OK(server->_onLogic([&] { return server->setAlias(editor, id, ALIAS_OFF_CONTENT, patch, 0, patched); }));
   server->_drainLogic();
 
   const int64_t before = bal(recv);
@@ -420,8 +420,8 @@ BOOST_AUTO_TEST_CASE(AHookDoesNotRunNewCodeAtADeadTrigger) {
 
   // `send` makes a program that burns gas at the same key.
   const minx::Hash sendKey = send.getPublicKeyAsHash();
-  CES_REQUIRE_OK(server->createAsset(sendKey, Account::getMapKey(sendKey), key,
-                                     burnHook(2000, 10'000'000, false), 5, 0));
+  CES_REQUIRE_OK(server->_onLogic([&] { return server->createAsset(sendKey, Account::getMapKey(sendKey), key,
+                                     burnHook(2000, 10'000'000, false), 5, 0); }));
   server->_drainLogic();
 
   const int64_t before = bal(recv);
@@ -438,8 +438,8 @@ BOOST_AUTO_TEST_CASE(AGateWithADeadTriggerRejects) {
   }
   BOOST_REQUIRE(!server->_adminQueryAsset(key).exists);
   const minx::Hash sendKey = send.getPublicKeyAsHash();
-  CES_REQUIRE_OK(server->createAsset(sendKey, Account::getMapKey(sendKey), key,
-                                     gateAccept(), 5, 0));
+  CES_REQUIRE_OK(server->_onLogic([&] { return server->createAsset(sendKey, Account::getMapKey(sendKey), key,
+                                     gateAccept(), 5, 0); }));
   server->_drainLogic();
   BOOST_CHECK_EQUAL(sendToRecv(kAbove), static_cast<int>(CES_ERROR_HOOK_REJECTED));
 }
@@ -496,7 +496,7 @@ BOOST_AUTO_TEST_CASE(BulkTransferRunsTheWatches) {
   sendBefore = bal(send);
   int64_t left = 0;
   uint8_t made = 0;
-  CES_CHECK_RC_EQ(server->bulkTransfer(send.getPublicKeyAsHash(), items, 0, left, made),
+  CES_CHECK_RC_EQ(server->_onLogic([&] { return server->bulkTransfer(send.getPublicKeyAsHash(), items, 0, left, made); }),
                   CES_ERROR_INSUFFICIENT_BALANCE);
   server->_drainLogic();
   BOOST_CHECK_EQUAL(static_cast<int>(made), 3);
@@ -512,9 +512,9 @@ BOOST_AUTO_TEST_CASE(OpenModeTransferBypassesGate) {
   installGate(gateReject());  // would reject a Safe transfer
   int64_t before = bal(recv);
   int64_t ob = 0;
-  uint8_t rc = server->transfer(send.getPublicKeyAsHash(),
+  uint8_t rc = server->_onLogic([&] { return server->transfer(send.getPublicKeyAsHash(),
                                 recv.getPublicKeyAsHash(), 5000,
-                                CesServer::TransferMode::Open, 0, 0, ob);
+                                CesServer::TransferMode::Open, 0, 0, ob); });
   server->_drainLogic();
   BOOST_CHECK_EQUAL(rc, static_cast<int>(CES_OK));   // not rejected
   BOOST_CHECK_EQUAL(bal(recv), before + 5000);       // delivered
@@ -574,8 +574,8 @@ BOOST_AUTO_TEST_CASE(ProgramTransferFiresWatch) {
   pgm.sysTransfer({destReg, Imm(1'000'000)});
   pgm.term();
   BOOST_REQUIRE_EQUAL(
-      server->createAsset(send.getPublicKeyAsHash(), sendPfx, progId,
-                          pgm.buildBootBlock(), /*days=*/2, 0),
+      server->_onLogic([&] { return server->createAsset(send.getPublicKeyAsHash(), sendPfx, progId,
+                          pgm.buildBootBlock(), /*days=*/2, 0); }),
       static_cast<int>(CES_OK));
   server->_drainLogic();
 
@@ -633,8 +633,8 @@ BOOST_AUTO_TEST_CASE(ProgramPaysTheGrantOfTheWatchesItStarts) {
   for (int i = 0; i < 10; ++i) pgm.sysTransfer({dest, Imm(kAbove)});
   pgm.term();
   BOOST_REQUIRE_EQUAL(
-      server->createAsset(send.getPublicKeyAsHash(), sendPfx, progId,
-                          pgm.buildBootBlock(), /*days=*/2, 0),
+      server->_onLogic([&] { return server->createAsset(send.getPublicKeyAsHash(), sendPfx, progId,
+                          pgm.buildBootBlock(), /*days=*/2, 0); }),
       static_cast<int>(CES_OK));
   server->_drainLogic();
 
@@ -679,8 +679,8 @@ BOOST_AUTO_TEST_CASE(AProgramPaymentNamesTheAccountThatPaid) {
     p.term();
     minx::Hash prog;
     prog.fill(progByte);
-    CES_REQUIRE_OK(server->createAsset(owner, Account::getMapKey(owner), prog,
-                                       p.buildBootBlock(), /*days=*/2, 0));
+    CES_REQUIRE_OK(server->_onLogic([&] { return server->createAsset(owner, Account::getMapKey(owner), prog,
+                                       p.buildBootBlock(), /*days=*/2, 0); }));
     const int64_t ownerHad = bal(send), runnerHad = bal(runner);
     BOOST_REQUIRE(server->_executeScheduledRunSync(
       Account::getMapKey(runnerKey), prog, /*budget=*/1'000'000, /*allowance=*/kAbove,
@@ -712,8 +712,8 @@ BOOST_AUTO_TEST_CASE(HookGasAndScheduledRunKeepTheNonce) {
   minx::Hash progId;
   progId.fill(0x6B);
   const HashPrefix sendPfx = Account::getMapKey(send.getPublicKeyAsHash());
-  BOOST_REQUIRE_EQUAL(server->createAsset(send.getPublicKeyAsHash(), sendPfx, progId,
-                                          gateAccept(), /*days=*/2, 0),
+  BOOST_REQUIRE_EQUAL(server->_onLogic([&] { return server->createAsset(send.getPublicKeyAsHash(), sendPfx, progId,
+                                          gateAccept(), /*days=*/2, 0); }),
                       static_cast<int>(CES_OK));
   server->_drainLogic();
   const uint32_t sendNonce = nonce(send);
@@ -729,7 +729,7 @@ BOOST_AUTO_TEST_CASE(ForeignHookCannotGiveAwayAssets) {
   const HashPrefix recvPfx = Account::getMapKey(recvKey), sendPfx = Account::getMapKey(sendKey);
   minx::Hash mine;
   mine.fill(0x61);
-  BOOST_REQUIRE_EQUAL(server->createAsset(recvKey, recvPfx, mine, AssetData{}, 5, 0),
+  BOOST_REQUIRE_EQUAL(server->_onLogic([&] { return server->createAsset(recvKey, recvPfx, mine, AssetData{}, 5, 0); }),
                       static_cast<int>(CES_OK));
 
   // The immutable program of `send`: it gives `mine` to `send`.
@@ -744,8 +744,8 @@ BOOST_AUTO_TEST_CASE(ForeignHookCannotGiveAwayAssets) {
   minx::Hash trigger;
   trigger.fill(0x62);
   BOOST_REQUIRE_EQUAL(
-    server->createAsset(sendKey, sendPfx, trigger, p.buildBootBlock(),
-                        assetBalance(5, false, false, /*immutable=*/true), 0),
+    server->_onLogic([&] { return server->createAsset(sendKey, sendPfx, trigger, p.buildBootBlock(),
+                        assetBalance(5, false, false, /*immutable=*/true), 0); }),
     static_cast<int>(CES_OK));
   server->_drainLogic();
 

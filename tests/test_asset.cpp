@@ -638,8 +638,8 @@ BOOST_AUTO_TEST_CASE(APageFromTheStartSkipsPrivateAssets) {
     for (const minx::Hash& who : {alice, bob, carol}) srv._brr(who, 1'000'000'000);
 
     const auto hide = [&](const minx::Hash& who, const std::string& name) {
-      CES_REQUIRE_OK(srv.createAsset(who, Account::getMapKey(who), makeHash(name),
-                                     AssetData{}, assetBalance(5, /*priv=*/true), 0));
+      CES_REQUIRE_OK(srv._onLogic([&] { return srv.createAsset(who, Account::getMapKey(who), makeHash(name),
+                                     AssetData{}, assetBalance(5, /*priv=*/true), 0); }));
     };
     hide(alice, "OF_ALICE");
     hide(bob, "OF_BOB");
@@ -841,9 +841,9 @@ struct AutoFundFixture {
   uint8_t create(const HashPrefix& ownerPfx, const minx::Hash& aid,
                  uint16_t days, bool ownerPays) {
     AssetData c{};
-    uint8_t rc = server->createAsset(
+    uint8_t rc = server->_onLogic([&] { return server->createAsset(
       payer.getPublicKeyAsHash(), ownerPfx, aid, c,
-      assetBalance(days, false, false, false, ownerPays), 0);
+      assetBalance(days, false, false, false, ownerPays), 0); });
     server->_drainLogic();
     return rc;
   }
@@ -1089,11 +1089,11 @@ BOOST_FIXTURE_TEST_CASE(AGiftDoesNotBillItsReceiver, AutoFundFixture) {
                    sold = makeHash("AUTOFUND_SOLD");
   for (const minx::Hash& aid : {gift, updated, sold})
     CES_REQUIRE_OK(create(gPfx, aid, /*days=*/0, /*ownerPays=*/true));
-  CES_REQUIRE_OK(server->giveAsset(gk, gift, rPfx, 0));
-  CES_REQUIRE_OK(server->updateAssetMeta(gk, updated, rPfx, 0, 0));
-  CES_REQUIRE_OK(server->updateAssetMeta(gk, sold, gPfx, /*price=*/1, 0));
+  CES_REQUIRE_OK(server->_onLogic([&] { return server->giveAsset(gk, gift, rPfx, 0); }));
+  CES_REQUIRE_OK(server->_onLogic([&] { return server->updateAssetMeta(gk, updated, rPfx, 0, 0); }));
+  CES_REQUIRE_OK(server->_onLogic([&] { return server->updateAssetMeta(gk, sold, gPfx, /*price=*/1, 0); }));
   BOOST_CHECK(isAssetOwnerPays(qa(sold).balance));   // the same owner keeps it
-  CES_REQUIRE_OK(server->buyAsset(bk, sold, PRICE_UNIT, 0));
+  CES_REQUIRE_OK(server->_onLogic([&] { return server->buyAsset(bk, sold, PRICE_UNIT, 0); }));
   server->_drainLogic();
   BOOST_CHECK(!isAssetOwnerPays(qa(gift).balance));
   BOOST_CHECK(!isAssetOwnerPays(qa(updated).balance));
@@ -1124,8 +1124,8 @@ BOOST_FIXTURE_TEST_CASE(AProgramCannotMakeItsCallerPayRent, AutoFundFixture) {
     p.sysCreateAsset({.keyPtr = key, .contentPtr = content,
                       .days = Imm(assetBalance(0, false, false, false, /*ownerPays=*/true))});
     p.term();
-    CES_REQUIRE_OK(server->createAsset(programOwner, Account::getMapKey(programOwner), prog,
-                                       p.buildBootBlock(), /*days=*/5, 0));
+    CES_REQUIRE_OK(server->_onLogic([&] { return server->createAsset(programOwner, Account::getMapKey(programOwner), prog,
+                                       p.buildBootBlock(), /*days=*/5, 0); }));
     server->_drainLogic();
     BOOST_REQUIRE(server->_executeScheduledRunSync(Account::getMapKey(ck), prog, 1'000'000,
                                                    /*allowance=*/0, {}));

@@ -1209,6 +1209,13 @@ public:
   // replacement for a timed settle. Caller MUST NOT run on logicStrand_.
   void _drainLogic();
 
+  // Test hook: `f` as one logicStrand_ task, as a request does it. A test that changes
+  // the ledger on its own thread races with the tasks that write the logs.
+  template <class F> auto _onLogic(F&& f) {
+    if (!running_) return f();
+    return logicSync(std::forward<F>(f));
+  }
+
   // Test hook: the clock that dates the transfers of the ledger, in seconds. It
   // runs on logicStrand_.
   void _testSetXferClock(std::function<uint32_t()> clock);

@@ -61,7 +61,7 @@ uint32_t patchOwn(CesServer& srv, KeyPair& who, uint16_t offset,
                   const ces::Bytes& bytes) {
   uint32_t id = 0;
   BOOST_REQUIRE_EQUAL(
-    srv.setAlias(who.getPublicKeyAsHash(), 0, offset, bytes, 0, id),
+    srv._onLogic([&] { return srv.setAlias(who.getPublicKeyAsHash(), 0, offset, bytes, 0, id); }),
     static_cast<int>(CES_OK));
   srv._drainLogic();
   return id;
@@ -186,9 +186,9 @@ BOOST_FIXTURE_TEST_CASE(InlineGateCannotWrite, CesFixture) {
 
   // Inbound transfer to A fires A's IN gate, which rejects.
   int64_t ob = 0;
-  uint8_t rc = server->transfer(b.getPublicKeyAsHash(),
+  uint8_t rc = server->_onLogic([&] { return server->transfer(b.getPublicKeyAsHash(),
                                 clientKey.getPublicKeyAsHash(), 5'000'000,
-                                CesServer::TransferMode::Safe, 0, 0, ob);
+                                CesServer::TransferMode::Safe, 0, 0, ob); });
   server->_drainLogic();
   BOOST_CHECK_EQUAL(rc, static_cast<int>(CES_ERROR_HOOK_REJECTED));
 
@@ -455,8 +455,8 @@ BOOST_FIXTURE_TEST_CASE(AProgramAssetWritesTheAliasOfItsOwner, CesFixture) {
   p.term();
   minx::Hash program;
   program.fill(0x79);
-  CES_REQUIRE_OK(server->createAsset(ownerKey, Account::getMapKey(ownerKey),
-                                     program, p.buildBootBlock(), /*days=*/5, 0));
+  CES_REQUIRE_OK(server->_onLogic([&] { return server->createAsset(ownerKey, Account::getMapKey(ownerKey),
+                                     program, p.buildBootBlock(), /*days=*/5, 0); }));
   server->_drainLogic();
 
   uint64_t vmError = 0, budgetUsed = 0;
@@ -489,9 +489,9 @@ BOOST_FIXTURE_TEST_CASE(InlineGateAcceptsTransfer, CesFixture) {
     inlineCell(ALIAS_OP_INLINE_HOOK_GATE, g.buildBytes(), 0), aId));
 
   int64_t ob = 0;
-  uint8_t rc = server->transfer(b.getPublicKeyAsHash(),
+  uint8_t rc = server->_onLogic([&] { return server->transfer(b.getPublicKeyAsHash(),
                                 clientKey.getPublicKeyAsHash(), 5'000'000,
-                                CesServer::TransferMode::Safe, 0, 0, ob);
+                                CesServer::TransferMode::Safe, 0, 0, ob); });
   server->_drainLogic();
   BOOST_CHECK_EQUAL(rc, static_cast<int>(CES_OK));
 }
@@ -566,10 +566,10 @@ BOOST_FIXTURE_TEST_CASE(ForeignImmutableWatchHasNoPrincipal, CesFixture) {
   trigger.fill(0x72);
   HashPrefix cPfx = Account::getMapKey(c.getPublicKeyAsHash());
   BOOST_REQUIRE_EQUAL(
-    server->createAsset(c.getPublicKeyAsHash(), cPfx, trigger,
+    server->_onLogic([&] { return server->createAsset(c.getPublicKeyAsHash(), cPfx, trigger,
                         w.buildBootBlock(),
                         assetBalance(2, false, false, /*immut=*/true, false),
-                        0),
+                        0); }),
     static_cast<int>(CES_OK));
   server->_drainLogic();
 
@@ -615,10 +615,10 @@ BOOST_FIXTURE_TEST_CASE(GiftedWatchHasNoPrincipal, CesFixture) {
   trigger.fill(0x76);
   HashPrefix cPfx = Account::getMapKey(c.getPublicKeyAsHash());
   BOOST_REQUIRE_EQUAL(
-    server->createAsset(c.getPublicKeyAsHash(), cPfx, trigger,
+    server->_onLogic([&] { return server->createAsset(c.getPublicKeyAsHash(), cPfx, trigger,
                         w.buildBootBlock(),
                         assetBalance(2, false, false, /*immut=*/true, false),
-                        0),
+                        0); }),
     static_cast<int>(CES_OK));
   server->_drainLogic();
 
@@ -629,7 +629,7 @@ BOOST_FIXTURE_TEST_CASE(GiftedWatchHasNoPrincipal, CesFixture) {
   CES_REQUIRE_OK(client->writeAlias(
     0, ALIAS_OFF_OP, opBytes(ALIAS_OP_HOOK_WATCH, sidecar), aId));
 
-  CES_REQUIRE_OK(server->giveAsset(c.getPublicKeyAsHash(), trigger, myId, 0));
+  CES_REQUIRE_OK(server->_onLogic([&] { return server->giveAsset(c.getPublicKeyAsHash(), trigger, myId, 0); }));
   server->_drainLogic();
 
   int64_t nb = 0;
@@ -659,8 +659,8 @@ BOOST_FIXTURE_TEST_CASE(EditorHookContentPatchRevalidated, CesFixture) {
   bTrigger.fill(0x73);
   HashPrefix bPfx = Account::getMapKey(b.getPublicKeyAsHash());
   BOOST_REQUIRE_EQUAL(
-    server->createAsset(b.getPublicKeyAsHash(), bPfx, bTrigger,
-                        w.buildBootBlock(), 2, 0),
+    server->_onLogic([&] { return server->createAsset(b.getPublicKeyAsHash(), bPfx, bTrigger,
+                        w.buildBootBlock(), 2, 0); }),
     static_cast<int>(CES_OK));
   server->_drainLogic();
   ces::Bytes sidecar(bTrigger.begin(), bTrigger.end());
@@ -692,10 +692,10 @@ BOOST_FIXTURE_TEST_CASE(EditorHookContentPatchRevalidated, CesFixture) {
   immut.fill(0x75);
   HashPrefix cPfx = Account::getMapKey(c.getPublicKeyAsHash());
   BOOST_REQUIRE_EQUAL(
-    server->createAsset(c.getPublicKeyAsHash(), cPfx, immut,
+    server->_onLogic([&] { return server->createAsset(c.getPublicKeyAsHash(), cPfx, immut,
                         w.buildBootBlock(),
                         assetBalance(2, false, false, /*immut=*/true, false),
-                        0),
+                        0); }),
     static_cast<int>(CES_OK));
   server->_drainLogic();
   CES_REQUIRE_OK(client->writeAlias(bId, ALIAS_OFF_CONTENT,
@@ -816,9 +816,9 @@ BOOST_FIXTURE_TEST_CASE(InlineWatchInboundFire, CesFixture) {
 
   int64_t ob = 0;
   BOOST_REQUIRE_EQUAL(
-    server->transfer(b.getPublicKeyAsHash(),
+    server->_onLogic([&] { return server->transfer(b.getPublicKeyAsHash(),
                      clientKey.getPublicKeyAsHash(), 5'000'000,
-                     CesServer::TransferMode::Safe, 0, 0, ob),
+                     CesServer::TransferMode::Safe, 0, 0, ob); }),
     static_cast<int>(CES_OK));
   server->_drainLogic();
 
@@ -858,9 +858,9 @@ BOOST_FIXTURE_TEST_CASE(ProgramCellNeverFiresAsHook, CesFixture) {
   CES_REQUIRE_OK(client->transfer(b.getPublicKeyAsHash(), 1'000'000, nb));
   int64_t ob = 0;
   BOOST_REQUIRE_EQUAL(
-    server->transfer(b.getPublicKeyAsHash(),
+    server->_onLogic([&] { return server->transfer(b.getPublicKeyAsHash(),
                      clientKey.getPublicKeyAsHash(), 5'000'000,
-                     CesServer::TransferMode::Safe, 0, 0, ob),
+                     CesServer::TransferMode::Safe, 0, 0, ob); }),
     static_cast<int>(CES_OK));
   server->_drainLogic();
 

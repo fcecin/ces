@@ -61,7 +61,7 @@ struct AliasFixtureBase {
 
   uint8_t patchAlias(const minx::Hash& k, uint32_t aliasId, uint16_t offset,
                      const ces::Bytes& bytes, uint32_t& outId) {
-    uint8_t rc = server->setAlias(k, aliasId, offset, bytes, 0, outId);
+    uint8_t rc = server->_onLogic([&] { return server->setAlias(k, aliasId, offset, bytes, 0, outId); });
     server->_drainLogic();
     return rc;
   }
@@ -75,7 +75,7 @@ struct AliasFixtureBase {
     return patchAlias(k, 0, ces::ALIAS_OFF_OP, b, outId);
   }
   uint8_t deleteAlias(const minx::Hash& k) {
-    uint8_t rc = server->deleteAlias(k, 0);
+    uint8_t rc = server->_onLogic([&] { return server->deleteAlias(k, 0); });
     server->_drainLogic();
     return rc;
   }
@@ -146,7 +146,7 @@ BOOST_FIXTURE_TEST_CASE(AStopKeepsTheLastChanges, AliasFixture) {
   fund(key, 1'000'000);
   uint32_t id = 0;
   CES_REQUIRE_OK(setAlias(key, ces::ALIAS_OP_STRING, str("one"), id));
-  CES_REQUIRE_OK(server->registerKeyName(key, str("stopkeeps"), 0));
+  CES_REQUIRE_OK(server->_onLogic([&] { return server->registerKeyName(key, str("stopkeeps"), 0); }));
   const CesConfig cfg = server->_config();
   server->stop();
   server = std::make_unique<CesServer>(cfg);
@@ -505,8 +505,8 @@ BOOST_FIXTURE_TEST_CASE(OldCellOfAnEmptiedAccountIsReclaimed, AliasRentFixture) 
   BOOST_REQUIRE_EQUAL(bal(a.getPublicKeyAsHash()), 100'000);
 
   int64_t out = 0;
-  CES_REQUIRE_OK(server->transfer(a.getPublicKeyAsHash(), b.getPublicKeyAsHash(), 100'000,
-                                  CesServer::TransferMode::Safe, 0, 0, out));
+  CES_REQUIRE_OK(server->_onLogic([&] { return server->transfer(a.getPublicKeyAsHash(), b.getPublicKeyAsHash(), 100'000,
+                                  CesServer::TransferMode::Safe, 0, 0, out); }));
   server->_drainLogic();
   BOOST_REQUIRE(!server->_accountExists(a.getPublicKeyAsHash()));
 

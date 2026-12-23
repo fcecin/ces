@@ -272,7 +272,7 @@ BOOST_AUTO_TEST_CASE(AForeignGateCannotStartARunForLater) {
   std::memcpy(patch.data(), &op, sizeof(op));
   std::memcpy(patch.data() + sizeof(op), gate.data(), KEY_SIZE);
   uint32_t id = 0;
-  CES_REQUIRE_OK(server->setAlias(payee(), 0, ALIAS_OFF_OP, patch, 0, id));
+  CES_REQUIRE_OK(server->_onLogic([&] { return server->setAlias(payee(), 0, ALIAS_OFF_OP, patch, 0, id); }));
   server->_drainLogic();
 
   const int64_t before = bal(payee());
@@ -421,13 +421,13 @@ BOOST_AUTO_TEST_CASE(ABootProgramFindsTheBuiltins) {
     srv._drainLogic();
     AssetData unset;
     unset.fill(0xFF);
-    CES_REQUIRE_OK(srv.createAsset(uk, up, progKey, pgm.buildBootBlock(), 30, 0));
-    CES_REQUIRE_OK(srv.createAsset(uk, up, resultKey, unset, 30, 0));
+    CES_REQUIRE_OK(srv._onLogic([&] { return srv.createAsset(uk, up, progKey, pgm.buildBootBlock(), 30, 0); }));
+    CES_REQUIRE_OK(srv._onLogic([&] { return srv.createAsset(uk, up, resultKey, unset, 30, 0); }));
     const auto boot = buildAutoexecContent(
       progKey, 100'000'000, {}, user,
       Account::getMapKey(srv._serverKeyPair().getPublicKeyAsHash()));
     BOOST_REQUIRE(boot.has_value());
-    CES_REQUIRE_OK(srv.createAsset(uk, up, buildAutoexecKey(up), *boot, 30, 0));
+    CES_REQUIRE_OK(srv._onLogic([&] { return srv.createAsset(uk, up, buildAutoexecKey(up), *boot, 30, 0); }));
     srv.stop();
   }
   {

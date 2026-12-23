@@ -58,7 +58,7 @@ struct OverflowFixture {
   uint8_t xfer(const minx::Hash& from, const minx::Hash& to, uint64_t amt,
                CesServer::TransferMode mode = CesServer::TransferMode::Open) {
     int64_t outBal = 0;
-    uint8_t rc = server->transfer(from, to, amt, mode, 0, 0, outBal);
+    uint8_t rc = server->_onLogic([&] { return server->transfer(from, to, amt, mode, 0, 0, outBal); });
     server->_drainLogic();
     return rc;
   }
@@ -209,9 +209,9 @@ BOOST_FIXTURE_TEST_CASE(PaymentAccountLifecycle, OverflowFixture) {
   fund(payer.getPublicKeyAsHash(), 1'000'000);
 
   int64_t outBal = 0;
-  uint8_t rc = server->transfer(creator.getPublicKeyAsHash(),
+  uint8_t rc = server->_onLogic([&] { return server->transfer(creator.getPublicKeyAsHash(),
                                 payAcc.getPublicKeyAsHash(), 5000,
-                                CesServer::TransferMode::Payment, 3, 0, outBal);
+                                CesServer::TransferMode::Payment, 3, 0, outBal); });
   server->_drainLogic();
   CES_CHECK_OK(rc);
   BOOST_CHECK_EQUAL(bal(payAcc.getPublicKeyAsHash()), -5000);   // negative marker
@@ -345,18 +345,18 @@ BOOST_FIXTURE_TEST_CASE(VmBuyAssetNearCapSellerNoBurn, OverflowFixture) {
   // Seller owns a for-sale asset priced far above the seller's headroom.
   minx::Hash assetId; assetId.fill(0xB7);
   AssetData content; content.fill(0);
-  CES_REQUIRE_OK(server->createAsset(seller.getPublicKeyAsHash(), sellerPfx,
-                                     assetId, content, /*days=*/100, 0));
+  CES_REQUIRE_OK(server->_onLogic([&] { return server->createAsset(seller.getPublicKeyAsHash(), sellerPfx,
+                                     assetId, content, /*days=*/100, 0); }));
   const uint32_t priceWhole = 500;
-  CES_REQUIRE_OK(server->updateAssetMeta(seller.getPublicKeyAsHash(), assetId,
-                                         sellerPfx, priceWhole, 0));
+  CES_REQUIRE_OK(server->_onLogic([&] { return server->updateAssetMeta(seller.getPublicKeyAsHash(), assetId,
+                                         sellerPfx, priceWhole, 0); }));
 
   // A program the buyer runs that buys the asset.
   minx::Hash progId; progId.fill(0xB8);
   const uint64_t maxPrice = static_cast<uint64_t>(priceWhole) * ces::PRICE_UNIT;
-  CES_REQUIRE_OK(server->createAsset(buyer.getPublicKeyAsHash(), buyerPfx, progId,
+  CES_REQUIRE_OK(server->_onLogic([&] { return server->createAsset(buyer.getPublicKeyAsHash(), buyerPfx, progId,
                                      buildBuyProgram(assetId, maxPrice),
-                                     /*days=*/100, 0));
+                                     /*days=*/100, 0); }));
   server->_drainLogic();
 
   server->_executeScheduledRunSync(buyerPfx, progId, 100'000'000,
@@ -381,15 +381,15 @@ BOOST_FIXTURE_TEST_CASE(APurchaseNeedsTheAccountOfTheSeller, OverflowFixture) {
   minx::Hash aid, progId;
   aid.fill(0xC6);
   progId.fill(0xC7);
-  CES_REQUIRE_OK(server->createAsset(sk, sellerPfx, aid, AssetData{}, /*days=*/10, 0));
-  CES_REQUIRE_OK(server->updateAssetMeta(sk, aid, sellerPfx, /*price=*/1, 0));
-  CES_REQUIRE_OK(server->createAsset(bk, buyerPfx, progId,
-                                     buildBuyProgram(aid, ces::PRICE_UNIT), /*days=*/100, 0));
+  CES_REQUIRE_OK(server->_onLogic([&] { return server->createAsset(sk, sellerPfx, aid, AssetData{}, /*days=*/10, 0); }));
+  CES_REQUIRE_OK(server->_onLogic([&] { return server->updateAssetMeta(sk, aid, sellerPfx, /*price=*/1, 0); }));
+  CES_REQUIRE_OK(server->_onLogic([&] { return server->createAsset(bk, buyerPfx, progId,
+                                     buildBuyProgram(aid, ces::PRICE_UNIT), /*days=*/100, 0); }));
   server->_burn(sk, ces::BALANCE_MAX);   // the account of the seller ends
   server->_drainLogic();
   BOOST_REQUIRE(!server->_accountExists(sk));
 
-  CES_CHECK_RC_EQ(server->buyAsset(bk, aid, ces::PRICE_UNIT, 0), CES_ERROR_TARGET_NOT_FOUND);
+  CES_CHECK_RC_EQ(server->_onLogic([&] { return server->buyAsset(bk, aid, ces::PRICE_UNIT, 0); }), CES_ERROR_TARGET_NOT_FOUND);
   BOOST_CHECK_EQUAL(bal(bk), 1'000'000'000);
 
   server->_executeScheduledRunSync(buyerPfx, progId, 10'000'000,
@@ -401,7 +401,7 @@ BOOST_FIXTURE_TEST_CASE(APurchaseNeedsTheAccountOfTheSeller, OverflowFixture) {
 
   // The seller has an account again, and the sale works.
   fund(sk, 1);
-  CES_CHECK_OK(server->buyAsset(bk, aid, ces::PRICE_UNIT, 0));
+  CES_CHECK_OK(server->_onLogic([&] { return server->buyAsset(bk, aid, ces::PRICE_UNIT, 0); }));
   BOOST_CHECK_EQUAL(bal(sk), 1 + static_cast<int64_t>(ces::PRICE_UNIT));
 }
 
@@ -428,7 +428,7 @@ BOOST_FIXTURE_TEST_CASE(ATransferThatGrowsTheTable, OverflowFixture) {
     for (int j = 0; j < 10; ++j) items.push_back({newKey(), 10});
     int64_t out = 0;
     uint8_t done = 0;
-    CES_REQUIRE_OK(server->bulkTransfer(k, items, 0, out, done));
+    CES_REQUIRE_OK(server->_onLogic([&] { return server->bulkTransfer(k, items, 0, out, done); }));
     BOOST_REQUIRE_EQUAL(int(done), 10);
     left -= 100;
     BOOST_REQUIRE_EQUAL(out, left);
@@ -457,9 +457,9 @@ BOOST_FIXTURE_TEST_CASE(ScheduledRunBudgetNobodyCanPay, OverflowFixture) {
   const HashPrefix ownerPfx  = Account::getMapKey(owner.getPublicKeyAsHash());
   const HashPrefix callerPfx = Account::getMapKey(caller.getPublicKeyAsHash());
   minx::Hash progId; progId.fill(0xB9);
-  CES_REQUIRE_OK(server->createAsset(owner.getPublicKeyAsHash(), ownerPfx, progId,
+  CES_REQUIRE_OK(server->_onLogic([&] { return server->createAsset(owner.getPublicKeyAsHash(), ownerPfx, progId,
                                      buildOwnerPaysProgram(caller.getPublicKeyAsHash(), 1000),
-                                     /*days=*/100, 0));
+                                     /*days=*/100, 0); }));
   server->_drainLogic();
   const uint64_t top = std::numeric_limits<int64_t>::max();
   const int64_t ownerBal = bal(owner.getPublicKeyAsHash()), callerBal = bal(caller.getPublicKeyAsHash());
@@ -497,11 +497,11 @@ BOOST_FIXTURE_TEST_CASE(DepositAndWithdrawNeedBothAccounts, OverflowFixture) {
   fund(callerKey, 10'000'000);
   const HashPrefix callerPfx = Account::getMapKey(callerKey);
   minx::Hash withdrawId; withdrawId.fill(0xBA);
-  CES_REQUIRE_OK(server->createAsset(ownerKey, Account::getMapKey(ownerKey), withdrawId,
-                                     buildMoveProgram(false, 1000), /*days=*/100, 0));
+  CES_REQUIRE_OK(server->_onLogic([&] { return server->createAsset(ownerKey, Account::getMapKey(ownerKey), withdrawId,
+                                     buildMoveProgram(false, 1000), /*days=*/100, 0); }));
   minx::Hash depositId; depositId.fill(0xBB);
-  CES_REQUIRE_OK(server->createAsset(ownerKey, Account::getMapKey(nobody.getPublicKeyAsHash()), depositId,
-                                     buildMoveProgram(true, 1000), /*days=*/100, 0));
+  CES_REQUIRE_OK(server->_onLogic([&] { return server->createAsset(ownerKey, Account::getMapKey(nobody.getPublicKeyAsHash()), depositId,
+                                     buildMoveProgram(true, 1000), /*days=*/100, 0); }));
   server->_drainLogic();
   const uint64_t noCap = std::numeric_limits<uint64_t>::max();
 
@@ -513,8 +513,8 @@ BOOST_FIXTURE_TEST_CASE(DepositAndWithdrawNeedBothAccounts, OverflowFixture) {
   BOOST_CHECK(!server->_accountExists(nobody.getPublicKeyAsHash()));
   // The same run to an owner with an account costs 1000 more.
   minx::Hash paidId; paidId.fill(0xBC);
-  CES_REQUIRE_OK(server->createAsset(ownerKey, Account::getMapKey(ownerKey), paidId,
-                                     buildMoveProgram(true, 1000), /*days=*/100, 0));
+  CES_REQUIRE_OK(server->_onLogic([&] { return server->createAsset(ownerKey, Account::getMapKey(ownerKey), paidId,
+                                     buildMoveProgram(true, 1000), /*days=*/100, 0); }));
   server->_drainLogic();
   before = bal(callerKey);
   BOOST_CHECK(server->_executeScheduledRunSync(callerPfx, paidId, 1'000'000, noCap, {}));
@@ -590,8 +590,8 @@ BOOST_AUTO_TEST_CASE(AProgramPaysForAnAccountThatItMakes) {
         pgm.term();
         minx::Hash progId;
         progId.fill(++n);
-        CES_REQUIRE_OK(srv.createAsset(pk, Account::getMapKey(pk), progId,
-                                       pgm.buildBootBlock(), /*days=*/100, 0));
+        CES_REQUIRE_OK(srv._onLogic([&] { return srv.createAsset(pk, Account::getMapKey(pk), progId,
+                                       pgm.buildBootBlock(), /*days=*/100, 0); }));
         const int64_t before = srv._balanceOf(pk);
         srv._executeScheduledRunSync(Account::getMapKey(pk), progId, 10'000'000,
                                      std::numeric_limits<uint64_t>::max(), {});
@@ -630,8 +630,8 @@ BOOST_AUTO_TEST_CASE(AProgramMakesNoAccountPastTheCap) {
     BOOST_REQUIRE_EQUAL(srv._adminStats().accounts, 2u);
     minx::Hash progId;
     progId.fill(0xC5);
-    CES_REQUIRE_OK(srv.createAsset(pk, Account::getMapKey(pk), progId,
-                                   buildOwnerPaysProgram(fk, 10), /*days=*/100, 0));
+    CES_REQUIRE_OK(srv._onLogic([&] { return srv.createAsset(pk, Account::getMapKey(pk), progId,
+                                   buildOwnerPaysProgram(fk, 10), /*days=*/100, 0); }));
     srv._executeScheduledRunSync(Account::getMapKey(pk), progId, 10'000'000,
                                  std::numeric_limits<uint64_t>::max(), {});
     srv._drainLogic();
@@ -656,8 +656,8 @@ BOOST_FIXTURE_TEST_CASE(AProgramSettlesAPaymentAccount, OverflowFixture) {
   const auto pay = [&](uint8_t id, uint64_t amount) {
     minx::Hash progId;
     progId.fill(id);
-    CES_REQUIRE_OK(server->createAsset(pk, Account::getMapKey(pk), progId,
-                                       buildOwnerPaysProgram(bk, amount), /*days=*/100, 0));
+    CES_REQUIRE_OK(server->_onLogic([&] { return server->createAsset(pk, Account::getMapKey(pk), progId,
+                                       buildOwnerPaysProgram(bk, amount), /*days=*/100, 0); }));
     server->_drainLogic();
     BOOST_CHECK(server->_executeScheduledRunSync(Account::getMapKey(pk), progId, 10'000'000,
                                                  std::numeric_limits<uint64_t>::max(), {}));
@@ -679,13 +679,13 @@ BOOST_FIXTURE_TEST_CASE(ASaleDoesNotChangeAPaymentAccount, OverflowFixture) {
   fund(bk, 1'000'000'000);
   minx::Hash aid;
   aid.fill(0xC3);
-  CES_REQUIRE_OK(server->createAsset(sk, sellerPfx, aid, AssetData{}, /*days=*/10, 0));
-  CES_REQUIRE_OK(server->updateAssetMeta(sk, aid, sellerPfx, /*price=*/1, 0));
+  CES_REQUIRE_OK(server->_onLogic([&] { return server->createAsset(sk, sellerPfx, aid, AssetData{}, /*days=*/10, 0); }));
+  CES_REQUIRE_OK(server->_onLogic([&] { return server->updateAssetMeta(sk, aid, sellerPfx, /*price=*/1, 0); }));
   server->_burn(sk, ces::BALANCE_MAX);   // the account of the seller ends
   server->_drainLogic();
   CES_REQUIRE_OK(xfer(bk, sk, 5000, CesServer::TransferMode::Payment));
   const int64_t before = bal(bk);
-  CES_CHECK_RC_EQ(server->buyAsset(bk, aid, ces::PRICE_UNIT, 0), CES_ERROR_WRONG_PAYMENT_AMOUNT);
+  CES_CHECK_RC_EQ(server->_onLogic([&] { return server->buyAsset(bk, aid, ces::PRICE_UNIT, 0); }), CES_ERROR_WRONG_PAYMENT_AMOUNT);
   BOOST_CHECK_EQUAL(bal(sk), -5000);
   BOOST_CHECK_EQUAL(bal(bk), before);
   BOOST_CHECK_EQUAL(circ(), before);
@@ -706,8 +706,8 @@ BOOST_FIXTURE_TEST_CASE(AProgramDoesNotPayAnotherKey, OverflowFixture) {
   const auto pay = [&](uint8_t id, const minx::Hash& dest) {
     minx::Hash progId;
     progId.fill(id);
-    CES_REQUIRE_OK(server->createAsset(ok, ownerPfx, progId,
-                                       buildOwnerPaysProgram(dest, 1000), /*days=*/100, 0));
+    CES_REQUIRE_OK(server->_onLogic([&] { return server->createAsset(ok, ownerPfx, progId,
+                                       buildOwnerPaysProgram(dest, 1000), /*days=*/100, 0); }));
     server->_drainLogic();
     BOOST_CHECK(server->_executeScheduledRunSync(ownerPfx, progId, 10'000'000,
                                                  std::numeric_limits<uint64_t>::max(), {}));
@@ -734,8 +734,8 @@ BOOST_FIXTURE_TEST_CASE(ALaterRunGivesAWholeBalanceBudgetBack, OverflowFixture) 
   p.term();
   minx::Hash prog;
   prog.fill(0xBE);
-  CES_REQUIRE_OK(server->createAsset(ak, Account::getMapKey(ak), prog,
-                                     p.buildBootBlock(), /*days=*/5, 0));
+  CES_REQUIRE_OK(server->_onLogic([&] { return server->createAsset(ak, Account::getMapKey(ak), prog,
+                                     p.buildBootBlock(), /*days=*/5, 0); }));
   server->_drainLogic();
   BOOST_CHECK(server->_executeScheduledRunSync(
     Account::getMapKey(k), prog, 10'000'000,

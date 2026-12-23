@@ -1915,7 +1915,7 @@ BOOST_AUTO_TEST_CASE(ACrossTransferPaysForTheReserve) {
   srv->_markPeerReachable(peer.getPublicKeyAsHash(), addr);
 
   int64_t left = 0;
-  CES_REQUIRE_OK(srv->crossTransfer(ak, bob.getPublicKeyAsHash(), 1000, addr, 0, left));
+  CES_REQUIRE_OK(srv->_onLogic([&] { return srv->crossTransfer(ak, bob.getPublicKeyAsHash(), 1000, addr, 0, left); }));
   srv->_drainLogic();
   const int64_t price = 2 * BASE_FEE_TRANSACTION + 3 * BASE_FEE_ACCOUNT;
   BOOST_CHECK_EQUAL(left, 1'000'000'000 - 1000 - price);
@@ -1945,13 +1945,13 @@ BOOST_AUTO_TEST_CASE(ACrossTransferEndsABillOnThePeer) {
   srv->_drainLogic();
   int64_t left = 0;
   for (const auto& [key, at] : {std::pair(pk, addr), std::pair(ok, otherAddr)}) {
-    CES_REQUIRE_OK(srv->transfer(ak, key, 5'000, CesServer::TransferMode::Payment, 255,
-                                 0, left));
+    CES_REQUIRE_OK(srv->_onLogic([&] { return srv->transfer(ak, key, 5'000, CesServer::TransferMode::Payment, 255,
+                                 0, left); }));
     srv->_markPeerReachable(key, at);
   }
   const int64_t total = srv->_getTotalCredits();
 
-  CES_CHECK_OK(srv->crossTransfer(ak, bk, 1'000, addr, 0, left));
+  CES_CHECK_OK(srv->_onLogic([&] { return srv->crossTransfer(ak, bk, 1'000, addr, 0, left); }));
   srv->_drainLogic();
   BOOST_CHECK_EQUAL(srv->_balanceOf(pk), 1'000);
   BOOST_CHECK_EQUAL(srv->_nonceOf(pk), 0u);
@@ -1967,7 +1967,7 @@ BOOST_AUTO_TEST_CASE(ACrossTransferEndsABillOnThePeer) {
   minx::Hash progId;
   progId.fill(0xC7);
   const HashPrefix alicePfx = Account::getMapKey(ak);
-  CES_REQUIRE_OK(srv->createAsset(ak, alicePfx, progId, p.buildBootBlock(), /*days=*/100, 0));
+  CES_REQUIRE_OK(srv->_onLogic([&] { return srv->createAsset(ak, alicePfx, progId, p.buildBootBlock(), /*days=*/100, 0); }));
   BOOST_CHECK(srv->_executeScheduledRunSync(alicePfx, progId, 10'000'000,
                                             std::numeric_limits<uint64_t>::max(), {}));
   srv->_drainLogic();
@@ -2015,7 +2015,7 @@ BOOST_AUTO_TEST_CASE(ACrossTransferNeverPaysAFalseClaim) {
 
   serverA->_drainLogic();
   int64_t left = 0;
-  CES_CHECK_OK(serverA->crossTransfer(ak, bk, 1000, addrB, 0, left));
+  CES_CHECK_OK(serverA->_onLogic([&] { return serverA->crossTransfer(ak, bk, 1000, addrB, 0, left); }));
   BOOST_CHECK_EQUAL(serverA->_balanceOf(claim), 0);
   BOOST_CHECK_EQUAL(serverA->_balanceOf(keyB), 1000);
   waitForBalance(serverB, Account::getMapKey(bk), 1000);
@@ -2048,7 +2048,7 @@ BOOST_AUTO_TEST_CASE(TheOperatorsPeerGoesBeforeAnotherClaim) {
   srv->_drainLogic();
 
   int64_t left = 0;
-  CES_CHECK_OK(srv->crossTransfer(ak, bob.getPublicKeyAsHash(), 1000, addr, 0, left));
+  CES_CHECK_OK(srv->_onLogic([&] { return srv->crossTransfer(ak, bob.getPublicKeyAsHash(), 1000, addr, 0, left); }));
   BOOST_CHECK_EQUAL(srv->_balanceOf(claim), 0);
   BOOST_CHECK_EQUAL(srv->_balanceOf(pk), 1000);
   srv->stop();
@@ -2077,15 +2077,15 @@ BOOST_AUTO_TEST_CASE(ACrossTransferOverTheReserveTakesNothing) {
   srv->_testCompletePeering(pk, 5'000, 1);   // the reserve at the peer
 
   int64_t left = 0;
-  CES_CHECK_RC_EQ(srv->crossTransfer(ak, bk, 6'000, addr, 0, left),
+  CES_CHECK_RC_EQ(srv->_onLogic([&] { return srv->crossTransfer(ak, bk, 6'000, addr, 0, left); }),
                   CES_ERROR_QUEUE_FULL);
   BOOST_CHECK_EQUAL(left, 10'000);
   BOOST_CHECK_EQUAL(srv->_balanceOf(pk), 0);
 
   // A settlement spends the reserve.
-  CES_CHECK_OK(srv->crossTransfer(ak, bk, 3'000, addr, 0, left));
+  CES_CHECK_OK(srv->_onLogic([&] { return srv->crossTransfer(ak, bk, 3'000, addr, 0, left); }));
   BOOST_CHECK_EQUAL(left, 7'000);
-  CES_CHECK_RC_EQ(srv->crossTransfer(ak, bk, 3'000, addr, 0, left),
+  CES_CHECK_RC_EQ(srv->_onLogic([&] { return srv->crossTransfer(ak, bk, 3'000, addr, 0, left); }),
                   CES_ERROR_QUEUE_FULL);
   BOOST_CHECK_EQUAL(srv->_balanceOf(pk), 3'000);
 
@@ -2101,7 +2101,7 @@ BOOST_AUTO_TEST_CASE(ACrossTransferOverTheReserveTakesNothing) {
     client.disconnect();
     client.stop();
   }
-  CES_CHECK_OK(srv->crossTransfer(ak, bk, 5'000, addr, 0, left));
+  CES_CHECK_OK(srv->_onLogic([&] { return srv->crossTransfer(ak, bk, 5'000, addr, 0, left); }));
   BOOST_CHECK_EQUAL(left, 2'000);
   BOOST_CHECK_EQUAL(srv->_balanceOf(pk), 5'000);
   srv->stop();
@@ -2158,14 +2158,14 @@ BOOST_AUTO_TEST_CASE(NoCrossTransferToAPeerThatJustRestarted) {
   rounds(1);
   int64_t left = 0;
   CES_CHECK_RC_EQ(
-    srv->crossTransfer(ak, bob.getPublicKeyAsHash(), 1000, addr, 0, left),
+    srv->_onLogic([&] { return srv->crossTransfer(ak, bob.getPublicKeyAsHash(), 1000, addr, 0, left); }),
     CES_ERROR_QUEUE_FULL);
   BOOST_CHECK_EQUAL(left, 10'000);
   BOOST_CHECK_EQUAL(srv->_balanceOf(pk), 0);
 
   peer.flags = 0;   // its cutoff is over
   rounds(2);
-  CES_CHECK_OK(srv->crossTransfer(ak, bob.getPublicKeyAsHash(), 1000, addr, 0, left));
+  CES_CHECK_OK(srv->_onLogic([&] { return srv->crossTransfer(ak, bob.getPublicKeyAsHash(), 1000, addr, 0, left); }));
   BOOST_CHECK_EQUAL(left, 9'000);
   srv->stop();
   srv.reset();
@@ -3019,16 +3019,16 @@ BOOST_AUTO_TEST_CASE(TheReserveAlsoPaysTheFeesOfThePeer) {
   srv->_testCompletePeering(pk, 100'000'000, 1);   // the reserve at the peer
 
   int64_t left = 0;
-  CES_CHECK_RC_EQ(srv->crossTransfer(ak, bk, 100'000'000 - fees + 1, addr, 0, left),
+  CES_CHECK_RC_EQ(srv->_onLogic([&] { return srv->crossTransfer(ak, bk, 100'000'000 - fees + 1, addr, 0, left); }),
                   CES_ERROR_QUEUE_FULL);
   BOOST_CHECK_EQUAL(srv->_balanceOf(pk), 0);
 
   // A settlement takes the amount and the fees from the reserve.
-  CES_CHECK_OK(srv->crossTransfer(ak, bk, 40'000'000, addr, 0, left));
+  CES_CHECK_OK(srv->_onLogic([&] { return srv->crossTransfer(ak, bk, 40'000'000, addr, 0, left); }));
   const uint64_t rest = 60'000'000 - 2 * fees;
-  CES_CHECK_RC_EQ(srv->crossTransfer(ak, bk, rest + 1, addr, 0, left),
+  CES_CHECK_RC_EQ(srv->_onLogic([&] { return srv->crossTransfer(ak, bk, rest + 1, addr, 0, left); }),
                   CES_ERROR_QUEUE_FULL);
-  CES_CHECK_OK(srv->crossTransfer(ak, bk, rest, addr, 0, left));
+  CES_CHECK_OK(srv->_onLogic([&] { return srv->crossTransfer(ak, bk, rest, addr, 0, left); }));
   srv->stop();
   srv.reset();
   boost::system::error_code ec;

@@ -131,13 +131,13 @@ BOOST_AUTO_TEST_CASE(TheCreatorPaysOnlyTheFees) {
   const int64_t fees = 7 * BASE_FEE_ACCOUNT + BASE_FEE_TRANSACTION;   // (2 + 5) days
 
   int64_t bal = 0;
-  CES_REQUIRE_OK(server->transfer(shop.getPublicKeyAsHash(), bill.getPublicKeyAsHash(),
-                                  500'000'000, CesServer::TransferMode::Payment, 5, 0, bal));
+  CES_REQUIRE_OK(server->_onLogic([&] { return server->transfer(shop.getPublicKeyAsHash(), bill.getPublicKeyAsHash(),
+                                  500'000'000, CesServer::TransferMode::Payment, 5, 0, bal); }));
   server->_drainLogic();
   BOOST_CHECK_EQUAL(bal, 100'000'000 - fees);
 
-  CES_REQUIRE_OK(server->transfer(buyer.getPublicKeyAsHash(), bill.getPublicKeyAsHash(),
-                                  500'000'000, CesServer::TransferMode::Safe, 0, 0, bal));
+  CES_REQUIRE_OK(server->_onLogic([&] { return server->transfer(buyer.getPublicKeyAsHash(), bill.getPublicKeyAsHash(),
+                                  500'000'000, CesServer::TransferMode::Safe, 0, 0, bal); }));
   server->_drainLogic();
   BOOST_CHECK_EQUAL(server->_balanceOf(bill.getPublicKeyAsHash()), 500'000'000);
   BOOST_CHECK_EQUAL(server->_getTotalCredits(), before - fees - BASE_FEE_TRANSACTION);

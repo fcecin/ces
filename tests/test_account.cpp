@@ -390,7 +390,7 @@ BOOST_AUTO_TEST_CASE(Test18_OriginNotFound) {
   data.fill(0);
 
   // 2. Transfer
-  uint8_t rc = server->transfer(ghostPub, randomId, 100, CesServer::TransferMode::Open, 0, 1, outBal);
+  uint8_t rc = server->_onLogic([&] { return server->transfer(ghostPub, randomId, 100, CesServer::TransferMode::Open, 0, 1, outBal); });
   CES_CHECK_RC_EQ(rc, CES_ERROR_ORIGIN_NOT_FOUND);
 
   // 3. Query Account
@@ -399,25 +399,25 @@ BOOST_AUTO_TEST_CASE(Test18_OriginNotFound) {
   CES_CHECK_RC_EQ(rc, CES_ERROR_ORIGIN_NOT_FOUND);
 
   // 4. Create Asset
-  rc = server->createAsset(ghostPub, Account::getMapKey(ghostPub), randomId,
-                           data, 10, 1);
+  rc = server->_onLogic([&] { return server->createAsset(ghostPub, Account::getMapKey(ghostPub), randomId,
+                           data, 10, 1); });
   CES_CHECK_RC_EQ(rc, CES_ERROR_ORIGIN_NOT_FOUND);
 
   // 5. Update Asset
-  rc = server->updateAsset(ghostPub, randomId, Account::getMapKey(randomId),
-                           data, 100, 1);
+  rc = server->_onLogic([&] { return server->updateAsset(ghostPub, randomId, Account::getMapKey(randomId),
+                           data, 100, 1); });
   CES_CHECK_RC_EQ(rc, CES_ERROR_ORIGIN_NOT_FOUND);
 
   // 6. Fund Asset
-  rc = server->fundAsset(ghostPub, randomId, 10, 1);
+  rc = server->_onLogic([&] { return server->fundAsset(ghostPub, randomId, 10, 1); });
   CES_CHECK_RC_EQ(rc, CES_ERROR_ORIGIN_NOT_FOUND);
 
   // 7. Buy Asset
-  rc = server->buyAsset(ghostPub, randomId, 100, 1);
+  rc = server->_onLogic([&] { return server->buyAsset(ghostPub, randomId, 100, 1); });
   CES_CHECK_RC_EQ(rc, CES_ERROR_ORIGIN_NOT_FOUND);
 
   // 8. Give Asset
-  rc = server->giveAsset(ghostPub, randomId, Account::getMapKey(randomId), 1);
+  rc = server->_onLogic([&] { return server->giveAsset(ghostPub, randomId, Account::getMapKey(randomId), 1); });
   CES_CHECK_RC_EQ(rc, CES_ERROR_ORIGIN_NOT_FOUND);
 
   // 9. Query Asset
@@ -615,8 +615,8 @@ BOOST_AUTO_TEST_CASE(TotalCredits_Tracking) {
   items.push_back({bulkDest1.getPublicKeyAsHash(), 100});
   items.push_back({bulkDest2.getPublicKeyAsHash(), 200});
   uint8_t successCount = 0;
-  rc = server->bulkTransfer(clientKey.getPublicKeyAsHash(), items, 0, newBal,
-                            successCount);
+  rc = server->_onLogic([&] { return server->bulkTransfer(clientKey.getPublicKeyAsHash(), items, 0, newBal,
+                            successCount); });
   CES_REQUIRE_OK(rc);
   BOOST_CHECK_EQUAL(successCount, 2);
   expected -= 2 * TX; // per-item txFee, amounts neutral
@@ -624,13 +624,13 @@ BOOST_AUTO_TEST_CASE(TotalCredits_Tracking) {
 
   // --- 5. Transfer creating new account ---
   KeyPair newDest;
-  rc = server->transfer(clientKey.getPublicKeyAsHash(), newDest.getPublicKeyAsHash(), 500, CesServer::TransferMode::Open, 0, 0, newBal);
+  rc = server->_onLogic([&] { return server->transfer(clientKey.getPublicKeyAsHash(), newDest.getPublicKeyAsHash(), 500, CesServer::TransferMode::Open, 0, 0, newBal); });
   CES_REQUIRE_OK(rc);
   expected -= (TX + CREATE3); // amount neutral, fees burned
   BOOST_CHECK_EQUAL(server->_getTotalCredits(), expected);
 
   // --- 6. Error: a wrong nonce costs nothing ---
-  rc = server->transfer(clientKey.getPublicKeyAsHash(), bob.getPublicKeyAsHash(), 1, CesServer::TransferMode::Open, 0, 99999, newBal);
+  rc = server->_onLogic([&] { return server->transfer(clientKey.getPublicKeyAsHash(), bob.getPublicKeyAsHash(), 1, CesServer::TransferMode::Open, 0, 99999, newBal); });
   CES_CHECK_RC_EQ(rc, CES_ERROR_WRONG_NONCE);
   BOOST_CHECK_EQUAL(server->_getTotalCredits(), expected);
 
@@ -641,8 +641,8 @@ BOOST_AUTO_TEST_CASE(TotalCredits_Tracking) {
   server->_drainLogic();
   expected += sacrificialFund;
   BOOST_CHECK_EQUAL(server->_getTotalCredits(), expected);
-  rc = server->transfer(sacrificial.getPublicKeyAsHash(), clientKey.getPublicKeyAsHash(),
-                        999'999'999'999ULL, CesServer::TransferMode::Open, 0, 0, newBal);
+  rc = server->_onLogic([&] { return server->transfer(sacrificial.getPublicKeyAsHash(), clientKey.getPublicKeyAsHash(),
+                        999'999'999'999ULL, CesServer::TransferMode::Open, 0, 0, newBal); });
   CES_CHECK_RC_EQ(rc, CES_ERROR_INSUFFICIENT_BALANCE);
   expected -= ERR;
   BOOST_CHECK_EQUAL(server->_getTotalCredits(), expected);
@@ -660,15 +660,15 @@ BOOST_AUTO_TEST_CASE(TotalCredits_Tracking) {
   AssetData data;
   data.fill(0xBB);
   minx::Hash assetId = makeHash("CREDITS_TEST_ASSET");
-  rc = server->createAsset(clientKey.getPublicKeyAsHash(),
+  rc = server->_onLogic([&] { return server->createAsset(clientKey.getPublicKeyAsHash(),
                            Account::getMapKey(clientKey.getPublicKeyAsHash()),
-                           assetId, data, 10, 0);
+                           assetId, data, 10, 0); });
   CES_CHECK_OK(rc);
   expected -= (2 + 10) * AST; // 460,800,000
   BOOST_CHECK_EQUAL(server->_getTotalCredits(), expected);
 
   // --- 10. Fund asset (balance=5): balance*assetFee + txFee burned ---
-  rc = server->fundAsset(clientKey.getPublicKeyAsHash(), assetId, 5, 0);
+  rc = server->_onLogic([&] { return server->fundAsset(clientKey.getPublicKeyAsHash(), assetId, 5, 0); });
   CES_CHECK_OK(rc);
   expected -= (5 * AST + TX); // 192,320,000
   BOOST_CHECK_EQUAL(server->_getTotalCredits(), expected);
@@ -676,15 +676,15 @@ BOOST_AUTO_TEST_CASE(TotalCredits_Tracking) {
   // --- 11. Update asset: assetFee burned ---
   AssetData data2;
   data2.fill(0xCC);
-  rc = server->updateAsset(clientKey.getPublicKeyAsHash(), assetId, getMyId(), data2,
-                           100, 0);
+  rc = server->_onLogic([&] { return server->updateAsset(clientKey.getPublicKeyAsHash(), assetId, getMyId(), data2,
+                           100, 0); });
   CES_CHECK_OK(rc);
   expected -= AST;
   BOOST_CHECK_EQUAL(server->_getTotalCredits(), expected);
 
   // --- 12. Update asset meta: txFee burned ---
-  rc = server->updateAssetMeta(clientKey.getPublicKeyAsHash(), assetId, getMyId(),
-                               200, 0);
+  rc = server->_onLogic([&] { return server->updateAssetMeta(clientKey.getPublicKeyAsHash(), assetId, getMyId(),
+                               200, 0); });
   CES_CHECK_OK(rc);
   expected -= TX;
   BOOST_CHECK_EQUAL(server->_getTotalCredits(), expected);
@@ -692,7 +692,7 @@ BOOST_AUTO_TEST_CASE(TotalCredits_Tracking) {
   // --- 13. Update asset fast: assetFee burned ---
   AssetData data3;
   data3.fill(0xDD);
-  rc = server->updateAssetFast(clientKey.getPublicKeyAsHash(), assetId, data3, 0);
+  rc = server->_onLogic([&] { return server->updateAssetFast(clientKey.getPublicKeyAsHash(), assetId, data3, 0); });
   CES_CHECK_OK(rc);
   expected -= AST;
   BOOST_CHECK_EQUAL(server->_getTotalCredits(), expected);
@@ -702,17 +702,17 @@ BOOST_AUTO_TEST_CASE(TotalCredits_Tracking) {
   server->_drainLogic();
   expected += 500'000'000;
   // Set price=1 (stored), which is 1 * PRICE_UNIT effective
-  rc = server->updateAssetMeta(clientKey.getPublicKeyAsHash(), assetId, getMyId(), 1,
-                               0);
+  rc = server->_onLogic([&] { return server->updateAssetMeta(clientKey.getPublicKeyAsHash(), assetId, getMyId(), 1,
+                               0); });
   CES_CHECK_OK(rc);
   expected -= TX; // updateAssetMeta fee
-  rc = server->buyAsset(bob.getPublicKeyAsHash(), assetId, ces::PRICE_UNIT, 0);
+  rc = server->_onLogic([&] { return server->buyAsset(bob.getPublicKeyAsHash(), assetId, ces::PRICE_UNIT, 0); });
   CES_CHECK_OK(rc);
   expected -= TX; // buyFee (price transfer is neutral)
   BOOST_CHECK_EQUAL(server->_getTotalCredits(), expected);
 
   // --- 15. Give asset: txFee burned ---
-  rc = server->giveAsset(bob.getPublicKeyAsHash(), assetId, getMyId(), 0);
+  rc = server->_onLogic([&] { return server->giveAsset(bob.getPublicKeyAsHash(), assetId, getMyId(), 0); });
   CES_CHECK_OK(rc);
   expected -= TX;
   BOOST_CHECK_EQUAL(server->_getTotalCredits(), expected);
@@ -720,8 +720,8 @@ BOOST_AUTO_TEST_CASE(TotalCredits_Tracking) {
   // --- 16. Payment account creation + settlement ---
   // Create payment: amount goes to negative marker (not counted), fees burned
   KeyPair payee;
-  rc = server->transfer(clientKey.getPublicKeyAsHash(), payee.getPublicKeyAsHash(), 50000,
-                        CesServer::TransferMode::Payment, 1, 0, newBal);
+  rc = server->_onLogic([&] { return server->transfer(clientKey.getPublicKeyAsHash(), payee.getPublicKeyAsHash(), 50000,
+                        CesServer::TransferMode::Payment, 1, 0, newBal); });
   CES_CHECK_OK(rc);
   // Origin debited (txFee + creationCost), payment marker adds 0
   expected -= (TX + CREATE3);
@@ -734,8 +734,8 @@ BOOST_AUTO_TEST_CASE(TotalCredits_Tracking) {
   server->_drainLogic();
   expected += payerFund;
   BOOST_CHECK_EQUAL(server->_getTotalCredits(), expected);
-  rc = server->transfer(payer.getPublicKeyAsHash(), payee.getPublicKeyAsHash(), 50000,
-                        CesServer::TransferMode::Safe, 0, 0, newBal);
+  rc = server->_onLogic([&] { return server->transfer(payer.getPublicKeyAsHash(), payee.getPublicKeyAsHash(), 50000,
+                        CesServer::TransferMode::Safe, 0, 0, newBal); });
   CES_CHECK_OK(rc);
   // settlePayment(+50000) + debitTransfer(-(50000 + TX)) = net -TX
   expected += 50000 - (50000 + TX);

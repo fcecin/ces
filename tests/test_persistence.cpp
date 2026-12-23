@@ -166,9 +166,9 @@ BOOST_AUTO_TEST_CASE(Test_FastUpdate_SurvivesACleanStop) {
   {
     CesServer srv(cfg);
     srv._brr(owner, 1'000'000'000);
-    CES_REQUIRE_OK(srv.createAsset(owner, Account::getMapKey(owner), key, before,
-                                   assetBalance(30, false, false, false), 0));
-    CES_REQUIRE_OK(srv.updateAssetFast(owner, key, after, 0));
+    CES_REQUIRE_OK(srv._onLogic([&] { return srv.createAsset(owner, Account::getMapKey(owner), key, before,
+                                   assetBalance(30, false, false, false), 0); }));
+    CES_REQUIRE_OK(srv._onLogic([&] { return srv.updateAssetFast(owner, key, after, 0); }));
     BOOST_REQUIRE(srv.start(0) != 0);
     srv.stop();
   }
@@ -1596,7 +1596,7 @@ BOOST_AUTO_TEST_CASE(Test_Alias_Persists_Across_Reload) {
     srv._drainLogic();
 
     BOOST_REQUIRE_EQUAL(
-      srv.setAlias(a.getPublicKeyAsHash(), 0, ces::ALIAS_OFF_OP, patch, 0, id),
+      srv._onLogic([&] { return srv.setAlias(a.getPublicKeyAsHash(), 0, ces::ALIAS_OFF_OP, patch, 0, id); }),
       CES_OK);
     srv._drainLogic();
     BOOST_REQUIRE(id != 0);
@@ -1607,8 +1607,8 @@ BOOST_AUTO_TEST_CASE(Test_Alias_Persists_Across_Reload) {
     ces::Bytes grant(editor.begin(), editor.end());
     uint32_t id2 = 0;
     BOOST_REQUIRE_EQUAL(
-      srv.setAlias(a.getPublicKeyAsHash(), 0, ces::ALIAS_OFF_EDITOR, grant,
-                   0, id2),
+      srv._onLogic([&] { return srv.setAlias(a.getPublicKeyAsHash(), 0, ces::ALIAS_OFF_EDITOR, grant,
+                   0, id2); }),
       CES_OK);
     srv._drainLogic();
 
@@ -1629,8 +1629,8 @@ BOOST_AUTO_TEST_CASE(Test_Alias_Persists_Across_Reload) {
     pgm.fill(0x44);
     HashPrefix aPfx = Account::getMapKey(a.getPublicKeyAsHash());
     BOOST_REQUIRE_EQUAL(
-      srv.createAsset(a.getPublicKeyAsHash(), aPfx, pgm, q.buildBootBlock(),
-                      2, 0),
+      srv._onLogic([&] { return srv.createAsset(a.getPublicKeyAsHash(), aPfx, pgm, q.buildBootBlock(),
+                      2, 0); }),
       CES_OK);
     srv._drainLogic();
     BOOST_REQUIRE(
@@ -1671,8 +1671,8 @@ BOOST_AUTO_TEST_CASE(Test_Alias_Persists_Across_Reload) {
     srv2._drainLogic();
     uint32_t id2 = 0;
     BOOST_REQUIRE_EQUAL(
-      srv2.setAlias(b.getPublicKeyAsHash(), 0, ces::ALIAS_OFF_OP, patch, 0,
-                    id2),
+      srv2._onLogic([&] { return srv2.setAlias(b.getPublicKeyAsHash(), 0, ces::ALIAS_OFF_OP, patch, 0,
+                    id2); }),
       CES_OK);
     srv2._drainLogic();
     BOOST_CHECK(id2 != 0);
@@ -1861,7 +1861,7 @@ BOOST_AUTO_TEST_CASE(AFullDiskMakesNoCredits) {
       int64_t left = 0;
       uint8_t rc = CES_ERROR_INTERNAL;
       BOOST_REQUIRE_NO_THROW(
-        rc = srv.transfer(ka, kb, 100, CesServer::TransferMode::Open, 0, 0, left));
+        rc = srv._onLogic([&] { return srv.transfer(ka, kb, 100, CesServer::TransferMode::Open, 0, 0, left); }));
       CES_REQUIRE_OK(rc);
       BOOST_REQUIRE_EQUAL(srv._balanceOf(ka), 1'000'000 - 100 * i);
       BOOST_REQUIRE_EQUAL(srv._balanceOf(kb), 1'000'000 + 100 * i);
@@ -1897,13 +1897,13 @@ BOOST_AUTO_TEST_CASE(EachChangeIsFlushedAlsoWithNoFee) {
     srv._brr(ka, 10'000'000'000);
     srv._drainLogic();
     for (const minx::Hash& k : {updated, given, toggled})
-      CES_REQUIRE_OK(srv.createAsset(ka, pa, k, one, 10, 0));
+      CES_REQUIRE_OK(srv._onLogic([&] { return srv.createAsset(ka, pa, k, one, 10, 0); }));
 
-    CES_REQUIRE_OK(srv.updateAsset(ka, updated, pa, two, 0, 0, /*updateFee=*/0));
-    CES_REQUIRE_OK(srv.giveAsset(ka, given, pb, 0, /*giveFee=*/0));
+    CES_REQUIRE_OK(srv._onLogic([&] { return srv.updateAsset(ka, updated, pa, two, 0, 0, /*updateFee=*/0); }));
+    CES_REQUIRE_OK(srv._onLogic([&] { return srv.giveAsset(ka, given, pb, 0, /*giveFee=*/0); }));
     CES_REQUIRE_OK(srv.setAssetOwnerPays(ka, toggled, true, 0, /*fee=*/0));
     ces::Bytes text(1, 'x');
-    CES_REQUIRE_OK(srv.setAlias(ka, 0, ALIAS_OFF_CONTENT, text, 0, aliasId, /*fee=*/0));
+    CES_REQUIRE_OK(srv._onLogic([&] { return srv.setAlias(ka, 0, ALIAS_OFF_CONTENT, text, 0, aliasId, /*fee=*/0); }));
 
     // A solution of difficulty 20, as MINX gives it to the server.
     minx::MinxProveWork pow{0, 0, 0, miner.getPublicKeyAsHash(), {}, 0, 0, {}, {}};
@@ -2078,10 +2078,10 @@ BOOST_AUTO_TEST_CASE(Asset_Buy_SurvivesCrash) {
     srv._brr(sk, 1'000'000'000);
     srv._brr(bk, 1'000'000'000);
     srv._drainLogic();
-    CES_REQUIRE_OK(srv.createAsset(sk, sellerId, aid, AssetData{}, /*days=*/10, 0));
-    CES_REQUIRE_OK(srv.updateAssetMeta(sk, aid, sellerId, /*price=*/3, 0));
+    CES_REQUIRE_OK(srv._onLogic([&] { return srv.createAsset(sk, sellerId, aid, AssetData{}, /*days=*/10, 0); }));
+    CES_REQUIRE_OK(srv._onLogic([&] { return srv.updateAssetMeta(sk, aid, sellerId, /*price=*/3, 0); }));
     const int64_t before = srv._balanceOf(sk);
-    CES_REQUIRE_OK(srv.buyAsset(bk, aid, 3 * PRICE_UNIT, 0));
+    CES_REQUIRE_OK(srv._onLogic([&] { return srv.buyAsset(bk, aid, 3 * PRICE_UNIT, 0); }));
     sellerBal = srv._balanceOf(sk);
     buyerBal = srv._balanceOf(bk);
     total = srv._getTotalCredits();
@@ -2116,7 +2116,7 @@ BOOST_AUTO_TEST_CASE(AKeyNameSurvivesACrashWithALargeFlushValue) {
     srv.start(0);
     srv._brr(key, 1'000'000'000);
     srv._drainLogic();
-    CES_REQUIRE_OK(srv.registerKeyName(key, name, 0));
+    CES_REQUIRE_OK(srv._onLogic([&] { return srv.registerKeyName(key, name, 0); }));
     srv._drainLogic();
   }
   {
@@ -2126,7 +2126,7 @@ BOOST_AUTO_TEST_CASE(AKeyNameSurvivesACrashWithALargeFlushValue) {
     minx::Hash owner{};
     BOOST_CHECK(srv.queryKeyNameByName(name, owner));
     BOOST_CHECK(owner == key);
-    CES_CHECK_OK(srv.clearKeyName(key, 0));
+    CES_CHECK_OK(srv._onLogic([&] { return srv.clearKeyName(key, 0); }));
     srv._drainLogic();
   }
   {
@@ -2162,7 +2162,7 @@ BOOST_AUTO_TEST_CASE(ALargeAliasLogStartsASnapshot) {
     srv._drainLogic();
     uint32_t id = 0;
     for (uint8_t i = 0; i < 40; ++i) {
-      CES_REQUIRE_OK(srv.setAlias(uk, 0, ALIAS_OFF_CONTENT, ces::Bytes{i}, 0, id));
+      CES_REQUIRE_OK(srv._onLogic([&] { return srv.setAlias(uk, 0, ALIAS_OFF_CONTENT, ces::Bytes{i}, 0, id); }));
       srv._drainLogic();   // a snapshot runs on the strand before the next write
     }
     BOOST_CHECK(waitUntil(hasSnapshot));   // its child writes the file
@@ -2223,8 +2223,8 @@ BOOST_AUTO_TEST_CASE(DeleteAliasNeverTakesTheCellOfAnother) {
     srv._brr(alice.getPublicKeyAsHash(), 1'000'000'000);
     srv._brr(bob.getPublicKeyAsHash(), 1'000'000'000);
     srv._drainLogic();
-    CES_REQUIRE_OK(srv.setAlias(alice.getPublicKeyAsHash(), 0, ALIAS_OFF_CONTENT,
-                                text, 0, aliceId));
+    CES_REQUIRE_OK(srv._onLogic([&] { return srv.setAlias(alice.getPublicKeyAsHash(), 0, ALIAS_OFF_CONTENT,
+                                text, 0, aliceId); }));
     srv.stop();
   }
   fs::remove_all(pDir / "aliases");
@@ -2234,11 +2234,11 @@ BOOST_AUTO_TEST_CASE(DeleteAliasNeverTakesTheCellOfAnother) {
     srv._drainLogic();
     BOOST_REQUIRE_EQUAL(srv._aliasIdOf(alice.getPublicKeyAsHash()), aliceId);
     uint32_t bobId = 0;
-    CES_REQUIRE_OK(srv.setAlias(bob.getPublicKeyAsHash(), 0, ALIAS_OFF_CONTENT,
-                                text, 0, bobId));
+    CES_REQUIRE_OK(srv._onLogic([&] { return srv.setAlias(bob.getPublicKeyAsHash(), 0, ALIAS_OFF_CONTENT,
+                                text, 0, bobId); }));
     BOOST_REQUIRE_EQUAL(bobId, aliceId);   // the generator started again
 
-    CES_CHECK_RC_EQ(srv.deleteAlias(alice.getPublicKeyAsHash(), 0),
+    CES_CHECK_RC_EQ(srv._onLogic([&] { return srv.deleteAlias(alice.getPublicKeyAsHash(), 0); }),
                     CES_ERROR_ALIAS_NOT_FOUND);
     ces::Alias cell;
     BOOST_REQUIRE(srv.queryAlias(bobId, cell));
@@ -2282,7 +2282,7 @@ BOOST_AUTO_TEST_CASE(ARunSavesEachCellOneTime) {
     pgm.jt(Ref(times.cell), again);
     pgm.require(Ref(good.cell));
     pgm.term();
-    CES_REQUIRE_OK(srv.createAsset(uk, up, progId, pgm.buildBootBlock(), 30, 0));
+    CES_REQUIRE_OK(srv._onLogic([&] { return srv.createAsset(uk, up, progId, pgm.buildBootBlock(), 30, 0); }));
 
     // The bytes that a run adds to the log of the accounts.
     const auto logged = [&](uint64_t payments, bool ends) {
@@ -2366,14 +2366,14 @@ BOOST_AUTO_TEST_CASE(AFreeChangeSurvivesACrashWithALargeFlushValue) {
     srv._brr(ka, 10'000'000'000);
     srv._drainLogic();
     for (const minx::Hash& k : {given, unlisted})
-      CES_REQUIRE_OK(srv.createAsset(ka, pa, k, AssetData{}, 10, 0));
-    CES_REQUIRE_OK(srv.updateAssetMeta(ka, unlisted, pa, /*price=*/7, 0));
+      CES_REQUIRE_OK(srv._onLogic([&] { return srv.createAsset(ka, pa, k, AssetData{}, 10, 0); }));
+    CES_REQUIRE_OK(srv._onLogic([&] { return srv.updateAssetMeta(ka, unlisted, pa, /*price=*/7, 0); }));
     srv._drainLogic();
 
-    CES_REQUIRE_OK(srv.giveAsset(ka, given, pb, 0, /*giveFee=*/0));
-    CES_REQUIRE_OK(srv.updateAssetMeta(ka, unlisted, pa, /*price=*/0, 0, /*updateFee=*/0));
-    CES_REQUIRE_OK(srv.setAlias(ka, 0, ALIAS_OFF_CONTENT, ces::Bytes(1, 'x'), 0, aliasId,
-                                /*fee=*/0));
+    CES_REQUIRE_OK(srv._onLogic([&] { return srv.giveAsset(ka, given, pb, 0, /*giveFee=*/0); }));
+    CES_REQUIRE_OK(srv._onLogic([&] { return srv.updateAssetMeta(ka, unlisted, pa, /*price=*/0, 0, /*updateFee=*/0); }));
+    CES_REQUIRE_OK(srv._onLogic([&] { return srv.setAlias(ka, 0, ALIAS_OFF_CONTENT, ces::Bytes(1, 'x'), 0, aliasId,
+                                /*fee=*/0); }));
     srv._drainLogic();
   }   // crash
   {
@@ -2408,13 +2408,13 @@ BOOST_AUTO_TEST_CASE(ANameThatEndedStaysGoneAfterAFailedSnapshot) {
     srv._brr(old, 2 * static_cast<int64_t>(BASE_FEE_ACCOUNT) + 1000);
     srv._brr(next, 1'000'000'000);
     srv._drainLogic();
-    CES_REQUIRE_OK(srv.registerKeyName(old, name, 0));
+    CES_REQUIRE_OK(srv._onLogic([&] { return srv.registerKeyName(old, name, 0); }));
     {
       FullDisk full;
       srv._runDailyMaintenance();
       srv._drainLogic();
     }
-    CES_REQUIRE_OK(srv.registerKeyName(next, name, 0));
+    CES_REQUIRE_OK(srv._onLogic([&] { return srv.registerKeyName(next, name, 0); }));
     srv._drainLogic();
   }   // crash
   {

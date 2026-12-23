@@ -96,7 +96,7 @@ struct ProgramOwnerFixture {
   int64_t bal(const KeyPair& k) { return server->_balanceOf(k.getPublicKeyAsHash()); }
   void create(const KeyPair& signer, const HashPrefix& owner, const minx::Hash& key,
               const AssetData& content, uint16_t days = 100) {
-    CES_REQUIRE_OK(server->createAsset(signer.getPublicKeyAsHash(), owner, key, content, days, 0));
+    CES_REQUIRE_OK(server->_onLogic([&] { return server->createAsset(signer.getPublicKeyAsHash(), owner, key, content, days, 0); }));
     server->_drainLogic();
   }
   // Run the program in `key` as `caller`.
@@ -142,23 +142,23 @@ BOOST_AUTO_TEST_CASE(AGiftedProgramSpendsNobody) {
   const AssetData drain = paysItsCaller();
 
   create(attacker, attackerId, keyOf(1), drain);
-  CES_REQUIRE_OK(server->giveAsset(me, keyOf(1), victimId, 0));
+  CES_REQUIRE_OK(server->_onLogic([&] { return server->giveAsset(me, keyOf(1), victimId, 0); }));
   checkSpendsNobody(keyOf(1), "give");
 
   create(attacker, attackerId, keyOf(2), drain);
-  CES_REQUIRE_OK(server->updateAssetMeta(me, keyOf(2), victimId, 0, 0));
+  CES_REQUIRE_OK(server->_onLogic([&] { return server->updateAssetMeta(me, keyOf(2), victimId, 0, 0); }));
   checkSpendsNobody(keyOf(2), "update of the owner");
 
   create(attacker, attackerId, keyOf(3), AssetData{});
-  CES_REQUIRE_OK(server->updateAsset(me, keyOf(3), victimId, drain, 0, 0));
+  CES_REQUIRE_OK(server->_onLogic([&] { return server->updateAsset(me, keyOf(3), victimId, drain, 0, 0); }));
   checkSpendsNobody(keyOf(3), "update of the content and the owner");
 
   create(attacker, victimId, keyOf(4), drain);
   checkSpendsNobody(keyOf(4), "create for another owner");
 
   create(attacker, attackerId, keyOf(5), drain);
-  CES_REQUIRE_OK(server->updateAssetMeta(me, keyOf(5), attackerId, 1, 0));
-  CES_REQUIRE_OK(server->buyAsset(victim.getPublicKeyAsHash(), keyOf(5), PRICE_UNIT, 0));
+  CES_REQUIRE_OK(server->_onLogic([&] { return server->updateAssetMeta(me, keyOf(5), attackerId, 1, 0); }));
+  CES_REQUIRE_OK(server->_onLogic([&] { return server->buyAsset(victim.getPublicKeyAsHash(), keyOf(5), PRICE_UNIT, 0); }));
   checkSpendsNobody(keyOf(5), "sale");
 
   // The victim runs the attacker's program, which makes one for the victim.
@@ -181,8 +181,8 @@ BOOST_AUTO_TEST_CASE(AGiftedProgramSpendsNobody) {
 BOOST_AUTO_TEST_CASE(AGiftedProgramDoesNotSpendTheServer) {
   const minx::Hash serverKey = server->_serverKeyPair().getPublicKeyAsHash();
   create(attacker, attackerId, keyOf(1), paysItsCaller());
-  CES_REQUIRE_OK(server->giveAsset(attacker.getPublicKeyAsHash(), keyOf(1),
-                                   Account::getMapKey(serverKey), 0));
+  CES_REQUIRE_OK(server->_onLogic([&] { return server->giveAsset(attacker.getPublicKeyAsHash(), keyOf(1),
+                                   Account::getMapKey(serverKey), 0); }));
   const int64_t before = server->_balanceOf(serverKey), mine = bal(attacker);
   run(attacker, keyOf(1));
   BOOST_CHECK_EQUAL(server->_balanceOf(serverKey), before);
@@ -193,18 +193,18 @@ BOOST_AUTO_TEST_CASE(AGiftedProgramDoesNotSpendTheServer) {
 BOOST_AUTO_TEST_CASE(ANewOwnerTakesTheProgramWithAnUpdate) {
   const minx::Hash him = victim.getPublicKeyAsHash();
   create(attacker, attackerId, keyOf(1), AssetData{});
-  CES_REQUIRE_OK(server->giveAsset(attacker.getPublicKeyAsHash(), keyOf(1), victimId, 0));
-  CES_REQUIRE_OK(server->updateAssetFast(him, keyOf(1), paysItsCaller(), 0));
+  CES_REQUIRE_OK(server->_onLogic([&] { return server->giveAsset(attacker.getPublicKeyAsHash(), keyOf(1), victimId, 0); }));
+  CES_REQUIRE_OK(server->_onLogic([&] { return server->updateAssetFast(him, keyOf(1), paysItsCaller(), 0); }));
   checkSpendsNobody(keyOf(1), "fast update");
-  CES_REQUIRE_OK(server->updateAsset(him, keyOf(1), victimId, paysItsCaller(), 0, 0));
+  CES_REQUIRE_OK(server->_onLogic([&] { return server->updateAsset(him, keyOf(1), victimId, paysItsCaller(), 0, 0); }));
   int64_t before = bal(victim);
   run(attacker, keyOf(1));
   BOOST_CHECK_EQUAL(bal(victim), before - 1000);
 
   // A change of the price, a gift to itself or a fast update keeps it.
-  CES_REQUIRE_OK(server->updateAssetMeta(him, keyOf(1), victimId, 5, 0));
-  CES_REQUIRE_OK(server->giveAsset(him, keyOf(1), victimId, 0));
-  CES_REQUIRE_OK(server->updateAssetFast(him, keyOf(1), paysItsCaller(), 0));
+  CES_REQUIRE_OK(server->_onLogic([&] { return server->updateAssetMeta(him, keyOf(1), victimId, 5, 0); }));
+  CES_REQUIRE_OK(server->_onLogic([&] { return server->giveAsset(him, keyOf(1), victimId, 0); }));
+  CES_REQUIRE_OK(server->_onLogic([&] { return server->updateAssetFast(him, keyOf(1), paysItsCaller(), 0); }));
   before = bal(victim);
   run(attacker, keyOf(1));
   BOOST_CHECK_EQUAL(bal(victim), before - 1000);
@@ -224,10 +224,10 @@ BOOST_AUTO_TEST_CASE(AWriteThatActsForTheOwnerKeepsIt) {
 BOOST_AUTO_TEST_CASE(ARestartKeepsWhoAProgramActsFor) {
   create(victim, victimId, keyOf(1), paysItsCaller());
   create(attacker, attackerId, keyOf(2), paysItsCaller());
-  CES_REQUIRE_OK(server->giveAsset(attacker.getPublicKeyAsHash(), keyOf(2), victimId, 0));
+  CES_REQUIRE_OK(server->_onLogic([&] { return server->giveAsset(attacker.getPublicKeyAsHash(), keyOf(2), victimId, 0); }));
   create(attacker, attackerId, keyOf(3), paysItsCaller());
-  CES_REQUIRE_OK(server->giveAsset(attacker.getPublicKeyAsHash(), keyOf(3), victimId, 0));
-  CES_REQUIRE_OK(server->updateAsset(victim.getPublicKeyAsHash(), keyOf(3), victimId, paysItsCaller(), 7, 0));
+  CES_REQUIRE_OK(server->_onLogic([&] { return server->giveAsset(attacker.getPublicKeyAsHash(), keyOf(3), victimId, 0); }));
+  CES_REQUIRE_OK(server->_onLogic([&] { return server->updateAsset(victim.getPublicKeyAsHash(), keyOf(3), victimId, paysItsCaller(), 7, 0); }));
   create(victim, victimId, keyOf(4), AssetData{});
   create(attacker, attackerId, keyOf(5), writesItsInput(Write::Update));
   run(victim, keyOf(5), inputOf(keyOf(4), paysItsCaller()));
@@ -253,7 +253,7 @@ BOOST_AUTO_TEST_CASE(APriceStaysAPrice) {
   const minx::Hash me = victim.getPublicKeyAsHash();
   create(victim, victimId, keyOf(1), paysItsCaller());
   for (uint32_t price : {0x7FFFFFFFu, 0x80000000u, 0xFFFFFFFFu}) {
-    CES_REQUIRE_OK(server->updateAssetMeta(me, keyOf(1), victimId, price, 0));
+    CES_REQUIRE_OK(server->_onLogic([&] { return server->updateAssetMeta(me, keyOf(1), victimId, price, 0); }));
     BOOST_CHECK_GE(server->_adminQueryAsset(keyOf(1)).price, 0x7FFFFFFFu);
     const int64_t before = bal(victim);
     run(attacker, keyOf(1));

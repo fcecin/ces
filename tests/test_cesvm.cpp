@@ -2499,8 +2499,8 @@ BOOST_FIXTURE_TEST_CASE(AutoexecRunsOnlyWhatItsSignerInstalled, CesFixture) {
   const HashPrefix otherPfx = Account::getMapKey(other.getPublicKeyAsHash());
   server->_brr(other.getPublicKeyAsHash(), 10'000'000'000);
   server->_drainLogic();
-  CES_REQUIRE_OK(server->createAsset(other.getPublicKeyAsHash(), otherPfx,
-                                     buildAutoexecKey(getMyId()), *content, 30, 0));
+  CES_REQUIRE_OK(server->_onLogic([&] { return server->createAsset(other.getPublicKeyAsHash(), otherPfx,
+                                     buildAutoexecKey(getMyId()), *content, 30, 0); }));
   CesRunAsset wire;
   wire.originId = clientKey.getPublicKeyAsHash();
   wire.serverId = client->getServerId();
@@ -2511,8 +2511,8 @@ BOOST_FIXTURE_TEST_CASE(AutoexecRunsOnlyWhatItsSignerInstalled, CesFixture) {
   AssetData wireContent{};
   ces::Buffer::poke<uint16_t>(wireContent.data(), static_cast<uint16_t>(packet.size()));
   std::memcpy(&wireContent[2], packet.data(), packet.size());
-  CES_REQUIRE_OK(server->createAsset(other.getPublicKeyAsHash(), otherPfx,
-                                     buildAutoexecKey(getMyId()), wireContent, 30, 0));
+  CES_REQUIRE_OK(server->_onLogic([&] { return server->createAsset(other.getPublicKeyAsHash(), otherPfx,
+                                     buildAutoexecKey(getMyId()), wireContent, 30, 0); }));
 
   server->_runAutoexecSync();
   server->_drainLogic();
@@ -2662,13 +2662,13 @@ BOOST_FIXTURE_TEST_CASE(AutoexecThatIsOffStaysOff, CesFixture) {
   const minx::Hash them = other.getPublicKeyAsHash();
   server->_brr(them, 10'000'000'000);
   server->_drainLogic();
-  CES_REQUIRE_OK(server->createAsset(them, getMyId(), buildAutoexecKey(getMyId()),
-                                     *content, 30, 0));
+  CES_REQUIRE_OK(server->_onLogic([&] { return server->createAsset(them, getMyId(), buildAutoexecKey(getMyId()),
+                                     *content, 30, 0); }));
   BOOST_CHECK_EQUAL(start(), 1);
 
   const minx::Hash gift = buildAutoexecKey(getMyId());
-  CES_REQUIRE_OK(server->createAsset(them, Account::getMapKey(them), gift, *content, 30, 0));
-  CES_REQUIRE_OK(server->giveAsset(them, gift, getMyId(), 0));
+  CES_REQUIRE_OK(server->_onLogic([&] { return server->createAsset(them, Account::getMapKey(them), gift, *content, 30, 0); }));
+  CES_REQUIRE_OK(server->_onLogic([&] { return server->giveAsset(them, gift, getMyId(), 0); }));
   BOOST_CHECK_EQUAL(start(), 1);
 }
 
@@ -4082,8 +4082,8 @@ BOOST_FIXTURE_TEST_CASE(ManagedAssetGivenToAnAccountIsNotAProgramsAsset, CesFixt
   minx::Hash stealKey; stealKey.fill(0x63);
   std::copy(me.begin(), me.end(), stealKey.begin());
   BOOST_REQUIRE_EQUAL(
-    server->createAsset(thief.getPublicKeyAsHash(), thiefId, stealKey,
-                        steal.buildBootBlock(), /*balance=*/2, 0),
+    server->_onLogic([&] { return server->createAsset(thief.getPublicKeyAsHash(), thiefId, stealKey,
+                        steal.buildBootBlock(), /*balance=*/2, 0); }),
     static_cast<int>(CES_OK));
   server->_drainLogic();
   server->_executeScheduledRunSync(thiefId, stealKey, 1'000'000'000,
@@ -4177,8 +4177,8 @@ BOOST_FIXTURE_TEST_CASE(AProgramWithTheBytesOfAnAccountSpendsNobody, CesFixture)
   shopKey.fill(0x68);
   art.fill(0x69);
   std::copy(myId.begin(), myId.end(), shopKey.begin());
-  CES_REQUIRE_OK(server->createAsset(tk, thiefId, shopKey, shop.buildBootBlock(),
-                                     /*balance=*/2, 0));
+  CES_REQUIRE_OK(server->_onLogic([&] { return server->createAsset(tk, thiefId, shopKey, shop.buildBootBlock(),
+                                     /*balance=*/2, 0); }));
   ces::Bytes input(art.begin(), art.end());
   input.insert(input.end(), code.begin(), code.end());
   server->_drainLogic();
