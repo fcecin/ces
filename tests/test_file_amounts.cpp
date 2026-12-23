@@ -493,6 +493,37 @@ BOOST_AUTO_TEST_CASE(AShrinkOnAFullDiskChangesNothing) {
   BOOST_CHECK(out == ces::Bytes(100, 0));
 }
 
+// A growth that the disk does not take leaves no bytes behind the end of the file.
+// A SEAL and a LAUNCH read them.
+BOOST_AUTO_TEST_CASE(AFailedGrowthLeavesNoBytes) {
+  const std::string name = home + "stage.bin";
+  const fs::path content = dir / "cesfilestore" / name.substr(1);
+  const ces::Bytes text(300'000, 'x');
+  uint64_t bal = 0, cost = 0, size = 0;
+  CES_REQUIRE_OK(mine.create(name, text.size(), 0, 1'000'000'000, bal, cost));
+  CES_REQUIRE_OK(mine.write(name, 0, text, bal));
+  uint8_t rc = CES_OK;
+  {
+    FullDisk nearly(500'000);
+    rc = mine.append(name, ces::Bytes(400'000, 'y'), bal, size);
+  }
+  BOOST_CHECK_EQUAL(rc, CES_ERROR_INTERNAL);
+  BOOST_CHECK_EQUAL(fs::file_size(content), text.size());
+
+  // This one grows the content, and cannot save the new size.
+  const fs::path parent = content.parent_path();
+  fs::permissions(parent, fs::owner_read | fs::owner_exe);
+  rc = mine.resize(name, 400'000, size);
+  fs::permissions(parent, fs::owner_all);
+  BOOST_CHECK_EQUAL(rc, CES_ERROR_INTERNAL);
+  BOOST_CHECK_EQUAL(fs::file_size(content), text.size());
+
+  std::string path;
+  minx::Hash sha;
+  bool dedup = false;
+  CES_CHECK_OK(mine.sealCas(name, path, sha, bal, dedup));
+}
+
 // A new price that the disk cannot save is not set, and the owner learns it.
 BOOST_AUTO_TEST_CASE(APriceOnAFullDiskIsNotSet) {
   const std::string name = home + "book.txt";

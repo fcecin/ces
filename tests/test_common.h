@@ -154,16 +154,16 @@ inline fs::path makeUniqueTempDir(const std::string& prefix) {
   return dir;
 }
 
-/// A full disk for this process: a write to a file fails, and an open does not.
-/// Print nothing while it lives.
+/// A full disk for this process: a write past byte `fileBytes` of a file fails, and
+/// an open does not. Print nothing while it lives.
 struct FullDisk {
   rlimit old{};
-  FullDisk() {
+  explicit FullDisk(rlim_t fileBytes = 0) {
     std::signal(SIGXFSZ, SIG_IGN);
     ::getrlimit(RLIMIT_FSIZE, &old);
-    rlimit none = old;
-    none.rlim_cur = 0;
-    ::setrlimit(RLIMIT_FSIZE, &none);
+    rlimit cut = old;
+    cut.rlim_cur = fileBytes;
+    ::setrlimit(RLIMIT_FSIZE, &cut);
   }
   ~FullDisk() {
     ::setrlimit(RLIMIT_FSIZE, &old);

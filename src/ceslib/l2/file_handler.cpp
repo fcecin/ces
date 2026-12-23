@@ -3122,21 +3122,27 @@ AppendOutcome appendCore(CesServer* server, const std::string& name,
     if (!readSidecar(sPath, scd)) return { CES_ERROR_INTERNAL, 0, 0 };
     return { CES_OK, newBal, scd.size };
   }
+  // A LAUNCH and a SEAL read all bytes of the content, so an append that fails
+  // leaves none behind the size in the sidecar.
+  auto fail = [&]() -> AppendOutcome {
+    std::error_code ec;
+    std::filesystem::resize_file(cPath, oldSize, ec);
+    return { CES_ERROR_INTERNAL, 0, 0 };
+  };
   FILE* fp = std::fopen(cPath.string().c_str(), "rb+");
   if (!fp) return { CES_ERROR_INTERNAL, 0, 0 };
   if (std::fseek(fp, static_cast<long>(oldSize), SEEK_SET) != 0) {
     std::fclose(fp); return { CES_ERROR_INTERNAL, 0, 0 };
   }
   const size_t wrote = std::fwrite(body.data(), 1, body.size(), fp);
-  if (std::fclose(fp) != 0 || wrote != body.size())
-    return { CES_ERROR_INTERNAL, 0, 0 };
+  if (std::fclose(fp) != 0 || wrote != body.size()) return fail();
   Sidecar sc2{};
-  if (!readSidecar(sPath, sc2)) return { CES_ERROR_INTERNAL, 0, 0 };
+  if (!readSidecar(sPath, sc2)) return fail();
   setFlatSize(sc2, oldSize + length, getMicrosSinceEpoch(),
               server->fileHandler()->rentIndex());
   sc2.modified_us = std::max(sc2.modified_us + 1, getMicrosSinceEpoch());
   sc2.program_hash.fill(0);
-  if (!writeSidecar(sPath, sc2)) return { CES_ERROR_INTERNAL, 0, 0 };
+  if (!writeSidecar(sPath, sc2)) return fail();
   if (!serverZone) {
     std::lock_guard lk(server->fileHandler()->storeMetaMutex_);
     adjustStoreMeta(server->fileHandler(), cfg.cesFileStoreDir, 0, static_cast<int64_t>(length));
@@ -3276,7 +3282,10 @@ ResizeOutcome resizeCore(CesServer* server, const std::string& name,
               server->fileHandler()->rentIndex());
   sc2.modified_us = std::max(sc2.modified_us + 1, getMicrosSinceEpoch());
   sc2.program_hash.fill(0);
-  if (!writeSidecar(sPath, sc2)) return { CES_ERROR_INTERNAL, 0, 0 };
+  if (!writeSidecar(sPath, sc2)) {
+    if (bytesDelta > 0) std::filesystem::resize_file(cPath, sc.size, ec);
+    return { CES_ERROR_INTERNAL, 0, 0 };
+  }
   if (bytesDelta < 0) {
     std::filesystem::resize_file(cPath, newSize, ec);
     if (ec) {
@@ -7000,6 +7009,14 @@ void FileHandler::startupReconcile() {
           }
         }
       }
+    }
+    // A stop between the content and the sidecar can leave bytes behind the end
+    // of a file. No READ gives them, but a LAUNCH and a SEAL read them.
+    if (s.type == kFileTypeFlat && !s.quarantined && !isServerZone(s.name) &&
+        !isReservedPublicPath(s.name)) {
+      std::error_code lec;
+      const uint64_t length = std::filesystem::file_size(cp, lec);
+      if (!lec && length > s.size) std::filesystem::resize_file(cp, s.size, lec);
     }
     if (!s.quarantined && !isMailZone(s.name)) {
       if (hasProgramAccount(s.type) && isNonZero32(s.program_pubkey)) {

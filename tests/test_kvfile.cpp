@@ -1225,6 +1225,29 @@ BOOST_AUTO_TEST_CASE(ACrashInASealOrAHeadLeavesTheNameFree) {
   BOOST_CHECK(updated);
 }
 
+// A stop between the content of a file and its sidecar leaves bytes behind the end
+// of the file. The next boot cuts them, because a SEAL and a LAUNCH read them. In
+// /s/ a longer content is a new version of the operator.
+BOOST_AUTO_TEST_CASE(TheStartCutsBytesBehindTheEnd) {
+  const std::string name = home() + "bot.lua", ours = "/s/kvsrc.lua";
+  server->_brr(ownerKey.getPublicKeyAsHash(), 100'000'000'000'000ull);
+  {
+    CesFileClient fc;
+    fc.setServerPubkey(server->_serverKeyPair().getPublicKeyAsHash());
+    CES_REQUIRE_OK(fc.connect("localhost", rpcPort, ownerKey));
+    uint64_t bal = 0, cost = 0;
+    CES_REQUIRE_OK(fc.create(name, 8, 0, 20'000'000'000'000ull, bal, cost));
+    CES_REQUIRE_OK(fc.write(name, 0, b_("return 1"), bal));
+  }
+  server->stop();
+  for (const auto& file : {name, ours})
+    std::ofstream(contentPath(file).string(), std::ios::binary | std::ios::app) << " + 1";
+  const auto ourSize = fs::file_size(contentPath(ours));
+  restartServer();
+  BOOST_CHECK_EQUAL(fs::file_size(contentPath(name)), 8u);
+  BOOST_CHECK_EQUAL(fs::file_size(contentPath(ours)), ourSize);
+}
+
 // A crash between the new text of a signed head and its sidecar. The next boot
 // takes the new text and gives it a new time, so a cache asks for it.
 BOOST_AUTO_TEST_CASE(ARepairedHeadHasANewTime) {
