@@ -189,8 +189,8 @@ constexpr uint32_t kIpcMaxFrameLen     = 2u * 1024u * 1024u;
 constexpr uint32_t kWorkerFrameHdrLen  = 8 + 1 + 2;  // inst_id + tag + corr
 constexpr uint32_t kWorkerMaxFrameLen  = kIpcMaxFrameLen + 8;
 constexpr size_t   kThinkPromptMax     = kIpcMaxFrameLen - 3 - 2 - 4 - 2 - 1024;
-constexpr uint64_t kStatsIntervalNs       = 500'000'000ULL;  // 500 ms
-constexpr uint64_t kSlowStartNs           = 5'000'000'000ULL;  // the server waits as long for a start
+constexpr uint64_t kStatsIntervalMs       = 500;
+constexpr uint64_t kSlowStartMs           = 5000;   // the server waits as long for a start
 // The time of on_sleep(). It writes the state of the program, and each put waits
 // for the disk, behind the puts of the others that fall asleep now.
 constexpr uint64_t kGracefulSleepUs       = 5'000'000ULL;
@@ -553,6 +553,8 @@ struct Worker {
   std::unordered_map<uint64_t, std::unique_ptr<Isolate>> isolates;
   std::vector<uint64_t> reap_list;
   uint64_t last_stats_ns = 0;
+  uint64_t stats_interval_ns = kStatsIntervalMs * 1'000'000ULL;
+  uint64_t slow_start_ns = kSlowStartMs * 1'000'000ULL;
   size_t reaped_since_trim = 0;
   size_t worker_alloc_max = 0;
   std::atomic<uint64_t>* active_inst_shm = nullptr;
@@ -3814,7 +3816,7 @@ void step_isolate(Isolate* iso) {
   uint64_t now = wall_now_us();
   // A main chunk that still sleeps after the slow start, as a loop with no ces.run
   // does, counts as ready. One that waits for the server still loads its data.
-  if (!iso->spawn_ack_sent && iso->main_sleeps() && mono_now_ns() - iso->born_ns >= kSlowStartNs)
+  if (!iso->spawn_ack_sent && iso->main_sleeps() && mono_now_ns() - iso->born_ns >= iso->worker->slow_start_ns)
     emit_spawn_ack_if_needed(iso, SPAWN_STATUS_OK);
   fire_due_timers(iso, now, step);
   drain_chan_timeouts(iso, now, step);
@@ -4192,7 +4194,7 @@ void reap_dead_isolates(Worker& w) {
 
 void maybe_send_stats(Worker& w) {
   uint64_t now_ns = mono_now_ns();
-  if (now_ns - w.last_stats_ns < kStatsIntervalNs) return;
+  if (now_ns - w.last_stats_ns < w.stats_interval_ns) return;
   w.last_stats_ns = now_ns;
 
   uint64_t rss = read_self_rss_bytes();
@@ -4213,9 +4215,9 @@ int compute_poll_timeout_ms(const Worker& w) {
   if (w.socket_dead) return 0;
   // Cap at 500ms so TAG_WORKER_STATS always fires on schedule.
   uint64_t now_ns = mono_now_ns();
-  uint64_t stats_rem_ms = (now_ns - w.last_stats_ns >= kStatsIntervalNs)
+  uint64_t stats_rem_ms = (now_ns - w.last_stats_ns >= w.stats_interval_ns)
                               ? 0
-                              : (kStatsIntervalNs - (now_ns - w.last_stats_ns)) / 1'000'000ULL + 1;
+                              : (w.stats_interval_ns - (now_ns - w.last_stats_ns)) / 1'000'000ULL + 1;
   uint64_t best_ms = std::min<uint64_t>(stats_rem_ms, 500);
   uint64_t now_us = wall_now_us();
 
@@ -4404,18 +4406,19 @@ int main(int argc, char** argv) {
   ::signal(SIGPIPE, SIG_IGN);
   if (argc < 2) {
     std::fprintf(stderr,
-                 "usage: %s <ipc-socket-path> [drop-to-user] [worker-alloc-max-bytes]\n",
+                 "usage: %s <ipc-socket-path> [drop-to-user] [worker-alloc-max-bytes]"
+                 " [report-ms] [slow-start-ms]\n",
                  argc > 0 ? argv[0] : "cesluaworkerd");
     return 2;
   }
   const char* sock_path = argv[1];
   const char* drop_user = argc >= 3 ? argv[2] : "";
-  size_t worker_alloc_max = 0;
-  if (argc >= 4) {
+  const auto number = [&](int i, uint64_t none) -> uint64_t {
+    if (i >= argc) return none;
     char* end = nullptr;
-    unsigned long long v = std::strtoull(argv[3], &end, 10);
-    if (end != argv[3] && v > 0) worker_alloc_max = static_cast<size_t>(v);
-  }
+    const unsigned long long v = std::strtoull(argv[i], &end, 10);
+    return end != argv[i] && v > 0 ? v : none;
+  };
 
   // Keep glibc to a single malloc arena to avoid 64 MiB virtual arena bloat.
   ::mallopt(M_ARENA_MAX, 1);
@@ -4456,7 +4459,9 @@ int main(int argc, char** argv) {
 
   Worker w;
   w.sock_fd = fd;
-  w.worker_alloc_max = worker_alloc_max;
+  w.worker_alloc_max = static_cast<size_t>(number(3, 0));
+  w.stats_interval_ns = number(4, kStatsIntervalMs) * 1'000'000ULL;
+  w.slow_start_ns = number(5, kSlowStartMs) * 1'000'000ULL;
   w.active_inst_shm = active_shm;
   w.last_stats_ns = mono_now_ns();
 

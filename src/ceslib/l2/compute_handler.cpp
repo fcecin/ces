@@ -3574,8 +3574,11 @@ std::string resolveWorkerBinaryPath(const CesConfig& cfg) {
 pid_t spawnWorkerBinary(const std::string& binary,
                         const std::string& sockPath,
                         const std::string& dropUser,
-                        uint64_t workerAllocMaxBytes) {
-  std::string maxStr = std::to_string(workerAllocMaxBytes);
+                        uint64_t workerAllocMaxBytes,
+                        uint32_t reportMs, uint32_t slowStartMs) {
+  const std::string maxStr = std::to_string(workerAllocMaxBytes);
+  const std::string reportStr = std::to_string(reportMs);
+  const std::string slowStr = std::to_string(slowStartMs);
   pid_t pid = ::fork();
   if (pid < 0) return -errno;
   if (pid == 0) {
@@ -3585,7 +3588,7 @@ pid_t spawnWorkerBinary(const std::string& binary,
     const char* arg1 = sockPath.c_str();
     const char* arg2 = dropUser.c_str();
     const char* arg3 = maxStr.c_str();
-    ::execlp(arg0, arg0, arg1, arg2, arg3, nullptr);
+    ::execlp(arg0, arg0, arg1, arg2, arg3, reportStr.c_str(), slowStr.c_str(), nullptr);
     std::_Exit(127);
   }
   return pid;
@@ -3951,7 +3954,8 @@ std::shared_ptr<WorkerProc> spawnWorkerProc(ComputeHandler& H) {
   }
   w->allocMax = workerAllocMax;
   pid_t ospid = spawnWorkerBinary(H.resolvedWorkerBinary_, w->socketPath,
-                                  cfg.cesComputeUser, workerAllocMax);
+                                  cfg.cesComputeUser, workerAllocMax,
+                                  H.workerReportMs_, H.slowStartMs_);
   if (ospid <= 0) {
     LOGWARNING << "worker spawn failed" << VAR(ospid) << SVAR(H.resolvedWorkerBinary_);
     ::close(lfd);
@@ -4156,7 +4160,7 @@ void allocateAndSpawnOnWorker(
         w->pendingSpawns[inst->pid] = ps;
 
         uint64_t pidCopy = inst->pid;
-        ps->timer->expires_after(std::chrono::milliseconds(5000));
+        ps->timer->expires_after(std::chrono::milliseconds(H->slowStartMs_));
         ps->timer->async_wait([w, pidCopy, ps](const boost::system::error_code& ec) {
           if (ec || ps->settled) return;
           ps->settled = true;
@@ -4629,7 +4633,8 @@ void checkWorkerWatchdog(ComputeHandler& H) {
   // idleCheckTick runs this each second. After a longer gap (the daily kv sweep
   // keeps this strand busy) the reports of the workers can still wait in the
   // sockets, so count from now. The first run counts from now too.
-  if (nowMono > H.watchdogRunUs_ + 2'000'000ULL)
+  if (nowMono > H.watchdogRunUs_ +
+        2 * static_cast<uint64_t>(std::chrono::microseconds(H.idleCheckEvery_).count()))
     H.watchdogFromUs_ = nowMono;
   H.watchdogRunUs_ = nowMono;
   std::vector<std::shared_ptr<WorkerProc>> stalled;
@@ -4761,7 +4766,7 @@ void idleCheckTick(ComputeHandler& H) {
 
 void scheduleNextIdleCheck(ComputeHandler& H) {
   if (!H.idleTimer_ || !H.tickRunning_.load()) return;
-  H.idleTimer_->expires_after(std::chrono::seconds(1));
+  H.idleTimer_->expires_after(H.idleCheckEvery_);
   ComputeHandler* Hp = &H;
   H.idleTimer_->async_wait([Hp](const boost::system::error_code& ec) {
     if (ec) return;

@@ -468,7 +468,7 @@ local s = vs1.new(30, 6)
 s:title('crash')
 s:write(1, 4, 'HELLO')
 local ticks = 0
-ces.every(50, function() ticks = ticks + 1; s:write(1, 6, 'tick ' .. ticks) end)
+ces.every(5, function() ticks = ticks + 1; s:write(1, 6, 'tick ' .. ticks) end)
 ces.conn.set_listener({
   on_open = function(c) s:ship(c) end,
   on_data = function(c, d)
@@ -492,6 +492,7 @@ ces.run()
   BOOST_CHECK_EQUAL(first.row(4), "HELLO");
   BOOST_CHECK_EQUAL(first.title, "crash");
 
+  BOOST_REQUIRE(waitUntil([&] { return Monitor(dial(pid)).row(6).rfind("tick ", 0) == 0; }));
   const Monitor later(dial(pid));
   BOOST_REQUIRE_MESSAGE(later.error.empty(), later.error);
   BOOST_CHECK((later.kinds == std::vector<int>{1, 3, 2}));

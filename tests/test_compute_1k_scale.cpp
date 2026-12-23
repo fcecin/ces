@@ -24,12 +24,15 @@
 #include <ces/server.h>
 #include <ces/webadmin.h>
 
+#include <boost/asio/post.hpp>
+
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <future>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -107,6 +110,27 @@ struct ScaleServer {
     fc.disconnect();
   }
 };
+
+// RESOLVE gives `state` for the service.
+bool waitState(CesComputeClient& cc, const std::string& target, ServiceRunState state) {
+  return waitUntil([&] {
+    CesComputeClient::ServiceResolveInfo ri;
+    CES_REQUIRE_OK(cc.resolve(target, ri));
+    return ri.state == static_cast<uint8_t>(state);
+  });
+}
+
+// Every worker sent a new report, so it is done with the frames that it got before.
+bool waitReports(ComputeHandler& h, uint64_t workers = 1) {
+  return waitUntil([&h, n = h.testWorkerReports() + 2 * workers] {
+    return h.testWorkerReports() >= n;
+  });
+}
+
+// A program text that waits until the file `gate` is there.
+std::string waitForFile(const std::string& gate) {
+  return "while not ces.file_stat('" + gate + "') do end\n";
+}
 
 }  // namespace
 
@@ -230,7 +254,7 @@ ces.run()
   p.codePath = "/p/sleeper.lua";
   p.initialDeposit = 20'000'000;
   p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::WakeOnCall);
-  p.idleSleepS = 1;
+  p.idleSleepS = 3600;
   p.autoStart = true;
   CesComputeClient::ServiceCreateResult cr;
   CES_REQUIRE_OK(cc.serviceCreate(p, cr));
@@ -244,18 +268,11 @@ ces.run()
                                ces::Bytes(setCmd.begin(), setCmd.end()), rep));
   BOOST_CHECK_EQUAL(std::string(rep.begin(), rep.end()), "staged");
 
-  // Wait for 1-second idle_sleep_s + 1Hz idle check + on_sleep() flush!
-  bool hibernated = false;
-  for (int i = 0; i < 40; ++i) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    CesComputeClient::ServiceResolveInfo ri;
-    CES_REQUIRE_OK(cc.resolve("nap@alice", ri));
-    if (ri.state == static_cast<uint8_t>(ServiceRunState::Hibernated) && ri.pid == 0) {
-      hibernated = true;
-      break;
-    }
-  }
-  BOOST_REQUIRE_MESSAGE(hibernated, "service did not auto-hibernate after idle_sleep_s=1");
+  // The timer of the idle check finds the idle service, and on_sleep() saves.
+  env.server->computeHandler()->testSetIdleCheckEvery(std::chrono::milliseconds(10));
+  env.server->computeHandler()->testMakeIdle(pid1, /*check=*/false);
+  BOOST_REQUIRE(waitInstanceGone(*env.server, pid1));
+  BOOST_CHECK(waitState(cc, "nap@alice", ServiceRunState::Hibernated));
 
   // Measure cold-wake latency into the already-warm cesluaworkerd shard!
   auto t0 = std::chrono::steady_clock::now();
@@ -293,6 +310,8 @@ ces.run()
 
   CesComputeClient cc;
   CES_REQUIRE_OK(cc.connect("127.0.0.1", env.rpcPort, env.alice));
+  ComputeHandler* h = env.server->computeHandler();
+  h->testSetWorkerTimes(std::chrono::milliseconds(10), std::chrono::seconds(5));
 
   for (int i = 0; i < 3; ++i) {
     CesComputeClient::ServiceCreateParams p;
@@ -305,24 +324,16 @@ ces.run()
     CesComputeClient::ServiceCreateResult r;
     CES_REQUIRE_OK(cc.serviceCreate(p, r));
     BOOST_REQUIRE_GT(r.pid, 0u);
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
   }
 
   // Trigger a forced idle check + metrics tick: pool RSS > 1 MiB budget ->
   // l2memBp_ hits 10000 and idle WakeOnCall services are LRU-hibernated!
-  env.server->computeHandler()->testForceIdleCheck();
+  BOOST_REQUIRE(waitReports(*h));
+  h->testForceIdleCheck();
   env.server->runMetricsTickOnce();
   BOOST_CHECK_GE(env.server->getL2memBp(), 9000);
 
-  bool anyHibernated = false;
-  for (int attempt = 0; attempt < 20 && !anyHibernated; ++attempt) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    CesComputeClient::ServiceResolveInfo ri;
-    CES_REQUIRE_OK(cc.resolve("lru0@alice", ri));
-    if (ri.state == static_cast<uint8_t>(ServiceRunState::Hibernated)) {
-      anyHibernated = true;
-    }
-  }
+  const bool anyHibernated = waitState(cc, "lru0@alice", ServiceRunState::Hibernated);
   BOOST_CHECK_MESSAGE(anyHibernated, "oldest WakeOnCall service should be LRU-hibernated under >85% budget pressure");
 
   cc.disconnect();
@@ -409,16 +420,7 @@ ces.run()
   ces::Bytes oomRep;
   (void)cc.callByName("oom@alice", 0, {}, oomRep);
   // oom@alice must be dead (Offline), worker still alive, canary untouched!
-  bool oomDead = false;
-  for (int i = 0; i < 30; ++i) {
-    CesComputeClient::ServiceResolveInfo ri;
-    CES_REQUIRE_OK(cc.resolve("oom@alice", ri));
-    if (ri.state == static_cast<uint8_t>(ServiceRunState::Offline)) {
-      oomDead = true;
-      break;
-    }
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-  }
+  const bool oomDead = waitState(cc, "oom@alice", ServiceRunState::Offline);
   BOOST_CHECK_MESSAGE(oomDead, "OOM-bomb isolate must be killed by isolate_alloc");
   BOOST_CHECK_EQUAL(env.server->computeHandler()->workerProcessCount(), 1u);
   BOOST_CHECK(env.server->computeHandler()->instanceExists(canaryPid));
@@ -433,16 +435,7 @@ ces.run()
                            std::chrono::steady_clock::now() - tSpin0)
                            .count();
   BOOST_CHECK_LT(spinElapsedMs, 1000);
-  bool spinDead = false;
-  for (int i = 0; i < 30; ++i) {
-    CesComputeClient::ServiceResolveInfo ri;
-    CES_REQUIRE_OK(cc.resolve("spin@alice", ri));
-    if (ri.state == static_cast<uint8_t>(ServiceRunState::Offline)) {
-      spinDead = true;
-      break;
-    }
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-  }
+  const bool spinDead = waitState(cc, "spin@alice", ServiceRunState::Offline);
   BOOST_CHECK_MESSAGE(spinDead, "CPU-runaway isolate must be preempted and killed");
   BOOST_CHECK_EQUAL(env.server->computeHandler()->workerProcessCount(), 1u);
 
@@ -471,13 +464,13 @@ BOOST_AUTO_TEST_CASE(ABurstOfLargeCallsGetsBusyAndTheIsolateStays) {
   // So the memos are all there at the same time, at any speed of the network.
   // "held" gives the number of the calls that wait.
   env.uploadFile(env.alice, "/p/burst.lua", R"lua(
-local go, held = false, 0
+local gate, held = ces.chan(), 0
 function on_l2call(memo)
   if memo == "held" then return tostring(held) end
-  if memo == "go" then go = true elseif memo == "wait" then go = false end
+  if memo == "go" then gate:close() elseif memo == "wait" then gate = ces.chan() end
   if #memo > 1000 then
     held = held + 1
-    while not go do ces.sleep(100) end
+    gate:recv(60000)
     held = held - 1
   end
   return tostring(#memo)
@@ -540,7 +533,7 @@ ces.run()
         const int held = rc == CES_OK ? std::atoi(std::string(rep.begin(), rep.end()).c_str()) : 0;
         BOOST_TEST_MESSAGE("held " << held << ", busy " << busy << ", other " << other);
         return held + served + busy + other >= kCallers;
-      }, kTestWaitLimit, std::chrono::milliseconds(250)));
+      }));
       // The sibling answers during the burst, and a small call still fits.
       CES_CHECK_OK(cc.callByName("sibling@alice", 0, {'h', 'i'}, rep));
       BOOST_CHECK_EQUAL(std::string(rep.begin(), rep.end()), "2");
@@ -580,10 +573,17 @@ BOOST_AUTO_TEST_CASE(ABurstOfEmptyYieldingCallsGetsBusyAndTheIsolateStays) {
     cfg.computeWorkerCount = 1;
     cfg.computeMicroMemMax = 256u * 1024u;  // quarter cap = 64 KiB -> ~60 calls fit
   });
+  // Gossip ends the calls that wait, because no more calls fit then.
   env.uploadFile(env.alice, "/p/tinyburst.lua", R"lua(
+local gate = ces.chan()
+function on_gossip()
+  local old = gate
+  gate = ces.chan()
+  old:close()
+end
 function on_l2call(memo)
   if memo == "ping" then return "pong" end
-  ces.sleep(800)
+  gate:recv(60000)
   return "ok"
 end
 ces.run()
@@ -622,6 +622,14 @@ ces.run()
           else if (rc == CES_ERROR_QUEUE_FULL) ++busy;
           else ++other;
         });
+      ComputeHandler* h = env.server->computeHandler();
+      BOOST_CHECK(waitUntil([&] {
+        return h->testRunningCalls(target.pid) + busy + other >= size_t(kCallers);
+      }));
+      runSync(env.server->_rpcTaskIOExecutor(), [&] {
+        const minx::Hash key{};
+        h->deliverGossip(key, key, key, key, nullptr, 0);
+      });
       for (auto& t : threads) t.join();
       BOOST_TEST_MESSAGE("served " << served << ", busy " << busy);
       BOOST_CHECK_GT(served.load(), 0);
@@ -675,6 +683,9 @@ ces.run()
 )lua";
   env.uploadFile(env.alice, "/p/scale1k.lua", code);
 
+  env.server->computeHandler()->testSetWorkerTimes(std::chrono::milliseconds(50),
+                                                   std::chrono::seconds(5));
+
   // Spin up 1,000 concurrent live micro-tier services across 8 parallel client channels!
   auto tStart = std::chrono::steady_clock::now();
   std::atomic<int> failures{0};
@@ -711,8 +722,8 @@ ces.run()
                      .count();
   BOOST_REQUIRE_EQUAL(failures.load(), 0);
 
-  // Let worker stats tick at least once so RSS & pool memory gauges refresh.
-  std::this_thread::sleep_for(std::chrono::milliseconds(600));
+  // The worker reports have the RSS of all the scripts.
+  BOOST_REQUIRE(waitReports(*env.server->computeHandler(), kWorkers));
 
   auto snap = env.server->computeHandler()->snapshot();
   uint32_t wCount = env.server->computeHandler()->workerProcessCount();
@@ -956,16 +967,7 @@ ces.run()
   // F3: spawn-bomb isolate is preempted & killed without hanging the shard!
   ces::Bytes bombRep;
   (void)cc.callByName("abomb@alice", 0, {}, bombRep);
-  bool bombDead = false;
-  for (int i = 0; i < 40; ++i) {
-    CesComputeClient::ServiceResolveInfo ri;
-    CES_REQUIRE_OK(cc.resolve("abomb@alice", ri));
-    if (ri.state == static_cast<uint8_t>(ServiceRunState::Offline)) {
-      bombDead = true;
-      break;
-    }
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-  }
+  const bool bombDead = waitState(cc, "abomb@alice", ServiceRunState::Offline);
   BOOST_CHECK_MESSAGE(bombDead, "spawn-bomb isolate must be killed by per-step CPU/spin guard");
   BOOST_CHECK_EQUAL(env.server->computeHandler()->workerProcessCount(), 1u);
   BOOST_CHECK(env.server->computeHandler()->instanceExists(canaryPid));
@@ -998,6 +1000,8 @@ ces.run()
   CesComputeClient cc;
   CES_REQUIRE_OK(cc.connect("127.0.0.1", env.rpcPort, env.alice));
   CesComputeClient::ServiceCreateParams p;
+  env.server->computeHandler()->testSetWorkerTimes(std::chrono::milliseconds(20),
+                                                   std::chrono::seconds(5));
   p.path = "burn@alice";
   p.codePath = "/p/burn.lua";
   p.initialDeposit = 50'000'000'000;
@@ -1011,8 +1015,8 @@ ces.run()
   env.server->computeHandler()->testForceTick();
   ces::Bytes rep;
   CES_REQUIRE_OK(cc.callByName("burn@alice", 0, {}, rep));
-  // Two reports of the worker later, the last one says that the program is idle.
-  std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+  // The last report says that the program is idle.
+  BOOST_REQUIRE(waitReports(*env.server->computeHandler()));
   CesComputeClient::InstanceInfo info;
   BOOST_REQUIRE(waitUntil([&] {
     CES_REQUIRE_OK(cc.stat(r.pid, info));
@@ -1036,7 +1040,7 @@ BOOST_AUTO_TEST_CASE(AWaitOnAChannelThatNobodyElseHoldsEnds) {
   env.uploadFile(env.alice, "/p/waiter.lua", R"lua(
 function on_l2call(memo)
   if memo == "wait" then
-    local v, e = ces.chan():recv(700)
+    local v, e = ces.chan():recv(300)
     return tostring(v) .. ":" .. tostring(e)
   end
   local n = 0                               -- some full cycles of the collector
@@ -1068,7 +1072,9 @@ ces.run()
     }
     ended = true;
   });
-  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  BOOST_REQUIRE(waitUntil([&] {
+    return env.server->computeHandler()->testRunningCalls(r.pid) == 1;
+  }));
   ces::Bytes rep;
   for (int i = 0; i < 3; ++i) CES_CHECK_OK(cc.callByName("waiter@alice", 0, {}, rep));
   BOOST_CHECK(waitUntil([&] { return ended.load(); }, std::chrono::seconds(5)));
@@ -1117,6 +1123,9 @@ BOOST_AUTO_TEST_CASE(ABusyServerThreadDoesNotEndTheWorkers) {
                  "function on_l2call() return 'ok' end\nces.run()\n");
   CesComputeClient cc;
   CES_REQUIRE_OK(cc.connect("127.0.0.1", env.rpcPort, env.alice));
+  ComputeHandler* h = env.server->computeHandler();
+  h->testSetWorkerTimes(std::chrono::milliseconds(10), std::chrono::seconds(5));
+  h->testSetIdleCheckEvery(std::chrono::milliseconds(50));
   CesComputeClient::ServiceCreateParams p;
   p.path = "calm@alice";
   p.codePath = "/p/calm.lua";
@@ -1126,12 +1135,12 @@ BOOST_AUTO_TEST_CASE(ABusyServerThreadDoesNotEndTheWorkers) {
   CesComputeClient::ServiceCreateResult cr;
   CES_REQUIRE_OK(cc.serviceCreate(p, cr));
 
-  ComputeHandler* h = env.server->computeHandler();
   auto ex = env.server->_rpcTaskIOExecutor();
   BOOST_REQUIRE(h->testInstanceOnWorker(cr.pid));
-  runSync(ex, [&] { h->testSetWorkerStatsTimeout(std::chrono::seconds(2)); });
-  runSync(ex, [] { std::this_thread::sleep_for(std::chrono::seconds(4)); });
-  std::this_thread::sleep_for(std::chrono::milliseconds(1500));   // the check runs
+  runSync(ex, [&] { h->testSetWorkerStatsTimeout(std::chrono::milliseconds(300)); });
+  // The check comes right behind the busy time, before the reports are read.
+  boost::asio::post(ex, [] { std::this_thread::sleep_for(std::chrono::milliseconds(600)); });
+  h->testForceIdleCheck();
 
   BOOST_CHECK(runSync(ex, [&] { return h->instanceExists(cr.pid); }));
   BOOST_CHECK_EQUAL(h->workerProcessCount(), 1u);
@@ -1143,17 +1152,20 @@ BOOST_AUTO_TEST_CASE(ABusyServerThreadDoesNotEndTheWorkers) {
 // Programs that use all their CPU at the top start in a row. The worker still
 // sends its reports, so the watchdog keeps it, and the other service stays.
 BOOST_AUTO_TEST_CASE(ARowOfSlowStartsDoesNotEndTheWorker) {
-  constexpr int kSpins = 4;
+  constexpr int kSpins = 10;
   ScaleServer env([](CesConfig& cfg) {
     cfg.computeMaxInstances = 32;
     cfg.computeWorkerCount = 1;
-    cfg.computeMicroQuantumMs = 250;   // the top of a program can take 1 s
+    cfg.computeMicroQuantumMs = 20;   // the top of a program can take 80 ms
   });
   env.uploadFile(env.alice, "/p/calm.lua",
                  "function on_l2call() return 'ok' end\nces.run()\n");
   env.uploadFile(env.alice, "/p/spin.lua", "while true do end\n");
   CesComputeClient cc;
   CES_REQUIRE_OK(cc.connect("127.0.0.1", env.rpcPort, env.alice));
+  ComputeHandler* h = env.server->computeHandler();
+  h->testSetWorkerTimes(std::chrono::milliseconds(10), std::chrono::seconds(5));
+  h->testSetIdleCheckEvery(std::chrono::milliseconds(50));
   auto make = [&](const std::string& name, const std::string& code, bool start) {
     CesComputeClient::ServiceCreateParams p;
     p.path = name;
@@ -1172,20 +1184,19 @@ BOOST_AUTO_TEST_CASE(ARowOfSlowStartsDoesNotEndTheWorker) {
     spins.push_back("/h/" + env.alice.getPublicKeyHexStr() + "/spin" + std::to_string(i));
   }
 
-  ComputeHandler* h = env.server->computeHandler();
   auto ex = env.server->_rpcTaskIOExecutor();
   BOOST_REQUIRE(h->testInstanceOnWorker(calm));
   auto ended = std::make_shared<std::atomic<int>>(0);
   // One task, so all the starts are in the socket before the worker is done with
   // the first one.
   runSync(ex, [&] {
-    h->testSetWorkerStatsTimeout(std::chrono::seconds(2));
+    h->testSetWorkerStatsTimeout(std::chrono::milliseconds(400));
     for (const auto& path : spins)
       h->ensureServiceRunning(path, /*autoWake=*/false,
                               [ended](uint8_t, uint64_t) { ++*ended; });
   });
-  BOOST_REQUIRE(waitUntil([&] { return *ended == kSpins; }, std::chrono::seconds(30)));
-  std::this_thread::sleep_for(std::chrono::milliseconds(1500));   // the check runs each second
+  BOOST_REQUIRE(waitUntil([&] { return *ended == kSpins; }));
+  h->testForceIdleCheck();
 
   BOOST_CHECK(runSync(ex, [&] { return h->instanceExists(calm); }));
   BOOST_CHECK_EQUAL(h->workerProcessCount(), 1u);
@@ -1200,14 +1211,17 @@ BOOST_AUTO_TEST_CASE(ARowOfSlowStartsDoesNotEndTheWorker) {
 BOOST_AUTO_TEST_CASE(RepliesDoNotPileUpInTheWorker) {
   ScaleServer env([](CesConfig& cfg) { cfg.computeWorkerCount = 1; });
   env.uploadFile(env.alice, "/p/greedy.lua", R"lua(
-local got, timers = 0, {}
+local got, timers, all = 0, {}, ces.chan()
 function on_l2call(memo)
-  if memo == "got" then return tostring(got) end
+  if memo == "all" then return tostring(all:recv(600000)) end
   ces.kv:put("k", string.rep("x", 1048576), 1000)
   for _ = 1, 150 do
     ces.spawn(function()
       if #(ces.kv:get("k") or "") == 1048576 then got = got + 1 end
-      if got == 150 then for _, t in ipairs(timers) do ces.cancel(t) end end
+      if got == 150 then
+        for _, t in ipairs(timers) do ces.cancel(t) end
+        all:send(got)
+      end
     end)
   end
   -- The last task, so all the requests are out when the timers start.
@@ -1223,8 +1237,11 @@ function on_l2call(memo)
 end
 ces.run()
 )lua");
-  CesComputeClient cc;
+  CesComputeClient cc, asker;
   CES_REQUIRE_OK(cc.connect("127.0.0.1", env.rpcPort, env.alice));
+  CES_REQUIRE_OK(asker.connect("127.0.0.1", env.rpcPort, env.visitor));
+  env.server->computeHandler()->testSetWorkerTimes(std::chrono::milliseconds(20),
+                                                   std::chrono::seconds(5));
   CesComputeClient::ServiceCreateParams p;
   p.path = "greedy@alice";
   p.codePath = "/p/greedy.lua";
@@ -1238,18 +1255,19 @@ ces.run()
   ces::Bytes rep;
   CES_REQUIRE_OK(cc.callByName("greedy@alice", 0, {'g', 'o'}, rep));
   BOOST_REQUIRE_EQUAL(std::string(rep.begin(), rep.end()), "started");
+  auto all = std::async(std::launch::async, [&] {
+    ces::Bytes r;
+    asker.callByName("greedy@alice", 0, {'a', 'l', 'l'}, r);
+    return std::string(r.begin(), r.end());
+  });
   uint64_t peak = 0;
-  const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(4);
-  while (std::chrono::steady_clock::now() < end) {
-    peak = std::max(peak, env.server->computeHandler()->totalWorkerRssBytes());
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-  }
-  // REQUIRE: before the fix the program never answers the next call.
-  BOOST_REQUIRE_LT(peak, 80ull * 1024 * 1024);
-  BOOST_CHECK(waitUntil([&] {
-    CES_REQUIRE_OK(cc.callByName("greedy@alice", 0, {'g', 'o', 't'}, rep));
-    return std::string(rep.begin(), rep.end()) == "150";
-  }, kTestWaitLimit, std::chrono::milliseconds(200)));
+  if (!waitUntil([&] {
+        peak = std::max(peak, env.server->computeHandler()->totalWorkerRssBytes());
+        return all.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+      }))
+    asker.cancel();
+  BOOST_CHECK_EQUAL(all.get(), "150");
+  BOOST_CHECK_LT(peak, 80ull * 1024 * 1024);
   cc.disconnect();
 }
 
@@ -1367,14 +1385,22 @@ ces.run()
 
   for (const std::string memo : {"find", "insert", "loop", "number", "sort"}) {
     BOOST_TEST_CONTEXT(memo) {
+      std::atomic<bool> ended{false};
       std::thread caller([&] {
         CesComputeClient c;
-        if (c.connect("127.0.0.1", env.rpcPort, env.visitor) != CES_OK) return;
-        ces::Bytes r;
-        (void)c.callByName("long@alice", 0, ces::Bytes(memo.begin(), memo.end()), r);
-        c.disconnect();
+        if (c.connect("127.0.0.1", env.rpcPort, env.visitor) == CES_OK) {
+          ces::Bytes r;
+          (void)c.callByName("long@alice", 0, ces::Bytes(memo.begin(), memo.end()), r);
+          c.disconnect();
+        }
+        ended = true;
       });
-      std::this_thread::sleep_for(std::chrono::milliseconds(300));
+      // The worker has the start of the long call before the call of the other one.
+      BOOST_CHECK(waitUntil([&] {
+        CesComputeClient::ServiceResolveInfo ri;
+        CES_CHECK_OK(cc.resolve("long@alice", ri));
+        return ended || env.server->computeHandler()->testRunningCalls(ri.pid) == 1;
+      }));
       const auto t0 = std::chrono::steady_clock::now();
       const uint8_t rc = cc.callByName("calm@alice", 0, {}, rep);
       const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -1647,7 +1673,7 @@ function on_l2call()
   local reply = ces.think("hi", function()
     n = n + 1
     local t = ces.now()
-    while ces.now() - t < 30000 do end        -- 30 ms for each piece
+    while ces.now() - t < 10000 do end        -- 10 ms for each piece
   end)
   return n .. ":" .. #(reply or "")
 end
@@ -1687,11 +1713,10 @@ ces.run()
     slowest = std::max<long long>(slowest,
         std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - t0).count());
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
   }
   caller.join();
   BOOST_CHECK_EQUAL(told, "100:100");
-  BOOST_CHECK_LT(slowest, 1500);
+  BOOST_CHECK_LT(slowest, 600);
   cc.disconnect();
 }
 
@@ -1733,10 +1758,12 @@ BOOST_AUTO_TEST_CASE(AStartThatLoadsForLongWorks) {
     cfg.computeMaxInstances = 8;
     cfg.computeWorkerCount = 1;
   });
-  // The sleeps stand for host calls that read the data.
+  ComputeHandler* h = env.server->computeHandler();
+  h->testSetWorkerTimes(std::chrono::milliseconds(500), std::chrono::milliseconds(100));
+  const std::string gate = "/p/data";
   env.uploadFile(env.alice, "/p/loads.lua",
-                 "function on_l2call() return 'ready' end\nces.sleep(6000)\nces.run()\n");
-  env.uploadFile(env.alice, "/p/late.lua", "ces.sleep(5600)\nerror('late')\n");
+                 "function on_l2call() return 'ready' end\n" + waitForFile(gate) + "ces.run()\n");
+  env.uploadFile(env.alice, "/p/late.lua", waitForFile(gate) + "error('late')\n");
   env.uploadFile(env.alice, "/p/done.lua", "ces.kv:put('did', 'it', 100000)\nces.exit()\n");
   env.uploadFile(env.alice, "/p/norun.lua", "ces.spawn(function() end)\n");
   CesComputeClient cc;
@@ -1754,19 +1781,21 @@ BOOST_AUTO_TEST_CASE(AStartThatLoadsForLongWorks) {
   CesComputeClient::ServiceCreateResult loads, late;
   CES_REQUIRE_OK(make(cc, "loads", ServiceWakePolicy::WakeOnCall, false, loads));
 
-  uint8_t lateRc = CES_ERROR_INTERNAL;
-  std::thread other([&] {
+  auto ready = std::async(std::launch::async, [&] {
     CesComputeClient c;
-    if (c.connect("127.0.0.1", env.rpcPort, env.alice) != CES_OK) return;
-    lateRc = make(c, "late", ServiceWakePolicy::Manual, true, late);
+    ces::Bytes rep;
+    CES_CHECK_OK(c.connect("127.0.0.1", env.rpcPort, env.visitor));
+    CES_CHECK_OK(c.callByName("loads@alice", 0, {}, rep));
     c.disconnect();
+    return std::string(rep.begin(), rep.end());
   });
-  ces::Bytes rep;
-  CES_CHECK_OK(cc.callByName("loads@alice", 0, {}, rep));
-  BOOST_CHECK_EQUAL(std::string(rep.begin(), rep.end()), "ready");
-  other.join();
-  CES_CHECK_OK(lateRc);
-  BOOST_CHECK_GT(late.pid, 0u);
+  BOOST_REQUIRE(waitState(cc, "loads@alice", ServiceRunState::Online));
+  // The start of "late" ends while both programs still load.
+  CES_REQUIRE_OK(make(cc, "late", ServiceWakePolicy::Manual, true, late));
+  BOOST_CHECK(runSync(env.server->_rpcTaskIOExecutor(),
+                      [&] { return h->instanceExists(late.pid); }));
+  env.uploadFile(env.alice, gate, "x");
+  BOOST_CHECK_EQUAL(ready.get(), "ready");
   BOOST_CHECK(waitInstanceGone(*env.server, late.pid));
 
   for (const std::string name : {"done", "norun"}) {
@@ -1787,11 +1816,10 @@ BOOST_AUTO_TEST_CASE(ACallDuringOnSleepWakesTheServiceAgain) {
     cfg.computeMaxInstances = 4;
     cfg.computeWorkerCount = 1;
   });
-  env.uploadFile(env.alice, "/p/slowsleep.lua", R"lua(
-function on_l2call() return "awake" end
-function on_sleep() ces.sleep(120) end
-ces.run()
-)lua");
+  const std::string gate = "/p/gate";
+  env.uploadFile(env.alice, "/p/slowsleep.lua",
+                 "function on_l2call() return 'awake' end\nfunction on_sleep()\n" +
+                     waitForFile(gate) + "end\nces.run()\n");
 
   CesComputeClient cc;
   CES_REQUIRE_OK(cc.connect("127.0.0.1", env.rpcPort, env.alice));
@@ -1800,7 +1828,7 @@ ces.run()
   p.codePath = "/p/slowsleep.lua";
   p.initialDeposit = 20'000'000;
   p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::WakeOnCall);
-  p.idleSleepS = 1;
+  p.idleSleepS = 3600;
   p.autoStart = true;
   CesComputeClient::ServiceCreateResult cr;
   CES_REQUIRE_OK(cc.serviceCreate(p, cr));
@@ -1808,17 +1836,21 @@ ces.run()
   BOOST_REQUIRE(h->testInstanceOnWorker(cr.pid));
 
   // RESOLVE says "hibernated" from the start of the drain on.
+  h->testMakeIdle(cr.pid);
   CesComputeClient::ServiceResolveInfo ri;
-  BOOST_REQUIRE(waitUntil([&] {
-    return cc.resolve("doze@alice", ri) == CES_OK &&
-           ri.state == static_cast<uint8_t>(ServiceRunState::Hibernated);
-  }));
+  CES_REQUIRE_OK(cc.resolve("doze@alice", ri));
+  BOOST_CHECK_EQUAL(ri.state, static_cast<uint8_t>(ServiceRunState::Hibernated));
   BOOST_CHECK_EQUAL(runSync(env.server->_rpcTaskIOExecutor(),
                             [&] { return h->openConnection(cr.pid, {}); }), 0u);
 
-  ces::Bytes rep;
-  CES_CHECK_OK(cc.callByName("doze@alice", 0, {}, rep));
-  BOOST_CHECK_EQUAL(std::string(rep.begin(), rep.end()), "awake");
+  auto woken = std::async(std::launch::async, [&] {
+    ces::Bytes rep;
+    CES_CHECK_OK(cc.callByName("doze@alice", 0, {}, rep));
+    return std::string(rep.begin(), rep.end());
+  });
+  BOOST_CHECK(waitUntil([&] { return h->testWaitingStarts() == 1; }));
+  env.uploadFile(env.alice, gate, "x");
+  BOOST_CHECK_EQUAL(woken.get(), "awake");
   CES_REQUIRE_OK(cc.resolve("doze@alice", ri));
   BOOST_CHECK_EQUAL(ri.state, static_cast<uint8_t>(ServiceRunState::Online));
   BOOST_CHECK_NE(ri.pid, cr.pid);
@@ -1832,11 +1864,9 @@ BOOST_AUTO_TEST_CASE(ACallDuringTheStartWaitsForTheProgram) {
     cfg.computeMaxInstances = 4;
     cfg.computeWorkerCount = 1;
   });
-  env.uploadFile(env.alice, "/p/slowstart.lua", R"lua(
-ces.sleep(400)   -- stands for a program that loads something first
-function on_l2call() return "ready" end
-ces.run()
-)lua");
+  const std::string gate = "/p/data";
+  env.uploadFile(env.alice, "/p/slowstart.lua",
+                 waitForFile(gate) + "function on_l2call() return 'ready' end\nces.run()\n");
 
   CesComputeClient cc, vc;
   CES_REQUIRE_OK(cc.connect("127.0.0.1", env.rpcPort, env.alice));
@@ -1846,25 +1876,21 @@ ces.run()
   p.codePath = "/p/slowstart.lua";
   p.initialDeposit = 20'000'000;
   p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::WakeOnCall);
-  p.autoStart = true;
+  p.autoStart = false;
   CesComputeClient::ServiceCreateResult cr;
-  CES_REQUIRE_OK(cc.serviceCreate(p, cr));   // the worker process is up now
-  bool wasRunning = false;
-  CES_REQUIRE_OK(cc.serviceStop("slow@alice", wasRunning));
-  BOOST_REQUIRE(waitInstanceGone(*env.server, cr.pid));
+  CES_REQUIRE_OK(cc.serviceCreate(p, cr));
 
-  uint8_t rc1 = CES_ERROR_INTERNAL;
-  ces::Bytes rep1;
+  uint8_t rc1 = CES_ERROR_INTERNAL, rc2 = CES_ERROR_INTERNAL;
+  ces::Bytes rep1, rep2;
   std::thread first([&] { rc1 = cc.callByName("slow@alice", 0, {}, rep1); });
-  CesComputeClient::ServiceResolveInfo ri;
-  const bool online = waitUntil([&] {
-    return vc.resolve("slow@alice", ri) == CES_OK &&
-           ri.state == static_cast<uint8_t>(ServiceRunState::Online);
-  });
-  ces::Bytes rep2;
-  const uint8_t rc2 = vc.callByName("slow@alice", 1000, {}, rep2);
+  const bool online = waitState(vc, "slow@alice", ServiceRunState::Online);
+  std::thread second([&] { rc2 = vc.callByName("slow@alice", 1000, {}, rep2); });
+  const bool sent = waitUntil([&] { return env.server->computeHandler()->testOpenCalls() == 1; });
+  env.uploadFile(env.alice, gate, "x");
   first.join();
-  BOOST_REQUIRE(online);
+  second.join();
+  BOOST_CHECK(online);
+  BOOST_CHECK(sent);
   CES_CHECK_OK(rc1);
   CES_CHECK_OK(rc2);
   BOOST_CHECK_EQUAL(std::string(rep2.begin(), rep2.end()), "ready");
@@ -1880,10 +1906,11 @@ BOOST_AUTO_TEST_CASE(ALongCallKeepsAServiceAwake) {
     cfg.computeWorkerCount = 1;
   });
   env.uploadFile(env.alice, "/p/job.lua", R"lua(
-local done = 0
+local done, go = 0, ces.chan()
+function on_gossip() go:send(1) end
 function on_l2call(memo)
   if memo == "done?" then return tostring(done) end
-  ces.sleep(5000)
+  go:recv(60000)
   done = done + 1
   return "ok"
 end
@@ -1896,7 +1923,7 @@ ces.run()
   p.path = "job@alice";
   p.codePath = "/p/job.lua";
   p.initialDeposit = 50'000'000;
-  p.idleSleepS = 3;            // shorter than the job
+  p.idleSleepS = 3600;
   p.autoStart = true;
   CesComputeClient::ServiceCreateResult r;
   CES_REQUIRE_OK(cc.serviceCreate(p, r));
@@ -1908,23 +1935,42 @@ ces.run()
     return std::string(rep.begin(), rep.end());
   };
 
-  // The caller waits for the answer. The idle check runs each second.
-  ces::Bytes rep;
-  CES_REQUIRE_OK(cc.callByName("job@alice", 0, work, rep));
-  std::this_thread::sleep_for(std::chrono::milliseconds(1600));
-  BOOST_CHECK_EQUAL(done(), "1");
+  // The job takes longer than the idle time, and gossip ends it. A check while it runs
+  // and one right after its end leave the service as it is.
+  ComputeHandler* h = env.server->computeHandler();
+  auto running = [&] { return h->testRunningCalls(r.pid); };
+  auto endTheJob = [&] {
+    h->testMakeIdle(r.pid);
+    runSync(env.server->_rpcTaskIOExecutor(), [&] {
+      const minx::Hash key{};
+      h->deliverGossip(key, key, key, key, nullptr, 0);
+    });
+    BOOST_CHECK(waitUntil([&] { return running() == 0; }));
+    h->testForceIdleCheck();
+  };
 
-  // The caller hangs up after one second. The program goes on with the job.
+  // The caller waits for the answer.
   CesComputeClient leaver;
   CES_REQUIRE_OK(leaver.connect("127.0.0.1", env.rpcPort, env.visitor));
-  std::thread t([&] {
-    ces::Bytes none;
-    leaver.callByName("job@alice", 1000, work, none);
-  });
-  std::this_thread::sleep_for(std::chrono::seconds(1));
+  auto job = [&] {
+    return std::async(std::launch::async, [&] {
+      ces::Bytes rep;
+      return leaver.callByName("job@alice", 1000, work, rep);
+    });
+  };
+  auto answered = job();
+  BOOST_REQUIRE(waitUntil([&] { return running() == 1; }));
+  endTheJob();
+  CES_CHECK_OK(answered.get());
+  BOOST_CHECK_EQUAL(done(), "1");
+
+  // The caller hangs up. The program goes on with the job.
+  auto left = job();
+  BOOST_REQUIRE(waitUntil([&] { return running() == 1; }));
   leaver.cancel();
-  t.join();
-  std::this_thread::sleep_for(std::chrono::milliseconds(4800));
+  left.wait();
+  BOOST_REQUIRE(waitUntil([&] { return h->testOpenCalls() == 0; }));
+  endTheJob();
   BOOST_CHECK_EQUAL(done(), "2");
   leaver.disconnect();
   cc.disconnect();
@@ -2021,7 +2067,7 @@ end
 function on_sleep()
   if not dirty then return end
   ces.kv:put("a", "first", 100000)
-  ces.sleep(800)
+  ces.sleep(300)      -- the old limit was 250 ms
   ces.kv:put("b", "last", 100000)
 end
 ces.run()
@@ -2033,12 +2079,13 @@ ces.run()
   p.codePath = "/p/saver.lua";
   p.initialDeposit = 20'000'000;
   p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::WakeOnCall);
-  p.idleSleepS = 1;
+  p.idleSleepS = 3600;
   p.autoStart = true;
   CesComputeClient::ServiceCreateResult cr;
   CES_REQUIRE_OK(cc.serviceCreate(p, cr));
   ces::Bytes rep;
   CES_REQUIRE_OK(cc.callByName("saver@alice", 0, {'s', 'e', 't'}, rep));
+  env.server->computeHandler()->testMakeIdle(cr.pid);
   BOOST_REQUIRE(waitInstanceGone(*env.server, cr.pid));   // the hook is done or cut
   CES_REQUIRE_OK(cc.callByName("saver@alice", 0, {'g', 'e', 't'}, rep));
   BOOST_CHECK_EQUAL(std::string(rep.begin(), rep.end()), "first:last");
@@ -2076,6 +2123,7 @@ ces.run()
   const minx::Hash key{};
   ces::Bytes msg(1024, 'x');
   uint32_t n = 0;
+  ces::Bytes rep;
   for (int batch = 0; batch < 40; ++batch) {
     runSync(env.server->_rpcTaskIOExecutor(), [&] {
       for (int i = 0; i < 100; ++i, ++n) {
@@ -2083,10 +2131,9 @@ ces.run()
         h->deliverGossip(key, key, key, key, msg.data(), msg.size());
       }
     });
-    std::this_thread::sleep_for(std::chrono::milliseconds(5));   // the worker takes them
+    // The answer comes after the worker took them.
+    CES_REQUIRE_OK(cc.callByName("ears@alice", 0, {}, rep));
   }
-  ces::Bytes rep;
-  CES_REQUIRE_OK(cc.callByName("ears@alice", 0, {}, rep));
   const int got = std::atoi(std::string(rep.begin(), rep.end()).c_str());
   BOOST_CHECK_GT(got, 0);
   BOOST_CHECK_LE(got, 64);
@@ -2163,7 +2210,10 @@ ces.run()
 // A service with more work in line than one turn of CPU is busy, and no runaway.
 // Each caller waits and gets the answer.
 BOOST_AUTO_TEST_CASE(AQueueOfWorkDoesNotEndAService) {
-  ScaleServer env([](CesConfig& cfg) { cfg.computeWorkerCount = 1; });
+  ScaleServer env([](CesConfig& cfg) {
+    cfg.computeWorkerCount = 1;
+    cfg.computeMicroQuantumMs = 25;
+  });
   env.uploadFile(env.alice, "/p/busy.lua", R"lua(
 local function work(ms)
   local t = ces.now()
@@ -2171,9 +2221,9 @@ local function work(ms)
 end
 function on_l2call(memo)
   if memo == "short" then
-    work(20)
-  else                                        -- a long job, in parts of 35 ms
-    for _ = 1, 15 do work(35) ces.sleep(0) end
+    work(10)
+  else                                        -- a long job, in parts of 17 ms
+    for _ = 1, 10 do work(17) ces.sleep(0) end
   end
   return "done"
 end
@@ -2191,7 +2241,7 @@ ces.run()
   CES_REQUIRE_OK(cc.serviceCreate(p, r));
   BOOST_REQUIRE(env.server->computeHandler()->testInstanceOnWorker(r.pid));
 
-  const std::pair<std::string, size_t> rounds[] = {{"short", 60}, {"long", 4}};
+  const std::pair<std::string, size_t> rounds[] = {{"short", 40}, {"long", 4}};
   for (const auto& [memo, callers] : rounds) {
     BOOST_TEST_CONTEXT(memo) {
       std::vector<std::unique_ptr<CesComputeClient>> clients;
@@ -2297,14 +2347,21 @@ BOOST_AUTO_TEST_CASE(ASlowCompileDoesNotStopTheWorker) {
   BOOST_REQUIRE(env.server->computeHandler()->testInstanceOnWorker(calmPid));
 
   std::atomic<uint8_t> startRc{CES_OK};
+  std::atomic<bool> ended{false};
   std::thread starter([&] {
     CesComputeClient c;
-    if (c.connect("127.0.0.1", env.rpcPort, env.alice) != CES_OK) return;
-    uint64_t pid = 0, at = 0;
-    startRc = c.serviceStart("chain@alice", pid, at);
-    c.disconnect();
+    if (c.connect("127.0.0.1", env.rpcPort, env.alice) == CES_OK) {
+      uint64_t pid = 0, at = 0;
+      startRc = c.serviceStart("chain@alice", pid, at);
+      c.disconnect();
+    }
+    ended = true;
   });
-  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  BOOST_CHECK(waitUntil([&] {
+    CesComputeClient::ServiceResolveInfo ri;
+    CES_CHECK_OK(cc.resolve("chain@alice", ri));
+    return ended || ri.pid != 0;
+  }));
   const auto t0 = std::chrono::steady_clock::now();
   ces::Bytes rep;
   const uint8_t rc = cc.callByName("calm@alice", 0, {}, rep);
@@ -2324,15 +2381,15 @@ BOOST_AUTO_TEST_CASE(LargeSavesAtTheSameMomentAllArrive) {
   ScaleServer env([](CesConfig& cfg) { cfg.computeWorkerCount = 1; });
   env.uploadFile(env.alice, "/p/saver.lua", R"lua(
 function on_l2call()
-  local v, done, bad = string.rep("x", 900000), 0, {}
+  local v, done, bad = string.rep("x", 900000), ces.chan(), {}
   for i = 1, 3 do
     ces.spawn(function()
       local ok, err = ces.kv:put("k" .. i, v, 1000)
       if not ok then bad[#bad + 1] = tostring(err) end
-      done = done + 1
+      done:send(i)
     end)
   end
-  while done < 3 do ces.sleep(5) end
+  for _ = 1, 3 do done:recv(60000) end
   return #bad == 0 and "all saved" or table.concat(bad, ",")
 end
 ces.run()
