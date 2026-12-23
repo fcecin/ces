@@ -370,6 +370,41 @@ BOOST_FIXTURE_TEST_CASE(VmBuyAssetNearCapSellerNoBurn, OverflowFixture) {
                  ces::BALANCE_MAX - static_cast<int64_t>(maxPrice));
 }
 
+// Without an account of the seller, nobody would get the price. So the buyer keeps
+// the credits, on the wire and in a program.
+BOOST_FIXTURE_TEST_CASE(APurchaseNeedsTheAccountOfTheSeller, OverflowFixture) {
+  KeyPair seller, buyer;
+  const minx::Hash sk = seller.getPublicKeyAsHash(), bk = buyer.getPublicKeyAsHash();
+  const HashPrefix sellerPfx = Account::getMapKey(sk), buyerPfx = Account::getMapKey(bk);
+  fund(sk, 1000);
+  fund(bk, 1'000'000'000);
+  minx::Hash aid, progId;
+  aid.fill(0xC6);
+  progId.fill(0xC7);
+  CES_REQUIRE_OK(server->createAsset(sk, sellerPfx, aid, AssetData{}, /*days=*/10, 0));
+  CES_REQUIRE_OK(server->updateAssetMeta(sk, aid, sellerPfx, /*price=*/1, 0));
+  CES_REQUIRE_OK(server->createAsset(bk, buyerPfx, progId,
+                                     buildBuyProgram(aid, ces::PRICE_UNIT), /*days=*/100, 0));
+  server->_burn(sk, ces::BALANCE_MAX);   // the account of the seller ends
+  server->_drainLogic();
+  BOOST_REQUIRE(!server->_accountExists(sk));
+
+  CES_CHECK_RC_EQ(server->buyAsset(bk, aid, ces::PRICE_UNIT, 0), CES_ERROR_TARGET_NOT_FOUND);
+  BOOST_CHECK_EQUAL(bal(bk), 1'000'000'000);
+
+  server->_executeScheduledRunSync(buyerPfx, progId, 10'000'000,
+                                   std::numeric_limits<uint64_t>::max(), {});
+  server->_drainLogic();
+  BOOST_CHECK(server->_adminQueryAsset(aid).owner == sellerPfx);
+  BOOST_CHECK_GE(bal(bk), 1'000'000'000 - 10'000'000);   // only gas
+  BOOST_CHECK_EQUAL(circ(), bal(bk));
+
+  // The seller has an account again, and the sale works.
+  fund(sk, 1);
+  CES_CHECK_OK(server->buyAsset(bk, aid, ces::PRICE_UNIT, 0));
+  BOOST_CHECK_EQUAL(bal(sk), 1 + static_cast<int64_t>(ces::PRICE_UNIT));
+}
+
 // A transfer to a new account can move the accounts in the map. Its payer pays.
 BOOST_FIXTURE_TEST_CASE(ATransferThatGrowsTheTable, OverflowFixture) {
   KeyPair payer;

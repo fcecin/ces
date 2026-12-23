@@ -890,13 +890,13 @@ public:
     uint64_t realPrice = storedToRealPrice(storedPrice);
     if (realPrice > maxPrice) return CES_ERROR_INSUFFICIENT_PAYMENT;
     HashPrefix sellerId = it->second.getOwnerId();
+    // With no account of the seller, nobody would get the price.
+    auto sellerIt = server_.accounts_->find(sellerId);
+    if (sellerIt == server_.accounts_->end()) return CES_ERROR_TARGET_NOT_FOUND;
     if (uint8_t rc = checkCredit(sellerId, realPrice); rc != CES_OK) return rc;
     if (uint8_t rc = debitCaller(realPrice); rc != CES_OK) return rc;
-    auto sellerIt = server_.accounts_->find(sellerId);
-    if (sellerIt != server_.accounts_->end()) {
-      maybeSaveAccount(sellerId);
-      creditAccount(sellerIt->second, realPrice);
-    }
+    maybeSaveAccount(sellerId);
+    creditAccount(sellerIt->second, realPrice);
     maybeSaveAsset(key);
     setAssetOwner(it->second, caller_);
     it->second.setPrice(0);
@@ -3395,22 +3395,21 @@ uint8_t CesServer::buyAsset(const minx::Hash& originKey,
   if (rc != CES_OK)
     return rc;
 
-  // Reject before debiting the buyer if the seller can't hold the price, so a
-  // purchase never destroys credits by saturating.
+  // Reject before debiting the buyer if the seller has no account or can't hold
+  // the price, so a purchase never destroys credits.
   ActiveAccount seller = accounts_.get(asset.getOwnerId());
-  if (seller.exists()) {
-    if (uint8_t crc = creditError(seller.balance(), price); crc != CES_OK) {
-      buyer.chargeError(errFee);
-      LOGDEBUG << "buyAsset: the seller cannot take the price" << VAR(int(crc));
-      return crc;
-    }
+  uint8_t crc = CES_ERROR_TARGET_NOT_FOUND;
+  if (seller.exists())
+    crc = creditError(seller.balance(), price);
+  if (crc != CES_OK) {
+    buyer.chargeError(errFee);
+    LOGDEBUG << "buyAsset: the seller cannot take the price" << VAR(int(crc));
+    return crc;
   }
 
   uint64_t totalCost = price + buyFee;
   buyer.debit(totalCost);
-  if (seller.exists()) {
-    seller.credit(price);
-  }
+  seller.credit(price);
   accounts_.checkFlush();
 
   asset.transferOwnership(Account::getMapKey(originKey));
