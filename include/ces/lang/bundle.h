@@ -55,8 +55,8 @@ struct CesBundle {
 // one block (<= 210 bytes, compiled with codeBase 0) becomes a boot-only
 // bundle; anything larger must have been compiled with codeBase 210 (the
 // compiled length is identical for any base, so the size check is stable
-// across the recompile). Throws CesBundleError if the body exceeds the
-// 8 KB code space minus the boot block.
+// across the recompile). Throws CesBundleError if the body needs more than the
+// 38 blocks that fit behind the boot block (7980 bytes).
 CesBundle bundleProgram(const ces::Bytes& body, std::string_view salt = {});
 
 } // namespace ces

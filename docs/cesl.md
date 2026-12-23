@@ -419,7 +419,7 @@ content and run it (`cesh asset create NAME --hexcontent HEX --days N`,
 `--allowance`, cesh lets a program of your own take any amount, and a program
 of another account nothing.
 
-A larger program (up to 8 KB) deploys as a **bundle**: the body is
+A larger program (up to 7980 bytes) deploys as a **bundle**: the body is
 split into 210-byte chunk assets which `SYS_LOAD_CODE` reassembles
 contiguously at run time; chunk keys live in a chain of key-table
 assets; a boot-loader asset holds one root key, loads everything, and
@@ -497,6 +497,7 @@ nonzero rolled back. Compile-time errors from cesc carry `line N:` positions.
 |---|---|
 | code space | 8192 bytes (one 210-byte boot block + loaded chunks) |
 | single-asset program | 210 bytes |
+| bundled program | 7980 bytes (38 blocks behind the boot block) |
 | data cells | 1024 x 8 bytes (io[0..1023]) |
 | program-usable scratch | cells 16..751 |
 | input / output | 1024 bytes each |

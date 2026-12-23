@@ -11,8 +11,10 @@
 #include <ces/cesvm.h>
 #include <ces/lang/bundle.h>
 #include <ces/lang/cesl.h>
+#include <ces/util/vmprogram.h>
 
 #include <cstdint>
+#include <map>
 #include <string>
 
 using namespace ces;
@@ -105,6 +107,42 @@ BOOST_AUTO_TEST_CASE(BundleShapeAndDeterminism) {
   // Body too large for the code space behind the boot block.
   ces::Bytes huge(CESVM_MAX_CODE - 210 + 1, OP_NOP);
   BOOST_CHECK_THROW(bundleProgram(huge), CesBundleError);
+}
+
+// The VM loads full blocks only, and 38 of them fit behind the boot block. A
+// program of that size runs, and one more byte is refused before the deploy.
+BOOST_AUTO_TEST_CASE(TheLargestProgramRuns) {
+  VmProgram p;
+  p.setOutput(Imm(7), 8).term();
+  const ces::Bytes tail = p.buildBytes();
+  ces::Bytes body(38 * 210 - tail.size(), OP_NOP);
+  body.insert(body.end(), tail.begin(), tail.end());
+  const CesBundle b = bundleProgram(body);
+  BOOST_REQUIRE_EQUAL(b.chunks.size(), 38u);
+
+  struct BlockHost : CesVMHost {
+    std::map<minx::Hash, AssetData> blocks;
+    bool readAsset(const minx::Hash& key, HashPrefix&, AssetData& content,
+                   uint16_t&, uint32_t&) override {
+      const auto it = blocks.find(key);
+      if (it == blocks.end()) return false;
+      content = it->second;
+      return true;
+    }
+  } host;
+  for (size_t i = 0; i < b.chunks.size(); ++i)
+    host.blocks[b.chunkKeys[i]] = b.chunks[i];
+  for (size_t i = 0; i < b.tables.size(); ++i)
+    host.blocks[b.tableKeys[i]] = b.tables[i];
+
+  CesVM vm;
+  const ces::Bytes boot(b.boot.begin(), b.boot.end());
+  const auto r = vm.execute(boot, host, 10'000'000);
+  BOOST_CHECK_EQUAL(r.error, static_cast<uint64_t>(CESVM_OK));
+  BOOST_CHECK_EQUAL(outU64(r.output), 7u);
+
+  body.push_back(OP_NOP);
+  BOOST_CHECK_THROW(bundleProgram(body), CesBundleError);
 }
 
 // The money test: a >1KB cesl program deployed as real ledger assets

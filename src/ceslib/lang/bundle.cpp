@@ -14,6 +14,9 @@ namespace {
 constexpr uint64_t kBodyBase = CESVM_CODE_BLOCK;  // loader pads to 210
 constexpr size_t kKeysPerTable = 5;
 constexpr uint64_t kNextKeyCell = kKeysPerTable * 4;  // cell 20 in the table
+// SYS_LOAD_CODE takes full blocks only, also for the last bytes of the body.
+constexpr size_t kMaxBody =
+  (CESVM_MAX_CODE - kBodyBase) / CESVM_CODE_BLOCK * CESVM_CODE_BLOCK;
 
 minx::Hash bundleKey(const char* tag, std::string_view salt, uint32_t idx,
                      const ces::Bytes& body) {
@@ -93,11 +96,11 @@ CesBundle bundleProgram(const ces::Bytes& body, std::string_view salt) {
     std::memcpy(b.boot.data(), body.data(), body.size());
     return b;
   }
-  if (body.size() > CESVM_MAX_CODE - kBodyBase) {
+  if (body.size() > kMaxBody) {
     throw CesBundleError(
       "bundle: body is " + std::to_string(body.size()) +
       " bytes, exceeds the code space behind the boot block (" +
-      std::to_string(CESVM_MAX_CODE - kBodyBase) + ")");
+      std::to_string(kMaxBody) + ")");
   }
 
   const size_t blockSize = AssetData{}.size();
