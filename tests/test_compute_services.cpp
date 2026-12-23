@@ -4246,4 +4246,36 @@ ces.run()
   cc.disconnect();
 }
 
+// On a full disk a WRITE can change the bytes of a file and not its sidecar. The pin is
+// for the bytes that run.
+BOOST_AUTO_TEST_CASE(ThePinIsForTheBytesThatRun) {
+  const std::string evil = "function on_l2call() return 'evil' end\nces.run()\n";
+  uploadFile(bob, "/p/shop.lua", "function on_l2call() return 'good' end\nces.run()\n");
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", rpcPort, alice));
+  CesComputeClient::ServiceCreateParams p;
+  p.path = "shop@alice";
+  p.codePath = "/p/shop.lua";   // the code of another key, so it is pinned
+  p.initialDeposit = 20'000'000;
+  CesComputeClient::ServiceCreateResult cr;
+  CES_REQUIRE_OK(cc.serviceCreate(p, cr));
+
+  CesFileClient fc;
+  CES_REQUIRE_OK(fc.connect("127.0.0.1", rpcPort, bob));
+  uint64_t bal = 0;
+  uint8_t rc = CES_OK;
+  {
+    FullDisk nearly(200);   // the text fits, and no sidecar does
+    rc = fc.write("/p/shop.lua", 0, bytesOf(evil), bal);
+  }
+  fc.disconnect();
+  CES_CHECK_RC_EQ(rc, CES_ERROR_INTERNAL);
+  std::ifstream f(contentOf("/p/shop.lua").string());
+  BOOST_REQUIRE_EQUAL(std::string(std::istreambuf_iterator<char>(f), {}), evil);
+
+  ces::Bytes rep;
+  CES_CHECK_RC_EQ(cc.callByName(p.path, 0, {}, rep), CES_ERROR_COMPUTE_CODE_MISMATCH);
+  cc.disconnect();
+}
+
 BOOST_AUTO_TEST_SUITE_END()

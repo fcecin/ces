@@ -6815,6 +6815,10 @@ void ComputeHandler::ensureServiceRunning(
 
   std::string codeStr;
   crc = fh->readCodeBytesAndSha256(meta.codePath, meta.ownerPubkey, codeStr, actualSha);
+  // The hash above can come from memory, and a WRITE on a full disk changes the bytes
+  // and not the sidecar. The pin is for the bytes that run.
+  if (crc == CES_OK && meta.hasCodePin && actualSha != meta.codeSha256)
+    crc = CES_ERROR_COMPUTE_CODE_MISMATCH;
   if (crc != CES_OK) {
     if (refundCaller) refundCaller();
     if (done) done(crc, 0);
