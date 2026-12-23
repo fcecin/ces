@@ -2860,4 +2860,20 @@ BOOST_AUTO_TEST_CASE(AnAddressThatNobodyUsesIsNamed) {
   fs::remove_all(dir, ec);
 }
 
+// The texts of the settings agree with the server: 0 derives a network price,
+// the RSS price is for a day, a port base of 0 is no range, and an alias takes
+// 1024 bytes.
+BOOST_AUTO_TEST_CASE(TheHelpGivesTheRealUnits) {
+  const std::string bin = findCesBinary();
+  RunResult help = runShell("\"" + bin + "\" --help");
+  assertNotContains(help.out, "observe only");
+  assertNotContains(help.out, "0 = ephemeral");
+  assertNotContains(help.out, "0 = feature off, >0");
+  RunResult dump = runShell("\"" + bin + "\" --config");
+  assertNotContains(dump.out, "stub phase");
+  assertContains(dump.out, "RSS, per byte per day");
+  assertContains(dump.out, "RAM is " + std::to_string(ces::ALIAS_ENTRY_BYTES) +
+                             " bytes/alias");
+}
+
 BOOST_AUTO_TEST_SUITE_END()

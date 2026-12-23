@@ -382,17 +382,16 @@ struct CesConfig {
   uint32_t rpcRudpChannelIdleSecs           = DEFAULT_RPC_RUDP_CHANNEL_IDLE_SECS;
 
   // --- File storage feature (CesPlex builtin:file, v2) ---
-  // Master switch + hard capacity cap. The feature is entirely
-  // disabled when 0 — the FileHandler is not created, startup reconcile
-  // is skipped, and /ces/file/1 is never mounted (inbound binds NACK).
-  // A positive value is a hard ceiling
+  // Capacity cap of the user zones (/h/, /f/, /p/), not the switch of the
+  // feature: the FileHandler exists when builtin:file is in cesplexMounts.
+  // 0 = no user storage; /s/ is still served. A positive value is a hard ceiling
   // on store-wide total_bytes: CREATE is rejected with
   // CES_ERROR_STORE_FULL when the new file's size would push past
   // the cap. WRITE cannot extend files (size fixed at CREATE), so
   // CREATE is the single gate the cap enforces at.
   uint64_t cesFileStoreMaxBytes = 0;
   // Directory where bytes + sidecars live. Empty means
-  // "<dataDir>/cesplex_files/". Operators can repoint for
+  // "<dataDir>/cesfilestore/". Operators can repoint for
   // bigger / faster / separately-provisioned storage.
   std::string cesFileStoreDir;
   // Read-only catalog of installable extensions (single .lua files). The

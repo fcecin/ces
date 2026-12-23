@@ -160,7 +160,8 @@ max_accounts = )" << DEFAULT_MAX_ACC << R"(
 min_assets = )" << DEFAULT_MIN_ASSET << R"(
 max_assets = )" << DEFAULT_MAX_ASSET << R"(
 
-# Alias DB capacity (power of 2). RAM is ~64 bytes/alias plus load factor.
+# Alias DB capacity (power of 2). RAM is 1024 bytes/alias plus load factor
+# (2^24 = 16M aliases ~ 20 GB).
 min_aliases = )" << DEFAULT_MIN_ALIAS << R"(
 max_aliases = )" << DEFAULT_MAX_ALIAS << R"(
 
@@ -345,13 +346,11 @@ fee_file_read  = -1   # when -1: fee_file_rent / 8       (read, per KB)
 # compute_client_pool_size = )" << DEFAULT_COMPUTE_CLIENT_POOL_SIZE << R"(            # clamped 1..64
 #
 # Fees — credits per unit time / per byte. -1 = use default.
-#   fee_compute_cpu_sec     — CPU time, per second (unused in stub phase)
-#   fee_compute_rss_byte_day — RSS, per byte per second (unused in stub phase)
-#   fee_compute_net_byte    — outbound APPLICATION bytes, per byte
-#   fee_compute_slot_sec    — nominal "occupy a slot" fee, per wall-second.
-#                             Only fee actually charged in the stub phase.
-#                             Default: rent on a 1 KB file per second
-#                             (derived from fee_file_rent).
+#   fee_compute_cpu_sec      — CPU time, per second of one full core
+#   fee_compute_rss_byte_day — RSS, per byte per day
+#   fee_compute_net_byte     — outbound APPLICATION bytes (reserved, unused)
+#   fee_compute_slot_sec     — an instance that exists, per second
+#   fee_bucket_byte_sec      — bucket capacity, per byte per second
 # fee_compute_cpu_sec      = -1   # when -1: 5000000 (flat)
 # fee_compute_rss_byte_day = -1   # when -1: fee_asset / 256
 # fee_compute_net_byte     = -1   # when -1: 0 (reserved, unused)
@@ -512,8 +511,8 @@ channel_idle_secs = )" << DEFAULT_RPC_RUDP_CHANNEL_IDLE_SECS << R"(
 # fills up to ext_local_budget at boot and once a day.
 #
 # Names are arbitrary; the value just needs to be truthy.
-# Requires: rpc_port > 0, builtin:file with file_store_max_bytes > 0,
-# and builtin:compute with compute_max_instances > 0.
+# Requires: rpc_port > 0, builtin:file mounted, and builtin:compute mounted
+# with compute_max_instances > 0.
 # [extension]
 # dice = 1         # /s/dice.lua
 # discovery = 1    # /s/discovery.lua (network registry crawler)
@@ -972,8 +971,9 @@ int main(int argc, char* argv[]) {
 
     // --- File-storage feature (CesPlex builtin:file) ---
     app.add_option("--filestoremaxbytes", optFileStoreMaxBytes,
-      "File-storage feature max bytes (0 = feature off, >0 = hard cap "
-      "on total stored bytes)")->default_val("0");
+      "Cap on the bytes that users store in /h/, /f/ and /p/ (0 = no user "
+      "storage; /s/ is served whenever builtin:file is mounted)")
+      ->default_val("0");
     app.add_option("--filestoredir", optFileStoreDir,
       "File-storage directory (empty = <datadir>/cesfilestore/)")
       ->default_val("");
@@ -1001,8 +1001,8 @@ int main(int argc, char* argv[]) {
       "Compute feature max concurrent instances "
       "(0 = feature off)")->default_val("0");
     app.add_option("--computeportbase", optComputePortBase,
-      "Base UDP port for the L2 compute program range. 0 = ephemeral "
-      "(loopback dev only). Open [base, base+count-1] at the firewall "
+      "Base UDP port for the L2 compute program range. 0 = no range: the "
+      "instances run local-only. Open [base, base+count-1] at the firewall "
       "to match.")->default_val("0");
     app.add_option("--computeportcount", optComputePortCount,
       "Number of UDP ports in the L2 compute program range "
@@ -1017,7 +1017,7 @@ int main(int argc, char* argv[]) {
     app.add_option("--feecomputecpusec", optFeeComputeCpuSec,
       "Compute fee for CPU time (credits per second, -1 = default)");
     app.add_option("--feecomputerssbyteday", optFeeComputeRssByteSec,
-      "Compute fee for RSS (credits per byte per second, -1 = default)");
+      "Compute fee for RSS (credits per byte per day, -1 = default)");
     app.add_option("--feecomputenetbyte", optFeeComputeNetByte,
       "Compute fee for outbound app bytes (credits per byte, -1 = default)");
     app.add_option("--feecomputeslotsec", optFeeComputeSlotSec,
@@ -1036,9 +1036,9 @@ int main(int argc, char* argv[]) {
     app.add_option("--feenetkibreceived", optFeeNetKiBReceived,
       "Net meter: credits per KiB received client->server (0 = derive default)");
     app.add_option("--feenetchannelsec", optFeeNetChannelSec,
-      "Net meter: credits per channel-second open (0 = observe only)");
+      "Net meter: credits per channel-second open (0 = derive default)");
     app.add_option("--feenetmembyteday", optFeeNetMemByteDay,
-      "Net meter: credits per RUDP-buffer byte-day (0 = observe only)");
+      "Net meter: credits per RUDP-buffer byte-day (0 = derive default)");
     app.add_option("--computeworkdir", optComputeWorkDir,
       "Compute per-instance scratch / IPC socket dir "
       "(empty = <datadir>/cescompute/)")->default_val("");
