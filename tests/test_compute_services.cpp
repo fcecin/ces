@@ -1221,6 +1221,59 @@ BOOST_AUTO_TEST_CASE(ALongReplyIsCutAtTheLimitOfTheManual) {
   cc.disconnect();
 }
 
+// A price, a size, an offset or a length that does not fit is refused on both tiers. As
+// a 0, the price makes the file free, and the write goes over the start of the file.
+BOOST_AUTO_TEST_CASE(AFileNumberThatDoesNotFitIsRefused) {
+  uploadFile(alice, "/p/edges.lua", R"lua(
+function on_l2call(name)
+  local file, taken = "/p/" .. name .. ".txt", {}
+  if not (ces.file_create(file, 4, 500, 1000000) and ces.file_write(file, 0, "head")) then
+    return "no file"
+  end
+  local function refused(what, n, _, err)
+    if err ~= "bad args" then taken[#taken + 1] = what .. " " .. n end
+  end
+  for _, n in ipairs({math.huge, 1e30, 0/0}) do
+    refused("price", n, ces.file_set_price(file, n))
+    refused("size", n, ces.file_resize(file, n))
+    refused("write", n, ces.file_write(file, n, "XXXX"))
+    refused("read", n, ces.file_read(file, n, 4))
+    refused("length", n, ces.file_read(file, 0, n))
+  end
+  if #taken > 0 then return "taken: " .. table.concat(taken, ", ") end
+  -- The file is as it was. A price that nobody can pay is good when it fits.
+  local st, price = ces.file_stat(file), 2^63 - 1
+  local _, set = ces.file_set_price(file, price)
+  return st.price_per_kb .. " " .. st.size .. " " .. ces.file_read(file, 0, 4) .. " " ..
+         tostring(set == price)
+end
+ces.run()
+)lua");
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", rpcPort, alice));
+  for (const ServiceTier tier : {ServiceTier::Micro, ServiceTier::Dedicated}) {
+    BOOST_TEST_CONTEXT("tier " << int(tier)) {
+      const std::string name = "edges" + std::to_string(int(tier));
+      CesComputeClient::ServiceCreateParams p;
+      p.path = name + "@alice";
+      p.codePath = "/p/edges.lua";
+      p.initialDeposit = 20'000'000;
+      p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::Manual);
+      p.tier = static_cast<uint8_t>(tier);
+      p.autoStart = true;
+      CesComputeClient::ServiceCreateResult cr;
+      CES_REQUIRE_OK(cc.serviceCreate(p, cr));
+      // Each tier has a runtime of its own, so make sure that both ran.
+      BOOST_REQUIRE_EQUAL(server->computeHandler()->testInstanceOnWorker(cr.pid),
+                          tier == ServiceTier::Micro);
+      ces::Bytes rep;
+      CES_REQUIRE_OK(cc.callByName(p.path, 0, bytesOf(name), rep));
+      BOOST_CHECK_EQUAL(strOf(rep), "500 4 head true");
+    }
+  }
+  cc.disconnect();
+}
+
 // kv:stat and kv:deposit on both runtimes. A deposit makes the key live longer,
 // takes only its amount, and leaves the value.
 BOOST_AUTO_TEST_CASE(KvStatAndDepositKeepAKeyAlive) {

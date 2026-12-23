@@ -281,6 +281,10 @@ inline uint64_t get_u64(const uint8_t* p) {
 
 // The time of the day, for ces.now() only. It can jump, so the timers and the waits
 // use ces::getMonotonicMicros().
+// True for a number that uint64_t() can take. Of any other one, such as math.huge or
+// NaN, it can make a 0.
+inline bool fits_u64(lua_Number n) { return n >= 0 && n < 18446744073709551616.0; }
+
 inline uint64_t wall_now_us() {
   return static_cast<uint64_t>(
       std::chrono::duration_cast<std::chrono::microseconds>(
@@ -2095,7 +2099,7 @@ int lua_ces_file_read(lua_State* L) {
   const char* name = luaL_checklstring(L, 1, &nlen);
   lua_Number off_n = luaL_checknumber(L, 2);
   lua_Number len_n = luaL_checknumber(L, 3);
-  if (off_n < 0 || len_n <= 0 || len_n > (1024 * 1024)) {
+  if (!fits_u64(off_n) || !(len_n > 0 && len_n <= (1024 * 1024))) {
     lua_pushnil(L); lua_pushstring(L, "bad args"); return 2;
   }
   std::vector<uint8_t> args;
@@ -2123,7 +2127,7 @@ int lua_ces_file_write(lua_State* L) {
   const char* name = luaL_checklstring(L, 1, &nlen);
   lua_Number off_n = luaL_checknumber(L, 2);
   const char* data = luaL_checklstring(L, 3, &dlen);
-  if (off_n < 0 || dlen == 0 || dlen > (1024 * 1024)) {
+  if (!fits_u64(off_n) || dlen == 0 || dlen > (1024 * 1024)) {
     lua_pushnil(L); lua_pushstring(L, "bad args"); return 2;
   }
   std::vector<uint8_t> args;
@@ -2234,7 +2238,7 @@ int lua_ces_file_set_price(lua_State* L) {
   size_t nlen = 0;
   const char* name = luaL_checklstring(L, 1, &nlen);
   lua_Number ppk_n = luaL_checknumber(L, 2);
-  if (ppk_n < 0) { lua_pushnil(L); lua_pushstring(L, "bad args"); return 2; }
+  if (!fits_u64(ppk_n)) { lua_pushnil(L); lua_pushstring(L, "bad args"); return 2; }
   std::vector<uint8_t> args;
   put_u64(args, uint64_t(ppk_n));
   put_name(args, name, nlen);
@@ -2267,7 +2271,9 @@ int lua_ces_file_resize(lua_State* L) {
   size_t nlen = 0;
   const char* name = luaL_checklstring(L, 1, &nlen);
   lua_Number sz_n = luaL_checknumber(L, 2);
-  if (sz_n <= 0) { lua_pushnil(L); lua_pushstring(L, "bad args"); return 2; }
+  if (sz_n <= 0 || !fits_u64(sz_n)) {
+    lua_pushnil(L); lua_pushstring(L, "bad args"); return 2;
+  }
   std::vector<uint8_t> args;
   put_u64(args, uint64_t(sz_n));
   put_name(args, name, nlen);

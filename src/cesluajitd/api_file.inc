@@ -50,6 +50,10 @@ uint64_t get_u64(const uint8_t* p) {
   return v;
 }
 
+// True for a number that uint64_t() can take. Of any other one, such as math.huge or
+// NaN, it can make a 0.
+bool fits_u64(lua_Number n) { return n >= 0 && n < 18446744073709551616.0; }
+
 // Build + send a TAG_API_CALL; returns its corr_id, or 0 on write failure and
 // when each id has a call in flight.
 // corr_id 0 is reserved for one-way frames, so the counter skips it on wrap.
