@@ -1,6 +1,7 @@
 #include "test_common.h"
 #include "test_compute_wait.h"
 #include <ces/alias.h>
+#include <ces/buffer.h>
 #include <ces/cesvm.h>
 #include <ces/l2/file_client.h>
 #include <ces/util/vmprogram.h>
@@ -2240,6 +2241,66 @@ BOOST_AUTO_TEST_CASE(DeleteAliasNeverTakesTheCellOfAnother) {
     ces::Alias cell;
     BOOST_REQUIRE(srv.queryAlias(bobId, cell));
     BOOST_CHECK(cell.getOwner() == Account::getMapKey(bob.getPublicKeyAsHash()));
+    srv.stop();
+  }
+  boost::system::error_code ec;
+  fs::remove_all(pDir, ec);
+}
+
+// A run that changes one cell many times saves it one time, and logs it one time. A
+// failed run gives the first value back.
+BOOST_AUTO_TEST_CASE(ARunSavesEachCellOneTime) {
+  fs::path pDir = makeUniqueTempDir("ces_vm_one_save");
+  minx::Hash sPriv;
+  sPriv.fill(0xEE);
+  const KeyPair user, dest;
+  const minx::Hash uk = user.getPublicKeyAsHash();
+  const minx::Hash dk = dest.getPublicKeyAsHash();
+  const HashPrefix up = Account::getMapKey(uk);
+  const minx::Hash progId = makeHash("VM_LOOP_PROG");
+  {
+    CesServer srv(makeTestConfig(pDir, sPriv, 0));
+    BOOST_REQUIRE(srv.start(0) > 0);
+    srv._brr(uk, 10'000'000'000);
+    srv._brr(dk, 1'000);
+    srv._drainLogic();
+
+    // Input: a key, how many times to pay it 1 unit, and 0 to fail at the end.
+    VmProgram pgm;
+    const Region to = pgm.allocHash();
+    const Region times = pgm.allocCell();
+    const Region good = pgm.allocCell();
+    pgm.copyFromInput(to, 0);
+    pgm.copyFromInput(times, 4);
+    pgm.copyFromInput(good, 5);
+    const VmLabel again = pgm.label();
+    pgm.place(again);
+    pgm.sysTransfer({to, Imm(1)});
+    pgm.dec(times);
+    pgm.jt(Ref(times.cell), again);
+    pgm.require(Ref(good.cell));
+    pgm.term();
+    CES_REQUIRE_OK(srv.createAsset(uk, up, progId, pgm.buildBootBlock(), 30, 0));
+
+    // The bytes that a run adds to the log of the accounts.
+    const auto logged = [&](uint64_t payments, bool ends) {
+      const fs::path log = pDir / "accounts" / "00000000000000000000.events";
+      const auto before = fs::file_size(log);
+      ces::Bytes input(dk.begin(), dk.end());
+      ces::Buffer::putLE<uint64_t>(input, payments);
+      ces::Buffer::putLE<uint64_t>(input, ends ? 1 : 0);
+      BOOST_REQUIRE(srv._executeScheduledRunSync(
+        up, progId, 1'000'000'000, std::numeric_limits<uint64_t>::max(), input));
+      return fs::file_size(log) - before;
+    };
+    const auto one = logged(1, true);
+    BOOST_CHECK_GT(one, 0u);
+    BOOST_REQUIRE_EQUAL(srv._balanceOf(dk), 1'001);
+    BOOST_CHECK_EQUAL(logged(100, true), one);
+    BOOST_REQUIRE_EQUAL(srv._balanceOf(dk), 1'101);
+
+    logged(100, false);
+    BOOST_CHECK_EQUAL(srv._balanceOf(dk), 1'101);
     srv.stop();
   }
   boost::system::error_code ec;

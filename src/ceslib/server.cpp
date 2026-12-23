@@ -4691,7 +4691,14 @@ CesServer::VmRunResult CesServer::executeVmRun(const VmRunRequest& req) {
   std::vector<DeferredHook> deferredHooks;
   std::vector<std::shared_ptr<PendingL2Call>> newL2Calls;
 
+  // A program can change one cell any number of times. The undo log needs its first
+  // value only.
+  std::set<HashPrefix> savedAccounts;
+  std::set<minx::Hash> savedAssets;
+  std::set<uint32_t> savedAliases;
+
   auto saveAccount = [&](const HashPrefix& id) {
+    if (!savedAccounts.insert(id).second) return;
     auto it = accounts_->find(id);
     UndoEntry e{};
     e.kind = UndoEntry::AccountEntry;
@@ -4705,6 +4712,7 @@ CesServer::VmRunResult CesServer::executeVmRun(const VmRunRequest& req) {
     undoLog.push_back(std::move(e));
   };
   auto saveAsset = [&](const minx::Hash& id) {
+    if (!savedAssets.insert(id).second) return;
     auto it = assets_->find(id);
     UndoEntry e{};
     e.kind = UndoEntry::AssetEntry;
@@ -4718,6 +4726,7 @@ CesServer::VmRunResult CesServer::executeVmRun(const VmRunRequest& req) {
     undoLog.push_back(std::move(e));
   };
   auto saveAlias = [&](uint32_t id) {
+    if (!savedAliases.insert(id).second) return;
     auto it = aliases_->find(id);
     UndoEntry e{};
     e.kind = UndoEntry::AliasEntry;
