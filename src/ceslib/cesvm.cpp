@@ -1141,9 +1141,13 @@ static uint64_t newAccountRent(CesVMHost& host, const minx::Hash& dest) {
   return computePrepayCost(host.feeAccountRaw, host.accountRentMultBp, 3, 0);
 }
 
-void CesVM::giveBackRent(const CesVMHost& host, uint64_t rent) {
-  budgetUsed_ -= rent - std::min(rent, host.feeQuery);
+void CesVM::giveBack(uint64_t raw) {
+  budgetUsed_ -= raw;
   io_[CESVM_IO_BUDGET_REMAINING] = budget_ - budgetUsed_;
+}
+
+void CesVM::giveBackRent(const CesVMHost& host, uint64_t rent) {
+  giveBack(rent - std::min(rent, host.feeQuery));
 }
 
 bool CesVM::billMul(uint64_t a, uint64_t b) {
@@ -1613,11 +1617,12 @@ void CesVM::hostCall(CesVMHost& host) {
     char addrBuf[64] = {};
     readIoBytes(io_[6], reinterpret_cast<uint8_t*>(addrBuf), 63);
     if (term_) return;
-    if (!billCredits(host.feeTx)) return;
+    if (!billCredits(host.feeTx + host.feePeerCost)) return;
     // Cross-transfer amount stays allowance-bound (it's spending). The
     // host validates peer + queue + debit synchronously and returns a
     // proper code; only the network dispatch is deferred to commit.
     S() = host.crossTransfer(dest, io_[5], addrBuf);
+    if (S() != CES_OK) giveBack(host.feePeerCost);
     break;
   }
 

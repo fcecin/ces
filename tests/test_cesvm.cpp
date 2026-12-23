@@ -854,6 +854,31 @@ BOOST_AUTO_TEST_CASE(FeeBillingDepositUsesFeeTx) {
   BOOST_CHECK_EQUAL(used, expectedGas + /*feeTx=*/2000u);
 }
 
+// A cross-transfer also pays what the peer can take from the server. A refusal
+// gives that part back.
+BOOST_AUTO_TEST_CASE(FeeBillingCrossTransferPaysThePeer) {
+  struct H : FeeMeasureHost {
+    uint8_t rc = CES_OK;
+    H() { feePeerCost = 32'000; }
+    uint8_t crossTransfer(const minx::Hash&, uint64_t, const std::string&) override {
+      return rc;
+    }
+  } host;
+  const ces::Bytes code = {
+    OP_SET, sv(3), sv(SYS_CROSS_TRANSFER),
+    OP_SET, sv(4), sv(16),
+    OP_SET, sv(5), sv(1),
+    OP_SET, sv(6), sv(24),
+    OP_HOST,
+    OP_TERM
+  };
+  const uint64_t gas = 6 * CESVM_COST_PER_OP + CESVM_COST_PER_SYSCALL;
+  CesVM vm;
+  BOOST_CHECK_EQUAL(vm.execute(code, host, 100'000, 1).budgetUsed, gas + 2'000 + 32'000);
+  host.rc = CES_ERROR_UNKNOWN_PEER;
+  BOOST_CHECK_EQUAL(vm.execute(code, host, 100'000, 1).budgetUsed, gas + 2'000);
+}
+
 BOOST_AUTO_TEST_CASE(FeeBillingUpdateAssetMetaUsesFeeTx) {
   // META change bills feeTx (cheaper tier than full UPDATE_ASSET).
   ces::Bytes setup = {

@@ -2586,6 +2586,15 @@ private:
     return static_cast<int64_t>(discountFee(k, static_cast<uint64_t>(f)));
   }
 
+  // What a peer can take from this server's account there for one settlement,
+  // above the amount: its transfer fee, and three days of rent for a receiver that
+  // is new there. This server cannot see if it is new, so the sender of each
+  // cross-transfer pays both, at the full price.
+  uint64_t crossPeerCost() const {
+    const __uint128_t cost = static_cast<__uint128_t>(cfg_.feeAccount) * 3 + cfg_.feeTx;
+    return static_cast<uint64_t>(std::min<__uint128_t>(cost, BALANCE_MAX));
+  }
+
   // Cost of prepaying `daysAdded` days of a per-day fee, given that
   // `daysAlreadyHeld` days are already on the cell. The discount
   // attenuates linearly to zero over kPrepaidDiscountWindowDays —

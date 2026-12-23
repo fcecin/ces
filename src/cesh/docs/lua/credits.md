@@ -55,8 +55,8 @@ because the program checks `info.payer`.
 
 Each server is a separate ledger. `ces.cross_transfer` sends from the
 program's balance here to a key on a peer server, as `cesh cross` does (see
-[Cross-server transfers](../transfers/cross.md)). This server takes the
-credit at once, and the other server adds it a moment later.
+[Cross-server transfers](../transfers/cross.md), also for the price). This
+server takes the credit at once, and the other server adds it a moment later.
 
 ```lua
 local function unhex(h)

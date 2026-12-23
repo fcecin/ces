@@ -21,6 +21,11 @@ The origin server takes the credits at once and returns. The other server
 credits the destination soon after. To check, run `cesh query <dest>` with
 `--server` set to the destination server.
 
+You pay the amount, the transfer fee, and what the other server can take from
+the origin server for it: one more transfer fee and three days of the account
+fee, in case the key is new there. With the default fees this is about 0.02
+credits, and there is no discount on it.
+
 The origin server pays from its own account on the other server. When that
 account has less than the amount, the transfer fails with
 `CES_ERROR_QUEUE_FULL`, and you keep the credits. Send less, or try later.

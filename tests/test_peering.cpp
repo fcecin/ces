@@ -1783,6 +1783,37 @@ BOOST_AUTO_TEST_CASE(AFailedSaveKeepsTheOldPeerFile) {
   bfs::remove_all(dir, ec);
 }
 
+// The sender of a cross-transfer pays what the peer can take from the reserve of
+// this server: its fee and a new account.
+BOOST_AUTO_TEST_CASE(ACrossTransferPaysForTheReserve) {
+  bfs::path dir = makeUniqueTempDir("ces_cross_price");
+  minx::Hash priv;
+  priv.fill(0xA5);
+  CesConfig cfg = makePeeringConfig(dir, priv);
+  cfg.feeTx = BASE_FEE_TRANSACTION;
+  cfg.feeAccount = BASE_FEE_ACCOUNT;
+  cfg.feeDiscountEnabled = false;
+  auto srv = std::make_unique<CesServer>(cfg);
+  BOOST_REQUIRE(srv->start(0) > 0);
+  ces::KeyPair alice, bob, peer;
+  const minx::Hash ak = alice.getPublicKeyAsHash();
+  const std::string addr = "127.0.0.1:9";
+  srv->_brr(ak, 1'000'000'000);
+  srv->_drainLogic();
+  srv->_markPeerReachable(peer.getPublicKeyAsHash(), addr);
+
+  int64_t left = 0;
+  CES_REQUIRE_OK(srv->crossTransfer(ak, bob.getPublicKeyAsHash(), 1000, addr, 0, left));
+  srv->_drainLogic();
+  const int64_t price = 2 * BASE_FEE_TRANSACTION + 3 * BASE_FEE_ACCOUNT;
+  BOOST_CHECK_EQUAL(left, 1'000'000'000 - 1000 - price);
+  BOOST_CHECK_EQUAL(srv->_balanceOf(peer.getPublicKeyAsHash()), 1000);
+  srv->stop();
+  srv.reset();
+  boost::system::error_code ec;
+  bfs::remove_all(dir, ec);
+}
+
 // A cross-transfer that this server cannot pay at the peer is refused before the
 // debit. The reserve is the last reading of the peer miner.
 BOOST_AUTO_TEST_CASE(ACrossTransferOverTheReserveTakesNothing) {

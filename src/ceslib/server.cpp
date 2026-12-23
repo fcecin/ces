@@ -621,6 +621,7 @@ public:
     // handlers bill them as-is.
     this->feeQuery   = server_.discountFee(FeeKind::Query,       server_.cfg_.feeQuery);
     this->feeTx      = server_.discountFee(FeeKind::Tx,          server_.cfg_.feeTx);
+    this->feePeerCost = server_.crossPeerCost();
     this->feeAsset   = server_.discountFee(FeeKind::AssetRent,   server_.cfg_.feeAsset);
     this->feeAccount = server_.discountFee(FeeKind::AccountRent, server_.cfg_.feeAccount);
     this->feeAlias   = server_.discountFee(FeeKind::AccountRent,
@@ -2860,7 +2861,8 @@ uint8_t CesServer::crossTransfer(const minx::Hash& originKey,
                                   uint32_t providedNonce,
                                   int64_t& outOriginBalance,
                                   int64_t txFee, int64_t errFee) {
-  txFee = discountedFlatFee(txFee, cfg_.feeTx, FeeKind::Tx);
+  txFee = discountedFlatFee(txFee, cfg_.feeTx, FeeKind::Tx) +
+          static_cast<int64_t>(crossPeerCost());
   errFee = discountedFlatFee(errFee, cfg_.getFeeError(), FeeKind::Query);
 
   // 1. Validate origin account

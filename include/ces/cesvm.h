@@ -884,6 +884,7 @@ public:
   // from the ledger-mutation fee that the VM and the UDP path must agree on.
   uint64_t feeQuery     = 0;
   uint64_t feeTx        = 0;
+  uint64_t feePeerCost  = 0;   // SYS_CROSS_TRANSFER, on top of feeTx
   uint64_t feeAsset     = 0;
   uint64_t feeAccount   = 0;
   uint64_t feeAlias    = 0;   // per-patch upfront day (SYS_WRITE_ALIAS)
@@ -1133,6 +1134,8 @@ private:
   // for protocol fees (feeTx, feeQuery, etc.) which are denominated in
   // credits already, not in gas units. Same halt semantics as bill().
   bool billCredits(uint64_t raw);
+  // Give back credits that billCredits took.
+  void giveBack(uint64_t raw);
   // Give back a rent that billCredits took, when the host refused the asset.
   // The query fee stays, because the wire op charges for a refusal too.
   void giveBackRent(const CesVMHost& host, uint64_t rent);

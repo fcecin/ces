@@ -374,7 +374,8 @@ int ceshRun(int argc, char* argv[]) {
   std::string cross_dest_arg, cross_server_arg;
   uint64_t cross_amount_arg = 0;
   auto* cmd_cross = app.add_subcommand("cross",
-    "Cross-server transfer (send to a key on a peer server)");
+    "Cross-server transfer (send to a key on a peer server; it costs about 0.02"
+    " credits at the default fees)");
   cmd_cross->add_option("dest", cross_dest_arg, "Destination key or @index")
     ->required();
   cmd_cross->add_option("amount", cross_amount_arg,
