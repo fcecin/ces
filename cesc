@@ -1,2 +1,2 @@
 #!/bin/bash
-exec ./run cesc "$@"
+exec "$(dirname "$(readlink -f "$0")")/run" cesc "$@"
