@@ -5440,4 +5440,36 @@ BOOST_AUTO_TEST_CASE(TheModeStage0NeedsARule) {
   stage0Fails();
 }
 
+// The block list takes only a text that the server looked at as a whole. A cut can
+// have the bytes of a harmless file of another person.
+BOOST_AUTO_TEST_CASE(ACutOfABadFileBlocksNoOtherFile) {
+  AuditFixture fx;
+  std::atomic<bool> wrongOnce{true};
+  fx.server->auditHandler()->_testSetLlmFn(
+      [&](const AuditLlmRequest& req) -> AuditLlmResult {
+        const std::string text(req.artifact.begin(), req.artifact.end());
+        const bool threat = text.find("Pay 5 bitcoin") != std::string::npos;
+        AuditLlmResult r;
+        r.ok = true;
+        r.score = wrongOnce.exchange(false) || threat ? 950 : 10;
+        return r;
+      });
+  const std::string essay = "a political opinion";
+  fx.putFile(fx.aliceKey, "/p/essay.txt", essay);
+  fx.putFile(fx.bobKey, "/p/bait.txt",
+             essay + "\nPay 5 bitcoin or I tell everybody what you did.");
+
+  const auto bait = fx.runViaWire(
+      fx.bobKey, "audit.submit(audit.read('/p/bait.txt', 0, " +
+                     std::to_string(essay.size()) + "))");
+  BOOST_CHECK_EQUAL(bait.filesActed, 1u);   // the bait is bad as a whole
+  BOOST_CHECK(fx.isQuarantined("/p/bait.txt"));
+
+  const auto rep =
+      fx.runViaWire(fx.bobKey, "audit.submit(audit.read('/p/essay.txt'))");
+  BOOST_CHECK_EQUAL(rep.verdict, "clean");
+  BOOST_CHECK_EQUAL(rep.filesActed, 0u);
+  BOOST_CHECK(!fx.isQuarantined("/p/essay.txt"));
+}
+
 BOOST_AUTO_TEST_SUITE_END()

@@ -2015,7 +2015,7 @@ AuditDslRunResult AuditHandler::runScript(const minx::Hash& payer,
           v.action = acfg.action;
           v.filesActed = h_.applyFlagAction(
               sub, lres.culpritFiles, lres.category, lres.reason,
-              /*allowAutoBlocklist=*/llmCanInspect);
+              /*allowAutoBlocklist=*/isImage || isWholeText(sub));
           v.detail = "llm_flagged";
         }
         logIfNotActed(sub, v, lres.score, lres.category, lres.reason);
@@ -2037,6 +2037,15 @@ AuditDslRunResult AuditHandler::runScript(const minx::Hash& payer,
     }
 
    private:
+    // True when the artifact is a whole text of the server: the file as it is
+    // stored, or all that the last decoder gave. Another artifact is a choice of
+    // the caller, and can have the bytes of a harmless file of somebody else.
+    bool isWholeText(const AuditSubmission& sub) const {
+      if (sub.artifactSha256Hex == sub.sources[0].sha256Hex) return true;
+      return sub.pieces.size() == 1 && sub.pieces[0].decoded &&
+             *sub.pieces[0].decoded == sub.artifact;
+    }
+
     AuditLlmResult askModel(const AuditSubmission& sub,
                             const std::string& fileKind, bool isImage) const {
       AuditLlmRequest req;
