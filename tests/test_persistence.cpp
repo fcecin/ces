@@ -2389,4 +2389,45 @@ BOOST_AUTO_TEST_CASE(AFreeChangeSurvivesACrashWithALargeFlushValue) {
   fs::remove_all(pDir, ec);
 }
 
+// The daily pass ends the name of a key with no credits, and another key takes it.
+// When the snapshot of the pass failed, a crash does not bring the first one back.
+BOOST_AUTO_TEST_CASE(ANameThatEndedStaysGoneAfterAFailedSnapshot) {
+  fs::path pDir = makeUniqueTempDir("ces_name_ended");
+  minx::Hash sPriv;
+  sPriv.fill(0xEE);
+  KeyPair first, second;
+  const minx::Hash old = first.getPublicKeyAsHash(), next = second.getPublicKeyAsHash();
+  const std::string word = "shop";
+  const ces::Bytes name(word.begin(), word.end());
+  {
+    CesServer srv(makeTestConfig(pDir, sPriv, 0));
+    BOOST_REQUIRE(srv.start(0) > 0);
+    // Enough for the name, and not for the rent of a day.
+    srv._brr(old, 2 * static_cast<int64_t>(BASE_FEE_ACCOUNT) + 1000);
+    srv._brr(next, 1'000'000'000);
+    srv._drainLogic();
+    CES_REQUIRE_OK(srv.registerKeyName(old, name, 0));
+    {
+      FullDisk full;
+      srv._runDailyMaintenance();
+      srv._drainLogic();
+    }
+    CES_REQUIRE_OK(srv.registerKeyName(next, name, 0));
+    srv._drainLogic();
+  }   // crash
+  {
+    CesServer srv(makeTestConfig(pDir, sPriv, 0));
+    BOOST_REQUIRE(srv.start(0) > 0);
+    srv._drainLogic();
+    KeyNameData held{};
+    BOOST_CHECK(!srv.queryKeyName(old, held));
+    minx::Hash holder{};
+    BOOST_REQUIRE(srv.queryKeyNameByName(name, holder));
+    BOOST_CHECK(holder == next);
+    srv.stop();
+  }
+  boost::system::error_code ec;
+  fs::remove_all(pDir, ec);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

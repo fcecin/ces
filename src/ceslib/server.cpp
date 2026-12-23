@@ -6130,23 +6130,20 @@ void CesServer::dailyTaskTick(const boost::system::error_code& ec) {
       auto& map = keyNames_->getObjects();
       knBefore = map.size();
       int64_t knCreditsDelta = 0;
-      boost::unordered::erase_if(map, [&](auto& pair) {
-        if (pair.second.getName() == KeyNameData{})
-          return true;  // already-empty tombstone
-        ActiveAccount owner = accounts_.get(Account::getMapKey(pair.first));
-        if (!owner.exists()) {
-          ++knReclaimed;
-          return true;
+      std::vector<Hash> gone;
+      for (auto& [key, name] : map) {
+        ActiveAccount owner = accounts_.get(Account::getMapKey(key));
+        if (!owner.exists() || owner.balance() <= static_cast<int64_t>(dailyKnFee)) {
+          gone.push_back(key);
+          continue;
         }
-        int64_t bal = owner.balance();
-        if (bal <= static_cast<int64_t>(dailyKnFee)) {
-          ++knReclaimed;
-          return true;
-        }
-        owner.data().setBalance(bal - static_cast<int64_t>(dailyKnFee));
+        owner.data().setBalance(owner.balance() - static_cast<int64_t>(dailyKnFee));
         knCreditsDelta -= static_cast<int64_t>(dailyKnFee);
-        return false;
-      });
+      }
+      // Through the store, so the log has the end of each name. Another key can take
+      // the name before the next snapshot.
+      for (const Hash& key : gone) keyNames_->erase(key);
+      knReclaimed = gone.size();
       accounts_.adjustTotalCredits(knCreditsDelta);
       if (knReclaimed > 0) keyNames_.rebuildReverse();  // resync the reverse map
     }
