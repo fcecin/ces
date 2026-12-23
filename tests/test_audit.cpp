@@ -5472,4 +5472,40 @@ BOOST_AUTO_TEST_CASE(ACutOfABadFileBlocksNoOtherFile) {
   BOOST_CHECK(!fx.isQuarantined("/p/essay.txt"));
 }
 
+// The clean answer of the server about its own block holds, also after another file
+// was flagged. Without it, a caller can ask until the model is wrong.
+BOOST_AUTO_TEST_CASE(AFlaggedFileKeepsTheAnswersAboutOtherFiles) {
+  AuditFixture fx;
+  std::atomic<int> calls{0};
+  std::atomic<bool> wrongOnce{false};
+  fx.server->auditHandler()->_testSetLlmFn(
+      [&](const AuditLlmRequest& req) -> AuditLlmResult {
+        calls++;
+        const std::string text(req.artifact.begin(), req.artifact.end());
+        const bool bad = text.find("Pay 5 bitcoin") != std::string::npos;
+        AuditLlmResult r;
+        r.ok = true;
+        r.score = wrongOnce.exchange(false) || bad ? 950 : 10;
+        return r;
+      });
+  fx.putFile(fx.aliceKey, "/p/story.txt", "a crime story");
+  fx.putFile(fx.bobKey, "/p/letter.txt", "Pay 5 bitcoin or I tell everybody.");
+  // Bob asks until the model is wrong. Returns the number of questions.
+  const auto askAgain = [&](const std::string& note) {
+    wrongOnce = true;
+    calls = 0;
+    const auto rep = fx.runViaWire(
+        fx.bobKey, "audit.submit(audit.read('/p/story.txt')) -- " + note);
+    BOOST_CHECK_EQUAL(rep.verdict, "flagged");
+    BOOST_CHECK_EQUAL(rep.action, "report");
+    return calls.load();
+  };
+  BOOST_CHECK_EQUAL(askAgain("1"), 2);   // his cut, and the block of the server
+  const auto letter =
+      fx.runViaWire(fx.bobKey, "audit.submit(audit.read('/p/letter.txt'))");
+  BOOST_CHECK_EQUAL(letter.filesActed, 1u);
+  BOOST_CHECK_EQUAL(askAgain("2"), 1);   // the server has its answer
+  BOOST_CHECK(!fx.isQuarantined("/p/story.txt"));
+}
+
 BOOST_AUTO_TEST_SUITE_END()

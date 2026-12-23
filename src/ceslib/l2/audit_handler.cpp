@@ -901,8 +901,9 @@ void AuditHandler::onOperatorRelease(const std::string& path) {
       }
     }
   }
+  // The version is in the key of each verdict, so nobody finds an old one. The
+  // cache stays: it has the server's own answers, which no rule changes.
   rulesVersion_.fetch_add(1, std::memory_order_relaxed);
-  _testClearCache();
 #ifdef CES_AGENT
   // Also clear any matching audit_flag_* rule and persist sha256_allow in
   // ContentMonitor::stage0() even when `path` is outside [agent] zones.
@@ -989,7 +990,6 @@ bool AuditHandler::addAutoStage0RuleIfUnallowed(AuditStage0Rule rule) {
     stage0Rules_.push_back(std::move(rule));
   }
   rulesVersion_.fetch_add(1, std::memory_order_relaxed);
-  _testClearCache();
   return true;
 }
 
@@ -1037,7 +1037,6 @@ void AuditHandler::addStage0Rule(AuditStage0Rule rule) {
     }
   }
   rulesVersion_.fetch_add(1, std::memory_order_relaxed);
-  _testClearCache();
 }
 
 void AuditHandler::_testSetLlmFn(AuditLlmFn fn) {
@@ -1580,7 +1579,6 @@ uint32_t AuditHandler::applyFlagAction(
       if (mon->stage0().addAutoBlockRuleIfUnallowed(std::move(ar),
                                                     kMaxAutoStage0Rules)) {
         rulesVersion_.fetch_add(1, std::memory_order_relaxed);
-        _testClearCache();
       }
       return acted;
     }
