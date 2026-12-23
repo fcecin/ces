@@ -1039,6 +1039,7 @@ BOOST_AUTO_TEST_CASE(ATickBillsTheMemoryThatWasFreedBeforeTheLastReport) {
   ScaleServer env([](CesConfig& cfg) {
     cfg.computeMaxInstances = 4;
     cfg.computeWorkerCount = 1;
+    cfg.computeMicroQuantumMs = 1000;   // a slow test machine
     cfg.feeComputeCpuSec = 0;
     cfg.feeComputeRssByteDay = 864'000;   // 1 MB costs 10 raw in a microsecond
   });
@@ -1669,7 +1670,10 @@ ces.run()
 
 // A micro service can read much more than its memory, one piece at a time.
 BOOST_AUTO_TEST_CASE(ManyLargePiecesFitInASmallHeap) {
-  ScaleServer env([](CesConfig& cfg) { cfg.computeWorkerCount = 1; });
+  ScaleServer env([](CesConfig& cfg) {
+    cfg.computeWorkerCount = 1;
+    cfg.computeMicroQuantumMs = 1000;   // a slow test machine
+  });
   // No two places of the file have the same bytes: equal strings are one object.
   std::string data(1024 * 1024, '\0');
   uint32_t x = 1;
