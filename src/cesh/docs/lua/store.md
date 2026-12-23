@@ -130,7 +130,8 @@ ces.run()
 
 - `on_sleep()` runs before the service sleeps, at `cesh compute service stop`, at
   `cesh compute service upgrade`, and when the server itself stops.
-- It has 5 seconds. What it did not write by then is lost.
+- It has 5 seconds. What it did not write by then is lost. The other tasks of
+  the program go on while it waits for a `put`.
 - It does not run after an error or a crash, when the credits are gone, or at
   `cesh compute kill` and `cesh compute service destroy`. So write at once what
   you cannot lose.

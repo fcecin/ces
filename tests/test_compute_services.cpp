@@ -3124,6 +3124,42 @@ ces.run()
   cc.disconnect();
 }
 
+// An event that came before the end is in the data that on_sleep() saves.
+BOOST_AUTO_TEST_CASE(OnSleepSavesTheEventsThatCameBefore) {
+  uploadFile(alice, "/p/count.lua", R"lua(
+local n = 0
+function on_gossip() n = n + 1 end
+function on_sleep() ces.kv:put("n", tostring(n), 100000) end
+function on_l2call() return ces.kv:get("n") or "none" end
+ces.run()
+)lua");
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", rpcPort, alice));
+  ComputeHandler* compute = server->computeHandler();
+  for (const ServiceTier tier : {ServiceTier::Micro, ServiceTier::Dedicated}) {
+    BOOST_TEST_CONTEXT("tier " << int(tier)) {
+      CesComputeClient::ServiceCreateParams p;
+      p.path = "count" + std::to_string(int(tier)) + "@alice";
+      p.codePath = "/p/count.lua";
+      p.initialDeposit = 1'000'000'000;
+      p.tier = static_cast<uint8_t>(tier);
+      p.autoStart = true;
+      CesComputeClient::ServiceCreateResult cr;
+      CES_REQUIRE_OK(cc.serviceCreate(p, cr));
+      const uint8_t msg = 'x';
+      runSync(server->_rpcTaskIOExecutor(), [&] {
+        compute->deliverGossip({}, {}, {}, &msg, 1);
+      });
+      compute->testMakeIdle(cr.pid);
+      BOOST_REQUIRE(waitInstanceGone(*server, cr.pid));
+      ces::Bytes rep;
+      CES_CHECK_OK(cc.callByName(p.path, 0, {}, rep));
+      BOOST_CHECK_EQUAL(strOf(rep), "1");
+    }
+  }
+  cc.disconnect();
+}
+
 // The program "Save when the service ends" of `cesh man store` goes on with its count
 // after a stop.
 BOOST_AUTO_TEST_CASE(TheExampleOfTheManualSavesItsCount) {

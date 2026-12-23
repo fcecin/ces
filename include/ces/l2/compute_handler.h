@@ -14,8 +14,8 @@
 // Lifecycle: the server constructs a ComputeHandler(this) and mounts it into
 // its CesPlex when /ces/compute/1 is wired in [cesplex_mounts], then calls
 // start() (which self-gates on its prereqs: computeMaxInstances > 0, builtin:
-// file mounted, work dir); on shutdown it calls fundingDrain() then stop() and
-// drops the object (before CesPlex /
+// file mounted, work dir); on shutdown it calls endServices(), fundingDrain()
+// and stop(), and drops the object (before CesPlex /
 // rpcRudp_ go away).
 
 #pragma once

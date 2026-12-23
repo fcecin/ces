@@ -3930,6 +3930,25 @@ void drain_ready(Isolate* iso, StepBudget& step) {
   }
 }
 
+// The server ends this isolate. Its optional global on_sleep() saves what is only in
+// memory. resume_coro ends the isolate after it.
+void start_on_sleep(Isolate* iso) {
+  lua_State* sleep_co = nullptr;
+  bool ok = protected_run(iso, [&](lua_State* L) {
+    rawget_global(L, "on_sleep");
+    if (!lua_isfunction(L, -1)) {
+      lua_pop(L, 1);
+      mark_dead(iso, EXIT_REASON_KILLED, "hibernated");
+      return;
+    }
+    sleep_co = lua_newthread(L);
+    iso->coro_refs[sleep_co] = luaL_ref(L, LUA_REGISTRYINDEX);
+    iso->sleep_co = sleep_co;
+    lua_xmove(L, sleep_co, 1);
+  });
+  if (ok && sleep_co && !iso->dead) resume_coro(iso, sleep_co, 0);
+}
+
 void step_isolate(Isolate* iso) {
   if (!iso || iso->dead) return;
   const uint64_t start_ns = thread_cpu_ns();
@@ -3950,6 +3969,8 @@ void step_isolate(Isolate* iso) {
   drain_gossip(iso);
   drain_l2call(iso);
   drain_ready(iso, step);
+  // After the events that came before the end, as in cesluajitd.
+  if (!iso->dead && iso->hibernating && !iso->sleep_co) start_on_sleep(iso);
   if (iso->dead) return;
   // Both guards below end a program that feeds itself. A turn that served events
   // from outside does not count: what is left then is a queue.
@@ -4163,25 +4184,8 @@ void handle_kill(Worker& w, const uint8_t* body, size_t len) {
     return;
   }
   if (iso->hibernating) return;
-  iso->hibernating = true;
-  // Check for optional global on_sleep() hook.
-  lua_State* sleep_co = nullptr;
-  bool ok = protected_run(iso, [&](lua_State* L) {
-    rawget_global(L, "on_sleep");
-    if (!lua_isfunction(L, -1)) {
-      lua_pop(L, 1);
-      mark_dead(iso, EXIT_REASON_KILLED, "hibernated");
-      return;
-    }
-    sleep_co = lua_newthread(L);
-    iso->coro_refs[sleep_co] = luaL_ref(L, LUA_REGISTRYINDEX);
-    iso->sleep_co = sleep_co;
-    iso->sleep_deadline_us = ces::getMonotonicMicros() + kGracefulSleepUs;
-    lua_xmove(L, sleep_co, 1);
-  });
-  if (ok && sleep_co && !iso->dead) {
-    resume_coro(iso, sleep_co, 0);
-  }
+  iso->hibernating = true;   // step_isolate starts on_sleep()
+  iso->sleep_deadline_us = ces::getMonotonicMicros() + kGracefulSleepUs;
 }
 
 void dispatch_isolate_frame(Worker& w, uint64_t inst_id, Frame f) {
