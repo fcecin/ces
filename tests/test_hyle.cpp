@@ -1113,6 +1113,21 @@ BOOST_AUTO_TEST_CASE(AFullChainRefusesAndGoesOn) {
   BOOST_TEST(put("note", "hello"));
 }
 
+// The largest entry (4 MB, so a line of 8 MB) goes through many buffers. The process gives them back,
+// because its memory limit counts them: a chain at the default limit has 32 MiB of entries and as many
+// bytes of blocks in 256 MB.
+BOOST_AUTO_TEST_CASE(ALargeEntryLeavesNoFreeMemoryBehind) {
+  HyleFixture f(0, 50);
+  BOOST_TEST(HyleFixture::numField(f.cmd("config"), "max_state_bytes") == 32u << 20);
+  BOOST_REQUIRE(f.faucet(1000));
+  BOOST_REQUIRE(f.submitApplied(encEntry(hyle::services::make_entry_put(
+      f.user, sv("photo"), f.seqOf(f.user.pub), 0, sv(std::string(3'900'000, 'x')), sv(f.chain)))));
+  size_t pages = 0;
+  std::ifstream("/proc/" + std::to_string(f.node.server->computeHandler()->testInstanceOsPid(f.pid)) +
+                "/statm") >> pages;
+  BOOST_TEST(pages * ::sysconf(_SC_PAGESIZE) / 1'000'000 < 110u);
+}
+
 // A chain id can have a space, and cesh signs for the full name.
 BOOST_AUTO_TEST_CASE(CeshWritesToAChainWithASpaceInItsName) {
   namespace e2e = ces::e2e;

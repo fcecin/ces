@@ -65,6 +65,9 @@ void apply_rlimits(size_t mem_max_bytes) {
   // share one arena: LuaJIT keeps the Lua heap in its own allocator, and the
   // other threads allocate little. Each thread also reserves its stack.
   mallopt(M_ARENA_MAX, 1);
+  // glibc raises this limit by itself with each large block that it frees. Then it
+  // keeps the next ones, and RLIMIT_AS counts them: 100 MB after some 4 MB files.
+  mallopt(M_MMAP_THRESHOLD, 1024 * 1024);
   pthread_attr_t attr;
   if (pthread_attr_init(&attr) == 0) {
     pthread_attr_setstacksize(&attr, kThreadStackBytes);
