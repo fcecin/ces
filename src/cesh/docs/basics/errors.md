@@ -27,7 +27,7 @@ These are the common codes.
 | `CES_ERROR_FILE_EXISTS` | A file is already at that path | Use another path |
 | `CES_ERROR_BAD_NAME` | The path is not in a valid zone | See [Zones](../files/zones.md) |
 | `CES_ERROR_NOT_OWNER` | Only the owner can do this | Sign with the owner key (`-a`) |
-| `CES_ERROR_STORE_FULL` | The server's file store has no space | Try later, or another server |
+| `CES_ERROR_STORE_FULL` | The server's file store has no space, or one key-value store takes a quarter of the server's memory | Try later, or another server. Put the data into more than one key-value store |
 | `CES_ERROR_PATH_CONFLICT` | The path collides with a directory or a file | Use another path |
 | `CES_ERROR_PRICE_TOO_HIGH` | The file's price per KB is above the requested `max_price_per_kb` cap | Raise `max_price_per_kb` or skip the file |
 | `CES_ERROR_COMPUTE_FUND_TOO_LOW` | The source file cannot pay 15 minutes of compute in advance | Deposit into the source file |

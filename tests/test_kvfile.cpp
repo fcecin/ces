@@ -234,6 +234,53 @@ struct KvFixture {
 
 BOOST_FIXTURE_TEST_SUITE(KvFileTests, KvFixture)
 
+// The server holds an open store in memory in full. So it closes the stores that
+// were idle the longest, and they load again.
+BOOST_AUTO_TEST_CASE(TheOpenStoresFitInTheirMemory) {
+  FileHandler* fh = server->fileHandler();
+  constexpr uint64_t kMemory = 4 * 1024 * 1024;
+  fh->_testSetKvMemory(kMemory);
+  const std::string big(300 * 1024, 'x');
+  const auto name = [&](int i) { return home() + "s" + std::to_string(i) + ".kv"; };
+  for (int i = 0; i < 20; ++i) {
+    createStore(name(i));
+    CES_REQUIRE_OK(put(name(i), "k", big, 1'000'000'000'000ull));
+    const size_t open = fh->_testSetKvMemory(kMemory);
+    BOOST_CHECK_LE(open, kMemory / big.size());
+    BOOST_CHECK_GE(open, std::min(i + 1, 3));
+  }
+  for (int i = 0; i < 20; ++i) {
+    auto r = req(KV_GET, name(i)); r.key = b_("k");
+    const auto rp = exec(r);
+    CES_REQUIRE_OK(rp.status);
+    BOOST_CHECK(rp.found && rp.value.size() == big.size());
+  }
+}
+
+// A store that needs more than all of that memory would end the server each time
+// that somebody opens it.
+BOOST_AUTO_TEST_CASE(AStoreLargerThanTheMemoryIsFull) {
+  const std::string name = home() + "one.kv";
+  createStore(name);
+  // Small cells: each takes about 160 bytes of memory for its 21 bytes.
+  constexpr uint64_t kMemory = 100 * 1024;
+  server->fileHandler()->_testSetKvMemory(kMemory);
+  uint8_t rc = CES_OK;
+  int cells = 0;
+  while (rc == CES_OK && cells < 1000) {
+    rc = put(name, std::to_string(1000 + cells), "v", 1);
+    if (rc == CES_OK) ++cells;
+  }
+  CES_CHECK_RC_EQ(rc, CES_ERROR_STORE_FULL);
+  BOOST_CHECK_GT(cells, 100);
+  BOOST_CHECK_LT(cells, static_cast<int>(kMemory / 160));
+  // The store still works, and an erase makes room.
+  CES_CHECK_OK(put(name, "1000", "w", 1));
+  auto er = req(KV_ERASE, name); er.key = b_("1000");
+  CES_CHECK_OK(exec(er).status);
+  CES_CHECK_OK(put(name, "9999", "v", 1));
+}
+
 BOOST_AUTO_TEST_CASE(PutGetEraseIterAndSize) {
   const std::string name = home() + "store.kv";
   createStore(name);

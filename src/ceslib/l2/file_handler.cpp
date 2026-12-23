@@ -429,6 +429,13 @@ struct KvKeyLess {
 template <class K, class V> using KvMap = std::map<K, V, KvKeyLess>;
 using KvStore = logkv::Store<KvMap, logkv::Bytes, logkv::Bytes>;
 
+// What each cell of an open store takes in memory next to its bytes: a node of
+// the map and two allocations.
+constexpr uint64_t kKvCellOverhead = 140;
+
+// The first size of the buffer of an open store. It grows for a larger value.
+constexpr size_t kKvBufferBytes = 64 * 1024;
+
 }  // namespace (anon)
 
 // Per-server kv-store cache: the open-store map plus the mutex serializing
@@ -447,6 +454,9 @@ struct FileKvCache {
   std::list<std::string> lruOrder;
   std::unordered_map<std::string, std::list<std::string>::iterator> lruPos;
   size_t maxOpenStores = 128;
+  // logkv holds an open store in memory in full. All of them together stay below
+  // this, a quarter of the RAM.
+  uint64_t maxOpenBytes = uint64_t(1) << 30;
 
   FileKvCache() {
     rlimit rl{};
@@ -454,6 +464,17 @@ struct FileKvCache {
       size_t target = static_cast<size_t>(rl.rlim_cur / 4);
       maxOpenStores = std::clamp<size_t>(target, 32, 512);
     }
+    const long pages = ::sysconf(_SC_PHYS_PAGES);
+    const long pageBytes = ::sysconf(_SC_PAGESIZE);
+    if (pages > 0 && pageBytes > 0)
+      maxOpenBytes = static_cast<uint64_t>(pages) / 4 * static_cast<uint64_t>(pageBytes);
+  }
+
+  // The memory that an open store takes.
+  uint64_t openBytesLocked(const std::string& key) const {
+    KvStore& st = *stores.at(key);
+    return liveBytes.at(key) + st.getObjects().size() * kKvCellOverhead +
+           st.getBufferSize();
   }
 
   void touchLocked(const std::string& key) {
@@ -466,12 +487,18 @@ struct FileKvCache {
     }
   }
 
-  void evictIfFullLocked() {
-    while (stores.size() >= maxOpenStores && !lruOrder.empty()) {
+  // Close the stores that were idle the longest, until the others fit. The one
+  // that was used last stays.
+  void evictLocked() {
+    uint64_t open = 0;
+    for (const auto& [key, st] : stores) open += openBytesLocked(key);
+    while (lruOrder.size() > 1 &&
+           (stores.size() > maxOpenStores || open > maxOpenBytes)) {
       std::string victim = std::move(lruOrder.back());
       lruOrder.pop_back();
       lruPos.erase(victim);
       if (auto sit = stores.find(victim); sit != stores.end()) {
+        open -= openBytesLocked(victim);
         try { sit->second->flush(true); } catch (...) {}
         stores.erase(sit);
       }
@@ -555,9 +582,9 @@ KvStore* kvStoreOpenLocked(CesServer* server, const std::string& dir,
     return nullptr;
   }
   if (!std::filesystem::is_directory(cPath, ec)) return nullptr;
-  kv.evictIfFullLocked();
   try {
-    auto st = std::make_unique<KvStore>(cPath.string());   // loads existing data
+    auto st = std::make_unique<KvStore>(cPath.string(), logkv::StoreFlags::none,
+                                        kKvBufferBytes);   // loads existing data
     KvStore* raw = st.get();
     // Seed the live byte size from the just-loaded map.
     uint64_t lb = 0;
@@ -565,6 +592,7 @@ KvStore* kvStoreOpenLocked(CesServer* server, const std::string& dir,
     stores.emplace(key, std::move(st));
     kv.touchLocked(key);
     kv.liveBytes[key] = lb;
+    kv.evictLocked();
     return raw;
   } catch (...) {
     return nullptr;
@@ -3342,6 +3370,7 @@ uint64_t kvOnMutationLocked(CesServer* server, const std::string& dir,
   uint64_t live = lb;
   kvCompact(st, live);
   kvRefreshQuotaLocked(server, dir, name, st);
+  if (sizeDelta > 0) cache.evictLocked();
   return live;
 }
 
@@ -3413,6 +3442,11 @@ KvPutOutcome kvPutCore(CesServer* server, const std::string& name,
     int64_t storedDelta = static_cast<int64_t>(newStored) - static_cast<int64_t>(oldStored);
     uint64_t grow = storedDelta > 0 ? static_cast<uint64_t>(storedDelta) : 0;
 
+    const auto& cache = *server->fileHandler()->kv_;
+    if (grow > 0 &&
+        cache.openBytesLocked(resolveContentPath(cfg.cesFileStoreDir, name).string()) +
+            grow > cache.maxOpenBytes)
+      return { CES_ERROR_STORE_FULL, 0, 0 };
     if (grow > 0 && !serverZone) {
       std::lock_guard<std::mutex> mlk(server->fileHandler()->storeMetaMutex_);
       uint8_t capRc = checkCapAndMaybeGc(server, cfg.cesFileStoreDir, cfg.cesFileStoreMaxBytes,
@@ -5170,6 +5204,12 @@ RentRate FileHandler::beginKvSweep(uint64_t nowUs) {
   std::lock_guard<std::mutex> lk(storeMetaMutex_);
   adjustStoreMeta(this, server_->_config().cesFileStoreDir, 0, 0);   // save it
   return rate;
+}
+
+size_t FileHandler::_testSetKvMemory(uint64_t bytes) {
+  std::lock_guard<std::mutex> lk(kv_->mutex);
+  kv_->maxOpenBytes = bytes;
+  return kv_->stores.size();
 }
 
 void FileHandler::_testPinRentBp(uint16_t bp) {

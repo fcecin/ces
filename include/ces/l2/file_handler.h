@@ -531,6 +531,9 @@ public:
   void _testPinRentBp(uint16_t bp);
   // Test hook: runs in quarantineFileIfMatch between the hash and the action.
   std::function<void()> _testAfterHash;
+  // Test hook: the memory that all open kv stores together can take. Gives the
+  // number of open stores.
+  size_t _testSetKvMemory(uint64_t bytes);
 
   // In-process verb execution. See FileExecReq / FileExecResp above.
   void exec(const FileExecReq& req,

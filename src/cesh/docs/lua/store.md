@@ -22,6 +22,9 @@ stops.
 | `db:range(lo, hi [, max_bytes])` | `entries, next`. The keys from `lo` up to `hi`, in order, as `{key=, value=}`. `""` is the start or the end |
 
 - A key has at most 256 bytes, and a value at most 1 MB.
+- The server holds an open store in its memory. One store can take a quarter of
+  that memory. Then a `put` fails with `STORE_FULL`. For more data, use more
+  than one store.
 - Each key has a balance of its own that pays its rent. A key with a
   balance of 0 goes at the next daily rent sweep. Give each key that must
   stay a deposit, with `put` or `deposit`.
