@@ -5,7 +5,7 @@ A tiny real-time multiplayer world, served to a plain browser through cesweb.
 Each connected browser is an avatar (a random name, a random spawn) that walks a
 shared box; everyone sees everyone move, live. No client install: the program
 serves its own HTML5/JS page over HTTP and runs the game over a WebSocket, both
-on the same compute instance, relayed by cesweb's `/i/` scope. It is the
+on the same compute instance, relayed by cesweb's `/service/` route. It is the
 reference demo of the web-serving path -- a Lua compute program speaking HTTP/1.1
 and WebSocket over `ces.conn`, reached by ordinary browsers via the gateway.
 
@@ -46,17 +46,11 @@ autolaunch path starts it. Run cesweb fronting the server (see `cesweb/`).
 
 ## Playing
 
-Find the instance pid (public, any signer):
+Open the gateway URL in two or more browser windows. The target is the path of
+the program, with `%2F` for each slash:
 
 ```
-cesh --server $SRV --rpc-port $RPC compute instances /s/walkabout.lua
-# -> 1
-```
-
-Open the gateway URL in two or more browser windows:
-
-```
-http://<gateway>/i/<host>/<pid>/
+http://<gateway>/service/%2Fs%2Fwalkabout.lua/
 ```
 
 Move with `WASD` or the arrow keys; other windows' avatars move in real time.

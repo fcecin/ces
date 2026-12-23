@@ -50,33 +50,28 @@ the gateway's own wallet, so browsing is free to the visitor.
 
 ## Viewing
 
-Find the instance pid (public, any signer):
+Open the gateway URL. The target is the path of the program, with `%2F` for each
+slash:
 
 ```
-cesh --server $SRV --rpc-port $RPC compute instances /s/monitor.lua
-# -> 1
+http://<gateway>/service/%2Fs%2Fmonitor.lua/
 ```
 
-Open the gateway URL:
-
-```
-http://<gateway>/i/<host>/<pid>/
-```
-
-Each GET renders a fresh snapshot; the `refresh` button (or F5) re-queries. The
-page holds no state.
+Each GET renders a fresh snapshot; F5 re-queries. The page holds no state.
 
 ---
 
 ## What it shows
 
 - server: full pubkey, version, accounts, assets, aliases, circulating, tx
-  count, tps, min difficulty, fee_tx, fee_query, rpc port
+  count, tps, min difficulty, fee_tx, fee_query
 - peers: full 64-hex pubkey, address, direction (out / in / both), reachable,
-  verified, rpc port, reserve in / out
+  rpc port, reserve in / out
 
 `ces.server_info()` (CES core, `builtin:compute`) returns the server stats as a
 named table; the peer list comes from `ces.peers()`. Both are public reads.
+
+To see if the program runs: `cesh compute instances /s/monitor.lua`.
 
 ---
 
