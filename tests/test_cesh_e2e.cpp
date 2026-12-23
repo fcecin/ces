@@ -1894,6 +1894,25 @@ BOOST_AUTO_TEST_CASE(MultiServerTransfers) {
   BOOST_CHECK_EQUAL(noEffect, 0);  // each key that cesnet writes is read
 }
 
+// `cesnet cesh` gives the code of cesh, and a cesh that a signal ends is no success.
+BOOST_AUTO_TEST_CASE(CesnetCeshGivesTheCodeOfCesh) {
+  const fs::path root = workDir / "tree", bin = root / "build" / "debug";
+  fs::create_directories(root / "tools");
+  fs::create_directories(bin);
+  for (const char* f : {"cesnet.mjs", "cesnet_proc.mjs"})
+    fs::copy_file(fs::path(CES_SOURCE_DIR) / "tools" / f, root / "tools" / f);
+  { std::ofstream(workDir / "cesnet.json") << "{}"; }
+  const auto codeOf = [&](const std::string& script) {
+    { std::ofstream(bin / "cesh") << "#!/bin/sh\n" << script << "\n"; }
+    fs::permissions(bin / "cesh", fs::perms::owner_all);
+    return run("node " + (root / "tools" / "cesnet.mjs").string() + " --home " +
+               workDir.string() + " cesh ping").exitCode;
+  };
+  BOOST_CHECK_EQUAL(codeOf("exit 0"), 0);
+  BOOST_CHECK_EQUAL(codeOf("exit 3"), 3);
+  BOOST_CHECK_NE(codeOf("kill -SEGV $$"), 0);
+}
+
 // A pid file from before a reboot names programs that are not ours.
 BOOST_AUTO_TEST_CASE(AStalePidFileEndsNoOtherProgram) {
   const std::string home = "--home " + workDir.string();

@@ -325,7 +325,9 @@ function cmdCesh() {
     stdio: "inherit",
     env: process.env,
   });
-  process.exit(result.status || 0);
+  if (result.error) console.error(`Cannot run cesh: ${result.error.message}`);
+  // `status` is null when a signal ended cesh, or when it did not start.
+  process.exit(result.status ?? 1);
 }
 
 function cmdCredit(args) {
