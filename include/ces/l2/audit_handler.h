@@ -145,6 +145,8 @@ class AuditHandler : public CesPlexHandler {
                    bool& outAutoAddedRule) const;
   std::string rulesFingerprint() const;
   AuditLlmResult invokeLlm(const AuditLlmRequest& req) const;
+  // What one question to the model about `textBytes` bytes costs the caller.
+  uint64_t llmPrice(uint64_t textBytes) const;
   std::string effectivePolicyText() const;
   uint32_t applyFlagAction(const AuditSubmission& sub,
                            const std::vector<std::string>& culpritFilter,

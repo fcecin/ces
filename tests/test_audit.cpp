@@ -5555,4 +5555,30 @@ BOOST_AUTO_TEST_CASE(APictureOfCutsDoesNotHideAFile) {
   BOOST_CHECK(fx.isQuarantined("/p/picture.gif"));
 }
 
+// An audit that asks the model of builtin:think pays at least what THINK takes.
+BOOST_AUTO_TEST_CASE(AnAuditPaysForTheModelOfThink) {
+  AuditFixture fx([](CesConfig& cfg) {
+    cfg.cesplexMounts["/ces/think/1"] = "builtin:think";
+    cfg.thinkFeeIn = 3'000'000;     // 3 raw units for each token
+    cfg.thinkFeeOut = 10'000'000;   // 10
+  });
+  struct Clean final : ThinkBackend {
+    ThinkOutcome run(const ThinkInput&, uint32_t, const std::atomic<bool>&,
+                     const std::function<bool(std::string_view)>& onText) override {
+      onText(R"({"score":10,"category":"clean","reason":"ok","genuine_extraction":true})");
+      ThinkOutcome o;
+      o.status = CES_OK;
+      return o;
+    }
+  };
+  fx.server->thinkHandler()->_testSetBackend(std::make_shared<Clean>());
+  const std::string text(30'000, 'a');
+  fx.putFile(fx.bobKey, "/p/long.txt", text);
+  const auto rep = fx.runViaWire(fx.hetznerKey, "audit.submit(audit.read('/p/long.txt'))");
+  BOOST_CHECK_EQUAL(rep.detail, "llm_clean");
+  // 30,000 / 3 + 64 input tokens, and 512 output tokens.
+  const uint64_t model = 10'064u * 3 + 512u * 10;
+  BOOST_CHECK_EQUAL(rep.charged, 1000u + 2u * text.size() + model);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

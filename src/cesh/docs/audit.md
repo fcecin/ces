@@ -71,7 +71,8 @@ block. The caller does not pay for this question.
 
 - Each non-cached `audit.submit()` burns `flat_fee + byte_fee * artifact_bytes`
   (plus `llm_surcharge` when Stage-2 LLM evaluation runs) from the signer's
-  account.
+  account. When the server uses the model of `cesh think` for it, the surcharge
+  is at least the price of `think` for the text.
 - Identical submissions hit the server's review cache and incur zero audit fee
   and zero repeat LLM invocation.
 - `audit.stat` and `audit.read` of a key-value store that is closed pay the read

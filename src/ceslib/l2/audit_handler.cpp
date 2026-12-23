@@ -1328,6 +1328,23 @@ std::string AuditHandler::effectivePolicyText() const {
          "(severe). " + kVerdictForm;
 }
 
+uint64_t AuditHandler::llmPrice(uint64_t textBytes) const {
+  const CesConfig& cfg = server_->_config();
+  uint64_t price = cfg.audit.llmSurcharge;
+#ifdef CES_THINK
+#ifdef CES_AGENT
+  if (auto* mon = server_->contentMonitor(); mon && mon->hasLlmBackend()) return price;
+#endif
+  // The operator pays for the model of builtin:think, so THINK's price is the least.
+  const ThinkFees fees{cfg.thinkFeeIn, cfg.thinkFeeCachedIn, cfg.thinkFeeOut};
+  price = std::max(price, thinkExpected(
+      fees, std::min<uint64_t>(textBytes, kMaxPromptText),
+      verdictMaxTokens(cfg, cfg.thinkReasoning, cfg.thinkReasoningEffort)));
+#endif
+  (void)textBytes;
+  return price;
+}
+
 AuditLlmResult AuditHandler::invokeLlm(const AuditLlmRequest& req) const {
   AuditLlmFn mockFn;
   {
@@ -1788,8 +1805,9 @@ AuditDslRunResult AuditHandler::runScript(const minx::Hash& payer,
         }
         byteCost = static_cast<uint64_t>(sub.artifact.size()) * r.byteFee;
       }
+      const uint64_t llmFee = h_.llmPrice(sub.artifact.size());
       const uint64_t maxLlmFee =
-          (sub.mode != "stage0" && caps.llm) ? r.llmSurcharge : 0;
+          (sub.mode != "stage0" && caps.llm) ? llmFee : 0;
       if (r.flatFee > kMaxPrice || byteCost > kMaxPrice - r.flatFee ||
           maxLlmFee > kMaxPrice - (r.flatFee + byteCost)) {
         v.cesStatus = CES_ERROR_BAD_INPUT;
@@ -1903,7 +1921,7 @@ AuditDslRunResult AuditHandler::runScript(const minx::Hash& payer,
       const bool wantLlm = !s0Allowed && (!s0Flagged || stage0NeedsLlm) &&
                            sub.mode != "stage0" && caps.llm && llmCanInspect;
 
-      const uint64_t totalPrice = basePrice + (wantLlm ? r.llmSurcharge : 0);
+      const uint64_t totalPrice = basePrice + (wantLlm ? llmFee : 0);
 
       if (!h_.server_->auditChargeSync(payer_, totalPrice)) {
         v.cesStatus = CES_ERROR_INSUFFICIENT_BALANCE;
