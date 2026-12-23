@@ -5,7 +5,7 @@
 // Manages persistent network workspaces: directories containing server configs,
 // keys, data, and runtime state. A workspace survives up/down cycles.
 
-import { execSync, spawnSync } from "node:child_process";
+import { execFileSync, execSync, spawnSync } from "node:child_process";
 import { mkdirSync, writeFileSync, readFileSync, rmSync, existsSync } from "node:fs";
 import { join, resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -34,7 +34,7 @@ function findBinary(name) {
 }
 
 function genKeypair(cesBin) {
-  const out = execSync(`${cesBin} --genkeypair`, { encoding: "utf8" });
+  const out = execFileSync(cesBin, ["--genkeypair"], { encoding: "utf8" });
   const priv = out.match(/Private Key:\s*(\w+)/)?.[1];
   const pub = out.match(/Public Key:\s*(\w+)/)?.[1];
   if (!priv || !pub) throw new Error("Failed to parse genkeypair output");

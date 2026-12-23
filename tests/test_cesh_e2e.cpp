@@ -1913,6 +1913,22 @@ BOOST_AUTO_TEST_CASE(CesnetCeshGivesTheCodeOfCesh) {
   BOOST_CHECK_NE(codeOf("kill -SEGV $$"), 0);
 }
 
+// The project and the workspace can be in a directory with a space in its name.
+BOOST_AUTO_TEST_CASE(ADirectoryWithASpaceWorks) {
+  const fs::path root = workDir / "my ces", bin = root / "build" / "debug";
+  fs::create_directories(root / "tools");
+  fs::create_directories(bin);
+  for (const char* f : {"cesnet.mjs", "cesnet_proc.mjs"})
+    fs::copy_file(fs::path(CES_SOURCE_DIR) / "tools" / f, root / "tools" / f);
+  { std::ofstream(bin / "ces") << "#!/bin/sh\necho 'Private Key: 11'\necho 'Public Key: 22'\n"; }
+  fs::permissions(bin / "ces", fs::perms::owner_all);
+  const fs::path net = workDir / "my net";
+  BOOST_CHECK_EQUAL(run("node '" + (root / "tools" / "cesnet.mjs").string() + "' --home '" +
+                        net.string() + "' init 1").exitCode, 0);
+  BOOST_CHECK(fs::exists(net / "cesnet.json"));
+  fs::remove_all(workDir);
+}
+
 // A pid file from before a reboot names programs that are not ours.
 BOOST_AUTO_TEST_CASE(AStalePidFileEndsNoOtherProgram) {
   const std::string home = "--home " + workDir.string();
