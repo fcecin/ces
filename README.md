@@ -57,6 +57,8 @@ Requires: C++20 compiler, CMake 3.28+, and Boost 1.83+ (`log`, `log_setup`, plus
 
 On Ubuntu, install `pkg-config libboost-all-dev libicu-dev libluajit-5.1-dev` (plus `libssl-dev` for `--mail`/`--think`/`--agent`). Qt6 is optional (for `cesqt`).
 
+The full test run also needs `nodejs`, `socat` and `curl`. The network simulator (`./cesnet`, `./cesnetbot`) needs `nodejs`.
+
 ```bash
 ./build.sh debug            # Debug build
 ./build.sh release          # Optimized build
