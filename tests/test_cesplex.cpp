@@ -2859,6 +2859,75 @@ BOOST_AUTO_TEST_CASE(NoServerIsUnreachable) {
                   CES_ERROR_UNREACHABLE);
 }
 
+// Forwards the datagrams of one client to `target`, and holds back each answer until
+// `opens` datagrams of the client went through.
+class SlowLink {
+  using udp = boost::asio::ip::udp;
+public:
+  SlowLink(uint16_t target, int opens)
+    : opens_(opens), server_(boost::asio::ip::address_v6::loopback(), target),
+      front_(io_, udp::endpoint(boost::asio::ip::address_v6::loopback(), 0)),
+      back_(io_, udp::endpoint(boost::asio::ip::address_v6::loopback(), 0)) {
+    fromClient();
+    fromServer();
+    thread_ = std::thread([this] { io_.run(); });
+  }
+  ~SlowLink() {
+    io_.stop();
+    thread_.join();
+  }
+  uint16_t port() const { return front_.local_endpoint().port(); }
+
+private:
+  void fromClient() {
+    front_.async_receive_from(boost::asio::buffer(in_), client_,
+      [this](const boost::system::error_code& ec, size_t n) {
+        if (ec) return;
+        boost::system::error_code ignored;
+        back_.send_to(boost::asio::buffer(in_.data(), n), server_, 0, ignored);
+        if (--opens_ <= 0) release();
+        fromClient();
+      });
+  }
+  void fromServer() {
+    back_.async_receive(boost::asio::buffer(out_),
+      [this](const boost::system::error_code& ec, size_t n) {
+        if (ec) return;
+        held_.emplace_back(out_.begin(), out_.begin() + n);
+        if (opens_ <= 0) release();
+        fromServer();
+      });
+  }
+  void release() {
+    boost::system::error_code ignored;
+    for (const ces::Bytes& b : held_)
+      front_.send_to(boost::asio::buffer(b), client_, 0, ignored);
+    held_.clear();
+  }
+
+  boost::asio::io_context io_;
+  int opens_;
+  udp::endpoint server_, client_;
+  udp::socket front_, back_;
+  std::array<uint8_t, 2048> in_{}, out_{};
+  std::vector<ces::Bytes> held_;
+  std::thread thread_;
+};
+
+// On a slow link the answer to an open comes after the client sent it many times. The
+// client still waits for it. RUDP alone stops after four.
+BOOST_AUTO_TEST_CASE(ASlowLinkOpensAChannel) {
+  CesPlexFixture fx({ {"/ces/file/1", "builtin:file"} });
+  SlowLink link(fx.rpcPort, /*opens=*/6);
+  ces::KeyPair signer;
+  fx.server->_brr(signer.getPublicKeyAsHash(), 10'000'000'000);
+  fx.server->_drainLogic();
+  ces::CesPlexClient c;
+  c._testSetHandshakeRetry(std::chrono::milliseconds(30));
+  CES_CHECK_OK(c.connect("::1", link.port(), "/ces/file/1", signer));
+  c.disconnect();
+}
+
 // A verb on a channel that ended gives CONNECTION_LOST. The next verb opens a
 // new channel and signs for it.
 BOOST_AUTO_TEST_CASE(VerbOnAnEndedChannelIsConnectionLost) {

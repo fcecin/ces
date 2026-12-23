@@ -38,6 +38,12 @@
 
 namespace ces {
 
+// For minx::RudpConfig::handshakeMaxRetries, on each Rudp that opens channels.
+// RUDP sends an open again each 200 ms. With 14 repeats it waits 3 s for the
+// answer, the time of one try on the main port (CesClient). The default of RUDP
+// is 0.8 s, less than the round trip of a slow link.
+inline constexpr size_t kRudpOpenRetries = 14;
+
 enum class BindError : uint8_t {
   None,
   Unreachable,  // the stream ended before the hello or the reply came

@@ -1124,6 +1124,7 @@ public:
     rcfg.baseTickInterval = std::chrono::milliseconds(1);
     rcfg.clock = getMonotonicMicros;
     rcfg.handshakeRetryInterval = handshakeRetry_;
+    rcfg.handshakeMaxRetries = kRudpOpenRetries;
     rudpListener_.setMinx(minx_.get());
     rudp_ = std::make_unique<minx::Rudp>(&rudpListener_, rcfg);
 

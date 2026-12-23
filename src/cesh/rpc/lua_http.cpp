@@ -236,6 +236,7 @@ public:
 
     minx::RudpConfig rcfg{};
     rcfg.maxChannelsPerPeer = 8;
+    rcfg.handshakeMaxRetries = kRudpOpenRetries;
     rcfg.baseTickInterval = std::chrono::milliseconds(1);
     rcfg.clock = getMonotonicMicros;
     rudpListener_.setMinx(minx_.get());

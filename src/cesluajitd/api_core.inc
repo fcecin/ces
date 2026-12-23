@@ -537,6 +537,7 @@ void luarpc_ensure_endpoint() {
     // that it serves at one time, and all of them can go to one server. This is
     // the default of a server too (DEFAULT_RPC_RUDP_MAX_CHANNELS_PER_PEER).
     rudpCfg.maxChannelsPerPeer = 64;
+    rudpCfg.handshakeMaxRetries = ces::kRudpOpenRetries;
 
     g_luarpc_endpoint = std::make_unique<ces::CesPlexEndpoint>(
         g_rpc_port, g_luarpc_host.get(),

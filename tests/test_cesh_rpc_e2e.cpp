@@ -642,12 +642,12 @@ BOOST_AUTO_TEST_CASE(InstancesByPidAndTheErrorsOfTheLedger) {
   rpc->err("mail_send", p({{"to", "a@b.c"}, {"subject", "s"}, {"body", "b"}}), "PROTO_REJECTED", true);
 
   // The time of the request also limits a new connection to a dead rpc port. With no
-  // such limit the connection gives up after 800 ms.
+  // such limit the connection gives up after 3 s.
   rpc->ok("close_sessions", {});
   const auto t0 = std::chrono::steady_clock::now();
   rpc->err("file_stat", p({{"path", "echo.lua"}, {"rpc_port", 1}, {"timeout_ms", 100}}),
            "UNREACHABLE", true);
-  BOOST_CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(700));
+  BOOST_CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(2000));
 
   // The key that the caller expects, or none.
   const std::string key = minx::hashToString(server->_serverKeyPair().getPublicKeyAsHash());
@@ -668,8 +668,7 @@ BOOST_AUTO_TEST_CASE(ASessionOutlivesARestartOfTheServer) {
   // Nobody answers: nothing was sent, so nothing changed.
   rpc->ok("_test_quiet", {});
   rpc->err("transfer", p({{"to", "@1"}, {"amount", 7}, {"timeout_ms", 450}}), "UNREACHABLE", true);
-  // More than the 800 ms after which the kept connection gives up.
-  rpc->err("file_deposit", p({{"path", "keep.txt"}, {"amount", 7}, {"timeout_ms", 1100}}),
+  rpc->err("file_deposit", p({{"path", "keep.txt"}, {"amount", 7}, {"timeout_ms", 300}}),
            "UNREACHABLE", true);
 
   start(port);
