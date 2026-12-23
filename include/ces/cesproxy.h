@@ -124,6 +124,10 @@ protected:
       ces::CesClearKeyName req;
       return verifySigned(msg.data, req, req.originId);
     }
+    case ces::CES_SIGNED_QUERY_KEYNAME_BY_NAME: {
+      ces::CesSignedQueryKeyNameByName req;
+      return verifySigned(msg.data, req, req.originId);
+    }
     case ces::CES_SET_ALIAS: {
       ces::CesSetAlias req;
       return verifySigned(msg.data, req, req.originId);

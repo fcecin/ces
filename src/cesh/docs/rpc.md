@@ -98,6 +98,9 @@ the next request connects again.
 | `think` | yes | `prompt`, `file` | `text`, `charged`, `usage`, `limits`, and `file_error` with a file |
 | `mail_send` | yes | `to`, `subject`, `body` or `body_b64`, `attach` (a file with a price: its owner only) | `sent` |
 
+- `to` of `transfer` is a public key, `@N` or a key name. For a name you pay one
+  query fee more, and the server signs which key has it. The answer of
+  `keyname_resolve` is free and has no signature.
 - A path is as on the command line. `a.txt` is `/h/<signer>/a.txt`, and
   `/h/@1/a.txt` is in the home of key 1.
 - `file_put` and `file_get` take local files with `file_path` and `out_path`. A

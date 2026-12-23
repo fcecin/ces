@@ -47,11 +47,17 @@ bool parseNumericPid(const std::string& s, uint64_t& outPid);
 bool parseHex32(const std::string& hex, std::array<uint8_t, 32>& out);
 bool isNonZeroSha(const std::array<uint8_t, 32>& a);
 
+// How to ask the server for the key of a name. Somebody on the network path can
+// change the free answer, so a payment asks for the signed one, which costs a
+// query fee.
+enum class NameQuery { Free, Signed };
+
 // A destination or account argument as a 64-hex public key: a key, @N, or a
 // key name that this server knows (names are first-class on CES: one name,
 // one key). Throws with a message a person can act on.
 std::string resolveAccountArg(const ces::Wallet& wallet, ces::CesClient& cc,
-                              const std::string& arg);
+                              const std::string& arg,
+                              NameQuery how = NameQuery::Free);
 
 // A remote path for the L2 verbs: a bare name is /h/<signer>/<name>, and
 // /h/@N/... is the home of wallet key @N.

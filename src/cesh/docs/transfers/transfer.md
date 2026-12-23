@@ -16,7 +16,9 @@ cesh transfer <dest> <amount> [--open]
 - The signer pays: the default is `@0`; use `-a` for another key.
 
 The transfer also pays a fee, so the balance must cover the amount and the
-fee.
+fee. For a key name, cesh first asks the server which key has it, and you pay
+one query fee for the answer, also when nobody has the name. The server signs
+the answer, so nobody on the network path can send your credits to another key.
 
 ## Examples
 
@@ -32,6 +34,7 @@ Send 1 credit from the second wallet key to the first:
 cesh -a @1 transfer @0 100000000
 ```
 
-On success cesh prints the remaining balance (`Rem. Bal`) and `Success.`
+On success cesh prints the remaining balance (`Rem. Bal`) and `Success.` For a
+key name or `@N` it also prints the key that got the credits (`Key`).
 
 To send to a key on another server, see [Cross-server transfers](cross.md).

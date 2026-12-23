@@ -97,15 +97,16 @@ std::string servicePath(Session& s, Params& p, const char* name) {
   return raw[0] == '/' ? pathParam(s, p, name) : raw;
 }
 
-// An account param as a key. An unknown name fails before anything is sent.
-minx::Hash accountParam(Session& s, const std::string& arg) {
+// An account param as a key. An unknown name fails before anything else is sent.
+minx::Hash accountParam(Session& s, const std::string& arg, NameQuery how = NameQuery::Free) {
   minx::Hash h;
   if (!arg.empty() && arg[0] != '@' && !is32ByteHex(arg)) {   // a name
     bool found = false;
-    const uint8_t rc = s.read([&](CesClient& cc) {
-      return cc.queryKeyNameByName(ces::Bytes(arg.begin(), arg.end()), h, found);
-    });
-    // Nothing but this free question went out.
+    const ces::Bytes name(arg.begin(), arg.end());
+    const uint8_t rc = how == NameQuery::Signed
+      ? s.main().queryKeyNameByNameSigned(name, h, found)
+      : s.read([&](CesClient& cc) { return cc.queryKeyNameByName(name, h, found); });
+    // Nothing but this question went out.
     if (rc != CES_OK) fail("the key name \"" + arg + "\"", rc, true);
     if (!found)
       badParams("\"" + arg + "\" is not a key: give a public key (64 hex), @N, "
@@ -266,7 +267,7 @@ json::object transfer(Session& s, Params& p) {
   const uint64_t amount = p.num("amount");
   const bool open = p.flag("open", false);
   p.done();
-  const minx::Hash dest = accountParam(s, to);
+  const minx::Hash dest = accountParam(s, to, NameQuery::Signed);
   int64_t left = 0;
   CesClient& cc = s.main();
   check("transfer", open ? cc.openTransfer(dest, amount, left) : cc.transfer(dest, amount, left));

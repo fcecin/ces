@@ -26,7 +26,9 @@ can have an account on many servers, each with its own balance.
 | `cesh query <key>` | Free | Balance and nonce, unsigned |
 | `cesh squery <key>` | Paid | The same, signed by the server |
 
-`<key>` is a public key in hex, `@N` for a wallet key, or a key name.
+`<key>` is a public key in hex, `@N` for a wallet key, or a key name. Both
+commands find the key of a name with the free `cesh keyname resolve`, whose
+answer has no signature. The output shows the key.
 
 Example: `cesh query @0` shows the balance of the first wallet key on the
 current server.

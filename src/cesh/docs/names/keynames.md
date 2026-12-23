@@ -13,7 +13,14 @@ belongs to one key, and each key has at most one name.
 | `cesh keyname clear` | Remove the actor key's name | Signed |
 | `cesh keyname query <key>` | The name of a key | Free |
 | `cesh keyname resolve <name>` | The key of a name | Free |
+| `cesh keyname sresolve <name>` | The same, signed by the server | Signed, paid |
 
+- The free answers have no signature, so somebody on the network path can
+  change them. To pay a name, give the name to `cesh transfer`. It takes the
+  signed answer, and only the server that signed it takes the payment.
+- cesh checks the answer of `sresolve` with the key that the server gives when
+  cesh connects, and nobody signs that key. When you know the key of the
+  server, give it with `--server-key`. Only then is the answer a proof.
 - Spaces and underscores are the same: "Ada Lovelace" and "Ada_Lovelace"
   are one name.
 - The key's account pays a daily rent for the name. If the account cannot

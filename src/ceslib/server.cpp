@@ -3710,6 +3710,25 @@ bool CesServer::queryKeyNameByName(const ces::Bytes& name, minx::Hash& outKey) {
   return keyNames_.keyForName(KeyNames::normalize(nm), outKey);
 }
 
+uint8_t CesServer::signedQueryKeyNameByName(const minx::Hash& originKey,
+                                            const ces::Bytes& name,
+                                            uint32_t providedNonce,
+                                            bool& outFound, minx::Hash& outKey,
+                                            int64_t queryFee, int64_t errFee) {
+  queryFee = discountedFlatFee(queryFee, cfg_.feeQuery, FeeKind::Query);
+  errFee = discountedFlatFee(errFee, cfg_.getFeeError(), FeeKind::Query);
+
+  ActiveAccount origin = accounts_.get(Account::getMapKey(originKey));
+  uint8_t rc = origin.validateSpend(0, queryFee, providedNonce, errFee);
+  if (rc != CES_OK)
+    return rc;
+
+  outFound = queryKeyNameByName(name, outKey);
+  origin.debit(queryFee);
+  accounts_.checkFlush();
+  return CES_OK;
+}
+
 uint8_t CesServer::giveAsset(const minx::Hash& originKey,
                              const minx::Hash& assetId,
                              const HashPrefix& newOwnerId,
@@ -4380,6 +4399,27 @@ void CesServer::incomingMessage(const SockAddr& addr, const MinxMessage& msg) {
         }
         sendUnsignedReply(addr, msg, std::move(res));
       });
+      break;
+    }
+
+    case CES_SIGNED_QUERY_KEYNAME_BY_NAME: {
+      CesSignedQueryKeyNameByName req;
+      req.fromBytes(msg.data);
+      Hash key = req.originId;
+      dispatchSigned(addr, msg, std::move(req), key,
+        [this](const CesSignedQueryKeyNameByName& req,
+               const HashPrefix& originPrefix, const SockAddr& addr,
+               const MinxMessage& msg) {
+          bool found = false;
+          CesSignedQueryKeyNameByNameResult res;
+          res.originId = originPrefix;
+          res.reqNonce = req.reqNonce;
+          res.challenge = req.challenge;
+          res.rcode = signedQueryKeyNameByName(req.originId, req.name,
+                                               req.reqNonce, found, res.key);
+          res.found = found ? 1 : 0;
+          sendSignedReply(addr, msg, std::move(res));
+        });
       break;
     }
 

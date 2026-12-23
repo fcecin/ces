@@ -684,6 +684,32 @@ BOOST_AUTO_TEST_CASE(InstancesByPidAndTheErrorsOfTheLedger) {
            "SERVER_KEY_MISMATCH", true);
 }
 
+// A transfer to a name takes the signed answer for the name. So a false answer to the
+// free question moves no credits.
+BOOST_AUTO_TEST_CASE(ATransferToANameTakesTheSignedAnswer) {
+  const minx::Hash friendHash = friendKey.getPublicKeyAsHash();
+  BOOST_REQUIRE(server->_registerKeyName(friendHash, "friend"));
+  const KeyPair liar;
+  const minx::Hash liarHash = liar.getPublicKeyAsHash();
+  server->_brr(liarHash, 1000);
+  server->_drainLogic();
+  const int64_t friendHad = server->_balanceOf(friendHash);
+
+  ces::e2e::LyingRelay relay(port, liarHash);
+  const auto via = [&](json::object more) {
+    json::object q = p(std::move(more));
+    q["server"] = "localhost:" + std::to_string(relay.port);
+    return q;
+  };
+  BOOST_CHECK_EQUAL(str(rpc->ok("keyname_resolve", via({{"name", "friend"}})), "key"),
+                    liar.getPublicKeyHexStr());
+  const json::object paid = rpc->ok("transfer", via({{"to", "friend"}, {"amount", 7}}));
+  BOOST_CHECK_EQUAL(str(paid, "to"), friendKey.getPublicKeyHexStr());
+  server->_drainLogic();
+  BOOST_CHECK_EQUAL(server->_balanceOf(friendHash), friendHad + 7);
+  BOOST_CHECK_EQUAL(server->_balanceOf(liarHash), 1000);
+}
+
 // The server restarts on its port, with a new rpc port. The same session goes on.
 BOOST_AUTO_TEST_CASE(ASessionOutlivesARestartOfTheServer) {
   rpc->ok("file_put", p({{"path", "keep.txt"}, {"data", "kept"}, {"deposit", 10000000}}));

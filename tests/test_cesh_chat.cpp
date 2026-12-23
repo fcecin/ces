@@ -237,6 +237,7 @@ BOOST_AUTO_TEST_CASE(Classify_Table) {
   BOOST_CHECK(kindOf("query @0") == Kind::Read);
   BOOST_CHECK(kindOf("man rent") == Kind::Read);
   BOOST_CHECK(kindOf("man --search hold") == Kind::Read);
+  BOOST_CHECK(kindOf("keyname sresolve bob") == Kind::Read);
   BOOST_CHECK(kindOf("file stat note.txt") == Kind::Read);
   BOOST_CHECK(kindOf("file get note.txt") == Kind::Read);
   BOOST_CHECK(kindOf("file get note.txt -") == Kind::Read);

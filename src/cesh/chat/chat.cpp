@@ -36,7 +36,7 @@ const std::set<std::string> kGroups = {
 const std::set<std::string> kReads = {
   "man", "query", "squery", "ping", "peer-info", "server-info", "builtin-info",
   "keys list",
-  "keyname query", "keyname resolve", "alias read",
+  "keyname query", "keyname resolve", "keyname sresolve", "alias read",
   "file stat", "file get", "compute ps", "compute stat", "compute instances",
   "asset query", "asset squery"};
 

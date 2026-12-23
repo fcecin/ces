@@ -756,8 +756,8 @@ BOOST_AUTO_TEST_CASE(ALaterCopyDoesNotMakeAPaymentLookRefused) {
   client.stop();
 }
 
-// The alias, range, owner-pays and peer operations go through the proxy too. An
-// operation that is missing in the filter ends the connection of the client.
+// The alias, range, owner-pays, paid name and peer operations go through the proxy too.
+// An operation that is missing in the filter ends the connection of the client.
 BOOST_AUTO_TEST_CASE(AliasRangeAndPeerOpsThroughProxy) {
   // Sends one CES message on its own connection. Gives the opcode of the reply.
   const auto ask = [&](const minx::Bytes& body) -> int {
@@ -822,6 +822,14 @@ BOOST_AUTO_TEST_CASE(AliasRangeAndPeerOpsThroughProxy) {
   pays.assetId = makeHash("PROXY_RANGE");
   pays.ownerPays = 1;
   BOOST_CHECK_EQUAL(ask(pays.toBytes(fundedKey)), int(ces::CES_SET_ASSET_OWNER_PAYS_RESULT));
+
+  ces::CesSignedQueryKeyNameByName name;
+  name.originId = me;
+  name.serverId = srv;
+  name.reqNonce = next();
+  name.name = ces::Bytes{'b', 'o', 'b'};
+  BOOST_CHECK_EQUAL(ask(name.toBytes(fundedKey)),
+                    int(ces::CES_SIGNED_QUERY_KEYNAME_BY_NAME_RESULT));
 
   ces::CesUnsignedQueryPeerInfo peer{0};
   BOOST_CHECK_EQUAL(ask(peer.toBytes()), int(ces::CES_QUERY_PEER_INFO_RESULT));

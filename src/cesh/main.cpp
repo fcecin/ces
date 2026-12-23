@@ -434,6 +434,9 @@ int ceshRun(int argc, char* argv[]) {
   auto* cmd_kn_resolve = cmd_keyname->add_subcommand(
     "resolve", "Key bound to a name (unsigned/free)");
   cmd_kn_resolve->add_option("name", keyname_name_arg, "Name")->required();
+  auto* cmd_kn_sresolve = cmd_keyname->add_subcommand(
+    "sresolve", "Key bound to a name (signed/paid)");
+  cmd_kn_sresolve->add_option("name", keyname_name_arg, "Name")->required();
 
   // ---- Subcommand: gossip ----
 
@@ -1673,6 +1676,19 @@ int ceshRun(int argc, char* argv[]) {
     return 0;
   }
 
+  // The answer of `keyname resolve` and of `keyname sresolve`.
+  auto printResolved = [&](bool found, const minx::Hash& key) {
+    if (g_quiet) {
+      std::cout << keyNameJson(keyname_name_arg, found, key) << "\n";
+    } else if (found) {
+      print_header("Keyname");
+      print_field("Name", keyname_name_arg);
+      print_field("Key", minx::hashToString(key));
+    } else {
+      std::cout << "No key registered for this name.\n";
+    }
+  };
+
   if (cmd_kn_query->parsed() || cmd_kn_resolve->parsed()) {
     try {
       auto sess = makeSession();
@@ -1707,15 +1723,7 @@ int ceshRun(int argc, char* argv[]) {
           std::cerr << "Keyname resolve failed: " << errorString(rc) << "\n";
           return 1;
         }
-        if (g_quiet) {
-          std::cout << keyNameJson(keyname_name_arg, found, key) << "\n";
-        } else if (found) {
-          print_header("Keyname");
-          print_field("Name", keyname_name_arg);
-          print_field("Key", minx::hashToString(key));
-        } else {
-          std::cout << "No key registered for this name.\n";
-        }
+        printResolved(found, key);
       }
       return found ? 0 : 1;
     } catch (std::exception& e) {
@@ -3824,8 +3832,10 @@ int ceshRun(int argc, char* argv[]) {
     // ---- transfer ----
 
     else if (cmd_transfer->parsed()) {
+      const std::string destHex =
+        resolveAccountArg(wallet, cc, transfer_dest_arg, NameQuery::Signed);
       minx::Hash dest;
-      minx::stringToHash(dest, resolveAccountArg(wallet, cc, transfer_dest_arg));
+      minx::stringToHash(dest, destHex);
       int64_t nb;
       uint8_t rc;
       if (transfer_open)
@@ -3835,6 +3845,7 @@ int ceshRun(int argc, char* argv[]) {
       if (rc == CES_OK) {
         print_header("Transfer Sent");
         print_field("To", transfer_dest_arg);
+        if (destHex != transfer_dest_arg) print_field("Key", destHex);
         print_field("Amount", transfer_amount_arg);
         print_field("Rem. Bal", nb);
         std::cout << "Success.\n";
@@ -3929,6 +3940,19 @@ int ceshRun(int argc, char* argv[]) {
         std::cerr << "Keyname clear failed: " << errorString(rc) << "\n";
         return 1;
       }
+    }
+
+    else if (cmd_kn_sresolve->parsed()) {
+      ces::Bytes name(keyname_name_arg.begin(), keyname_name_arg.end());
+      minx::Hash key{};
+      bool found = false;
+      uint8_t rc = cc.queryKeyNameByNameSigned(name, key, found);
+      if (rc != CES_OK) {
+        std::cerr << "Keyname sresolve failed: " << errorString(rc) << "\n";
+        return 1;
+      }
+      printResolved(found, key);
+      return found ? 0 : 1;
     }
 
     else if (cmd_gossip->parsed()) {

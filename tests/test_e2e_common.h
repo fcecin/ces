@@ -10,6 +10,7 @@
  *   - makeUniqueTempDir() — temp directory creation
  *   - assertContains() / assertNotContains() — output matchers
  *   - ceshCmd() / ceshProxyCmd() — env-wrapped command builders
+ *   - LyingRelay — somebody on the network path between cesh and a server
  *   - E2EServerFixture — base class that starts an in-process server,
  *     locates cesh (absolute path), creates a tempDir, and funds a key.
  *     Every cesh invocation via cmd() runs with cwd = tempDir so stray
@@ -177,6 +178,66 @@ inline std::string ceshProxyCmd(uint16_t proxyPort,
          std::to_string(proxyPort) + " timeout -k 3 30 " + ceshBin +
          " -l " + logLevel;
 }
+
+/// Somebody on the network path to a server. It answers each free question for the key
+/// of a name with the key `liar`, and passes all other packets on.
+struct LyingRelay {
+  using Endpoint = boost::asio::ip::udp::endpoint;
+  boost::asio::io_context io;
+  boost::asio::ip::udp::socket sock{io, boost::asio::ip::udp::v6()};
+  const Endpoint server;
+  const minx::Hash liar;
+  uint16_t port = 0;
+  Endpoint from, client;
+  std::array<char, 2048> buf{};
+  std::thread thread;
+
+  LyingRelay(uint16_t serverPort, const minx::Hash& liarKey)
+      : server(testServerEp(serverPort)), liar(liarKey) {
+    sock.set_option(boost::asio::ip::v6_only(false));   // localhost can be 127.0.0.1
+    sock.bind(Endpoint(boost::asio::ip::address_v6::any(), 0));
+    port = sock.local_endpoint().port();
+    receive();
+    thread = std::thread([this] { io.run(); });
+  }
+  ~LyingRelay() {
+    io.stop();
+    thread.join();
+  }
+
+  void receive() {
+    sock.async_receive_from(boost::asio::buffer(buf), from,
+      [this](const boost::system::error_code& ec, size_t n) {
+        if (!ec) pass(std::string(buf.data(), n));
+        receive();
+      });
+  }
+  void pass(const std::string& packet) {
+    if (from == server) return send(packet, client);
+    client = from;
+    // A MINX message: [type][version][u64 gpassword][u64 spassword][CES operation].
+    constexpr size_t kHead = 18;
+    if (packet.size() <= kHead ||
+        static_cast<uint8_t>(packet[0]) != minx::MINX_MESSAGE ||
+        static_cast<uint8_t>(packet[kHead]) != CES_QUERY_KEYNAME_BY_NAME)
+      return send(packet, server);
+    CesQueryKeyNameByName question;
+    question.fromBytes(minx::Bytes(packet.begin() + kHead, packet.end()));
+    CesQueryKeyNameByNameResult lie;
+    lie.name = question.name;
+    lie.found = 1;
+    lie.key = liar;
+    const minx::Bytes body = lie.toBytes();
+    // The two passwords change places, so the client gets back the ticket that it had.
+    send(packet.substr(0, 2) + packet.substr(10, 8) + packet.substr(2, 8) +
+           std::string(body.begin(), body.end()),
+         client);
+  }
+  void send(const std::string& packet, const Endpoint& to) {
+    boost::system::error_code ec;
+    sock.send_to(boost::asio::buffer(packet), to, 0, ec);
+  }
+};
 
 /// Base fixture: starts an in-process CesServer, creates a tempDir,
 /// locates the cesh binary (absolute path), funds a primary key.

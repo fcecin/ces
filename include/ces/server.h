@@ -1034,6 +1034,13 @@ public:
                        int64_t errFee = -1);
   bool queryKeyName(const minx::Hash& key, KeyNameData& outName);
   bool queryKeyNameByName(const ces::Bytes& name, minx::Hash& outKey);
+  // The same lookup, paid by originKey. "Nobody has the name" is an answer too,
+  // at the same price.
+  uint8_t signedQueryKeyNameByName(const minx::Hash& originKey,
+                                   const ces::Bytes& name,
+                                   uint32_t providedNonce, bool& outFound,
+                                   minx::Hash& outKey, int64_t queryFee = -1,
+                                   int64_t errFee = -1);
 
   uint8_t giveAsset(const minx::Hash& originKey, const minx::Hash& assetId,
                     const HashPrefix& newOwnerId, uint32_t providedNonce,

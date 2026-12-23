@@ -118,6 +118,8 @@ The server looks up the account by the first 8 bytes of the key, then checks the
 
 **Unsigned queries.** Seven queries have no signature, and their replies have none: `CES_UNSIGNED_QUERY_ACCOUNT`, `CES_UNSIGNED_QUERY_SOLUTION`, `CES_UNSIGNED_QUERY_ASSET`, `CES_QUERY_PEER_INFO`, `CES_QUERY_ALIAS`, `CES_QUERY_KEYNAME` and `CES_QUERY_KEYNAME_BY_NAME`. A party on the path can change these replies. So a name that such a reply gives is not proof of a key.
 
+`CES_SIGNED_QUERY_KEYNAME_BY_NAME` is the last of them as a signed request. It costs one query fee, and the server signs its reply. `cesh transfer` and the `transfer` of `cesh rpc` use it when the destination is a name. The request has a random number, and the reply repeats it, so a copy of an old reply fails. The nonce is not enough for that, because the client gets its nonce from an unsigned reply.
+
 **Presence.** The server keeps a table from each key to the address of its last signed request. It writes that table when the request used up its number, also when the server refused it. So a copy of an old request does not move the presence of a key.
 
 **Application datagrams.** A client can send an unsigned datagram to a program on the main port (`CES_APP_COMPUTE_MSG`). It needs no ticket. The server tells the program a sender: the key whose presence is at that address and port. A program can send an unsigned datagram to the presence address of a key (`ces.client_send`), and the client accepts it by its source address only. So this sender is a claim about an address only, and a program must not give a right to it.
@@ -269,7 +271,7 @@ These effects reach past one channel:
 
 | Principle | What it asks | Where CES applies it |
 | --- | --- | --- |
-| Freshness | A signature is good one time: the verifier gives a challenge, or keeps the messages that it saw | The CesPlex challenge; the account nonce; the deduplication of `CES_NONCELESS` (in memory, with a cutoff after a restart); gossip has no cutoff after a restart |
+| Freshness | A signature is good one time: the verifier gives a challenge, or keeps the messages that it saw | The CesPlex challenge; the random number of a signed name query; the account nonce; the deduplication of `CES_NONCELESS` (in memory, with a cutoff after a restart); gossip has no cutoff after a restart |
 | Name the receiver | A signed message names its receiver, so another receiver refuses it | `serverId` in each signed request; the server key in each bind, and so in each per-op verb, which signs the bind digest (section 6) |
 | Channel binding | An authentication belongs to one channel | The CesPlex challenge: a value that the server makes for one channel, and that the client signs. With no key agreement, a party in the middle can still pass a bind on. It can pass it to the same server for each client, and to another server when the client expects no key. |
 | Intended identity | The signer signs the identity that it meant, from a key that it already holds, not one that the other side announced | Each client with an expected key. A client with no expected key accepts this risk (rule 5). |

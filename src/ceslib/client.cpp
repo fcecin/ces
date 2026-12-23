@@ -852,6 +852,38 @@ uint8_t CesClient::queryKeyNameByName(const ces::Bytes& name, Hash& outKey,
   return CES_ERROR_TIMEOUT;
 }
 
+uint8_t CesClient::queryKeyNameByNameSigned(const ces::Bytes& name,
+                                            Hash& outKey, bool& outFound) {
+  if (name.size() > KEYNAME_NAME_BYTES) {   // as in queryKeyNameByName
+    outFound = false;
+    return CES_OK;
+  }
+  uint32_t reqNonce;
+  if (!ensureServerTicket() || getMyNonce(reqNonce) != CES_OK)
+    return CES_ERROR_UNREACHABLE;
+
+  CesSignedQueryKeyNameByName req;
+  req.originId = keyPair_.getPublicKeyAsHash();
+  req.serverId = getServerId();
+  req.reqNonce = reqNonce;
+  req.challenge = transport_->generatePassword();
+  req.name = name;
+
+  const HashPrefix myId = Account::getMapKey(req.originId);
+  CesSignedQueryKeyNameByNameResult answer;
+  const uint8_t rc = sendSigned(req, qknSignedGen_, answer.rcode, [&] {
+    std::lock_guard<std::mutex> lk(qknSignedMutex_);
+    answer = qknSignedResult_;
+    return answer.challenge == req.challenge && answer.reqNonce == reqNonce &&
+           answer.originId == myId;
+  });
+  if (rc == CES_OK) {
+    outFound = answer.found != 0;
+    outKey = answer.key;
+  }
+  return rc;
+}
+
 uint8_t CesClient::updateAsset(const Hash& assetId, const HashPrefix& newOwner,
                                const AssetData& content, uint32_t price) {
   LOGTRACE << "updateAsset";
@@ -1518,6 +1550,14 @@ void CesClient::incomingMessage(const minx::SockAddr& addr,
         qknByNameResultName_ = r.name;
         qknByNameResultFound_ = r.found;
         qknByNameResultKey_ = r.key;
+      });
+      break;
+
+    case CES_SIGNED_QUERY_KEYNAME_BY_NAME_RESULT:
+      handleSigned(CesSignedQueryKeyNameByNameResult{}, "signed keyname by name",
+                   qknSignedGen_, [&](auto& r) {
+        std::lock_guard<std::mutex> lk(qknSignedMutex_);
+        qknSignedResult_ = r;
       });
       break;
 

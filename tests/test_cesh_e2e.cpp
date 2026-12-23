@@ -367,9 +367,16 @@ BOOST_AUTO_TEST_CASE(KeynameRegisterQueryResolveClear) {
   BOOST_CHECK_EQUAL(rq.exitCode, 0);
   assertContains(rq.out, "Ada_Lovelace");
 
-  auto rr = run(cmd("keyname resolve Ada_Lovelace"));
-  BOOST_CHECK_EQUAL(rr.exitCode, 0);
-  assertContains(rr.out, fundedPubHex());
+  for (const std::string verb : {"resolve", "sresolve"}) {
+    auto rr = run(cmd("keyname " + verb + " Ada_Lovelace"));
+    BOOST_CHECK_EQUAL(rr.exitCode, 0);
+    assertContains(rr.out, fundedPubHex(), verb);
+    auto json = run(cmd("-q keyname " + verb + " Ada_Lovelace"));
+    assertContains(json.out, "\"found\":true,\"key\":\"" + fundedPubHex(), verb);
+    auto none = run(cmd("keyname " + verb + " nobody_has_this"));
+    BOOST_CHECK_EQUAL(none.exitCode, 1);
+    assertContains(none.out, "No key registered", verb);
+  }
 
   auto rc = run(cmd("keyname clear"));
   BOOST_CHECK_EQUAL(rc.exitCode, 0);
@@ -570,6 +577,63 @@ BOOST_AUTO_TEST_CASE(TransferViaWalletIndex) {
   auto r2 = run(cmd("query " + dest.pubHex));
   BOOST_CHECK_EQUAL(r2.exitCode, 0);
   assertContains(r2.out, "5000");
+}
+
+// A transfer to a name or to @N shows the key that got the credits.
+BOOST_AUTO_TEST_CASE(TransferByNameShowsTheKey) {
+  const auto dest = makeFunded();
+  BOOST_REQUIRE_EQUAL(run(cmdW(dest.walletHex, "keyname register payee")).exitCode, 0);
+  const auto byName = run(cmd("transfer payee 1000"));
+  BOOST_CHECK_EQUAL(byName.exitCode, 0);
+  assertContains(byName.out, dest.pubHex);
+
+  const auto byIndex = run(cmdW(fundedWalletHex + ":" + dest.walletHex, "transfer @1 1000"));
+  BOOST_CHECK_EQUAL(byIndex.exitCode, 0);
+  assertContains(byIndex.out, dest.pubHex);
+
+  const auto unknown = run(cmd("transfer nobody_has_this 1000"));
+  BOOST_CHECK_EQUAL(unknown.exitCode, 1);
+  assertContains(unknown.out, "a key name that this server knows");
+}
+
+// Somebody on the network path can change the free answer for a name. A transfer to
+// the name takes the signed answer, so the credits go to the key that has the name.
+BOOST_AUTO_TEST_CASE(AFalseAnswerForANameMovesNoCredits) {
+  const auto payee = makeFunded(), liar = makeFunded();
+  const minx::Hash payeeKey = payee.kp.getPublicKeyAsHash();
+  const minx::Hash liarKey = liar.kp.getPublicKeyAsHash();
+  BOOST_REQUIRE(server->_registerKeyName(payeeKey, "payee"));
+  const int64_t payeeHad = server->_balanceOf(payeeKey);
+  const int64_t liarHad = server->_balanceOf(liarKey);
+
+  LyingRelay relay(serverPort, liarKey);
+  const auto via = [&](const std::string& args) {
+    return run(inTempDir(ceshCmd(relay.port, fundedWalletHex, ceshBin) + " " + args));
+  };
+  assertContains(via("keyname resolve payee").out, liar.pubHex, "the relay lies");
+  assertContains(via("keyname sresolve payee").out, payee.pubHex);
+
+  const auto paid = via("transfer payee 1000");
+  BOOST_CHECK_EQUAL(paid.exitCode, 0);
+  assertContains(paid.out, payee.pubHex);
+  server->_drainLogic();
+  BOOST_CHECK_EQUAL(server->_balanceOf(payeeKey), payeeHad + 1000);
+  BOOST_CHECK_EQUAL(server->_balanceOf(liarKey), liarHad);
+}
+
+// The question for the key of a name has a fee, so a changed balance is no sign of a
+// payment. When the question fails, cesh says that it sent no credits.
+BOOST_AUTO_TEST_CASE(AFailedQuestionForANameSendsNoCredits) {
+  const auto payee = makeFunded(), poor = makeFunded(100);   // 100 cannot pay the question
+  const minx::Hash payeeKey = payee.kp.getPublicKeyAsHash();
+  BOOST_REQUIRE(server->_registerKeyName(payeeKey, "payee"));
+  const int64_t payeeHad = server->_balanceOf(payeeKey);
+
+  const auto r = run(cmdW(poor.walletHex, "transfer payee 10"));
+  BOOST_CHECK_EQUAL(r.exitCode, 1);
+  assertContains(r.out, "No credits were sent.");
+  server->_drainLogic();
+  BOOST_CHECK_EQUAL(server->_balanceOf(payeeKey), payeeHad);
 }
 
 BOOST_AUTO_TEST_CASE(TransferInsufficientFunds) {

@@ -281,6 +281,48 @@ BOOST_FIXTURE_TEST_CASE(ATextThatIsTooLongForANameStaysHere, CesFixture) {
   found = true;
   BOOST_CHECK_EQUAL(client->queryKeyNameByName(nb(walletLine.c_str()), key, found), CES_OK);
   BOOST_CHECK(!found);
+
+  // The paid question sends nothing too, so it costs nothing.
+  const Hash me = clientKey.getPublicKeyAsHash();
+  server->_drainLogic();
+  const int64_t before = server->_balanceOf(me);
+  found = true;
+  CES_CHECK_OK(client->queryKeyNameByNameSigned(nb(walletLine.c_str()), key, found));
+  BOOST_CHECK(!found);
+  server->_drainLogic();
+  BOOST_CHECK_EQUAL(server->_balanceOf(me), before);
+}
+
+// The signed answer for a name costs one query fee, also when nobody has the name. A
+// person who cannot pay it gets an error.
+BOOST_FIXTURE_TEST_CASE(ASignedAnswerForANameCostsOneQueryFee, CesFixture) {
+  const Hash alice = keyOf(0x51), me = clientKey.getPublicKeyAsHash();
+  BOOST_REQUIRE(server->_registerKeyName(alice, "alice"));
+  const int64_t fee = static_cast<int64_t>(server->_config().feeQuery);
+  BOOST_REQUIRE_GT(fee, 0);
+  const int64_t before = server->_balanceOf(me);
+
+  Hash key{};
+  bool found = false;
+  CES_CHECK_OK(client->queryKeyNameByNameSigned(nb("alice"), key, found));
+  BOOST_CHECK(found);
+  BOOST_CHECK(key == alice);
+  server->_drainLogic();
+  BOOST_CHECK_EQUAL(server->_balanceOf(me), before - fee);
+
+  CES_CHECK_OK(client->queryKeyNameByNameSigned(nb("nobody"), key, found));
+  BOOST_CHECK(!found);
+  server->_drainLogic();
+  BOOST_CHECK_EQUAL(server->_balanceOf(me), before - 2 * fee);
+
+  const KeyPair poor;
+  server->_brr(poor.getPublicKeyAsHash(), fee - 1);
+  server->_drainLogic();
+  client->setKey(poor);
+  found = false;
+  CES_CHECK_RC_EQ(client->queryKeyNameByNameSigned(nb("alice"), key, found),
+                  CES_ERROR_INSUFFICIENT_BALANCE);
+  BOOST_CHECK(!found);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

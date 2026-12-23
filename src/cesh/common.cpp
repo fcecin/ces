@@ -255,7 +255,7 @@ std::string serviceCreateJson(const CesComputeClient::ServiceCreateResult& r) {
 }
 
 std::string resolveAccountArg(const Wallet& wallet, CesClient& cc,
-                                     const std::string& arg) {
+                              const std::string& arg, NameQuery how) {
   std::string r = wallet.resolveKey(arg);
   auto isHex64 = [](const std::string& h) {
     return h.size() == 64 &&
@@ -266,9 +266,13 @@ std::string resolveAccountArg(const Wallet& wallet, CesClient& cc,
   bool found = false;
   ces::Bytes name(arg.begin(), arg.end());
   if (!arg.empty() && arg[0] != '@') {
-    const uint8_t rc = cc.queryKeyNameByName(name, key, found);
+    const uint8_t rc = how == NameQuery::Signed
+                         ? cc.queryKeyNameByNameSigned(name, key, found)
+                         : cc.queryKeyNameByName(name, key, found);
+    // The paid question can change the balance, so say that no payment went out.
     if (rc != CES_OK)
-      throw std::runtime_error("cannot look up the key name \"" + arg + "\": " + errorString(rc));
+      throw std::runtime_error("cannot look up the key name \"" + arg + "\": " + errorString(rc) +
+                               (how == NameQuery::Signed ? ". No credits were sent." : ""));
     if (found) return minx::hashToString(key);
   }
   throw std::runtime_error("\"" + arg + "\" is not a key: give a public key (64 hex), @N, "

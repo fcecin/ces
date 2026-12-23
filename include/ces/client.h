@@ -270,6 +270,11 @@ public:
   uint8_t queryKeyName(const Hash& key, ces::Bytes& outName, bool& outFound);
   uint8_t queryKeyNameByName(const ces::Bytes& name, Hash& outKey,
                              bool& outFound);
+  // The same question for one query fee, with an answer that the server signs.
+  // A payment to a name must use it: somebody on the network path can change the
+  // free answer.
+  uint8_t queryKeyNameByNameSigned(const ces::Bytes& name, Hash& outKey,
+                                   bool& outFound);
 
   /**
    * Query a peer-table slot (Unsigned/Public) for discovery.
@@ -499,6 +504,9 @@ private:
   uint8_t qknByNameResultFound_ = 0;
   Hash qknByNameResultKey_{};
   std::atomic<uint64_t> qknByNameGen_ = 0;
+  std::mutex qknSignedMutex_;   // the caller reads one whole answer
+  CesSignedQueryKeyNameByNameResult qknSignedResult_;
+  std::atomic<uint64_t> qknSignedGen_ = 0;
 
   // Asset Results
   HashPrefix createAssetResultOriginId_;

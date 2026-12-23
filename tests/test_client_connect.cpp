@@ -290,6 +290,7 @@ struct CopiedAnswerServer : minx::MinxListener {
   const Hash another = ces::KeyPair().getPublicKeyAsHash();
   std::atomic<bool> stranger{false};
   std::atomic<uint64_t> paidAt{0};   // the field `time` of the last CES_OPEN_TRANSFER
+  minx::Bytes nameAnswer;            // of the first CES_SIGNED_QUERY_KEYNAME_BY_NAME
   asio::io_context netIO, taskIO;
   asio::executor_work_guard<asio::io_context::executor_type>
     netWork{netIO.get_executor()}, taskWork{taskIO.get_executor()};
@@ -363,6 +364,23 @@ struct CopiedAnswerServer : minx::MinxListener {
       answer(CesQueryAsset{}, res);
       break;
     }
+    case CES_SIGNED_QUERY_KEYNAME_BY_NAME: {
+      // The first question gets its answer. Each later one gets a copy of that.
+      if (nameAnswer.empty()) {
+        CesSignedQueryKeyNameByName req;
+        req.fromBytes(msg.data);
+        CesSignedQueryKeyNameByNameResult res;
+        res.originId = Account::getMapKey(req.originId);
+        res.reqNonce = req.reqNonce;
+        res.challenge = req.challenge;
+        res.rcode = CES_OK;
+        res.found = 1;
+        res.key = another;
+        nameAnswer = res.toBytes(kp);
+      }
+      send(nameAnswer);
+      break;
+    }
     default: break;
     }
   }
@@ -402,6 +420,31 @@ BOOST_AUTO_TEST_CASE(AnAnswerToAnotherKeyIsNoAnswer) {
       CES_CHECK_RC_EQ(op(), CES_ERROR_TIMEOUT);
     }
   }
+  c.stop();
+}
+
+// A signed answer for a name is good for one question. A party on the path can send a
+// copy of an old one, and the key in it can have lost the name since then. The nonce is
+// the same in both questions, because that party can choose it too.
+BOOST_AUTO_TEST_CASE(AnOldAnswerForANameIsNoAnswer) {
+  blog::init();
+  blog::set_level(blog::fatal);
+  CopiedAnswerServer server;
+  CesClient c(testServerEp(server.port), /*useDataset=*/false);
+  BOOST_REQUIRE(c.start(0));
+  c.setKey(KeyPair());
+  c.setTries(1);
+  BOOST_REQUIRE(c.connect());
+
+  const ces::Bytes name = {'b', 'o', 'b'};
+  Hash key{};
+  bool found = false;
+  CES_REQUIRE_OK(c.queryKeyNameByNameSigned(name, key, found));
+  BOOST_TEST(found);
+  BOOST_CHECK(key == server.another);
+
+  c.setRetryIntervalMs(50);
+  BOOST_CHECK(c.queryKeyNameByNameSigned(name, key, found) != CES_OK);
   c.stop();
 }
 

@@ -1260,6 +1260,51 @@ struct CesQueryKeyNameByNameResult {
   CES_INJECT_UNSIGNED_METHODS(CES_QUERY_KEYNAME_BY_NAME_RESULT)
 };
 
+// --- CES_SIGNED_QUERY_KEYNAME_BY_NAME (signed, paid: name -> pubkey) ---
+// The answer repeats `challenge`, a random number of the client, so a copy of an
+// old answer fails. The nonce cannot do that: the client gets it unsigned.
+struct CesSignedQueryKeyNameByName {
+  Hash originId{};
+  HashPrefix serverId{};
+  uint32_t reqNonce = 0;
+  uint64_t challenge = 0;
+  ces::Bytes name;   // the name to look up (<= 32)
+  Signature sig{};
+
+  size_t getPayloadSize() const {
+    return sizeof(originId) + sizeof(serverId) + sizeof(reqNonce) +
+           sizeof(challenge) + sizeof(uint16_t) + name.size();
+  }
+  void writePayload(minx::Buffer& buf) {
+    buf.put(originId);
+    buf.put(serverId);
+    buf.put(reqNonce);
+    buf.put(challenge);
+    buf.put(static_cast<uint16_t>(name.size()));
+    buf.putBytes(name);
+  }
+  void readPayload(minx::ConstBuffer& buf) {
+    originId = buf.get<Hash>();
+    serverId = buf.get<HashPrefix>();
+    reqNonce = buf.get<uint32_t>();
+    challenge = buf.get<uint64_t>();
+    uint16_t len = buf.get<uint16_t>();
+    if (len > 32) len = 32;
+    name = buf.getBytes<ces::Bytes>(len);
+  }
+  CES_INJECT_SIGNED_METHODS(CES_SIGNED_QUERY_KEYNAME_BY_NAME)
+};
+
+#define CES_SIGNED_QUERY_KEYNAME_BY_NAME_RESULT_FIELDS(X)                      \
+  X(HashPrefix, originId) X(uint32_t, reqNonce) X(uint64_t, challenge)         \
+    X(uint8_t, rcode) X(uint8_t, found) X(Hash, key)
+struct CesSignedQueryKeyNameByNameResult {
+  CES_DECLARE_FIELDS(CES_SIGNED_QUERY_KEYNAME_BY_NAME_RESULT_FIELDS)
+  Signature sig{};
+  CES_INJECT_FIXED_SIGNED_PAYLOAD(CES_SIGNED_QUERY_KEYNAME_BY_NAME_RESULT_FIELDS)
+  CES_INJECT_SIGNED_METHODS(CES_SIGNED_QUERY_KEYNAME_BY_NAME_RESULT)
+};
+
 // --- UNSIGNED ASSET QUERIES & SERVER INFO ---
 #define CES_UNSIGNED_QUERY_ASSET_FIELDS(X) X(Hash, assetId)
 struct CesUnsignedQueryAsset {
