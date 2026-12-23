@@ -1871,9 +1871,6 @@ private:
   void _brrInner(const minx::Hash& accountKey, int64_t amount);
   void _burnInner(const minx::Hash& accountKey, int64_t amount);
 
-  // Context describing how an individual VM run wires its host lambdas.
-  // Two code paths use this: the CES_RUN_ASSET handler (undo-log + deferred
-  // side effects) and the scheduled run handler (direct mutations, stubs).
   // A paid VM->L2 call in flight (SYS_L2_CALL). Built by the VmHost l2 sink,
   // buffered in executeVmRun, fired on commit as a drainL2Call post. The burn
   // already parked `value` in the self-account (undo-logged); settlement moves
@@ -1927,6 +1924,8 @@ private:
     bool fromVm = false;                 // counted in l2PendingVm_
   };
 
+  // How executeVmRun wires the host of one run, on the wire or scheduled: the undo
+  // log, and the side effects that wait for the commit.
   struct VmHostSetup {
     HashPrefix callerPrefix;
     HashPrefix programOwnerPrefix;

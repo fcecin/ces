@@ -941,12 +941,9 @@ public:
   // — must be rollback-safe via the undo log) and network dispatch (fire
   // settlement over CesClientAsync — must NOT fire if the VM later aborts).
   // Both are handled here, synchronously on the logic strand; the outer
-  // crossSink decides *when* the network dispatch happens:
-  //   - CES_RUN_ASSET path: sink buffers into deferredCrossXfers and the
-  //     commit branch fires them after a successful VM run. A VM abort
-  //     rolls back the ledger via the undo log and naturally drops the
-  //     buffered dispatch on scope exit.
-  //   - executeScheduledRun path: sink fires immediately (no rollback).
+  // crossSink decides *when* the network dispatch happens: it buffers into
+  // deferredCrossXfers, and the commit branch of executeVmRun fires them. A
+  // VM abort rolls back the ledger via the undo log and drops the buffer.
   //
   // VM users get the same "free local transfer" discount as SYS_TRANSFER
   // (no txFee), since they're already paying gas for the syscall. The

@@ -2217,6 +2217,36 @@ BOOST_FIXTURE_TEST_CASE(SendClientPushToClient, CesFixture) {
   BOOST_CHECK_EQUAL(msg, "HELLO");
 }
 
+// A failed run takes its payment back and not its message, as docs/cesl.md says.
+// So a program can tell why it fails.
+BOOST_FIXTURE_TEST_CASE(AMessageStaysWhenTheRunFails, CesFixture) {
+  std::atomic<bool> gotPush{false};
+  client->onApplicationMessage([&](const uint8_t*, size_t) { gotPush = true; });
+
+  const KeyPair paid;
+  const minx::Hash to = paid.getPublicKeyAsHash();
+  VmProgram p;
+  Region dest = p.allocHash();
+  p.writeBytesToIo(dest.cell, to.data(), 32);
+  p.sysTransfer({dest, Imm(5'000)});
+  p.sysSendClient({.clientIdPtr = Imm(CESVM_IO_CALLER_KEY),
+                   .dataPtr = Imm(CESVM_IO_INPUT), .dataLen = Imm(5)});
+  p.abort();
+  minx::Hash prog;
+  prog.fill(0x78);
+  CES_REQUIRE_OK(client->createAsset(prog, p.buildBootBlock(), 5));
+
+  uint64_t vmError = 0, budgetUsed = 0;
+  ces::Bytes output;
+  const ces::Bytes input = {'H', 'E', 'L', 'L', 'O'};
+  CES_CHECK_RC_EQ(client->runAsset(prog, 1'000'000'000, input, vmError, budgetUsed, output),
+                  CES_ERROR_VM_FAILED);
+  BOOST_CHECK_EQUAL(vmError, CESVM_ABORT);
+  BOOST_CHECK(waitUntil([&] { return gotPush.load(); }));
+  server->_drainLogic();
+  BOOST_CHECK(!server->_accountExists(to));
+}
+
 BOOST_FIXTURE_TEST_CASE(NoncelessRunAssetCounter, CesFixture) {
   // Program: read asset content byte 0 as counter, increment, write back.
   // The asset is both the program AND the counter storage.

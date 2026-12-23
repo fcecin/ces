@@ -43,6 +43,12 @@ segfault), everything rolls back and the caller pays gas used plus a
 crash fee. If it terminates normally, mutations commit and up to 1024
 bytes of **output** return to the caller.
 
+A message of `send_client` is not a mutation. It leaves the server at
+once, and a run that fails later cannot take it back. To tell the caller
+about a payment, use the output: it returns only when the run worked. To
+tell another account, send the message last, after a check of the gas
+(`require(gas_left > 50000);`).
+
 The machine is a Harvard design. Code (up to 8 KB) is separate from
 data: 1024 cells of 8 bytes each (`io[0..1023]`). cesl manages the
 cells for you; casm exposes them directly. There is no heap and no
@@ -257,7 +263,7 @@ update of the asset (`cesh asset update`).
 | `verify_sig(ptr, len, sig, pubkey)` | yields 1/0 |
 | `cross_transfer(dest, amt, server)` | |
 | `load_code(key)` | append an asset's 210 bytes to the code space |
-| `send_client(id, ptr, len)` | push to a connected client |
+| `send_client(id, ptr, len)` | push to a connected client. It goes out at once, also when the run fails later |
 | `schedule(key, budget, allowance, in_ptr, in_len, time_us)` | future run |
 | `rpc(host, hostlen, port, filehead, followup, budget, tag)` | |
 | `refill(n)` | account hooks: draw up to `n` more gas from the account (sidecar-capped); yields the amount granted |

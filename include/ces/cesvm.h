@@ -54,7 +54,7 @@
  *  12  CROSS_TRANSFER       io[4]=dest_key_ptr, io[5]=amount, io[6]=server_ptr → S=ok (buffered)
  *  13  LOAD_CODE            io[4]=key_ptr → R=code_offset, S=ok/ASSET_NOT_FOUND
  *  14  CREATE_ASSET         io[4]=key_ptr, io[5]=content_ptr, io[6]=days → S=ok/ASSET_EXISTS
- *  15  SEND_CLIENT          io[4]=account_prefix_ptr, io[5]=data_ptr, io[6]=data_len → R=sent(1/0), S=ok
+ *  15  SEND_CLIENT          io[4]=account_prefix_ptr, io[5]=data_ptr, io[6]=data_len → R=sent(1/0), S=ok (goes out at once, also when the run fails later)
  *  16  SCHEDULE             io[4]=asset_key_ptr, io[5]=budget, io[6]=child_allowance, io[7]=input_ptr, io[8]=input_len, io[9]=time_us → S=ok/QUEUE_FULL/ALLOWANCE_EXCEEDED (parent's allowance decremented by child_allowance on success)
  *  17  CREATE_ASSET_MANAGED io[4]=key_ptr, io[5]=content_ptr, io[6]=days → S=ok/ASSET_EXISTS
  *  18  RPC                  io[4..10] = host cell, host len, port, file head, followup program, followup budget, followup tag → S=ok/queue code (see SYS_RPC enum doc)
@@ -857,8 +857,7 @@ public:
   virtual uint8_t  debitCaller    (uint64_t)            { notImpl("debitCaller"); }
 
   // ---- Deferred side-effects ----------------------------------------------
-  // Server buffers in CES_RUN_ASSET path; fires immediately in the
-  // scheduled-run path.
+  // The server keeps these until the run commits, and drops them when it fails.
   virtual void     sendUdp        (const std::string&, uint16_t,
                                    const uint8_t*, size_t)
   { notImpl("sendUdp"); }
@@ -873,7 +872,8 @@ public:
   { notImpl("crossTransfer"); }
 
   // Push to connected client (APPLICATION message via presence cache).
-  // Returns true if client was found and message sent.
+  // Returns true if client was found and message sent. Not deferred: the
+  // message goes out at once, also when the run fails later.
   virtual bool     sendClient     (const HashPrefix&, const uint8_t*, size_t)
   { notImpl("sendClient"); }
 
