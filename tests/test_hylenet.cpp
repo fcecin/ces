@@ -885,6 +885,31 @@ BOOST_AUTO_TEST_CASE(NetAStrangerCannotHoldTheTimeouts) {
              "the chain stood while a stranger sent noise");
 }
 
+// Many large entries at the same moment are more than one message of the peer mesh. They go into
+// several blocks, and each of them reaches each node.
+BOOST_AUTO_TEST_CASE(NetLargeEntriesAtOnceAllCommit) {
+  NetChain nc(4);
+  hyle::KeyPair u = nc.buyHyle(100000);
+  const std::string blob(100 * 1024, '\xA7');
+  const int kEntries = 6;
+  hyle::services::Decoded d;
+  for (int i = 0; i < kEntries; i++)
+    d.entries.push_back(hyle::services::make_entry_put(
+        u, sv("large" + std::to_string(i)), i, 0, sv(blob), nc.cv()));
+  const hyle::wire::Bytes ops = hyle::services::encode_ops(d);
+  const std::string r = nc.cmd(0, "submit " + hexBytes(ops.data(), ops.size()));
+  BOOST_REQUIRE_MESSAGE(r.rfind("ok ", 0) == 0, r.substr(0, 80));
+  for (int i = 0; i < kEntries; i++)
+    BOOST_TEST(!nc.waitEntryOwned(3, "large" + std::to_string(i), u.pub).empty(),
+               "entry " << i << " was lost");
+
+  // An entry that fits in no block is refused at once.
+  const std::string over(300 * 1024, '\xA7');
+  const std::string no = nc.cmd(0, "submit " + encEntry(hyle::services::make_entry_put(
+      u, sv("over"), kEntries, 0, sv(over), nc.cv())));
+  BOOST_TEST(no == "err too large for a block", no.substr(0, 80));
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 #endif  // CES_HYLE

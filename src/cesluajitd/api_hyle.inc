@@ -454,6 +454,12 @@ int lua_ces_hyle_net_start(lua_State* L) {
   g.chain_id = g_hyle_chain;
   g.validators = vals;
   hyle_fill_config(L, g.config);
+  // The peer mesh carries at most 256 KiB in one message (kMaxPeerFrame in peer_handler.cpp), and
+  // drops a larger one in silence. A block goes to the validators in one message, with 124 bytes
+  // and the service name around it.
+  constexpr uint64_t kNetMaxValueBytes = 240 * 1024;
+  if (g.config.max_value_bytes == 0 || g.config.max_value_bytes > kNetMaxValueBytes)
+    g.config.max_value_bytes = kNetMaxValueBytes;
   std::string err;
   if (!g.validate(err)) {
     lua_pushnil(L); lua_pushstring(L, ("hyle genesis invalid: " + err).c_str()); return 2;

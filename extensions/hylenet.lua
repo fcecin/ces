@@ -293,11 +293,8 @@ local function dispatch(conn, line)
   return res
 end
 
--- The longest honest line is a submit of the largest operation, in hex.
-local function line_max()
-  local c = running and ces.hyle.config()
-  return 4096 + (c and 2 * c.max_value_bytes or 0)
-end
+-- One submit can have many operations. A line has room for 4 MB of them, in hex.
+local LINE_MAX = 8 * 1024 * 1024 + 4096
 
 -- One write takes 1 MB at most, and the hex text of an entry can be longer.
 local WRITE_MAX = 1024 * 1024
@@ -332,7 +329,7 @@ local function serve()
       end
       b[#b + 1] = data:sub(from)
       b.size = b.size + #data - from + 1
-      if b.size > 4096 and b.size > line_max() then
+      if b.size > LINE_MAX then
         bufs[conn.id] = nil
         conn:write("err line too long\n")
         conn:close()
