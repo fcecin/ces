@@ -1677,4 +1677,42 @@ BOOST_AUTO_TEST_CASE(ACutOffSnapshotGoesAtTheNextOpen) {
   BOOST_CHECK(!fs::exists(left));
 }
 
+// A power loss can take the bytes of the last append and leave the new size in the
+// sidecar. The next boot takes the length of the content, so the file can be read to
+// its end, and the next append goes right behind it.
+BOOST_AUTO_TEST_CASE(TheStartTakesTheLengthOfAShorterContent) {
+  const std::string name = home() + "book.txt";
+  server->_brr(ownerKey.getPublicKeyAsHash(), 100'000'000'000'000ull);
+  auto client = [&] {
+    auto fc = std::make_unique<CesFileClient>();
+    fc->setServerPubkey(server->_serverKeyPair().getPublicKeyAsHash());
+    CES_REQUIRE_OK(fc->connect("localhost", rpcPort, ownerKey));
+    return fc;
+  };
+  uint64_t bal = 0, cost = 0, size = 0;
+  {
+    auto fc = client();
+    CES_REQUIRE_OK(fc->create(name, 5, 0, 20'000'000'000'000ull, bal, cost));
+    CES_REQUIRE_OK(fc->write(name, 0, b_("Alice"), bal));
+    CES_REQUIRE_OK(fc->append(name, b_(" Bob"), bal, size));
+    BOOST_REQUIRE_EQUAL(size, 9u);
+  }
+  server->stop();
+  fs::resize_file(contentPath(name), 5);   // the disk did not save the append
+  restartServer();   // the second stop does nothing
+
+  auto fc = client();
+  auto text = [&] {
+    CesFileClient::StatInfo si{};
+    CES_REQUIRE_OK(fc->stat(name, si));
+    ces::Bytes out;
+    minx::Hash h;
+    CES_REQUIRE_OK(fc->read(name, 0, static_cast<uint32_t>(si.size), out, h));
+    return s_(out);
+  };
+  BOOST_CHECK_EQUAL(text(), "Alice");
+  CES_REQUIRE_OK(fc->append(name, b_(" Carol"), bal, size));
+  BOOST_CHECK_EQUAL(text(), "Alice Carol");
+}
+
 BOOST_AUTO_TEST_SUITE_END()

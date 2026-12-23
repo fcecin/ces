@@ -7195,6 +7195,13 @@ void FileHandler::startupReconcile() {
       std::error_code lec;
       const uint64_t length = std::filesystem::file_size(cp, lec);
       if (!lec && length > s.size) std::filesystem::resize_file(cp, s.size, lec);
+      // A power loss can take the bytes of an APPEND and leave its size. Then no READ
+      // up to the end works.
+      if (!lec && length < s.size) {
+        s.size = length;
+        s.modified_us = std::max(s.modified_us + 1, getMicrosSinceEpoch());
+        writeSidecar(sp, s);
+      }
     }
     if (!s.quarantined && !isMailZone(s.name)) {
       if (hasProgramAccount(s.type) && isNonZero32(s.program_pubkey)) {
