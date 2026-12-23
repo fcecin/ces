@@ -4609,6 +4609,7 @@ void ConsoleWidget::execCommand(const QString& cmd) {
   } else if (lower == "@") {
     if (!app_) { appendError("Not connected to app."); return; }
     int idx = app_->selectedAccount();
+    if (idx < 0) { appendCmd("  No keys in wallet."); return; }
     appendCmd(QString("Selected account: @%1  %2")
       .arg(idx).arg(app_->publicKeyHex(idx)));
   } else if (lower.startsWith("@") && lower.size() > 1) {
@@ -4627,6 +4628,7 @@ void ConsoleWidget::execCommand(const QString& cmd) {
     }
   } else if (lower.startsWith("send ") || lower.startsWith("s ")) {
     if (!app_) { appendError("Not connected to app."); return; }
+    if (app_->keyCount() == 0) { appendError("No keys in wallet."); return; }
     // Parse: send <amount> <dest>
     auto parts = cmd.trimmed().split(' ', Qt::SkipEmptyParts);
     if (parts.size() < 3) {
