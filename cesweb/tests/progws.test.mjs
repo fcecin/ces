@@ -719,3 +719,32 @@ test('a visitor over the input rate is slowed down and not cut off', async (t) =
     cleanup();
   }
 });
+
+test('a visitor waits while the program does not read', () => {
+  const stdin = Object.assign(new EventEmitter(), {
+    writableLength: 0,
+    write(d) { this.writableLength += d.length; return false; },
+  });
+  const dial = Object.assign(new EventEmitter(), {
+    pid: 1, exitCode: null, signalCode: null, stdin, kill() {},
+    stdout: new PassThrough(), stderr: new PassThrough(),
+  });
+  const ws = Object.assign(new EventEmitter(), {
+    paused: false, bufferedAmount: 0, send() {}, close() {}, terminate() {},
+    pause() { this.paused = true; },
+    resume() { this.paused = false; },
+  });
+  const mgr = new ProgWsManager({ spawnFn: () => dial, inputBps: 1 << 30, log: () => {} });
+  mgr.handle(ws, { node: 'n:1', rpcPort: 1, dialTarget: '/p/s', handshake: '' }, { ip: '1.2.3.4' });
+  try {
+    for (let i = 0; i < 100 && !ws.paused; i++) ws.emit('message', Buffer.alloc(60_000), true);
+    assert.equal(ws.paused, true, 'the gateway must stop reading');
+    assert.ok(stdin.writableLength <= 400_000, `${stdin.writableLength} bytes wait for the program`);
+    stdin.writableLength = 0;
+    stdin.emit('drain');
+    assert.equal(ws.paused, false, 'the visitor goes on when the program took the messages');
+  } finally {
+    mgr.stop();
+    dial.emit('exit', 0, null);
+  }
+});

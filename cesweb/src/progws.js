@@ -237,6 +237,7 @@ export class ProgWsManager {
       winStart: Date.now(),
       winBytes: 0,
       resumeTimer: null,
+      waitsForDial: false,
       totalIn: 0,
       totalOut: 0,
       timer: null,
@@ -369,7 +370,7 @@ export class ProgWsManager {
       s.ws.pause();
       s.resumeTimer = setTimeout(() => {
         s.resumeTimer = null;
-        s.ws.resume();
+        if (!s.waitsForDial) s.ws.resume();
       }, s.winStart + (s.winBytes * 1000) / this.inputBps - now);
     }
     s.totalIn += buf.length;
@@ -377,7 +378,17 @@ export class ProgWsManager {
 
     const f = frame(buf);
     if (s.child) {
-      try { s.child.stdin.write(f); } catch {}
+      const { stdin } = s.child;
+      try { stdin.write(f); } catch {}
+      // The dial takes no more while the program is slow. Then read no more here too.
+      if (stdin.writableLength > this.maxPendingBytes && !s.waitsForDial) {
+        s.waitsForDial = true;
+        s.ws.pause();
+        stdin.once('drain', () => {
+          s.waitsForDial = false;
+          if (!s.resumeTimer) s.ws.resume();
+        });
+      }
     } else {
       if (s.pending.length >= this.maxPendingFrames || s.pendingBytes + f.length > this.maxPendingBytes) {
         return this._teardown(s, 'pending queue overflow', true);
@@ -454,7 +465,7 @@ export class ProgWsManager {
       fn(false, reason, { left: true });
     }
     if (s.timer) clearInterval(s.timer);
-    if (s.resumeTimer) {
+    if (s.resumeTimer || s.waitsForDial) {
       clearTimeout(s.resumeTimer);
       s.ws.resume();   // a paused socket does not see the answer to a close
     }
