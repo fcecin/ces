@@ -403,7 +403,8 @@ BOOST_AUTO_TEST_CASE(OnTheWireADepositPaysForTheLoadAndAStatLoadsNothing) {
   server->_drainLogic();
   const std::string name = home() + "cold.kv";
   createStore(name);
-  CES_REQUIRE_OK(put(name, "k", std::string(20'000, 'x'), 1000));
+  constexpr uint64_t kDeposit = 1'000'000'000'000;
+  CES_REQUIRE_OK(put(name, "k", std::string(20'000, 'x'), kDeposit));
 
   CesFileClient fc;
   fc.setServerPubkey(server->_serverKeyPair().getPublicKeyAsHash());
@@ -423,7 +424,7 @@ BOOST_AUTO_TEST_CASE(OnTheWireADepositPaysForTheLoadAndAStatLoadsNothing) {
   before = credits();
   int64_t load = loadFee(name);
   CES_CHECK_OK(fc.kvDeposit(name, b_("k"), 5, cell));
-  BOOST_CHECK_EQUAL(cell, 1005u);
+  BOOST_CHECK_EQUAL(cell, kDeposit + 5);
   BOOST_CHECK_EQUAL(before - credits(), itself + load);
 
   // A deposit into a missing key made the server load the store too.
@@ -762,6 +763,32 @@ BOOST_AUTO_TEST_CASE(DepositKeepsCellAlive) {
   CES_REQUIRE_OK(resp.status);
   BOOST_CHECK(resp.found);
   BOOST_CHECK_EQUAL(s_(resp.value), "v");
+}
+
+// A deposit that does not cover the rent that a key owes would go with the key at the
+// next sweep. The server refuses it, and the payer keeps the credits.
+BOOST_AUTO_TEST_CASE(ADepositThatCannotSaveTheKeyIsRefused) {
+  const std::string name = home() + "late.kv";
+  createStore(name);
+  server->fileHandler()->_testPinRentBp(10000);
+  CES_REQUIRE_OK(put(name, "k", std::string(1000, 'x'), 1));
+  const minx::Hash payer = ownerKey.getPublicKeyAsHash();
+  const auto deposit = [&](uint64_t amount) {
+    auto r = req(KV_DEPOSIT, name);
+    r.key = b_("k");
+    r.amount = amount;
+    r.payByAccount = true;
+    r.payerAccount = toArr(payer);
+    return exec(r).status;
+  };
+  // The key owes more than its balance.
+  BOOST_REQUIRE(waitUntil([&] { return kvStat(name, "k").ttlSecs == 0; }));
+  const int64_t before = server->_l2ProgramAccountBalanceSync(payer);
+  CES_CHECK_RC_EQ(deposit(1), CES_ERROR_INSUFFICIENT_BALANCE);
+  BOOST_CHECK_EQUAL(server->_l2ProgramAccountBalanceSync(payer), before);
+
+  CES_CHECK_OK(deposit(50'000'000'000ull));   // this one covers the rent
+  BOOST_CHECK_GT(kvStat(name, "k").ttlSecs, 0u);
 }
 
 // Depositing to a missing key fails (you fund a stored record, not a phantom).

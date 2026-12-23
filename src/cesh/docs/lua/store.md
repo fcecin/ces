@@ -45,6 +45,8 @@ stops.
   much time left, as in the examples below.
 - Each `put` pays a small write fee from the program's balance, for each KB of
   the value. A `deposit` pays the same fee, because it writes the value again.
+  A `deposit` that does not cover the rent that the key owes already fails with
+  `INSUFFICIENT_BALANCE` and takes nothing.
 - A `put` on a key that is there, and an `erase`, take the rent of the old value
   since the last sweep. The key's balance pays first, and then the program. When
   you delete the store (`ces.file_delete`), each key pays in the same way.

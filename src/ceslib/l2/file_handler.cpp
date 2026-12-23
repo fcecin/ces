@@ -3724,6 +3724,13 @@ KvDepositOutcome kvDepositCore(CesServer* server, const std::string& name,
   if (!kvCellParse(it->second, c)) return { CES_ERROR_INTERNAL, 0 };
   // Copy the user bytes before the update (c.user points into the stored value).
   const uint64_t funded = addAmounts(c.balance, amount);
+  // The next sweep erases a key that cannot pay what it owes, so a deposit that does
+  // not cover it takes nothing, as in depositCore.
+  const uint64_t now = getMicrosSinceEpoch();
+  const uint64_t owed = isServerZone(name) ? 0
+    : kvOwedRent(key.size() + it->second.size(), cfg.feeFileRent, c, now,
+                 server->fileHandler()->kvRentRate(now));
+  if (owed > 0 && funded <= owed) return { CES_ERROR_INSUFFICIENT_BALANCE, 0 };
   // The log gets the full value again, as for a put.
   const uint64_t writeCost =
     isServerZone(name) ? 0 : kbCeil(c.userLen) * uint64_t(cfg.feeFileWrite);
