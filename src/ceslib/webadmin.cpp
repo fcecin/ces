@@ -148,7 +148,7 @@ void webLogFormatter(boost::log::record_view const& rec,
     if (!c.empty()) strm << c << ' ';
   }
   if (auto msg = boost::log::extract<std::string>("Message", rec))
-    strm << msg.get();
+    strm << blog::printable(msg.get());
 
   for (auto const& a : rec.attribute_values()) {
     const std::string& name = a.first.string();
@@ -157,8 +157,8 @@ void webLogFormatter(boost::log::record_view const& rec,
         name == "Inst")
       continue;
     strm << ' ' << name << '=';
-    if (auto v = boost::log::extract<std::string>(name, rec)) strm << v.get();
-    else if (auto v = boost::log::extract<const char*>(name, rec)) strm << v.get();
+    if (auto v = boost::log::extract<std::string>(name, rec)) strm << blog::printable(v.get());
+    else if (auto v = boost::log::extract<const char*>(name, rec)) strm << blog::printable(v.get() ? v.get() : "");
     else if (auto v = boost::log::extract<std::array<uint8_t, 32>>(name, rec)) strm << v.get();
     else if (auto v = boost::log::extract<std::array<uint8_t, 8>>(name, rec)) strm << v.get();
     else if (auto v = boost::log::extract<std::vector<uint8_t>>(name, rec)) strm << v.get();

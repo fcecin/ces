@@ -683,6 +683,20 @@ BOOST_AUTO_TEST_CASE(NoFrameForTheDashboard) {
   BOOST_CHECK(has(httpReq(port, "GET", "/").raw, "\r\nX-Frame-Options: DENY\r\n"));
 }
 
+// A name with a line break makes no line of its own in the Logs tab.
+BOOST_AUTO_TEST_CASE(ALineBreakInANameMakesNoLogLine) {
+  const std::string name = "/p/x\nERR csv the ledger is damaged";
+  LOGWARNING << "a name from outside" << SVAR(name);
+  std::string log;
+  BOOST_CHECK(waitUntil([&] {
+    log = httpReq(port, "GET", "/api/logs?since=0").body;
+    return has(log, "a name from outside");
+  }));
+  // The JSON doubles the backslash of the \n in the text.
+  BOOST_CHECK(has(log, "name=/p/x\\\\nERR csv the ledger is damaged"));
+  BOOST_CHECK(!has(log, "\"text\":\"ERR csv the ledger"));
+}
+
 // "Write snapshot now" only starts the processes that write. The log says for
 // how many tables it worked and for how many it did not.
 BOOST_AUTO_TEST_CASE(TheLogSaysHowASnapshotEnded) {
