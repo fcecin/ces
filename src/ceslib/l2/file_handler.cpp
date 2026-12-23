@@ -5464,7 +5464,9 @@ std::vector<std::string> meteredStoreNames(const std::string& dir) {
   namespace fs = std::filesystem;
   std::vector<std::string> names;
   std::error_code ec;
-  for (auto it = fs::recursive_directory_iterator(dir, ec);
+  // It goes past a directory that does not open, as StoreWalk does.
+  for (auto it = fs::recursive_directory_iterator(
+           dir, fs::directory_options::skip_permission_denied, ec);
        !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
     std::error_code dec;
     if (!it->is_directory(dec)) continue;
@@ -5473,6 +5475,9 @@ std::vector<std::string> meteredStoreNames(const std::string& dir) {
     Sidecar s{};
     if (readSidecar(sp, s) && isKvBacked(s.type) && !isServerZone(s.name))
       names.push_back(s.name);
+  }
+  if (ec) {
+    LOGWARNING << "kv rent pass ended early" << SVAR(ec.message());
   }
   return names;
 }

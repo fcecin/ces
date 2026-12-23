@@ -1715,4 +1715,24 @@ BOOST_AUTO_TEST_CASE(TheStartTakesTheLengthOfAShorterContent) {
   BOOST_CHECK_EQUAL(text(), "Alice Carol");
 }
 
+// The daily rent pass goes past a directory that does not open too. Else the keys
+// behind it pay nothing and never expire.
+BOOST_AUTO_TEST_CASE(AClosedDirectoryHidesNoStoreFromTheRent) {
+  const std::string name = home() + "a.kv";
+  createStore(name);
+  CES_REQUIRE_OK(put(name, "poor", "x", 1));
+  const fs::path root = server->_config().cesFileStoreDir;
+  std::vector<fs::path> closed;
+  for (int i = 0; i < 50; ++i) {
+    closed.push_back(root / ("closed" + std::to_string(i)));
+    fs::create_directory(closed.back());
+    fs::permissions(closed.back(), fs::no_perms);
+  }
+  sweepTomorrow();
+  for (const auto& p : closed) fs::permissions(p, fs::owner_all);   // for the cleanup
+  auto r = req(KV_GET, name);
+  r.key = b_("poor");
+  BOOST_CHECK(!exec(r).found);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
