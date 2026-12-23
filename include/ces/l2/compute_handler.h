@@ -378,6 +378,9 @@ public:
   void testSetAcceptTimeout(std::chrono::milliseconds t) {
     acceptTimeout_ = workerAcceptTimeout_ = t;
   }
+  // How long the server waits for a process that it just killed. Set it on the
+  // rpc strand.
+  void testSetReapWait(std::chrono::milliseconds t) { reapWait_ = t; }
   // The own timers of each dedicated program process run `by` times faster, from
   // the next launch on. Set it on the rpc strand.
   void testHurryPrograms(uint16_t by) { hurryPrograms_ = by; }
@@ -436,6 +439,10 @@ public:
   uint64_t pendingLaunches_ = 0;
   std::set<uint16_t> usedComputePorts_;
   std::vector<std::shared_ptr<WorkerProc>> workers_;
+  // The killed children that did not end in reapWait_. The idle check collects
+  // them. rpc strand only.
+  std::vector<int> unreaped_;
+  std::chrono::milliseconds reapWait_{50};
   uint64_t nextWorkerId_ = 1;
   // The worker watchdog, on the rpc strand only, in monotonic microseconds: its
   // last run, and the end of the last time that the strand was busy for long.

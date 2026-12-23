@@ -862,6 +862,28 @@ BOOST_FIXTURE_TEST_CASE(ACrashOfAChildIsCounted, CrashingChildFixture) {
   BOOST_CHECK_EQUAL(server->computeHandler()->crashedCount(), 1u);
 }
 
+// A killed process that ends after the short wait of the server is collected later,
+// and does not stay as a dead process.
+BOOST_AUTO_TEST_CASE(AChildThatEndsLateIsCollected) {
+  CES_REQUIRE_OK(createSource(ownerKey, ownerPath, 1'000'000));
+  CesComputeClient cc;
+  cc.setServerPubkey(server->_serverKeyPair().getPublicKeyAsHash());
+  CES_REQUIRE_OK(cc.connect("localhost", rpcPort, ownerKey));
+  uint64_t pid = 0, startedAt = 0;
+  CES_REQUIRE_OK(cc.launch(ownerPath, pid, startedAt));
+  auto* compute = server->computeHandler();
+  const pid_t child = compute->testInstanceOsPid(pid);
+  BOOST_REQUIRE_GT(child, 0);
+  runSync(server->_rpcTaskIOExecutor(),
+          [&] { compute->testSetReapWait(std::chrono::milliseconds(0)); });
+  CES_REQUIRE_OK(cc.kill(pid));
+  siginfo_t end{};
+  ::waitid(P_PID, child, &end, WEXITED | WNOWAIT);   // an idle check can have it already
+  compute->testForceIdleCheck();
+  BOOST_CHECK_EQUAL(::waitpid(child, nullptr, WNOHANG), -1);
+  cc.disconnect();
+}
+
 // The day field of an asset has 12 bits. A mint with more days fills the field,
 // and does not wrap to a short life.
 BOOST_FIXTURE_TEST_CASE(AMintWithTooManyDaysIsCapped, TestIsTheChildFixture) {

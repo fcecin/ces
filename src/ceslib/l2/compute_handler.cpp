@@ -780,26 +780,28 @@ pid_t spawnChild(const std::string& binary,
   return pid;
 }
 
-// SIGKILL + reap the pid. Best-effort — returns true on success, but
-// callers shouldn't branch on it: a reaped child is a reaped child.
-// `statusOut` gets its wait status, or 0. A child that crashed before keeps
-// the status of its crash.
-bool killAndReap(pid_t pid, int* statusOut = nullptr) {
+// SIGKILL + reap a child. `statusOut` gets its wait status, or 0. A child that
+// crashed before keeps the status of its crash.
+void endProcess(ComputeHandler& H, pid_t pid, int* statusOut = nullptr) {
   if (statusOut) *statusOut = 0;
-  if (pid <= 0) return true;
+  if (pid <= 0) return;
   ::kill(pid, SIGKILL);
-  // Non-blocking reap loop. The child is dead or dying; WNOHANG
-  // shouldn't wait, but run a short retry in case of SIGKILL delivery
-  // latency.
-  for (int i = 0; i < 50; ++i) {
+  // The child is dead or dying, so this wait is short.
+  for (auto left = H.reapWait_; left.count() > 0; left -= std::chrono::milliseconds(1)) {
     int status = 0;
     pid_t r = ::waitpid(pid, &status, WNOHANG);
     if (r == pid && statusOut) *statusOut = status;
-    if (r == pid || r < 0) return true;
-    // Not reaped yet.
+    if (r == pid || r < 0) return;
     ::usleep(1000);
   }
-  return false;
+  // It ends late, for example while cpu.max holds its group back.
+  H.unreaped_.push_back(pid);
+}
+
+void collectLateChildren(ComputeHandler& H) {
+  std::erase_if(H.unreaped_, [](pid_t pid) {
+    return ::waitpid(pid, nullptr, WNOHANG) != 0;   // ended, or not a child any more
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -1093,7 +1095,7 @@ void killByPid(ComputeHandler& H, uint64_t pid) {
     // A child that crashed closes its socket, so its end comes here first and
     // not to the tick. SIGKILL is the signal of this server.
     int status = 0;
-    killAndReap(inst->ospid, &status);
+    endProcess(H, inst->ospid, &status);
     if (WIFSIGNALED(status) && WTERMSIG(status) != SIGKILL)
       noteInstanceCrash(H, *inst, status);
     teardownInstance(*inst);
@@ -3371,7 +3373,7 @@ void allocateAndSpawnInstance(
     LOGWARNING << "acceptor assign failed"
                << SVAR(aec.message());
     ::close(lfd);
-    killAndReap(inst->ospid);
+    endProcess(*H, inst->ospid);
     teardownInstance(*inst);
     st->done(0);
     return;
@@ -3386,7 +3388,7 @@ void allocateAndSpawnInstance(
     boost::system::error_code ig;
     st->acceptor->close(ig);
     LOGWARNING << "accept timed out" << VAR(st->inst->pid);
-    killAndReap(st->inst->ospid);
+    endProcess(*st->inst->owner, st->inst->ospid);
     teardownInstance(*st->inst);
     st->done(0);
   });
@@ -3403,7 +3405,7 @@ void allocateAndSpawnInstance(
       auto inst = st->inst;
       if (cec) {
         LOGWARNING << "accept failed" << SVAR(cec.message());
-        killAndReap(inst->ospid);
+        endProcess(*inst->owner, inst->ospid);
         teardownInstance(*inst);
         st->done(0);
         return;
@@ -3412,7 +3414,7 @@ void allocateAndSpawnInstance(
       // a zombie into instances_ after teardown ran.
       ComputeHandler& H = *inst->owner;
       if (H.stopped_.load()) {
-        killAndReap(inst->ospid);
+        endProcess(H, inst->ospid);
         teardownInstance(*inst);
         st->done(0);
         return;
@@ -3765,7 +3767,7 @@ void handleWorkerDeath(std::shared_ptr<WorkerProc> w) {
     w->sock->close(ec);
     w->sock.reset();
   }
-  killAndReap(w->ospid);
+  endProcess(*w->owner, w->ospid);
   w->ospid = -1;
   if (w->activeInstShm) {
     ::munmap(w->activeInstShm, 64);
@@ -4059,7 +4061,7 @@ std::shared_ptr<WorkerProc> spawnWorkerProc(ComputeHandler& H) {
   w->acceptor->assign(boost::asio::local::stream_protocol(), lfd, aec);
   if (aec) {
     ::close(lfd);
-    killAndReap(w->ospid);
+    endProcess(H, w->ospid);
     std::filesystem::remove(w->socketPath, ec);
     return nullptr;
   }
@@ -4791,6 +4793,7 @@ void idleCheckTick(ComputeHandler& H) {
   if (!H.server_ || H.stopped_.load()) return;
   uint64_t now = getMicrosSinceEpoch();
   checkWorkerWatchdog(H);
+  collectLateChildren(H);
   if (H.instances_.empty()) return;
 
   // Never hibernate an Activation with an in-flight paid L2 call, or one that
@@ -4966,6 +4969,7 @@ void supervisorTick(ComputeHandler& H, bool forceFlush = false) {
         } else {
           LOGDEBUG << "child exited" << VAR(pid) << VAR(status);
         }
+        inst->ospid = -1;   // the number can name another process now
         toKill.push_back(pid);
       }
     }
