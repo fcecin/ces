@@ -16,6 +16,7 @@
 #include <CLI/CLI.hpp>
 
 #include <filesystem>
+#include <optional>
 #include <string>
 
 struct BootstrapArgs {
@@ -29,6 +30,7 @@ struct BootstrapEnv {
   bool walletFromEnv = false;         // keys came from $CESH_WALLET
   std::string actor;                  // -a, or empty for @0
   std::string server;                 // --server of the command line, or empty
+  std::optional<minx::Hash> serverKey;   // --server-key: no other server will do
   bool cacheOnly = false;             // -c: light PoW engine
   int tries = 3;
   int replyMs = 0;                    // the wait for each answer, 0 = the default (for tests)

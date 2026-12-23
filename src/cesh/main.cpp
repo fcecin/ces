@@ -1405,6 +1405,7 @@ int ceshRun(int argc, char* argv[]) {
     // Only a --server on the command line; $CESH_SERVER is what bootstrap sets.
     if (app.get_option("--server")->count() > 0)
       be.server = app.get_option("--server")->as<std::string>();
+    if (!server_key_arg.empty()) be.serverKey = expectedKey;
     be.cacheOnly = cacheOnly;
     be.tries = tries_arg;
     be.replyMs = reply_ms;

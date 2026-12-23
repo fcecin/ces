@@ -173,6 +173,20 @@ BOOST_AUTO_TEST_CASE(NoMemoryForTheEngine_SaysSo) {
   BOOST_CHECK(!has(r.out, "SIGABRT"));
 }
 
+// --server-key names the server that bootstrap may use.
+BOOST_AUTO_TEST_CASE(AnotherServerKey_Stops) {
+  const std::string wallet = "CESH_WALLET=" + fundedWalletHex;
+  auto wrong = runShell(cesh(wallet, "--server-key " + secondKey.getPublicKeyHexStr() +
+                                       " bootstrap --solutions 0"));
+  BOOST_CHECK_EQUAL(wrong.exitCode, 1);
+  BOOST_CHECK_MESSAGE(has(wrong.out, "not the one of --server-key"), wrong.out);
+  BOOST_CHECK(!has(wrong.out, "export CESH_SERVER="));
+
+  auto right = runShell(cesh(wallet, "--server-key " + server->_serverKeyPair().getPublicKeyHexStr() +
+                                       " bootstrap --solutions 0"));
+  BOOST_CHECK_EQUAL(right.exitCode, 0);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 // ---------------------------------------------------------------------------

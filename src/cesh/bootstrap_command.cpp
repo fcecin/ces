@@ -169,6 +169,12 @@ int runBootstrap(const BootstrapArgs& args, BootstrapEnv env) {
     client.stop();
     return 1;
   }
+  if (env.serverKey && client.getServerKey() != *env.serverKey) {
+    s.row("server", s.r(server + " has the key " + minx::hashToString(client.getServerKey()) +
+                        ", not the one of --server-key"));
+    client.stop();
+    return 1;
+  }
   const int diff = client.getMinDifficulty();
   s.row("server", server + " · rpc port " + std::to_string(client.getServerRpcPort()) +
                   " · difficulty " + std::to_string(diff));
