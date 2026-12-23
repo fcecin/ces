@@ -703,6 +703,24 @@ BOOST_AUTO_TEST_CASE(Sse_ToolCallsWithNoIndex) {
     "[" + a + "]");
 }
 
+// Gemini and xAI count the reasoning tokens in the total only.
+BOOST_AUTO_TEST_CASE(Sse_TheTotalHasTheReasoningTokens) {
+  auto outputOf = [](const std::string& usage) {
+    ThinkSseParser p;
+    BOOST_REQUIRE(p.feed("data: {\"choices\":[],\"usage\":" + usage + "}\n\ndata: [DONE]\n\n",
+                         [](std::string_view) { return true; }));
+    BOOST_REQUIRE(p.hasUsage());
+    BOOST_CHECK_EQUAL(p.usage().promptTokens, 32u);
+    return p.usage().outputTokens;
+  };
+  BOOST_CHECK_EQUAL(outputOf(
+    R"({"prompt_tokens":32,"completion_tokens":9,"total_tokens":135})"), 103u);
+  // The total is the sum, or there is none.
+  BOOST_CHECK_EQUAL(outputOf(
+    R"({"prompt_tokens":32,"completion_tokens":9,"total_tokens":41})"), 9u);
+  BOOST_CHECK_EQUAL(outputOf(R"({"prompt_tokens":32,"completion_tokens":9})"), 9u);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 // ===========================================================================

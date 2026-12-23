@@ -466,6 +466,12 @@ bool ThinkSseParser::event(std::string_view data,
     const json::object& uo = u->value().as_object();
     usage_.promptTokens = u64At(uo, "prompt_tokens");
     usage_.outputTokens = u64At(uo, "completion_tokens");
+    // Gemini and xAI leave the reasoning tokens out of completion_tokens. The
+    // total has them.
+    const uint64_t total = u64At(uo, "total_tokens");
+    if (total > usage_.promptTokens &&
+        total - usage_.promptTokens > usage_.outputTokens)
+      usage_.outputTokens = total - usage_.promptTokens;
     usage_.cachedTokens = u64At(uo, "prompt_cache_hit_tokens");
     if (usage_.cachedTokens == 0) {
       auto d = uo.find("prompt_tokens_details");
