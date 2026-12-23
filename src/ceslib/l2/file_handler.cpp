@@ -2795,7 +2795,8 @@ SetPriceOutcome setPriceCore(CesServer* server, const std::string& name,
   if (mutated) {
     sc.price_per_kb = newPrice;
     sc.modified_us = std::max(sc.modified_us, getMicrosSinceEpoch());
-    writeSidecar(sPath, sc);
+    // The price is in the sidecar only. One that is not saved is not set.
+    if (!writeSidecar(sPath, sc)) return { CES_ERROR_INTERNAL, 0 };
   }
   return { CES_OK, sc.price_per_kb };
 }

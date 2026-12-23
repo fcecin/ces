@@ -493,6 +493,23 @@ BOOST_AUTO_TEST_CASE(AShrinkOnAFullDiskChangesNothing) {
   BOOST_CHECK(out == ces::Bytes(100, 0));
 }
 
+// A new price that the disk cannot save is not set, and the owner learns it.
+BOOST_AUTO_TEST_CASE(APriceOnAFullDiskIsNotSet) {
+  const std::string name = home + "book.txt";
+  make(name);
+  uint64_t price = 0;
+  CES_REQUIRE_OK(mine.setPrice(name, 7, price));
+  uint8_t rc = CES_OK;
+  {
+    FullDisk full;
+    rc = mine.setPrice(name, 1'000'000, price);
+  }
+  BOOST_CHECK_EQUAL(rc, CES_ERROR_INTERNAL);
+  CesFileClient::StatInfo st{};
+  CES_REQUIRE_OK(theirs.stat(name, st));
+  BOOST_CHECK_EQUAL(st.pricePerKb, 7u);
+}
+
 // When the disk saves a rename before the bytes, a power loss leaves an empty
 // sidecar, and nobody has the key of the file. So the bytes go to the disk first,
 // for the first sidecar of a file and for one that replaces it.
