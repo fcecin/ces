@@ -2895,4 +2895,31 @@ BOOST_AUTO_TEST_CASE(AFailedPowEngineIsAnError) {
   fs::remove_all(dir, ec);
 }
 
+// A key with a wrong length is an error that names the key, and not a crash.
+BOOST_AUTO_TEST_CASE(ABadKeyIsNamed) {
+  const std::string bin = "\"" + findCesBinary() + "\"";
+  fs::path dir = makeUniqueTempDir("ces_bad_key");
+  const std::string shortKey(63, 'a');
+  { std::ofstream f((dir / "c.toml").string());
+    f << "data_dir = \"" << (dir / "data").string() << "\"\n"
+      << "threads = 1\nport = 0\nno_pow_engine = true\n"
+      << "[[peers]]\nkey = \"" << shortKey << "\"\naddress = \"b.example:53830\"\n"; }
+
+  RunResult peer = runShell(bin + " --config \"" + (dir / "c.toml").string() + "\"",
+                            /*timeoutSecs=*/20);
+  RunResult credit = runShell(bin + " --threads 1 --datadir \"" +
+                              (dir / "ledger").string() + "\" credit 100 " + shortKey,
+                              /*timeoutSecs=*/20);
+  RunResult pub = runShell(bin + " --genpubkey " + shortKey, /*timeoutSecs=*/20);
+  assertContains(peer.out, shortKey + "@b.example:53830");
+  assertContains(credit.out, "64 hex characters");
+  assertContains(pub.out, "64 hex characters");
+  for (const RunResult& r : {peer, credit, pub}) {
+    BOOST_CHECK_EQUAL(r.exitCode, 1);
+    assertNotContains(r.out, "SIGABRT");
+  }
+  boost::system::error_code ec;
+  fs::remove_all(dir, ec);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

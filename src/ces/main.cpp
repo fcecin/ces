@@ -1601,14 +1601,40 @@ int main(int argc, char* argv[]) {
     dumpKeyPair(keyPair);
   }
   if (!optGeneratePubKey.empty()) {
-    KeyPair keyPair(optGeneratePubKey);
-    dumpKeyPair(keyPair);
+    try {
+      dumpKeyPair(KeyPair(optGeneratePubKey));   // ends the process
+    } catch (const std::exception&) {
+      std::cerr << "Error: --genpubkey needs a private key of 64 hex characters.\n";
+      return 1;
+    }
   }
 
   // -- Validate peers (key@host:port) --
   for (auto& p : optPeers) {
-    if (p.find('@') == std::string::npos) {
+    const auto at = p.find('@');
+    if (at == std::string::npos) {
       std::cerr << "ERROR: invalid peer format (expected key@host:port): " << p << "\n";
+      return 1;
+    }
+    minx::Hash key;
+    try {
+      minx::stringToHash(key, p.substr(0, at));
+    } catch (const std::exception&) {
+      std::cerr << "ERROR: the key of this peer is not 64 hex characters: " << p << "\n";
+      return 1;
+    }
+  }
+
+  // The account of credit and debit. Checked here, before the ledger is loaded.
+  minx::Hash cliAccount{};
+  if (cmd_credit->parsed() || cmd_debit->parsed()) {
+    const std::string& hex =
+      cmd_credit->parsed() ? optCreditAccount : optDebitAccount;
+    try {
+      minx::stringToHash(cliAccount, hex);
+    } catch (const std::exception&) {
+      std::cerr << "Error: the account must be a public key of 64 hex characters: "
+                << hex << "\n";
       return 1;
     }
   }
@@ -1899,9 +1925,7 @@ int main(int argc, char* argv[]) {
         std::cerr << "Error: amount must be a positive number.\n";
         return 1;
       }
-      minx::Hash key;
-      minx::stringToHash(key, optCreditAccount);
-      server->_brr(key, optCreditAmount);
+      server->_brr(cliAccount, optCreditAmount);
       LOGINFO << "credited " << optCreditAmount << " to " << optCreditAccount;
       std::cout << "Credited " << optCreditAmount << " to "
                 << optCreditAccount << "\n";
@@ -1910,9 +1934,7 @@ int main(int argc, char* argv[]) {
         std::cerr << "Error: amount must be a positive number.\n";
         return 1;
       }
-      minx::Hash key;
-      minx::stringToHash(key, optDebitAccount);
-      server->_burn(key, optDebitAmount);
+      server->_burn(cliAccount, optDebitAmount);
       LOGINFO << "debited " << optDebitAmount << " from " << optDebitAccount;
       std::cout << "Debited " << optDebitAmount << " from "
                 << optDebitAccount << "\n";
