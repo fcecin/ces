@@ -1,7 +1,10 @@
 #pragma once
 
+#include <algorithm>
 #include <chrono>
+#include <condition_variable>
 #include <csignal>
+#include <mutex>
 #include <thread>
 
 namespace ces {
@@ -35,5 +38,38 @@ inline WaitResult waitFor(uint64_t millis, Predicate pred) {
 inline bool sleep(uint64_t millis) {
   return waitFor(millis, [] { return false; }) == WaitResult::Timeout;
 }
+
+// A place where threads wait for a condition that another thread makes true. After
+// the change that thread calls notify(), and the wait ends at once.
+class WaitPoint {
+public:
+  void notify() {
+    { std::lock_guard<std::mutex> lock(mutex_); }
+    cv_.notify_all();
+  }
+
+  // `pred` runs on the caller's thread.
+  template <typename Predicate>
+  WaitResult waitFor(uint64_t millis, Predicate pred) {
+    using Clock = std::chrono::steady_clock;
+    const auto end = Clock::now() + std::chrono::milliseconds(millis);
+    std::unique_lock<std::mutex> lock(mutex_);
+    for (;;) {
+      if (ces::interrupted())
+        return WaitResult::Interrupted;
+      if (pred())
+        return WaitResult::Success;
+      const auto now = Clock::now();
+      if (now >= end)
+        return WaitResult::Timeout;
+      // A signal handler cannot notify, so look at its flag from time to time.
+      cv_.wait_until(lock, std::min(end, now + std::chrono::milliseconds(20)));
+    }
+  }
+
+private:
+  std::mutex mutex_;
+  std::condition_variable cv_;
+};
 
 } // namespace ces

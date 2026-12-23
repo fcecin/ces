@@ -171,7 +171,7 @@ bool CesClient::getInfo() {
     transport_->sendGetInfo(msg);
     LOGTRACE << "getInfo wait for reply";
     auto res =
-      ces::waitFor(retryIntervalMs_, [&]() { return g < serverInfoGen_; });
+      answered_.waitFor(retryIntervalMs_, [&]() { return g < serverInfoGen_; });
     switch (res) {
     case ces::WaitResult::Success:
       LOGTRACE << "getInfo got new info";
@@ -225,7 +225,7 @@ int CesClient::proveWork(const minx::MinxProveWork& msg,
     int staleCount = 0;
     while (staleCount < tries_) {
       auto res =
-        ces::waitFor(retryIntervalMs_, [&]() { return g < proveWorkGen_; });
+        answered_.waitFor(retryIntervalMs_, [&]() { return g < proveWorkGen_; });
 
       if (res == ces::WaitResult::Interrupted)
         return minx::MINX_SOLUTION_UNKNOWN;
@@ -286,7 +286,7 @@ int CesClient::proveWork(const minx::MinxProveWork& msg,
     int staleCount = 0;
     while (staleCount < tries_) {
       auto res =
-        ces::waitFor(retryIntervalMs_, [&]() { return g < solQueryGen_; });
+        answered_.waitFor(retryIntervalMs_, [&]() { return g < solQueryGen_; });
 
       if (res == ces::WaitResult::Interrupted) {
         LOGTRACE << "proveWork queryPoW interrupted";
@@ -338,7 +338,7 @@ uint8_t CesClient::queryAccount(const ces::HashPrefix& accountMapKey,
     transport_->sendMessage(msg);
     LOGTRACE << "query account waiting for reply";
     auto res =
-      ces::waitFor(retryIntervalMs_, [&]() { return g < accQueryGen_; });
+      answered_.waitFor(retryIntervalMs_, [&]() { return g < accQueryGen_; });
 
     switch (res) {
     case ces::WaitResult::Success:
@@ -737,7 +737,7 @@ uint8_t CesClient::readAlias(uint32_t aliasId, uint16_t offset,
   for (int i = 0; i < tries_; ++i) {
     transport_->sendMessage(msg);
     auto res =
-      ces::waitFor(retryIntervalMs_, [&]() { return g < queryAliasGen_; });
+      answered_.waitFor(retryIntervalMs_, [&]() { return g < queryAliasGen_; });
     switch (res) {
     case ces::WaitResult::Success:
       if (queryAliasResultId_ != aliasId ||
@@ -803,7 +803,7 @@ uint8_t CesClient::queryKeyName(const Hash& key, ces::Bytes& outName,
   int staleCount = 0;
   for (int i = 0; i < tries_; ++i) {
     transport_->sendMessage(msg);
-    auto res = ces::waitFor(retryIntervalMs_,
+    auto res = answered_.waitFor(retryIntervalMs_,
                             [&]() { return g < queryKeyNameGen_; });
     switch (res) {
     case ces::WaitResult::Success:
@@ -842,7 +842,7 @@ uint8_t CesClient::queryKeyNameByName(const ces::Bytes& name, Hash& outKey,
   int staleCount = 0;
   for (int i = 0; i < tries_; ++i) {
     transport_->sendMessage(msg);
-    auto res = ces::waitFor(retryIntervalMs_,
+    auto res = answered_.waitFor(retryIntervalMs_,
                             [&]() { return g < qknByNameGen_; });
     switch (res) {
     case ces::WaitResult::Success:
@@ -1195,7 +1195,7 @@ uint8_t CesClient::queryAsset(const Hash& assetId, HashPrefix& outOwner,
 
   for (int i = 0; i < tries_; ++i) {
     transport_->sendMessage(msg);
-    auto res = ces::waitFor(retryIntervalMs_,
+    auto res = answered_.waitFor(retryIntervalMs_,
                             [&]() { return g < assetUnsignedQueryGen_; });
 
     switch (res) {
@@ -1236,7 +1236,7 @@ uint8_t CesClient::queryPeerInfo(uint16_t index, uint16_t& outCount, bool& outFo
 
   for (int i = 0; i < tries_; ++i) {
     transport_->sendMessage(msg);
-    auto res = ces::waitFor(retryIntervalMs_,
+    auto res = answered_.waitFor(retryIntervalMs_,
                             [&]() { return g < peerQueryGen_; });
     switch (res) {
     case ces::WaitResult::Success:
@@ -1355,6 +1355,7 @@ void CesClient::incomingInfo(const minx::SockAddr& addr,
   serverMinPoWTimestamp_ =
     minx::getSecsSinceEpoch() + serverMinSecsPoW_ * SECS_PER_MIN;
   ++serverInfoGen_;
+  answered_.notify();
 }
 
 void CesClient::incomingApplication(const minx::SockAddr& addr,
@@ -1395,6 +1396,7 @@ void CesClient::incomingMessage(const minx::SockAddr& addr,
       }
       copy(res);
       ++gen;
+      answered_.notify();
     };
 
     // Same as handleSigned but for unsigned responses (no verifier).
@@ -1403,6 +1405,7 @@ void CesClient::incomingMessage(const minx::SockAddr& addr,
       res.fromBytes(msg.data);
       copy(res);
       ++gen;
+      answered_.notify();
     };
 
     switch (code) {

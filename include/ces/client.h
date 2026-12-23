@@ -358,7 +358,7 @@ private:
 
     for (int i = 0; i < tries_; ++i) {
       transport_->sendMessage(msg);
-      auto res = ces::waitFor(retryIntervalMs_, [&]() {
+      auto res = answered_.waitFor(retryIntervalMs_, [&]() {
         return g < gen.load() && matchFn();
       });
       if (res == ces::WaitResult::Success) {
@@ -382,6 +382,7 @@ private:
   mutable std::mutex targetMutex_;
   int tries_ = 3;
   int retryIntervalMs_ = 3000;
+  ces::WaitPoint answered_;   // a caller waits here for its answer
   ApplicationCallback appCallback_;
   std::atomic<bool> connected_ = false;   // also read on the IO thread
   minx::Hash serverKey_;

@@ -24,6 +24,7 @@
 #include <ces/feemult.h>
 #include <ces/keys.h>
 #include <ces/util/account_holds.h>
+#include <ces/util/ctrlc.h>
 #include <ces/util/metrics.h>
 #include <ces/util/sync_call.h>
 #include <ces/cesplex/meter.h>
@@ -2258,6 +2259,7 @@ private:
   std::thread verifyPoWThread_;
   std::atomic<bool> receiving_{false};
   std::atomic<bool> running_{false};
+  ces::WaitPoint stopping_;   // the threads that pause end their pause at stop()
   uint16_t boundPort_ = 0;
   std::atomic<bool> paused_{false};
   std::atomic<uint64_t> txCount_{0};

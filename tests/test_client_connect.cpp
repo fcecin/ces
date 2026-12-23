@@ -311,4 +311,15 @@ BOOST_AUTO_TEST_CASE(AnAnswerToAnotherKeyIsNoAnswer) {
   c.stop();
 }
 
+// A call takes its answer when it comes, and not at the next look 20 ms later.
+BOOST_FIXTURE_TEST_CASE(ACallTakesItsAnswerAtOnce, CesFixture) {
+  const auto start = std::chrono::steady_clock::now();
+  for (int i = 0; i < 100; ++i) {
+    int64_t balance = 0;
+    uint32_t nonce = 0;
+    CES_REQUIRE_OK(client->queryAccount(getMyId(), balance, nonce));
+  }
+  BOOST_CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(1));
+}
+
 BOOST_AUTO_TEST_SUITE_END()

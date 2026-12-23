@@ -159,3 +159,39 @@ BOOST_AUTO_TEST_CASE(AStopEndsWhileRpcHandlersWaitForTheLedger) {
 }
 
 BOOST_AUTO_TEST_SUITE_END()
+
+BOOST_AUTO_TEST_SUITE(WaitPointTests)
+
+// notify() ends a wait at once. Two threads hand a turn to each other 400 times. With
+// a look each 20 ms that takes 8 s.
+BOOST_AUTO_TEST_CASE(ANotifyEndsTheWait) {
+  ces::WaitPoint point;
+  std::atomic<int> turn{0};
+  const auto take = [&](int mine) {
+    return point.waitFor(10'000, [&] { return turn == mine; }) == WaitResult::Success;
+  };
+  const auto give = [&](int next) {
+    turn = next;
+    point.notify();
+  };
+  const auto start = std::chrono::steady_clock::now();
+  std::thread other([&] {
+    for (int i = 1; i < 400 && take(i); i += 2) give(i + 1);
+  });
+  bool all = true;
+  for (int i = 0; i < 400 && all; i += 2) {
+    all = take(i);
+    give(i + 1);
+  }
+  other.join();
+  BOOST_CHECK(all);
+  BOOST_CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(3));
+}
+
+BOOST_AUTO_TEST_CASE(AWaitWithNoEventEndsAtItsTime) {
+  ces::WaitPoint point;
+  BOOST_CHECK(point.waitFor(30, [] { return false; }) == WaitResult::Timeout);
+  BOOST_CHECK(point.waitFor(0, [] { return true; }) == WaitResult::Success);
+}
+
+BOOST_AUTO_TEST_SUITE_END()

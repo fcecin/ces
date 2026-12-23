@@ -1608,7 +1608,7 @@ uint16_t CesServer::start(uint16_t serverPort) {
       } catch (...) {
         LOGERROR << "verifyPoW handler escaped an unknown exception; continuing";
       }
-      ces::sleep(100);
+      stopping_.waitFor(100, [this] { return !running_; });
     }
   });
   metricsStartTimer();
@@ -1968,6 +1968,7 @@ void CesServer::stop(bool flushEvents) {
     std::lock_guard lock(peerMinerLifecycleMutex_);
     peerMinerRunning_ = false;
   }
+  stopping_.notify();
   if (peerMinerThread_.joinable()) {
     LOGDEBUG << "stop stopping peer miner";
     peerMinerThread_.join();
@@ -8971,9 +8972,9 @@ void CesServer::peerMinerLoop() {
      LOGWARNING << "peer miner: unknown cycle error (continuing)";
    }
 
-    // Sleep between cycles
-    for (int i = 0; i < cfg_.peerMinerIntervalSecs && peerMinerRunning_; ++i)
-      ces::sleep(1000);
+    // Pause between cycles
+    stopping_.waitFor(uint64_t{1000} * std::max(cfg_.peerMinerIntervalSecs, 0),
+                      [this] { return !peerMinerRunning_; });
   }
 
   savePeerData();
