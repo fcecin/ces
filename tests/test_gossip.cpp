@@ -757,6 +757,59 @@ BOOST_AUTO_TEST_CASE(AnUnpaidCopyDoesNotBlockThePaidOne) {
   bfs::remove_all(dir, ec);
 }
 
+// A person pays the fee of a transfer for a gossip, and a smaller budget is refused.
+// A peer can bring less, because a budget divides at each hop.
+BOOST_AUTO_TEST_CASE(AGossipOfAPersonPaysTheFee) {
+  blog::init();
+  auto dir = makeUniqueTempDir("ces_gossip_fee");
+  minx::Hash priv;
+  priv.fill(0x9E);
+  CesServer srv(makeGossipConfig(dir, priv, /*feeTx=*/1000));
+  BOOST_REQUIRE(srv.start(0) > 0);
+  ces::KeyPair person, peer, dest;
+  srv._brr(person.getPublicKeyAsHash(), 1'000'000);
+  srv._brr(peer.getPublicKeyAsHash(), 1'000'000);
+  srv._upsertPeerForTest(peer.getPublicKeyAsHash(), "10.0.6.1:5000", 100);
+  BOOST_REQUIRE(srv._setPeerVerifiedForTest(peer.getPublicKeyAsHash(), true));
+  srv.registerSinkTarget(dest.getPublicKeyAsHash());
+  srv._drainLogic();
+
+  uint8_t id = 0;
+  const auto paid = [&](ces::KeyPair& from, uint64_t budget, const minx::Hash& to) {
+    const minx::Hash key = from.getPublicKeyAsHash();
+    const int64_t before = srv._balanceOf(key);
+    CesGossip g;
+    g.originId = key;
+    g.serverId = Account::getMapKey(srv._serverKeyPair().getPublicKeyAsHash());
+    g.reqNonce = CES_NONCELESS;
+    g.authorId = key;
+    g.msgId.fill(++id);
+    g.dest = to;
+    g.budget = budget;
+    g.time = ces::getMicrosSinceEpoch();
+    g.msg = {'h', 'i'};
+    srv.incomingMessage(
+      minx::SockAddr(boost::asio::ip::address_v6::loopback(), 40000),
+      minx::MinxMessage{0, 0, 0, g.toBytes(from)});
+    srv._drainLogic();
+    return before - srv._balanceOf(key);
+  };
+
+  const minx::Hash all{}, program = dest.getPublicKeyAsHash();
+  BOOST_CHECK_EQUAL(paid(person, 999, all), 0);
+  BOOST_CHECK_EQUAL(paid(person, 999, program), 0);
+  BOOST_CHECK_EQUAL(srv.gossipReceivedCount() + srv.gossipSinkCount(), 0u);
+  BOOST_CHECK_EQUAL(paid(person, 1000, all), 1000);
+  BOOST_CHECK_EQUAL(paid(person, 1000, program), 1000);
+  BOOST_CHECK_EQUAL(paid(peer, 999, all), 999);
+  BOOST_CHECK_EQUAL(paid(peer, 999, program), 999);
+  BOOST_CHECK_EQUAL(srv.gossipReceivedCount(), 2u);
+  BOOST_CHECK_EQUAL(srv.gossipSinkCount(), 2u);
+  srv.stop();
+  boost::system::error_code ec;
+  bfs::remove_all(dir, ec);
+}
+
 // A banned peer gets no gossip, and so no credits for one.
 BOOST_AUTO_TEST_CASE(ABannedPeerGetsNoGossip) {
   blog::init();

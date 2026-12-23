@@ -475,7 +475,7 @@ int ceshRun(int argc, char* argv[]) {
                          "Message text (at most 1024 bytes)")->required();
   cmd_gossip->add_option("budget", gossip_budget_arg,
     "Propagation budget in raw units (1 credit = 100000000 raw). Each hop takes "
-    "its fee from it")->required();
+    "its fee from it, so give at least the fee of a transfer")->required();
   cmd_gossip->add_option("dest", gossip_dest_arg,
     "Target server pubkey (64-hex); omit = broadcast to all");
 

@@ -1276,7 +1276,7 @@ BOOST_AUTO_TEST_CASE(GossipTargeted) {
 }
 
 BOOST_AUTO_TEST_CASE(GossipQuietJson) {
-  auto r = run(cmd("-q gossip hi 1000"));
+  auto r = run(cmd("-q gossip hi 100000"));
   BOOST_CHECK_EQUAL(r.exitCode, 0);
   assertContains(r.out, "\"ok\":true");
 }

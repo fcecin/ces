@@ -7396,6 +7396,15 @@ void CesServer::handleGossip(const CesGossip& req, const SockAddr& addr,
       }
     }
 
+    // Each program here gets the message, so its sender pays the fee of a transfer. A
+    // budget divides at each hop, so a peer can bring less.
+    const uint64_t fee =
+      static_cast<uint64_t>(discountedFlatFee(-1, cfg_.feeTx, FeeKind::Tx));
+    const uint64_t least =
+      _isPeerByKey(req.originId) ? 1 : std::max<uint64_t>(fee, 1);
+    const uint8_t tooLittle = req.budget < least ? CES_ERROR_INSUFFICIENT_PAYMENT
+                                                 : CES_ERROR_INSUFFICIENT_BALANCE;
+
     // SINK: if `dest` is an entity we host (a compute program or this server),
     // the gossip is terminal. Drain the sender and credit `dest`'s account here,
     // no fan-out. Reply paid == skim so the sender mirrors only the toll (leg 1);
@@ -7419,14 +7428,12 @@ void CesServer::handleGossip(const CesGossip& req, const SockAddr& addr,
             senderReserve = static_cast<uint64_t>(s.balance());
         }
         uint64_t collectable = std::min<uint64_t>(req.budget, senderReserve);
-        if (collectable == 0) {
+        if (collectable < least) {
           // Unpaid: dropped and not recorded, as on the relay path below.
-          reply(CES_ERROR_INSUFFICIENT_BALANCE, 0);
+          reply(tooLittle, 0);
           return;
         }
-        uint64_t skim =
-          static_cast<uint64_t>(discountedFlatFee(-1, cfg_.feeTx, FeeKind::Tx));
-        if (skim > collectable) skim = collectable;
+        const uint64_t skim = std::min(fee, collectable);
         uint64_t delivered = collectable - skim;
         if (delivered > static_cast<uint64_t>(BALANCE_MAX))
           delivered = static_cast<uint64_t>(BALANCE_MAX);
@@ -7477,14 +7484,12 @@ void CesServer::handleGossip(const CesGossip& req, const SockAddr& addr,
         senderReserve = static_cast<uint64_t>(s.balance());
     }
     uint64_t collectable = std::min<uint64_t>(req.budget, senderReserve);
-    if (collectable == 0) {
+    if (collectable < least) {
       // Not recorded: another peer can still bring a paid copy of this message.
-      reply(CES_ERROR_INSUFFICIENT_BALANCE, 0);
+      reply(tooLittle, 0);
       return;
     }
-    uint64_t skim =
-      static_cast<uint64_t>(discountedFlatFee(-1, cfg_.feeTx, FeeKind::Tx));
-    if (skim > collectable) skim = collectable;
+    const uint64_t skim = std::min(fee, collectable);
     uint64_t forwardable = collectable - skim;
     FanoutPlan plan = computeGossipFanout(forwardable, req.originId);
     uint64_t charge = skim + plan.fanned;
