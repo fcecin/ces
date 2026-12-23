@@ -45,10 +45,10 @@ local HOUSE_PREFIX = HOUSE_PUBKEY:sub(1, 8)
 -- aimed at it. Replay-protection floor.
 local START_S = math.floor(ces.start_time() / 1000000)
 
--- Replay-protection bucket. Key = a deposit's identity (player pubkey +
--- the ledger time of the transfer); presence means "already played." A
--- new transfer is a new key, so a new playable deposit. The bucket retains a
--- marker for at least BUCKET_KEEP_S, which is longer than a deposit is playable.
+-- Replay-protection bucket: player pubkey -> the ledger time of the last deposit
+-- that this player played. Only the last transfer of an account can be played, so
+-- one entry for each player is enough. The bucket retains it for at least
+-- BUCKET_KEEP_S, which is longer than a deposit is playable.
 --
 -- Capacity is declared up front: max_entries x max_entry_bytes is the
 -- standing footprint the host bills against (feeBucketByteSec). About
@@ -56,7 +56,7 @@ local START_S = math.floor(ces.start_time() / 1000000)
 -- so the bill is a no-op for the bottomless server account.
 local BUCKET_TTL_S = 7200      -- the play window of a deposit
 local BUCKET_KEEP_S = BUCKET_TTL_S + 60
-local BUCKET_MAX_E = 100000    -- recent deposits tracked at once
+local BUCKET_MAX_E = 100000    -- recent players tracked at once
 local BUCKET_MAX_B = 64        -- bytes per entry (key + value)
 local consumed = ces.bucket_new(BUCKET_KEEP_S, BUCKET_MAX_E, BUCKET_MAX_B)
 if not consumed then
@@ -143,13 +143,6 @@ end
 -- (0, why, nil) otherwise. This is the contract's notion of "your balance"
 -- (chips on the table), NOT your CES account balance. `balance` reports it;
 -- `play` spends it. Shared so the two can never disagree.
--- A deposit's single-use identity: the player's key plus the ledger time of
--- their transfer. The time is in whole seconds, so handle_play waits for the end
--- of the second: a transfer after a play then always has a new time.
-local function deposit_key(pubkey, t)
-  return pubkey .. tostring(t)
-end
-
 local function pending_bet(conn)
   local acc, err = ces.account_read(conn.pubkey)
   if not acc then return 0, "account read failed: " .. tostring(err), nil end
@@ -182,8 +175,9 @@ local function pending_bet(conn)
               tostring(BUCKET_TTL_S) .. "s); send a fresh transfer.", nil
   end
 
-  -- Single-use: present in the bucket means this exact deposit already played.
-  if consumed:get(deposit_key(conn.pubkey, t)) then
+  -- Single-use. The time is in whole seconds, so handle_play waits for the end of
+  -- the second: a transfer after a play then always has a new time.
+  if consumed:get(conn.pubkey) == tostring(t) then
     return 0, "that deposit was already played. transfer again to bet again.", nil
   end
 
@@ -206,7 +200,7 @@ local function stat_note(line)
   while #r > RECENT_MAX do table.remove(r, 1) end
 end
 
--- Returns true when it is too early to play the deposit (see deposit_key).
+-- Returns true when it is too early to play the deposit (see pending_bet).
 local function handle_play(conn)
   local n, why, xfer_time = pending_bet(conn)
   if n == 0 then send_line(conn, why); return end
@@ -232,7 +226,7 @@ local function handle_play(conn)
   -- Consume FIRST so a quick double-tap can't double-spend the same transfer.
   -- Fail-closed: if the replay cache is full, refuse rather than play a bet we
   -- cannot dedup. The deposit is not consumed, so it stays playable for a retry.
-  if not consumed:put(deposit_key(conn.pubkey, xfer_time), "1") then
+  if not consumed:put(conn.pubkey, tostring(xfer_time)) then
     send_line(conn, "house busy right now; try `play` again shortly.")
     return
   end

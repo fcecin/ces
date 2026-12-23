@@ -297,11 +297,13 @@ BOOST_AUTO_TEST_CASE(APlayedDepositStaysPlayedForItsWholeWindow) {
   BOOST_REQUIRE(src.find("BUCKET_TTL_S = 7200 ") != std::string::npos);
   const std::string forgetful =
     "function ces.bucket_new(ttl_s)\n"
-    "  local put_at = {}\n"
+    "  local put_at, value = {}, {}\n"
     "  return {\n"
-    "    put = function(_, k) put_at[k] = ces.now() return true end,\n"
+    "    put = function(_, k, v) put_at[k], value[k] = ces.now(), v return true end,\n"
     "    get = function(_, k)\n"
-    "      if put_at[k] and ces.now() - put_at[k] <= ttl_s * 1000000 then return '1' end\n"
+    "      if put_at[k] and ces.now() - put_at[k] <= ttl_s * 1000000 then\n"
+    "        return value[k]\n"
+    "      end\n"
     "    end,\n"
     "  }\n"
     "end\n";
@@ -470,6 +472,31 @@ BOOST_AUTO_TEST_CASE(TheGreetingShowsACommandThatWorks) {
   }
   const CeshResult r = ceshCapture(args);
   BOOST_CHECK_MESSAGE(r.code == 0, r.out + r.err);
+}
+
+// Many bets of one player take one place in the cache that all players need.
+BOOST_AUTO_TEST_CASE(ManyBetsOfOnePlayerDoNotFillTheCache) {
+  std::string src = readDiceSource();
+  const std::string size = "BUCKET_MAX_E = 100000";
+  const size_t at = src.find(size);
+  BOOST_REQUIRE(at != std::string::npos);
+  src.replace(at, size.size(), "BUCKET_MAX_E = 2");
+
+  ServerOps ops(*server);
+  PlexLuaPeer peer;
+  PlexLineReader rd(peer);
+  const minx::Hash house = diceSetup(*this, peer, src);
+  const minx::Hash userPub = userKey.getPublicKeyAsHash();
+  for (int i = 0; i < 4; ++i) {
+    CES_REQUIRE_OK(ops.deposit(userPub, house, kBet));
+    const std::string r = playOnce(peer, rd);
+    BOOST_CHECK_MESSAGE(r.find("heads") != std::string::npos ||
+                        r.find("tails") != std::string::npos,
+                        "bet " << i << " was not played: " << r);
+    const std::string again = playOnce(peer, rd);
+    BOOST_CHECK_MESSAGE(again.find("already played") != std::string::npos, again);
+  }
+  peer.closeStream();
 }
 
 BOOST_AUTO_TEST_SUITE_END()
