@@ -212,9 +212,9 @@ Compute payout (`compute_payout_factor`, `computePayoutFactorBp`, default 2: the
 
 ## L2 file storage: `builtin:file`
 
-Disk-backed, priced per byte/day (rent) and per KB (I/O), namespaced. Ten verbs, preamble-first (envelope sig over the preamble before any body, so verify and charge happen before touching the body). Every response is server-signed with `req_sig_hash`.
+Disk-backed, priced per byte/day (rent) and per KB (I/O), namespaced. The verbs are preamble-first: the envelope sig covers the preamble, which has the length and the hash of a body. The server checks the sig before it reads the body, and charges after it read and hashed the body. Every response is server-signed with `req_sig_hash`.
 
-Verbs: CREATE (any) / WRITE (owner) / READ (any signer) / STAT (any signer; metadata only) / DEPOSIT (any) / WITHDRAW (owner) / SET_PRICE (owner) / DELETE (owner) / APPEND (owner) / RESIZE (owner). There is no unsigned path in CesPlex: STAT, like every verb, rides the signed bind and pays `feeQuery`.
+Verbs: CREATE (any) / WRITE (owner) / READ (any signer) / STAT (any signer; metadata only) / DEPOSIT (any) / WITHDRAW (owner) / SET_PRICE (owner) / DELETE (owner) / APPEND (owner) / RESIZE (owner) / KV_DEPOSIT (any; for a service only its owner) / SEAL (owner; moves a file to the ownerless `/p/cas/<sha256>`) / HEAD_PUT (any; a text signed by the key in `/p/key/<pubkey>/<label>`). There is no unsigned path in CesPlex: STAT, like every verb, rides the signed bind and pays `feeQuery`.
 
 File types (sidecar `type`):
 - `kFileTypeFlat` (0): bytes on disk plus a program account (`program_pubkey`, the `file_balance`). It pays whole-file rent on its length plus `kStoreBaseBytes` (4 KiB, the block of its sidecar), and takes as much of the store cap (`storeBytesOf`). The sidecar `size` is the length.
@@ -223,11 +223,12 @@ File types (sidecar `type`):
 
 A new kv-backed store takes `kStoreBaseBytes` (4 KiB) of the store cap. Its sidecar `size` is the disk estimate (the live bytes or the snapshot, whichever is larger, plus the events log), and follows the estimate in 4 KiB steps. A store is compacted when its files hold more dead bytes than live ones, and more than `kKvCompactFloorBytes` (64 KiB). An open store is in memory in full. When all open stores together take more than a quarter of the RAM, `FileKvCache` closes the ones that were idle the longest, and a PUT that makes one store larger than that gets `STORE_FULL`. `chargeRentOrDelete` rolls rent and writes the sidecar. Tests: `KvFileTests`, `ComputeServiceTests/ShellRentIsOnFourKiBAndTheCellsPayTheirOwn`.
 
-Four-zone naming (mandatory):
+Five-zone naming (mandatory):
 - `/h/<64-hex-pubkey>/...` auto home dir; signer must match the hex.
 - `/f/<name>/...` key_name gated: signer must own the name `<name>` in `key_names` (`_l2CheckFZoneOwner`), and that is the ONLY gate (crypto-owned, unsquattable, one source of truth; no asset gate). `<name>` is already the normalized underscore form.
 - `/p/...` public; first-come-first-served on the exact path.
 - `/s/...` server-deployed, unmetered, outside the cap. Only the server's own private key may CREATE/WRITE; reads are operator-donated. The handler keeps a generated `/s/index.html` catalog (`regenerateServerIndex`, on the file strand, never `logicStrand_`). `/s/` is the only enumerable zone, and safely so since it is operator-write-only. No other zone has a LIST verb, but a path is no secret (STAT of a running program shows its path to any signer): files and programs are public, and only `/m/` is private.
+- `/m/<64-hex-pubkey>/...` private files of that key, for builtin:mail and builtin:think. Only the key creates there. No READ and no STAT reaches them, on the wire or from a program. A kv store there is for the programs of its owner.
 
 Anything else returns `BAD_NAME`. A file belongs to its sidecar's stamped `owner_pubkey`, and the zone gate runs only at CREATE. But `/f/<name>/` goes with the name: when another key holds the name, a file there ends at its next touch (`chargeRentOrDelete`, `zoneWentToAnother`), and its credits go back to its owner. While nobody holds the name, its files stay. A CREATE touches the files in its way, at its path, above and below it. Tests: `FileAmountTests/ANameTakesItsZoneAlong`.
 
@@ -238,7 +239,7 @@ Three-cost model:
 
 Plus `feeQuery` from the bound signer on every signed op. READ also pays the owner's `price_per_kb` into `file_balance` (waived for owner reads). CREATE has no per-byte cost (sparse). `/s/` is exempt and lives outside `cesFileStoreMaxBytes`.
 
-On-disk: paths mirror the filesystem under `cesFileStoreDir`. Each file is content at `<path>` plus a TOML sidecar at `<path>.sidecar.toml` (owner_pubkey, file_balance, price_per_kb, size, timestamps, last_rent_us; written atomically). A global `.store.toml` holds `total_files`/`total_bytes`/`last_gc_us`, guarded by one process-wide mutex.
+On-disk: paths mirror the filesystem under `cesFileStoreDir`. Each file is content at `<path>` plus a TOML sidecar at `<path>.sidecar.toml` (owner_pubkey, program_pubkey, program_privkey, price_per_kb, size, timestamps, the rent mark; written atomically). The `file_balance` is in the ledger, in the account of `program_pubkey`. The sidecar has the private key of that account, so nobody else may read the store directory. A global `.store.toml` holds `total_files`/`total_bytes`/`last_gc_us`, guarded by one process-wide mutex.
 
 Rent is lazy: every non-DEPOSIT op rolls rent forward (`(size + 4 KiB) x feeFileRent x elapsed`); if `file_balance < owed` the file is deleted mid-op and returns `FILE_NOT_FOUND`. CREATE/APPEND/RESIZE-grow require >= 15 minutes upfront rent on the delta. A CREATE that overflows `cesFileStoreMaxBytes` starts a GC pass, which deletes all files whose balance cannot cover owed rent, at most one each 15 min. The pass works in turns on rpcTaskIO_ (`gcWalk_`, `gcTurn`, `postGcTurn`), so the other work goes on. The first turn (500 ms) is in the request. In a store with many files the request can get `STORE_FULL`, and fit some seconds later. The daily pass runs the same turns (`sweepExpiredInTurns`), because below the cap no CREATE starts them, and the bytes of dead files raise the rent of all.
 
@@ -547,7 +548,7 @@ Network simulator:
 - CesPlex carries no prices. The bus measures raw byte/time usage and reports it to the host, which prices at its live `feeNet*` rates and closes on non-payment. A client that wants the prices asks `CES_QUERY_BUILTIN_INFO` (0x20) with a builtin's name. The reply gives the builtin's mounts, the network rates for a metered builtin, and the builtin's own entries (`CesPlexHandler::cesplexInfo`). The rates are the prices that billing charges now, after the live fee multipliers. `CES_QUERY_SERVER_INFO` gives only server-wide facts, and its `builtin` entry lists the mounted builtins. Both replies are one datagram, so keep them short. `kMaxInfoReplyBytes` (1214, the UDP payload of the minimum IPv6 MTU less the 18-byte MINX header) is the limit. A builtin-info reply over it fails with no charge (`ServerInfoFitsOneDatagram`, `AReplyTooBigForADatagramCostsNothing`). The registries that these queries read are installed only when the rpc socket is up.
 - Most CesPlex handlers loop on their channel. Exception: `builtin:lua` ATTACH is one-shot.
 - File-store bytes need >= 15 min upfront rent at CREATE/APPEND/RESIZE-grow (at CREATE `initial_deposit >= upfront(size + 4 KiB)` or `INSUFFICIENT_BALANCE`). `/s/` exempt.
-- File paths must start with `/h/<64-hex>/`, `/f/<name>/`, `/p/`, or `/s/`; anything else returns `BAD_NAME`.
+- File paths must start with `/h/<64-hex>/`, `/m/<64-hex>/`, `/f/<name>/`, `/p/`, or `/s/`; anything else returns `BAD_NAME`.
 - `/s/` requires the server's own private key as signer. Only the operator deploys; reads are unmetered. `fileHandlerDebitBalance`/`CreditBalance` no-op on `/s/`.
 - Compute fees come out of the source file's `file_balance`, not the launcher's account. Refunds land back there.
 - Each stored byte pays rent, one time: a flat file on its length plus 4 KiB, a kv cell from its prepaid header, and a service on its 4 KiB shell (from its wallet) plus its cells (from their headers). A file that cannot pay is removed. No count limit stands in for rent.

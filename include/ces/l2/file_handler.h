@@ -121,10 +121,11 @@ struct ServiceMeta {
 // authority invokes these to touch the file store 1:1 as the owner
 // would.
 //
-// Fees mirror the wire path exactly (feeQuery per op, feeFileWrite
+// Fees mirror the wire path (feeQuery per op, feeFileWrite
 // on WRITE/APPEND, feeFileRead + price_per_kb on non-owner READ,
 // upfront rent on CREATE/APPEND/RESIZE-grow, initial_deposit on
-// CREATE, etc.). The PAYER for every credit that would normally hit
+// CREATE, etc.), except that STAT and the kv verbs other than the
+// create take no feeQuery. The PAYER for every credit that would normally hit
 // the wire signer's account is `sourceName` - the file_balance of
 // the program's source file ("the program's wallet"). Refunds that
 // would normally go to the wire signer's account (WITHDRAW amount,
@@ -147,7 +148,7 @@ struct FileExecReq {
   // ownerPubkey: builtin:think, for the signer of a call on its own /m/
   // conversation. Nothing on the wire and no program sets it.
   bool ownPrivate = false;
-  uint8_t verb = 0;               // 0x01..0x0a (matches wire verb codes)
+  uint8_t verb = 0;               // 0x01..0x12 (matches wire verb codes)
   std::string name;
   uint64_t offset = 0;            // WRITE, READ
   uint32_t length = 0;            // READ

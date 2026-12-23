@@ -6,10 +6,11 @@
 //     leading slash, no dotfiles, etc.)
 //   - TOML sidecar load/save with write-rename atomicity
 //   - Per-server .store.toml guarded by the handler's store-meta mutex
-//   - 8 verbs: CREATE, WRITE, READ, STAT (free unsigned), DEPOSIT,
-//     WITHDRAW, SET_PRICE, DELETE
-//   - Preamble-first wire framing; sig commits to preamble before
-//     body bytes arrive; handler can verify+charge before streaming
+//   - The verbs of the wire: CREATE, WRITE, READ, STAT, DEPOSIT,
+//     WITHDRAW, SET_PRICE, DELETE, APPEND, RESIZE, KV_DEPOSIT, SEAL and
+//     HEAD_PUT, and the kv verbs of programs
+//   - Preamble-first wire framing; the server checks the sig before it
+//     reads a body, and charges after it read and hashed the body
 //   - Server-signed response envelope on every verb (bound to the
 //     request's sig hash so clients get a receipt)
 //   - Handler loops on one channel: read verb -> serve -> read next verb
@@ -19,7 +20,8 @@
 // (the nonce/dedup machinery the rest of CES already uses). "Big"
 // economic flows (amount deposited, amount withdrawn, write cost,
 // read price) go where the spec says - file_balance, or between
-// signer and file_balance, as each verb defines. STAT is free.
+// signer and file_balance, as each verb defines. For a program, STAT and
+// the kv verbs except the create take no feeQuery.
 //
 // Fee-discount policy. The per-channel RUDP rates that apply to a
 // bound CesPlex channel are discounted at the ChannelMeter tick
@@ -272,9 +274,10 @@ bool hexTo(const std::string& s, uint8_t* out, size_t outLen) {
 // Validates a CES file name against the spec. Returns CES_OK or a
 // specific CES_ERROR_BAD_NAME. Never throws.
 //
-// Four mandatory zones - the first path component must be one of:
+// Five mandatory zones - the first path component must be one of:
 //   "h" -> /h/<64 hex>/<path...>   (self-owned "home" dir; see dispatchCreate)
-//   "f" -> /f/<name>/<path...>    (asset-gated registered namespace)
+//   "m" -> /m/<64 hex>/<path...>   (private files of that key)
+//   "f" -> /f/<name>/<path...>    (of the key that holds the name)
 //   "p" -> /p/<anything>/<...>    (public, first-come-first-served)
 //   "s" -> /s/<anything>/<...>    (server-deployed, unmetered, outside
 //                                 the cap - only the server's own
@@ -1909,7 +1912,7 @@ bool ownMailPath(const std::string& name, const minx::Hash& owner) {
 
 // Perform the zone-ownership check for a CREATE. For /h/ and /p/
 // this returns synchronously via `onDone`. For /f/ it hops to the
-// ledger strand to check asset ownership and calls `onDone` from
+// ledger strand to check who holds the name and calls `onDone` from
 // cbExecutor.
 void checkZoneOwnership(
     CesServer* server,
@@ -2289,7 +2292,7 @@ void dispatchCreate(std::shared_ptr<ReqCtx> ctx, ces::Bytes pre) {
   };  // end finishCreate lambda
 
   // Kick off the zone check. /h/ and /p/ resolve synchronously;
-  // /f/ hops to logicStrand_ to verify asset ownership.
+  // /f/ hops to logicStrand_ to verify who holds the name.
   checkZoneOwnership(
     reqServer(ctx), name, ctx->bound.boundPubkey.getHash(),
     ctx->stream->get_executor(), std::move(finishCreate));
@@ -3330,11 +3333,11 @@ void dispatchResize(std::shared_ptr<ReqCtx> ctx, ces::Bytes pre) {
 // kv-file cores. Billing differs from the flat cores: the daily sweep
 // (sweepKvRent, run from CesServer::dailyTaskTick) charges every cell its
 // per-byte rent and erases zero-balance keys. Between two sweeps only a PUT on a
-// cell and an ERASE charge it, for the old value (settleCellRent). A PUT pays the per-KB write cost (feeFileWrite; 0 in
-// the /s/ zone) plus feeQuery from the bound signer, credits any deposit into the
-// cell balance and the file's program account, and on growth runs the cap/GC
-// check (checkCapAndMaybeGc) -- there is no 15-min upfront rent on kv puts.
-// Logical size lives in the sidecar (size). The logkv store is accessed under the
+// cell and an ERASE charge it, for the old value (settleCellRent). A PUT pays the
+// per-KB write cost (feeFileWrite; 0 in the /s/ zone) and its deposit. Both are
+// burned, and the cell header records the deposit. On growth it runs the cap/GC
+// check (checkCapAndMaybeGc) -- there is no 15-min upfront rent on kv puts. The
+// sidecar `size` is an estimate of the disk use. The logkv store is accessed under the
 // kv cache mutex; the ledger transaction is taken while holding it (no path takes
 // the store-meta mutex then the kv mutex, so the brief store-meta acquisitions
 // here cannot deadlock).
