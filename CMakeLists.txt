@@ -494,7 +494,7 @@ if(CES_HYLE)
   FetchContent_Declare(
     hyle
     GIT_REPOSITORY https://github.com/fcecin/hyle.git
-    GIT_TAG        a96b6ecb799821109774fe0fca74245327e6a7d2
+    GIT_TAG        b38c4845957aeb5c3c0abfb84ac016aa27c9f39d
   )
   FetchContent_MakeAvailable(hyle)
   if(TARGET cesluajitd)
