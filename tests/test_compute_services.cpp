@@ -2998,6 +2998,53 @@ BOOST_FIXTURE_TEST_CASE(AStartingServiceTakesOnePlace, TwoPlacesFixture) {
   b.disconnect();
 }
 
+// A service does not go to sleep while it starts, or while a dial waits for its
+// listener, also when that takes longer than its idle time.
+BOOST_AUTO_TEST_CASE(AStartingServiceDoesNotGoToSleep) {
+  uploadFile(alice, "/p/slow.lua", R"lua(
+ces.kv:put("go", "x", 0)
+repeat until ces.kv:stat("go").balance > 0
+ces.conn.set_listener({ on_data = function(conn, data) conn:write("got " .. data) end })
+ces.run()
+)lua");
+  CesFileClient fc;
+  CES_REQUIRE_OK(fc.connect("127.0.0.1", rpcPort, alice));
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", rpcPort, alice));
+  auto* compute = server->computeHandler();
+  for (const ServiceTier tier : {ServiceTier::Micro, ServiceTier::Dedicated}) {
+    BOOST_TEST_CONTEXT("tier " << int(tier)) {
+      const std::string name = "slow" + std::to_string(int(tier)) + "@alice";
+      CesComputeClient::ServiceCreateParams p;
+      p.path = name;
+      p.codePath = "/p/slow.lua";
+      p.initialDeposit = 20'000'000;
+      p.tier = static_cast<uint8_t>(tier);
+      p.idleSleepS = 1;
+      CesComputeClient::ServiceCreateResult cr;
+      CES_REQUIRE_OK(cc.serviceCreate(p, cr));
+
+      std::string greeting, recv;
+      auto dial = std::async(std::launch::async, [&] {
+        return attachByNameExchange(visitor, name, "hi", greeting, recv);
+      });
+      CesComputeClient::ServiceResolveInfo ri;
+      BOOST_CHECK(waitUntil([&] { return cc.resolve(name, ri) == CES_OK && ri.pid != 0; }));
+      compute->testMakeIdle(ri.pid);
+      uint64_t cell = 0;
+      BOOST_CHECK(waitUntil([&] {
+        return fc.kvDeposit(ri.path, bytesOf("go"), 1, cell) == CES_OK ||
+               dial.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+      }));
+      CES_CHECK_OK(dial.get());
+      BOOST_CHECK_EQUAL(recv, "got hi");
+      stopService(cc, name);
+    }
+  }
+  fc.disconnect();
+  cc.disconnect();
+}
+
 // A program gets no connection and no tick of ces.every while it still loads its data
 // at the top. They come after ces.run.
 BOOST_AUTO_TEST_CASE(AProgramThatLoadsGetsItsEventsAfterTheLoad) {

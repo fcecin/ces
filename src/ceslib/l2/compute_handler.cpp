@@ -4811,6 +4811,8 @@ void idleCheckTick(ComputeHandler& H) {
     if (inst->wakePolicy != static_cast<uint8_t>(ServiceWakePolicy::WakeOnCall)) continue;
     if (!inst->activeConns.empty() || inst->directConns > 0 ||
         !inst->runningCalls.empty() || busyPids.count(pid)) continue;
+    // A caller waits for the end of the start, or for the listener.
+    if (H.pendingWakes_.count(inst->sourceName) || !inst->listenWaiters.empty()) continue;
 
     if (inst->idleSleepS > 0 &&
         now >= inst->lastActiveUs + uint64_t(inst->idleSleepS) * 1'000'000ULL) {
@@ -6646,6 +6648,9 @@ void ComputeHandler::ensureServiceRunning(
       // script errors).
       fhCreditBalance(server_, servicePath, upfront);
     }
+    // The idle time counts from the end of the start.
+    if (auto live = instances_.find(pid); live != instances_.end())
+      live->second->lastActiveUs = getMicrosSinceEpoch();
     auto it = pendingWakes_.find(servicePath);
     if (it == pendingWakes_.end()) return;
     auto cbs = std::move(it->second);
