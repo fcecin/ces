@@ -177,6 +177,26 @@ BOOST_AUTO_TEST_CASE(ConstFolding) {
   BOOST_CHECK_THROW(ceslCompile("const X = 1 << 64;"), CeslError);
 }
 
+// A constant && or || reads its right side also when the left side decides.
+BOOST_AUTO_TEST_CASE(ConstFoldingOfLogicalOperators) {
+  BOOST_CHECK_EQUAL(runSrc("const A = 1 || 0; return A;").outU64(), 1u);
+  BOOST_CHECK_EQUAL(runSrc("const B = 0 && 1; return B + 5;").outU64(), 5u);
+  BOOST_CHECK_EQUAL(
+    runSrc("const C = (2 > 1 || 0) + 1; return C;").outU64(), 2u);
+  // The side that is skipped does not fail, as at run time.
+  BOOST_CHECK_EQUAL(
+    runSrc("const D = 0; const E = D != 0 && 100 / D; return E + 7;").outU64(),
+    7u);
+  BOOST_CHECK_EQUAL(runSrc("const F = 1 || !(1 / 0); return F;").outU64(), 1u);
+  // An index with a variable in the skipped side compiles to code.
+  BOOST_CHECK_EQUAL(
+    runSrc("let x = 3; let a[2]; a[1 || x] = 9; return a[1];").outU64(), 9u);
+  // The side that decides still fails, and the skipped side must be there.
+  BOOST_CHECK_THROW(ceslCompile("const G = 1 && 1 / 0;"), CeslError);
+  BOOST_CHECK_THROW(ceslCompile("const H = 1 || ;"), CeslError);
+  BOOST_CHECK_THROW(ceslCompile("let v = 1; const I = 1 || v;"), CeslError);
+}
+
 BOOST_AUTO_TEST_CASE(MemoryBuiltins) {
   auto r = runSrc(R"(
     let buf[4];

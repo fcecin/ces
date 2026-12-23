@@ -1062,41 +1062,50 @@ private:
 
   // ---- constant expressions (pure; consume the same tokens as expr) ----
 
-  uint64_t constExpr() { return cOr(); }
+  // `live` is false in an operand that && or || skips. Its tokens are read, but
+  // a division by zero or an overflow in it is no error, as at run time.
+  uint64_t constExpr() { return cOr(true); }
 
-  uint64_t cOr() {
-    uint64_t v = cAnd();
-    while (acceptP("||")) v = (v || cAnd()) ? 1 : 0;
+  uint64_t cOr(bool live) {
+    uint64_t v = cAnd(live);
+    while (acceptP("||")) {
+      const uint64_t rhs = cAnd(live && v == 0);
+      v = (v || rhs) ? 1 : 0;
+    }
     return v;
   }
-  uint64_t cAnd() {
-    uint64_t v = cBin(0);
-    while (acceptP("&&")) v = (v && cBin(0)) ? 1 : 0;
+  uint64_t cAnd(bool live) {
+    uint64_t v = cBin(0, live);
+    while (acceptP("&&")) {
+      const uint64_t rhs = cBin(0, live && v != 0);
+      v = (v && rhs) ? 1 : 0;
+    }
     return v;
   }
-  uint64_t cBin(size_t lvl) {
-    if (lvl >= binLevels().size()) return cUnary();
-    uint64_t v = cBin(lvl + 1);
+  uint64_t cBin(size_t lvl, bool live) {
+    if (lvl >= binLevels().size()) return cUnary(live);
+    uint64_t v = cBin(lvl + 1, live);
     while (const BinOp* b = matchLevel(lvl)) {
       next();
-      v = foldOp(b->op, v, cBin(lvl + 1));
+      const uint64_t rhs = cBin(lvl + 1, live);
+      v = live ? foldOp(b->op, v, rhs) : 0;
     }
     return v;
   }
-  uint64_t cUnary() {
+  uint64_t cUnary(bool live) {
     if (peek().t == Tok::Punct) {
-      if (acceptP("!")) return cUnary() == 0 ? 1 : 0;
-      if (acceptP("~")) return ~cUnary();
-      if (acceptP("-")) return 0 - cUnary();
+      if (acceptP("!")) return cUnary(live) == 0 ? 1 : 0;
+      if (acceptP("~")) return ~cUnary(live);
+      if (acceptP("-")) return 0 - cUnary(live);
     }
-    return cPrimary();
+    return cPrimary(live);
   }
-  uint64_t cPrimary() {
+  uint64_t cPrimary(bool live) {
     const Token& t = peek();
     if (t.t == Tok::Num) { next(); return t.num; }
     if (t.t == Tok::Punct && t.s == "(") {
       next();
-      uint64_t v = cOr();
+      uint64_t v = cOr(live);
       expectP(")");
       return v;
     }
