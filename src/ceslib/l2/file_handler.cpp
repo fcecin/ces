@@ -1364,6 +1364,7 @@ bool writeStoreMeta(FileHandler* fh, const std::filesystem::path& path,
     f.flush();
     if (!f.good()) return false;
   }
+  writeBeforeRename(tmp);
   std::error_code ec;
   std::filesystem::rename(tmp, path, ec);
   return !ec;
@@ -7372,6 +7373,7 @@ bool FileHandler::writeServerFile(const std::string& name, const std::string& co
     f.flush();
     if (!f.good()) return false;
   }
+  writeBeforeRename(tmp);
   std::filesystem::rename(tmp, cPath, ec);
   if (ec) return false;
   // Re-stamp the sidecar to the new content (reconcileOneServerZoneFile).

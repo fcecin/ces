@@ -43,7 +43,8 @@ extern "C" int sync_file_range(int fd, off64_t at, off64_t bytes, unsigned int f
   char name[4096];
   const ssize_t n = ::readlink(("/proc/self/fd/" + std::to_string(fd)).c_str(), name, sizeof name);
   struct stat st{};
-  if (n > 0 && std::string_view(name, static_cast<size_t>(n)).find("/.sidecar.tmp.") != std::string_view::npos &&
+  const std::string_view file(name, n > 0 ? static_cast<size_t>(n) : 0);
+  if ((file.find("/.sidecar.tmp.") != std::string_view::npos || file.ends_with("/.store.toml.tmp")) &&
       ::fstat(fd, &st) == 0 && st.st_size > 0) {
     std::lock_guard lk(g_writtenMu);
     g_written.insert(st.st_ino);
@@ -560,6 +561,21 @@ BOOST_AUTO_TEST_CASE(ASidecarIsWrittenBeforeItsRename) {
   uint64_t price = 0;
   CES_REQUIRE_OK(mine.setPrice(name, 5, price));
   BOOST_CHECK(written());
+}
+
+// The store file has the price of the past. Its bytes go to the disk before its
+// rename too, or a power loss makes each file pay the base price.
+BOOST_AUTO_TEST_CASE(TheStoreFileIsWrittenBeforeItsRename) {
+  make(home + "first.txt");
+  {
+    std::lock_guard lk(g_writtenMu);
+    g_written.clear();
+  }
+  make(home + "second.txt");   // changes the totals
+  struct stat st{};
+  BOOST_REQUIRE_EQUAL(::stat((dir / "cesfilestore" / ".store.toml").c_str(), &st), 0);
+  std::lock_guard lk(g_writtenMu);
+  BOOST_CHECK(g_written.contains(st.st_ino));
 }
 
 // /f/<name>/ belongs to the key that holds the name. When another key takes the
