@@ -258,7 +258,7 @@ void route_to_queue(Frame f);
 bool write_exact(const void* in, size_t n) {
   const uint8_t* p = static_cast<const uint8_t*>(in);
   while (n > 0) {
-    ssize_t w = ::send(g_sock_fd, p, n, MSG_DONTWAIT);
+    ssize_t w = ::send(g_sock_fd, p, n, MSG_DONTWAIT | MSG_NOSIGNAL);
     if (w >= 0) {
       p += w;
       n -= static_cast<size_t>(w);

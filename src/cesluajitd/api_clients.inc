@@ -96,6 +96,9 @@ std::unique_ptr<ces::CesPlexChannel> client_open_channel(
     return nullptr;
   }
   auto ch = std::make_unique<ces::CesPlexChannel>(*g_luarpc_io, g_luarpc_rudp);
+  ch->setOpenedHook([](const minx::SockAddr& to, uint32_t channel) {
+    luarpc_track_outbound(to, channel, "client:out");
+  });
   if (pk) {
     minx::Hash h{};
     std::memcpy(h.data(), pk, 32);
@@ -211,6 +214,7 @@ int client_call(lua_State* L, Map& reg, OffloadJob job) {
     return lua_yield(L, 0);
   }
   OffloadDeliver deliver = job();
+  flush_net_usage();   // the program may have no loop
   return deliver(L);
 }
 

@@ -638,16 +638,20 @@ static void give_back_unstarted_calls() {
   }
 }
 
-// End this process. The server first gets the channel usage and the calls that did not
-// start. Then the process reads until the server closes the socket, so the server
-// reads all of it.
-[[noreturn]] static void end_process(int code) {
-  luarpc_end_conns();
+// End the IPC. The server first gets the channel usage and the calls that did not
+// start. Then this reads until the server closes the socket, so the server reads all
+// of it.
+static void end_ipc() {
   flush_net_usage();
   give_back_unstarted_calls();
   ::shutdown(g_sock_fd, SHUT_WR);
   char buf[4096];
   while (::read(g_sock_fd, buf, sizeof buf) > 0) {}
+}
+
+[[noreturn]] static void end_process(int code) {
+  luarpc_end();
+  end_ipc();
   ::_exit(code);
 }
 

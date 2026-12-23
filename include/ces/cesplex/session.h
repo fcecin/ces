@@ -214,6 +214,10 @@ public:
   // (used when a server closed the stream after returning a non-OK status).
   void markDirty();
 
+  // `hook` runs on the task io_context for each channel that a select or a
+  // reselect opens, so an owner with a meter can track it. Set it before select().
+  void setOpenedHook(std::function<void(const minx::SockAddr&, uint32_t)> hook);
+
   // End the channel: send HS_CLOSE to the server and free the channel's slot
   // in the Rudp, then reset(). The owner calls it when it is done with the
   // channel, and the destructor sends nothing. From a thread other than the

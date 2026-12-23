@@ -469,6 +469,10 @@ public:
 
   void markDirty() { streamDirty_ = true; }
 
+  void setOpenedHook(std::function<void(const minx::SockAddr&, uint32_t)> hook) {
+    openedHook_ = std::move(hook);
+  }
+
   void cancel() { cancelled_.store(true); }
   void setNopEvery(std::chrono::milliseconds every) { nopEvery_ = every; }
   void setVerbTimeout(std::chrono::milliseconds t) { verbTimeout_ = t; }
@@ -865,7 +869,7 @@ private:
     boost::asio::post(taskIO_,
       [rudp = rudp_, exec = taskIO_.get_executor(), peer = peer_,
        ch = channel_, closeBefore = std::move(closeBefore_), protocol = protocol_,
-       signer = *signerKey_, expected, run, attempt]() {
+       signer = *signerKey_, expected, run, attempt, opened = openedHook_]() {
         // Free a prior (errored) channel's per-peer slot before binding the
         // new one. RST frees the slot now and tells the peer to drop its
         // side (a no-op if the stream already ended). Skipped on the initial
@@ -877,6 +881,7 @@ private:
           return;
         }
         *attempt = stream;
+        if (opened) opened(peer, ch);
         asyncClientBind(stream, protocol, signer, expected,
           [run, stream](BindError err, ServerHello hello, BindDigest digest) {
             if (err == BindError::WrongServer || err == BindError::BadReply) {
@@ -940,6 +945,7 @@ private:
   // doSelect closes first (set by reselect).
   std::shared_ptr<std::shared_ptr<minx::RudpStream>> attempt_;
   std::shared_ptr<std::shared_ptr<minx::RudpStream>> closeBefore_;
+  std::function<void(const minx::SockAddr&, uint32_t)> openedHook_;
   uint8_t ioRc_ = CES_OK;           // why the last read or write failed
   BindError lastBindErr_ = BindError::None;
   std::atomic<bool> cancelled_{false};
@@ -999,6 +1005,11 @@ uint8_t CesPlexChannel::driveVerb(
 void CesPlexChannel::cancel() { impl_->cancel(); }
 
 void CesPlexChannel::markDirty() { impl_->markDirty(); }
+
+void CesPlexChannel::setOpenedHook(
+    std::function<void(const minx::SockAddr&, uint32_t)> hook) {
+  impl_->setOpenedHook(std::move(hook));
+}
 
 void CesPlexChannel::setDeadline(std::chrono::steady_clock::time_point at,
                                  std::chrono::steady_clock::duration step) {

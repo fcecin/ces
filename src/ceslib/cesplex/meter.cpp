@@ -157,7 +157,7 @@ ChannelMeter::snapshot() const {
   });
 }
 
-void ChannelMeter::_runTick() {
+void ChannelMeter::reportNow() {
   runSync(io_.get_executor(), [this]() { doTick(); });
 }
 

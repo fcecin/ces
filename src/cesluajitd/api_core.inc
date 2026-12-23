@@ -332,6 +332,15 @@ const char* luarpc_connect_error(uint8_t status) {
 struct ConnectDelivery { lua_State* co; LuaRpcConnectResult res; };
 std::deque<ConnectDelivery> g_connect_done;
 
+// Endpoint strand: meter a channel that this program opened, under its own prefix. The
+// server sees "the instance itself" there, and bills the program and not a caller.
+void luarpc_track_outbound(const minx::SockAddr& peer, uint32_t channel, const char* tag) {
+  if (!g_luarpc_meter) return;
+  ces::HashPrefix self{};
+  std::memcpy(self.data(), g_program_pubkey, self.size());
+  g_luarpc_meter->track(peer, channel, tag, self);
+}
+
 // Endpoint strand: open an OUTBOUND /ces/luarpc/1 channel to `peer`, and bind
 // it with the program key to the endpoint whose key is `expectPk` (the program
 // knows who it dials). On success, register the bound stream as a raw conn and
@@ -393,15 +402,7 @@ void luarpc_do_connect(minx::SockAddr peer, std::array<uint8_t, 32> expectPk,
       auto c = std::make_shared<LuaRpcConn>();
       c->stream = stream;
       g_luarpc_conns[id] = c;
-      // Meter this OUTBOUND channel so the instance pays its own server
-      // (file_balance) for dialing out. Track it under this instance's own
-      // program prefix: the parent recognizes that as "the instance itself"
-      // and routes the bill to file_balance (vs an inbound caller's prefix).
-      if (g_luarpc_meter) {
-        ces::HashPrefix self{};
-        std::memcpy(self.data(), g_program_pubkey, self.size());
-        g_luarpc_meter->track(peer, channel, "luarpc:out", self);
-      }
+      luarpc_track_outbound(peer, channel, "luarpc:out");
       LuaRpcConnectResult res{ces::CES_OK, id, expectPk};
       luarpc_start_read(id, c);
       done(res);
@@ -578,6 +579,13 @@ void luarpc_end_conns() {
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
     if (open == 0 || std::chrono::steady_clock::now() >= until) return;
   }
+}
+
+// The end of the program: end the direct conns, and report what each channel that is
+// still open used since its last report.
+void luarpc_end() {
+  luarpc_end_conns();
+  if (g_luarpc_meter) g_luarpc_meter->reportNow();
 }
 }  // namespace
 uint16_t g_next_corr_id = 1;

@@ -15,7 +15,7 @@
 // A channel is reported once more when it closes, so one that is shorter than
 // a tick pays too.
 //
-// All public methods (track / snapshot / _runTick) post onto the
+// All public methods (track / snapshot / reportNow) post onto the
 // io_context they were constructed with — typically rpcTaskIO_, the
 // same strand the Rudp itself runs on. snapshot() blocks the caller
 // until the post completes.
@@ -103,10 +103,12 @@ public:
   // Test hook: the number of track() calls so far, from any thread.
   uint64_t _trackCalls() const { return trackCalls_.load(); }
 
-  // Test hook: run one tick synchronously, blocking until done.
-  // Real tick cadence is 60 s; tests use this to fast-forward delta
-  // computation + the usage report without sleeping a minute.
-  void _runTick();
+  // Report the use of each channel since its last report now, and wait until it is
+  // done. For an owner that ends.
+  void reportNow();
+
+  // Test hook: one tick, without the wait of 60 s.
+  void _runTick() { reportNow(); }
 
   // Test hook: force a tracked channel's last-seen counter baselines (the
   // values the NEXT tick computes its deltas against). Used to simulate a

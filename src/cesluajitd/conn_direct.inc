@@ -28,6 +28,7 @@ int lua_ces_luarpc_conn_write(lua_State* L) {
     lua_pushnil(L); lua_pushstring(L, "closed"); return 2;   // see lua_ces_conn_write
   }
   luarpc_conn_write(id, std::string(s, n));
+  flush_net_usage();   // the program may have no loop
   lua_pushboolean(L, 1);
   return 1;
 }

@@ -1006,6 +1006,36 @@ BOOST_FIXTURE_TEST_CASE(ProgramFileClient, LuaRpcFixture) {
   BOOST_CHECK_EQUAL(bal, 78);
 }
 
+// The bytes that a client handle gets cost the program on its own server, as those of
+// ces.conn.connect do. The first program ends with its channel open, and the second one
+// goes on with no ces.run().
+BOOST_FIXTURE_TEST_CASE(AClientChannelIsBilledHere, LuaRpcFixture) {
+  server->_setConfigKnob("fee_discount_enabled", 0);
+  server->_setConfigKnob("fee_net_kib_sent", 1);
+  server->_setConfigKnob("fee_net_kib_received", 1'000'000);
+  const auto serverPk = server->_serverKeyPair().getPublicKeyAsHash();
+  const std::string open = "ces.file_client('127.0.0.1:" + std::to_string(rpcPort) +
+    "', '" + luaBytes(serverPk.data(), 32) + "')";
+  const int64_t price = int64_t{4096} * 1'000'000;   // of 4 MB
+  int n = 0;
+  for (const std::string& rest : {std::string(),
+                                  "fc:close()\n" + open + ":stat('/p/big')\n"
+                                  "ces.client_recv(60000)\n"}) {
+    const std::string path =
+      "/h/" + ownerKey.getPublicKeyHexStr() + "/reads" + std::to_string(++n) + ".lua";
+    const auto progPk = deploy(path,
+      "local fc = " + open + "\n"
+      "fc:create('/p/big', 1048576, 0, 100000000)\n"
+      "for _ = 1, 4 do fc:read('/p/big', 0, 1048576) end\n" + rest);
+    server->_brr(progPk, 100'000'000'000ull);
+    server->_drainLogic();
+    const int64_t before = balanceOf(progPk);
+    launch(path);
+    BOOST_CHECK(waitUntil([&] { return before - balanceOf(progPk) >= price; }));
+    BOOST_CHECK_LT(before - balanceOf(progPk), 2 * price);
+  }
+}
+
 // A port that is busy for a moment does not cut a program off for ever.
 BOOST_FIXTURE_TEST_CASE(ABusyPortIsTriedAgain, LuaRpcFixture) {
   const std::string path = "/h/" + ownerKey.getPublicKeyHexStr() + "/busyport.bin";

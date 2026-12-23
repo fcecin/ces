@@ -43,6 +43,9 @@ that server. A handle does one call at a time: a second call while one
 waits fails. A handle that rests opens its connection again at the next
 call. End it with `h:close()`, which tells the server.
 
+The bytes of a handle cost on both ends. The program's key pays the other
+server, and the program's balance pays its own server.
+
 The file handle has the verbs of `cesh file`, and it returns its values
 with no `true` first:
 
