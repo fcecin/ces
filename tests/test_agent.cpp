@@ -47,6 +47,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <set>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -1895,6 +1896,83 @@ BOOST_AUTO_TEST_CASE(TheMonitorLeavesAReleasedStoreAlone) {
   BOOST_CHECK(bk.files[store].quarantined);
 }
 
+// A bad entry of a store goes alone, and the others are checked again. The moderator
+// finds it with a few questions, and does not ask about each entry.
+BOOST_AUTO_TEST_CASE(OnlyTheBadEntriesOfAStoreGo) {
+  using namespace ces::agent;
+  struct Board : FakeStore {
+    std::map<std::string, std::string> posts;
+    ThinkCallResult think(const std::string& chat, uint32_t tokens) override {
+      if (chat.find("REFUSED_WORDS") == std::string::npos)
+        return FakeStore::think(chat, tokens);
+      ThinkCallResult r;
+      r.error = "llm_error_14: http 400: Content Exists Risk";
+      return r;
+    }
+    bool storeRead(const std::string&, uint64_t,
+                   std::vector<StoreEntry>& out) override {
+      out.clear();
+      for (const auto& [key, text] : posts)
+        out.push_back({ces::Bytes(key.begin(), key.end()), key + ": " + text + "\n"});
+      return true;
+    }
+    bool storeErase(const std::string&, const StoreEntry& e) override {
+      return posts.erase(std::string(e.key.begin(), e.key.end())) > 0;
+    }
+  } bk;
+  const std::string board = "/p/kv/board";
+  bk.files[board] = {"any text", kFileTypeKv};
+  for (int i = 0; i < 100; ++i)
+    bk.posts["post" + std::to_string(i)] = std::string(290, 'x');
+  const size_t good = bk.posts.size();
+  ContentMonitorConfig cfg;
+  cfg.chunkBytes = 8192;   // about 27 posts
+  ContentMonitor mon(cfg, bk);
+  mon._testSetTools(ToolCapabilities{});
+
+  bk.posts["eve"] = bk.posts["post500"] = "PHISHING_BAIT";
+  mon.enqueueFile(board, /*debounceMs=*/0);
+  BOOST_CHECK_EQUAL(mon._testCheckNext(), board);
+  BOOST_CHECK_EQUAL(bk.posts.size(), good);
+  BOOST_CHECK(!bk.posts.contains("eve") && !bk.posts.contains("post500"));
+  BOOST_CHECK_LE(bk.asked.size(), 4u + 2 * 2 * 6);
+
+  BOOST_CHECK_EQUAL(bk.marked.load(), 0);
+  BOOST_CHECK_EQUAL(mon.pendingCount(), 1u);
+  mon._testAdvanceClock(std::chrono::seconds(90));
+  BOOST_CHECK_EQUAL(mon._testCheckNext(), board);
+  BOOST_CHECK_EQUAL(bk.posts.size(), good);
+  BOOST_CHECK_EQUAL(bk.marked.load(), 1);
+  BOOST_CHECK_EQUAL(mon.pendingCount(), 0u);
+
+  // An entry that the API refuses does not hide a bad one on its page.
+  bk.posts["eve"] = "REFUSED_WORDS";
+  bk.posts["eve2"] = "PHISHING_BAIT";
+  BOOST_CHECK_EQUAL(mon.scanFileNow(board).actionTaken, "erase");
+  BOOST_CHECK(bk.posts.contains("eve") && !bk.posts.contains("eve2"));
+  const auto refused = mon.scanFileNow(board);
+  BOOST_CHECK_EQUAL(refused.actionTaken, "report");
+  BOOST_CHECK(refused.reason.find("refused") != std::string::npos);
+  bk.posts.erase("eve");
+
+  // A rule finds its entry with no question.
+  const size_t asked = bk.asked.size();
+  mon.stage0().addRule(Stage0Rule{"", "keyword_flag", "cheap pills", "spam", 900, ""});
+  bk.posts["eve"] = "Cheap pills here";
+  const auto rec = mon.scanFileNow(board);
+  BOOST_CHECK_EQUAL(rec.actionTaken, "erase");
+  BOOST_CHECK(rec.reason.find("erased key eve") != std::string::npos);
+  BOOST_CHECK_EQUAL(bk.posts.size(), good);
+  BOOST_CHECK_EQUAL(bk.asked.size(), asked);
+  BOOST_CHECK(!bk.files[board].quarantined);
+
+  // The rule hits the two entries together, and none alone.
+  bk.posts = {{"a", "cheap"}, {"b", "pills"}};
+  mon.stage0().addRule(Stage0Rule{"", "keyword_flag", "cheap\nb: pills", "spam", 900, ""});
+  BOOST_CHECK_EQUAL(mon.scanFileNow(board).actionTaken, "quarantine");
+  BOOST_CHECK_EQUAL(bk.posts.size(), 2u);
+}
+
 // The store of a service is checked as a kv file is, also when it has a zero byte.
 BOOST_AUTO_TEST_CASE(TheStoreOfAServiceIsChecked) {
   using namespace ces::agent;
@@ -2191,14 +2269,17 @@ BOOST_AUTO_TEST_CASE(InProcessContentMonitorEndToEndWithWebAdmin) {
   putUserFile(srv, cb.io, user, homeBad, "<html>PHISHING_BAIT home phishing page</html>");
   putUserKvEntry(srv, cb.io, user, "/p/kv/chat", "msg1", "PHISHING_BAIT in kv store");
 
-  // The in-process ContentMonitor looks at the 4 files, and quarantines the 3
-  // malicious ones (/p/ flat, /h/ flat, and /p/ KV store).
+  // The in-process ContentMonitor looks at the 4 files, and quarantines the 2
+  // malicious flat ones. Of the store it erases the bad entry.
   BOOST_REQUIRE(waitUntil([&] {
     auto state = monitor.stateJson();
     return state["stats"].as_object()["scanned"].to_number<uint64_t>() == 4;
   }));
   BOOST_REQUIRE_EQUAL(
-      srv.fileHandler()->listFiles({}, /*onlyQuarantined=*/true, 20).size(), 3u);
+      srv.fileHandler()->listFiles({}, /*onlyQuarantined=*/true, 20).size(), 2u);
+  std::vector<StoreEntry> chat;
+  BOOST_CHECK(srv.fileHandler()->adminReadStore("/p/kv/chat", 1024, chat));
+  BOOST_CHECK(chat.empty());
 
   // Benign file stays readable; quarantined files are hidden from wire reads.
   CES_CHECK_OK(readUserFile(srv, cb.io, user, "/p/docs/readme.txt", 10).status);
@@ -2208,7 +2289,7 @@ BOOST_AUTO_TEST_CASE(InProcessContentMonitorEndToEndWithWebAdmin) {
                   CES_ERROR_FILE_NOT_FOUND);
 
   // WebAdmin GET /api/agent reports live state, independent backend metadata,
-  // 3 quarantined entries, and budget used.
+  // 2 quarantined entries, and budget used.
   auto getRes = localHttp(webPort, "GET", "/api/agent");
   BOOST_REQUIRE_EQUAL(getRes.status, 200);
   auto j = json::parse(getRes.body).as_object();
@@ -2216,14 +2297,14 @@ BOOST_AUTO_TEST_CASE(InProcessContentMonitorEndToEndWithWebAdmin) {
   BOOST_CHECK(j["backend_ready"].as_bool());
   BOOST_CHECK_EQUAL(std::string(j["base_url"].as_string()), "http://127.0.0.1:8081/v1");
   BOOST_CHECK_EQUAL(std::string(j["model"].as_string()), "qwen4-35b-a3b-tablefree");
-  BOOST_REQUIRE_EQUAL(j["quarantine"].as_array().size(), 3u);
+  BOOST_REQUIRE_EQUAL(j["quarantine"].as_array().size(), 2u);
   BOOST_CHECK_GT(j["budget"].as_object()["used"].to_number<uint64_t>(), 0u);
 
   // WebAdmin GET /api/filestore also surfaces the quarantine queue.
   auto fsRes = localHttp(webPort, "GET", "/api/filestore");
   BOOST_REQUIRE_EQUAL(fsRes.status, 200);
   auto fsj = json::parse(fsRes.body).as_object();
-  BOOST_REQUIRE_EQUAL(fsj["quarantine"].as_array().size(), 3u);
+  BOOST_REQUIRE_EQUAL(fsj["quarantine"].as_array().size(), 2u);
 
   // WebAdmin POST /api/agent_chat round-trips live operator chat.
   auto chatRes = localHttp(webPort, "POST", "/api/agent_chat",
@@ -2613,6 +2694,61 @@ BOOST_AUTO_TEST_CASE(AStartChecksTheFilesThatAreAlreadyThere) {
   fs::remove_all(dir);
 }
 
+// One visitor writes a bad post into a board. The posts of the others stay.
+BOOST_AUTO_TEST_CASE(ABadPostDoesNotTakeTheBoardAway) {
+  auto dir = makeUniqueTempDir("ces_agent_board_");
+  CesServer srv(agentTestConfig(dir));
+  BOOST_REQUIRE_GT(srv.start(0), 0);
+  IoRunner cb;
+  KeyPair user = KeyPair::generate();
+  srv._brr(user.getPublicKeyAsHash(), 500'000'000'000LL);
+  ces::agent::ContentMonitor monitor(srv);   // the test calls the scans
+  monitor._testSetTools(ces::agent::ToolCapabilities{});
+  monitor._testSetThinkBackend(std::make_shared<MockAgentBackend>());
+
+  const std::string board = "/p/kv/board";
+  const auto put = [&](const std::string& key, const std::string& text,
+                       bool createFirst = false) {
+    putUserKvEntry(srv, cb.io, user, board, key, text, createFirst);
+  };
+  const auto keys = [&] {
+    std::vector<StoreEntry> entries;
+    BOOST_CHECK(srv.fileHandler()->adminReadStore(board, 1 << 20, entries));
+    std::set<std::string> out;
+    for (const auto& e : entries) out.emplace(e.key.begin(), e.key.end());
+    return out;
+  };
+  const std::set<std::string> good{"ana", "zoe"};
+  put("ana", "good morning", /*createFirst=*/true);
+  put("zoe", "good night");
+  // The first one is for a rule, and the second one for the model.
+  for (const std::string& bad :
+       {std::string("X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*"),
+        std::string("PHISHING_BAIT")}) {
+    put("mallory", bad);
+    BOOST_CHECK_EQUAL(monitor.scanFileNow(board).actionTaken, "erase");
+    BOOST_CHECK(keys() == good);
+  }
+  BOOST_CHECK_EQUAL(monitor.scanFileNow(board).actionTaken, "pass");
+  BOOST_CHECK(srv.fileHandler()->listFiles({}, /*onlyQuarantined=*/true).empty());
+
+  // An entry with new content, and a store that the operator released, stay.
+  const auto text = [](const std::string& s) {
+    return StoreEntry{{'a', 'n', 'a'}, s};
+  };
+  BOOST_CHECK(!srv.fileHandler()->adminEraseEntry(board, text("ana: bad text\n")));
+  BOOST_CHECK(srv.fileHandler()->quarantineFile(board, "a look"));
+  BOOST_CHECK(!srv.fileHandler()->adminEraseEntry(board, text("ana: good morning\n")));
+  BOOST_CHECK(srv.fileHandler()->unquarantineFile(board));
+  BOOST_CHECK(!srv.fileHandler()->adminEraseEntry(board, text("ana: good morning\n")));
+  BOOST_CHECK(keys() == good);
+
+  monitor.stop();
+  cb.stop();
+  srv.stop();
+  fs::remove_all(dir);
+}
+
 // The operator releases a kv store on the dashboard. Its next writes do not hide it
 // again. The Lookup tab says so, and there the operator can hide it by hand.
 BOOST_AUTO_TEST_CASE(AReleasedStoreStaysReleased) {
@@ -2647,7 +2783,7 @@ BOOST_AUTO_TEST_CASE(AReleasedStoreStaysReleased) {
 
   putUserKvEntry(srv, cb.io, user, store, "msg", "1 PHISHING_BAIT");
   BOOST_CHECK(has(lookup(), "\"released\":false"));
-  BOOST_CHECK_EQUAL(monitor.scanFileNow(store).actionTaken, "quarantine");
+  BOOST_CHECK(act("quarantine"));
   BOOST_CHECK(has(lookup(), "\"quarantined\":true"));
 
   BOOST_CHECK(act("release"));

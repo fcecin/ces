@@ -1915,6 +1915,9 @@ AuditDslRunResult AuditHandler::runScript(const minx::Hash& payer,
       // checksum over them does not show who wrote them: the author of the last
       // one can compute it over any other files.
       const bool severalFiles = sub.sources.size() > 1;
+      // One entry of a store is the work of one visitor. The moderator erases a bad
+      // entry alone, and an audit does not know which one it is.
+      const bool store = !severalFiles && isStore(sub.sources);
       const bool stage0NeedsLlm =
           s0Flagged && (severalFiles || !allowDirectStage0);
 
@@ -1949,10 +1952,11 @@ AuditDslRunResult AuditHandler::runScript(const minx::Hash& payer,
         v.cesStatus = CES_OK;
         v.verdict = "flagged";
         v.stage = "stage0";
-        if (stage0NeedsLlm) {
+        if (stage0NeedsLlm || store) {
           v.action = "report";
           v.filesActed = 0;
-          v.detail = sub.hasMultiOwner
+          v.detail = store ? "stage0_store_report_only"
+                     : sub.hasMultiOwner
                          ? "stage0_multi_owner_report_only"
                          : (severalFiles
                                 ? "stage0_several_files_report_only"
@@ -2015,10 +2019,11 @@ AuditDslRunResult AuditHandler::runScript(const minx::Hash& payer,
         v.cesStatus = CES_OK;
         v.verdict = "flagged";
         v.stage = "llm";
-        if (severalFiles) {
+        if (severalFiles || store) {
           v.action = "report";
           v.filesActed = 0;
-          v.detail = sub.hasMultiOwner
+          v.detail = store ? "llm_flagged_store_report_only"
+                     : sub.hasMultiOwner
                          ? "llm_flagged_multi_owner_report_only"
                          : "llm_flagged_several_files_report_only";
         } else if (acfg.action != "report" &&
@@ -2053,6 +2058,12 @@ AuditDslRunResult AuditHandler::runScript(const minx::Hash& payer,
     }
 
    private:
+    bool isStore(const std::vector<AuditSourceRef>& sources) const {
+      const auto it = sources.empty() ? metaCache_.end()
+                                      : metaCache_.find(sources[0].path);
+      return it != metaCache_.end() && it->second.store;
+    }
+
     // True when the artifact is a whole text of the server: the file as it is
     // stored, or all that the last decoder gave. Another artifact is a choice of
     // the caller, and can have the bytes of a harmless file of somebody else.
@@ -2217,6 +2228,7 @@ AuditDslRunResult AuditHandler::runScript(const minx::Hash& payer,
       std::string owner;
       uint64_t modifiedUs = 0;
       std::array<uint8_t, 32> programPubkey{};
+      bool store = false;          // a kv file or a service
       bool hasKvSnapshot = false;
       ces::Bytes kvSnapshot;
     };
@@ -2236,6 +2248,7 @@ AuditDslRunResult AuditHandler::runScript(const minx::Hash& payer,
       entry.owner = owner;
       entry.modifiedUs = modUs;
       entry.programPubkey = progPk;
+      entry.store = entry.store || !kvSnap.empty();
       if (!kvSnap.empty() && kvCacheBytes_ + kvSnap.size() <= kMaxKvCacheBytes) {
         kvCacheBytes_ += kvSnap.size();
         entry.kvSnapshot = std::move(kvSnap);

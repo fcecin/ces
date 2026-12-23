@@ -63,7 +63,10 @@ stops.
   of its owner can read a store in `/m/`, and the store of a service (`ces.kv`).
 - A server can have a moderator that looks for bad content. It can read each
   store that is not in `/m/`, also the store of a service, and it can send the
-  text to a model on another computer.
+  text to a model on another computer. When it finds a bad entry, it erases that
+  key, and the other keys stay. So give each text of a visitor a key of its own. A
+  store that is bad only as a whole goes away: each call then fails with
+  `FILE_NOT_FOUND`, and later the server deletes the store.
 - `range` gives a part when the range is big: then `next` is the first key
   that it did not give. Call `range(next, hi)` again until `next` is `hi`.
 

@@ -86,6 +86,16 @@ class AgentBackend {
                                 bool /*released*/) {
     return fileDelete(name);
   }
+  // FileHandler::adminReadStore and FileHandler::adminEraseEntry. The default is for a
+  // backend that knows no entries. Then a bad store goes as a whole.
+  virtual bool storeRead(const std::string& /*name*/, uint64_t /*maxBytes*/,
+                         std::vector<StoreEntry>& /*out*/) {
+    return false;
+  }
+  virtual bool storeErase(const std::string& /*name*/,
+                          const StoreEntry& /*entry*/) {
+    return false;
+  }
   // FileHandler::isReleased and FileHandler::markChecked.
   virtual bool fileReleased(const std::string& /*name*/) { return false; }
   virtual void fileMarkChecked(const std::string& /*name*/,
@@ -124,7 +134,7 @@ struct ScanRecord {
   std::string stage;        // stage0 | stage0_av | stage0_archive | cache | stage2* | skip_binary | error
   uint32_t score = 0;
   std::string category;
-  std::string actionTaken;  // pass | report | quarantine | delete | skip
+  std::string actionTaken;  // pass | report | erase | quarantine | delete | skip
   std::string reason;
 };
 
@@ -244,6 +254,23 @@ class ContentMonitor {
                    const ces::Bytes& data, ScanRecord& rec);
   void scanTextPayload(const ScanCtx& ctx, const std::string& fileKind,
                        const std::string& text, ScanRecord& rec);
+
+  // An entry of a store that is bad alone.
+  struct BadEntry {
+    size_t at = 0;
+    uint32_t score = 0;
+    std::string category = "clean";
+    std::string reason = "no policy violations detected";
+  };
+  std::vector<BadEntry> entriesThatRulesFlag(
+      const ScanCtx& ctx, const std::vector<StoreEntry>& entries) const;
+  // Asks the model about a store, page by page. A bad page is cut in two until one entry
+  // is bad alone, and a refused one until one entry is refused alone. A store that is bad
+  // with no such entry goes as a whole.
+  void scanEntries(const ScanCtx& ctx, const std::vector<StoreEntry>& entries,
+                   ScanRecord& rec);
+  void eraseEntries(const ScanCtx& ctx, const std::vector<StoreEntry>& entries,
+                    const std::vector<BadEntry>& bad, ScanRecord& rec);
 
   bool classifyTextPages(const std::string& labelPath,
                          const std::string& fileKind, const std::string& text,

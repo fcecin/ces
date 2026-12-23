@@ -5127,8 +5127,15 @@ BOOST_AUTO_TEST_CASE(ARestartKeepsWhatTheOperatorReleased) {
   fx.putFile(fx.aliceKey, essay, "a political opinion");
   kv(0x0b, "");         // KV_CREATE
   kv(0x0c, "post 1");   // KV_PUT
+  BOOST_CHECK_EQUAL(audit(essay).filesActed, 1u);
+  // A store has the words of many people. Only the moderator acts on one.
+  const auto rep = audit(store);
+  BOOST_CHECK_EQUAL(rep.verdict, "flagged");
+  BOOST_CHECK_EQUAL(rep.action, "report");
+  BOOST_CHECK_EQUAL(rep.filesActed, 0u);
+  BOOST_CHECK(!fx.isQuarantined(store));
+  BOOST_CHECK(fx.server->fileHandler()->quarantineFile(store, "by the operator"));
   for (const std::string& path : {essay, store}) {
-    BOOST_CHECK_EQUAL(audit(path).filesActed, 1u);
     BOOST_CHECK(fx.isQuarantined(path));
     fx.server->auditHandler()->onOperatorRelease(path);   // as the dashboard does
     BOOST_CHECK(fx.server->fileHandler()->unquarantineFile(path));

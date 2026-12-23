@@ -221,6 +221,12 @@ struct AdminFileInfo {
   bool released = false;    // see FileHandler::isReleased
 };
 
+// One key of a store, as the moderator reads it.
+struct StoreEntry {
+  ces::Bytes key;
+  std::string text;   // the line "key: value\n"
+};
+
 // Per-server kv-store cache (mutex + open-store map). Defined in the .cpp,
 // where the logkv store type is visible; the handler holds it by pointer so
 // this header stays free of logkv.
@@ -471,6 +477,13 @@ public:
   bool adminReadFile(const std::string& name, uint64_t maxBytes,
                      ces::Bytes& outData, uint64_t& outTotalSize,
                      std::string& outSha256Hex, uint8_t& outFileType);
+  // The lines of a public store that adminReadFile joins to one text. False for a file
+  // that is no store.
+  bool adminReadStore(const std::string& name, uint64_t maxBytes,
+                      std::vector<StoreEntry>& out);
+  // Erases a key of a public store that still begins with `entry.text`. A hidden store
+  // and one that the operator released keep all keys.
+  bool adminEraseEntry(const std::string& name, const StoreEntry& entry);
   // Public-zone helpers for builtin:audit: refuse /m/, /s/, invalid names, and
   // for non-owners also paywalled files (price_per_kb > 0) and the stores of
   // services. Serialized on rpcTaskIO_ so sidecar metadata and content bytes
@@ -499,6 +512,8 @@ public:
   // `evenReleased` only for a sha256_block rule of the operator.
   bool quarantineFile(const std::string& name, const std::string& reason,
                       const std::string& category = "", bool evenReleased = true);
+  // The two IfMatch forms act on a flat file with this content only. A store changes all
+  // the time, and only the moderator acts on one (adminEraseEntry).
   bool quarantineFileIfMatch(const std::string& name,
                              const std::string& expectedOwnerHex,
                              const std::string& expectedSha256Hex,

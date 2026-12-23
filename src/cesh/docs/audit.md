@@ -22,7 +22,9 @@ cesh audit run --in 'text:...'
   stdin) and prints the verdict (`clean`, `flagged`, `rejected`, `error`),
   action (`none`, `report`, `quarantine`, `delete`), stage, cache status,
   credits charged, and files acted on. An audit of more than one file gives a
-  `report`, and the operator decides what to do with the files.
+  `report`, and the operator decides what to do with the files. An audit of a
+  key-value store gives a `report` too: many people write into one store, so only
+  the moderator acts on it, and it erases the bad entry alone.
 
 Stage-0 is the rules of the moderator of the server, and Stage-2 is a model. A
 server that has neither answers `CES_ERROR_DISABLED`. It checked nothing and took
