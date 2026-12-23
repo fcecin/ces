@@ -24,9 +24,9 @@ ces.run()
 - `t.hello` is the first text that each connection gets. Keep it small
   (less than 1 KB), and write a bigger first screen in `on_open`.
 - `on_open(conn)` runs for a new connection. `on_data(conn, data)` gets the
-  bytes that the other side sends. `on_close(conn)` runs when the
-  connection ends. Each callback runs as a task, and the callbacks of one
-  connection run in order.
+  bytes that the other side sends. `on_close(conn)` runs one time when the
+  connection ends, also after `conn:close()`. Each callback runs as a task,
+  and the callbacks of one connection run in order.
 - `conn:write(s)` sends bytes. It returns true, or nil and an error. What the
   other side does not take yet waits. When too much waits, the connection
   ends. `conn:close()` ends the connection.

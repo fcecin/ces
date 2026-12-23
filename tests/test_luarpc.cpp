@@ -283,6 +283,27 @@ BOOST_FIXTURE_TEST_CASE(DirectCloseDeliversEveryQueuedWrite, LuaRpcFixture) {
   BOOST_CHECK_EQUAL(bal, 8);
 }
 
+// on_close runs also when the program closes a direct connection itself.
+BOOST_FIXTURE_TEST_CASE(OnCloseRunsForADirectCloseByTheProgram, LuaRpcFixture) {
+  const std::string home = "/h/" + ownerKey.getPublicKeyHexStr();
+  const auto serverPk = deploy(home + "/quiet.bin",
+    "ces.conn.set_listener({ on_data = function() end })\n"
+    "ces.run()\n");
+  const std::string addr = "127.0.0.1:" + std::to_string(launchListener(home + "/quiet.bin"));
+  deploy(home + "/closer.bin",
+    "local ends = ces.chan()\n"
+    "ces.conn.set_listener({ on_close = function(c) ends:send(c) end })\n"
+    "function on_l2call()\n"
+    "  local c = ces.conn.connect('" + addr + "', '" + luaBytes(serverPk.data(), 32) + "')\n"
+    "  if not c then return 'no connection' end\n"
+    "  c:close() c:close()\n"
+    "  local first = ends:recv(60000)\n"
+    "  return tostring(first == c) .. ' ' .. tostring(ends:recv(0))\n"
+    "end\n"
+    "ces.run()\n");
+  BOOST_CHECK_EQUAL(callText(launch(home + "/closer.bin"), ""), "true nil");
+}
+
 // A program that dials another program with the wrong expected key gets no
 // conn and the "wrong peer" error, and the other program never sees that
 // channel open: the dialer refuses the server hello before it signs a bind, so

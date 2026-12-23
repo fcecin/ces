@@ -35,23 +35,23 @@ int lua_ces_luarpc_conn_write(lua_State* L) {
 // conn:close() — graceful close. Idempotent.
 int lua_ces_luarpc_conn_close(lua_State* L) {
   luaL_checktype(L, 1, LUA_TTABLE);
+  lua_getfield(L, 1, "closed");
+  const bool already = lua_toboolean(L, -1);
+  lua_pop(L, 1);
+  if (already) return 0;
   lua_getfield(L, 1, "__sid");
   uint64_t id = static_cast<uint64_t>(lua_tonumber(L, -1));
   lua_pop(L, 1);
   lua_pushboolean(L, 1);
   lua_setfield(L, 1, "closed");
-  // Drop it from the live registry now. The peer-close path does this in
-  // dispatch, but a program-initiated close sets closing=true on the endpoint
-  // side, which suppresses the Closed event — so without this the conn table
-  // would leak in kRegLuaRpcConns forever.
-  lua_getfield(L, LUA_REGISTRYINDEX, kRegLuaRpcConns);
-  if (lua_istable(L, -1)) {
-    lua_pushnumber(L, static_cast<lua_Number>(id));
-    lua_pushnil(L);
-    lua_rawset(L, -3);
-  }
-  lua_pop(L, 1);
   luarpc_conn_close(id);
+  // The endpoint sends no Closed event for a close by the program (`closing`), so
+  // this one runs on_close: see lua_ces_conn_close.
+  LuaRpcExec& ce = g_luarpc_exec[id];
+  std::erase_if(ce.pending, [](const LuaRpcEvent& e) {
+    return e.type != LuaRpcEvent::Type::Closed;
+  });
+  if (!ce.ended) dispatch_luarpc_event(L, {LuaRpcEvent::Type::Closed, id, {}, {}});
   return 0;
 }
 
@@ -150,7 +150,8 @@ static void luarpc_advance(lua_State* mainL, uint64_t id) {
   auto it = g_luarpc_exec.find(id);
   if (it == g_luarpc_exec.end()) return;
   LuaRpcExec& ce = it->second;
-  if (ce.busy || ce.pending.empty()) return;
+  if (ce.busy) return;
+  if (ce.pending.empty()) { g_luarpc_exec.erase(it); return; }   // see conn_advance
   LuaRpcEvent e = std::move(ce.pending.front());
   ce.pending.pop_front();
   bool isClose = (e.type == LuaRpcEvent::Type::Closed);

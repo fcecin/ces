@@ -234,6 +234,7 @@ constexpr size_t   kMaxReadPerTurn        = 256u * 1024u;
 
 constexpr const char* kRegListenerTable = "ces.conn.listener";
 constexpr const char* kRegConnsTable    = "ces.conn.relay.live";
+constexpr uint8_t  CONN_CLOSE_PROGRAM     = 0x03;   // the reason in a CONN_CLOSED
 constexpr const char* kRegOnError       = "ces.on_error";
 constexpr const char* kChanMT           = "ces.chan.mt";
 
@@ -2659,13 +2660,26 @@ void remove_conn(lua_State* L, uint64_t id) {
   lua_pop(L, 1);
 }
 
-// Forget a connection that the program closed. No CONN_CLOSED comes for it.
-void forget_conn(Isolate* iso, uint64_t id) {
-  auto it = iso->conn_exec.find(id);
-  if (it == iso->conn_exec.end()) return;
-  for (const auto& pf : it->second.pending)
-    iso->conn_pending_bytes -= std::min(iso->conn_pending_bytes, pf.body.size());
-  iso->conn_exec.erase(it);
+// End a connection from this side. The data that waits is dropped. The server sends no
+// CONN_CLOSED for a close from here, so this one runs on_close, after the callback of
+// the connection that runs now.
+void end_conn(Isolate* iso, uint64_t id) {
+  ConnExec& ce = iso->conn_exec[id];
+  std::erase_if(ce.pending, [iso](const Frame& f) {
+    if (f.tag == TAG_CONN_CLOSED) return false;
+    iso->conn_pending_bytes -= std::min(iso->conn_pending_bytes, f.body.size());
+    return true;
+  });
+  if (ce.ended) return;
+  ce.ended = true;
+  Frame closed;
+  closed.tag = TAG_CONN_CLOSED;
+  put_u64(closed.body, id);
+  iso->worker->enqueue_frame(iso->inst_id, TAG_CONN_CLOSE, 0, closed.body.data(), closed.body.size());
+  closed.body.push_back(CONN_CLOSE_PROGRAM);
+  iso->conn_pending_bytes += closed.body.size();
+  ce.pending.push_back(std::move(closed));
+  iso->conn_advance.push_back(id);
 }
 
 int lua_ces_conn_write(lua_State* L) {
@@ -2723,15 +2737,9 @@ int lua_ces_conn_close(lua_State* L) {
   push_conn_table(L, id);
   const bool open = lua_istable(L, -1);
   lua_pop(L, 1);
-  if (open) {
-    std::vector<uint8_t> body;
-    put_u64(body, id);
-    iso->worker->enqueue_frame(iso->inst_id, TAG_CONN_CLOSE, 0, body.data(), body.size());
-  }
+  if (open) end_conn(iso, id);
   lua_pushboolean(L, 1);
   lua_setfield(L, 1, "closed");
-  remove_conn(L, id);
-  forget_conn(iso, id);
   lua_pushboolean(L, 1);
   return 1;
 }
@@ -4096,22 +4104,7 @@ void dispatch_isolate_frame(Worker& w, uint64_t inst_id, Frame f) {
            iso->conn_pending_bytes + f.body.size() > kMaxConnPendingBytes)) {
         // Close backpressured connection cleanly instead of silently dropping
         // chunks and corrupting the byte stream.
-        for (const auto& pf : q) {
-          iso->conn_pending_bytes = (iso->conn_pending_bytes >= pf.body.size())
-              ? (iso->conn_pending_bytes - pf.body.size()) : 0;
-        }
-        q.clear();
-        iso->conn_exec[cid].ended = true;
-        std::vector<uint8_t> cb;
-        put_u64(cb, cid);
-        w.enqueue_frame(inst_id, TAG_CONN_CLOSE, 0, cb.data(), cb.size());
-        Frame closedF;
-        closedF.tag = TAG_CONN_CLOSED;
-        closedF.body = cb;
-        closedF.body.push_back(1);
-        q.push_back(std::move(closedF));
-        iso->conn_pending_bytes += q.back().body.size();
-        iso->conn_advance.push_back(cid);
+        end_conn(iso, cid);
         return;
       }
       iso->conn_pending_bytes += f.body.size();

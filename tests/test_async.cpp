@@ -507,6 +507,47 @@ BOOST_AUTO_TEST_CASE(TimerBodyIsCoroutineYieldsAndSkipsIfBusy) {
   peer.closeStream();
 }
 
+// on_close runs also for a close by the program, and on_data does not run after it.
+BOOST_AUTO_TEST_CASE(OnCloseRunsForACloseByTheProgram) {
+  const std::string scriptPath =
+    "/h/" + ownerKey.getPublicKeyHexStr() + "/h_closes.lua";
+  const std::string src =
+    "local ends, late = 0, 0\n"
+    "ces.conn.set_listener({\n"
+    "  on_data = function(conn, data)\n"
+    "    if conn.closed then late = late + 1 return end\n"
+    "    if data == 'q' then conn:write('b') conn:close() conn:close() return end\n"
+    "    conn:write(ends .. ',' .. late)\n"
+    "  end,\n"
+    "  on_close = function(conn) if conn.closed then ends = ends + 1 end end })\n"
+    "ces.run()\n";
+  uploadScript(scriptPath, src);
+  uint64_t instId = launchScript(scriptPath);
+  BOOST_REQUIRE(instId > 0);
+  BOOST_REQUIRE(waitInstanceListening(*server, instId));
+  // The frames of one ask come in one piece.
+  auto ask = [&](const std::string& frames, size_t want) {
+    PlexLuaPeer peer;
+    BOOST_REQUIRE(peer.start() != 0);
+    ces::BindDigest bindDigest{};
+    BOOST_REQUIRE(peer.bind(rpcPort, userKey, bindDigest));
+    auto r = peer.attach(userKey, bindDigest, instId);
+    CES_REQUIRE_RC_EQ(r.status, CES_OK);
+    runSync(server->_rpcTaskIOExecutor(), [&] {
+      for (const char c : frames) {
+        const uint8_t b = static_cast<uint8_t>(c);
+        server->computeHandler()->sendConnDataIn(instId, r.connId, &b, 1);
+      }
+    });
+    ces::Bytes got;
+    BOOST_REQUIRE(peerReadExact(peer, got, want, kTestWaitLimit));
+    peer.closeStream();
+    return std::string(got.begin(), got.end());
+  };
+  BOOST_CHECK_EQUAL(ask("qxx", 1), "b");
+  BOOST_CHECK_EQUAL(ask("?", 3), "1,0");
+}
+
 // The data of a connection keeps its order when a call blocks between two frames.
 BOOST_FIXTURE_TEST_CASE(ABlockingCallKeepsTheOrderOfTheData, LuaConnNetFixture) {
   const std::string scriptPath =

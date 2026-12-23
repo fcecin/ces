@@ -2223,6 +2223,38 @@ ces.run()
   cc.disconnect();
 }
 
+// on_close runs also for a close by the service.
+BOOST_AUTO_TEST_CASE(OnCloseRunsForACloseByAService) {
+  uploadFile(alice, "/p/closes.lua", R"lua(
+local ends = 0
+ces.conn.set_listener({
+  on_data = function(conn) conn:write("bye") conn:close() conn:close() end,
+  on_close = function(conn) if conn.closed then ends = ends + 1 end end,
+})
+function on_l2call() return tostring(ends) end
+ces.run()
+)lua");
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", rpcPort, alice));
+  CesComputeClient::ServiceCreateParams p;
+  p.path = "closes@alice";
+  p.codePath = "/p/closes.lua";
+  p.initialDeposit = 20'000'000;
+  p.tier = static_cast<uint8_t>(ServiceTier::Micro);
+  p.autoStart = true;
+  CesComputeClient::ServiceCreateResult cr;
+  CES_REQUIRE_OK(cc.serviceCreate(p, cr));
+
+  auto c = dialer.dial(visitor, rpcPort, p.path);
+  CES_REQUIRE_OK(c->status());
+  c->send("hi");
+  BOOST_CHECK_EQUAL(c->untilEnd(), "bye");
+  ces::Bytes ends;
+  CES_REQUIRE_OK(cc.callByName(p.path, 0, {}, ends));
+  BOOST_CHECK_EQUAL(strOf(ends), "1");
+  cc.disconnect();
+}
+
 // conn.close sends a frame for an open connection only. A program that calls it
 // with tables of its own does not fill the queue that all services share.
 BOOST_AUTO_TEST_CASE(ACloseOfAMadeUpConnectionSendsNothing) {

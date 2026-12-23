@@ -125,6 +125,8 @@ int lua_ces_conn_write(lua_State* L) {
   return 1;
 }
 
+bool dispatch_conn_frame(lua_State* L, Frame f);
+
 // conn:close() — Lua method on a conn table.
 int lua_ces_conn_close(lua_State* L) {
   if (!lua_istable(L, 1)) {
@@ -140,19 +142,19 @@ int lua_ces_conn_close(lua_State* L) {
   lua_getfield(L, 1, "__sid");
   uint64_t id = static_cast<uint64_t>(lua_tonumber(L, -1));
   lua_pop(L, 1);
-  send_conn_close(id);
-  // Mark closed locally + drop from g_conns_table. Note: the host
-  // does not echo back CONN_CLOSED for program-side close (saves
-  // an unnecessary IPC round-trip).
   lua_pushboolean(L, 1);
   lua_setfield(L, 1, "closed");
-  lua_getfield(L, LUA_REGISTRYINDEX, kRegConnsTable);
-  if (lua_istable(L, -1)) {
-    lua_pushnumber(L, static_cast<lua_Number>(id));
-    lua_pushnil(L);
-    lua_rawset(L, -3);
+  // The data that waits is dropped. The host sends no CONN_CLOSED for a close by the
+  // program, so this one runs on_close, after the callback that runs now.
+  ConnExec& ce = g_conn_exec[id];
+  std::erase_if(ce.pending, [](const Frame& f) { return f.tag != TAG_CONN_CLOSED; });
+  if (!ce.ended) {
+    send_conn_close(id);
+    Frame closed{TAG_CONN_CLOSED, 0, {}};
+    put_u64(closed.body, id);
+    closed.body.push_back(CONN_CLOSE_PROGRAM);
+    dispatch_conn_frame(L, std::move(closed));
   }
-  lua_pop(L, 1);
   lua_pushboolean(L, 1);
   return 1;
 }
@@ -337,7 +339,9 @@ static void conn_advance(lua_State* mainL, uint64_t id) {
   auto it = g_conn_exec.find(id);
   if (it == g_conn_exec.end()) return;
   ConnExec& ce = it->second;
-  if (ce.busy || ce.pending.empty()) return;
+  if (ce.busy) return;
+  // A late frame of a closed conn can make its entry again, so an idle one goes.
+  if (ce.pending.empty()) { g_conn_exec.erase(it); return; }
   Frame f = std::move(ce.pending.front());
   ce.pending.pop_front();
   bool isClose = (f.tag == TAG_CONN_CLOSED);
