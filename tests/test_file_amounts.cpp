@@ -606,6 +606,49 @@ BOOST_AUTO_TEST_CASE(ANameTakesItsZoneAlong) {
   CES_CHECK_OK(theirs.create("/f/park/index.html", 1, 0, 1'000'000, a, b));
 }
 
+// A name has one zone, at its form with underscores. The server makes no new file at
+// another form, on the wire and for a program. A file that an older one made there stays.
+BOOST_AUTO_TEST_CASE(ANameHasOneZone) {
+  const std::string source = home + "src.lua";   // pays for the kv store
+  make(source);
+  BOOST_REQUIRE(server->_registerKeyName(owner.getPublicKeyAsHash(), "Ada Lovelace"));
+  const auto makeStore = [&](const std::string& path) {
+    FileExecReq r = req(kKvCreate, path, owner);
+    r.sourceName = source;
+    return exec(r);
+  };
+  uint64_t a = 0, b = 0;
+  for (const std::string zone : {"/f/Ada Lovelace", "/f/_Ada_Lovelace", "/f/Ada_Lovelace_"}) {
+    BOOST_TEST_CONTEXT(zone) {
+      CES_CHECK_RC_EQ(mine.create(zone + "/page", 1, 0, 1'000'000, a, b), CES_ERROR_BAD_NAME);
+      CES_CHECK_RC_EQ(makeStore(zone + "/db"), CES_ERROR_BAD_NAME);
+    }
+  }
+  CES_CHECK_OK(makeStore("/f/Ada_Lovelace/db"));
+  make("/f/Ada_Lovelace/page");
+
+  // Move the page to the directory where an older server made it.
+  const fs::path right = dir / "cesfilestore/f/Ada_Lovelace";
+  const fs::path spaced = dir / "cesfilestore/f/Ada Lovelace";
+  fs::create_directory(spaced);
+  for (const char* file : {"page", "page.sidecar.toml"}) fs::rename(right / file, spaced / file);
+  const std::string old = "/f/Ada Lovelace/page";
+  const std::string sidecar = (spaced / "page.sidecar.toml").string();
+  toml::table t = toml::parse_file(sidecar);
+  t.insert_or_assign("name", old);
+  std::ofstream(sidecar, std::ios::trunc) << t << '\n';
+
+  CES_CHECK_OK(mine.write(old, 0, {'x'}, a));
+  ces::Bytes out;
+  minx::Hash hash;
+  CES_CHECK_OK(theirs.read(old, 0, 1, out, hash));
+  BOOST_CHECK(out == ces::Bytes(1, 'x'));
+  // A create of a file that is there says so, as before.
+  CES_CHECK_RC_EQ(mine.create(old, 1, 0, 1'000'000, a, b), CES_ERROR_FILE_EXISTS);
+  CES_CHECK_RC_EQ(makeStore(old), CES_ERROR_FILE_EXISTS);
+  CES_CHECK_OK(mine.deleteFile(old, a));
+}
+
 // A program that deletes its own file has no account after it. The owner gets the
 // credits, as with a DELETE on the wire.
 BOOST_AUTO_TEST_CASE(AProgramThatDeletesItsFilePaysItsOwner) {

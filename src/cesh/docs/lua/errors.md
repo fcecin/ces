@@ -41,7 +41,7 @@ These come up most:
 | --- | --- |
 | `FILE_NOT_FOUND` | No file at that path |
 | `FILE_EXISTS` | A file is already at that path |
-| `BAD_NAME` | The path is in no zone, or it is a bare name |
+| `BAD_NAME` | The path is in no zone, it is a bare name, or the name in `/f/<name>/` has a space |
 | `NOT_OWNER` | The key cannot do that to this file or zone |
 | `INSUFFICIENT_BALANCE` | Too few credits in the account that pays |
 | `UNKNOWN_PEER` | The other server is not a peer of this server |

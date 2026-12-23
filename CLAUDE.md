@@ -225,7 +225,7 @@ A new kv-backed store takes `kStoreBaseBytes` (4 KiB) of the store cap. Its side
 
 Five-zone naming (mandatory):
 - `/h/<64-hex-pubkey>/...` auto home dir; signer must match the hex.
-- `/f/<name>/...` key_name gated: signer must own the name `<name>` in `key_names` (`_l2CheckFZoneOwner`), and that is the ONLY gate (crypto-owned, unsquattable, one source of truth; no asset gate). `<name>` is already the normalized underscore form.
+- `/f/<name>/...` key_name gated: signer must own the name `<name>` in `key_names` (`_l2CheckFZoneOwner`), and that is the ONLY gate (crypto-owned, unsquattable, one source of truth; no asset gate). `<name>` is the normalized underscore form: a CREATE of a new file at another form gets `BAD_NAME` (`createCore`), so a name has one directory. The other verbs take each form, because an older server made files there. Test: `FileAmountTests/ANameHasOneZone`.
 - `/p/...` public; first-come-first-served on the exact path.
 - `/s/...` server-deployed, unmetered, outside the cap. Only the server's own private key may CREATE/WRITE; reads are operator-donated. The handler keeps a generated `/s/index.html` catalog (`regenerateServerIndex`, on the file strand, never `logicStrand_`). `/s/` is the only enumerable zone, and safely so since it is operator-write-only. No other zone has a LIST verb, but a path is no secret (STAT of a running program shows its path to any signer): files and programs are public, and only `/m/` is private.
 - `/m/<64-hex-pubkey>/...` private files of that key, for builtin:mail and builtin:think. Only the key creates there. No READ and no STAT reaches them, on the wire or from a program. A kv store there is for the programs of its owner.

@@ -433,6 +433,20 @@ BOOST_AUTO_TEST_CASE(PathAutoPrependsHomeDir) {
   BOOST_CHECK_EQUAL(readFileStr(dst), "homebody");
 }
 
+// The zone of a name has an underscore for each space. A put at the form with the space
+// fails, and cesh says what to write.
+BOOST_AUTO_TEST_CASE(PutIntoAZoneWithASpace) {
+  BOOST_REQUIRE(server->_registerKeyName(fundedKey.getPublicKeyAsHash(), "Ada Lovelace"));
+  const std::string put = "file put " + writeTempFile(tempDir, "page.html", "hello");
+  auto r = runShell(cmd(put + " '/f/Ada Lovelace/page.html'"));
+  BOOST_CHECK_EQUAL(r.exitCode, 1);
+  assertContains(r.out, "CES_ERROR_BAD_NAME");
+  assertContains(r.out, "write an underscore for each space");
+
+  auto r2 = runShell(cmd(put + " /f/Ada_Lovelace/page.html"));
+  BOOST_CHECK_MESSAGE(r2.exitCode == 0, r2.out);
+}
+
 BOOST_AUTO_TEST_CASE(ChunkedPutGetAboveOneMB) {
   // Make a 1.5 MB file and round-trip it. Exercises the auto-chunking
   // loop (one 1 MB WRITE/READ, plus one half-MB tail).

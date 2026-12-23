@@ -25,7 +25,7 @@ These are the common codes.
 | --- | --- | --- |
 | `CES_ERROR_FILE_NOT_FOUND` | No file at that path, or its rent ran out and the server deleted it | Check the path |
 | `CES_ERROR_FILE_EXISTS` | A file is already at that path | Use another path |
-| `CES_ERROR_BAD_NAME` | The path is not in a valid zone, it has more than 5 parts, or a part starts with a dot | See [Zones](../files/zones.md) |
+| `CES_ERROR_BAD_NAME` | The path is not in a valid zone, it has more than 5 parts, a part starts with a dot, or the name in `/f/<name>/` has a space | See [Zones](../files/zones.md). Write an underscore for each space of the name |
 | `CES_ERROR_NOT_OWNER` | Only the owner can do this | Sign with the owner key (`-a`) |
 | `CES_ERROR_STORE_FULL` | The server's file store has no space, or one key-value store takes a quarter of the server's memory | Try later, or another server. Put the data into more than one key-value store |
 | `CES_ERROR_PATH_CONFLICT` | The path collides with a directory or a file | Use another path |

@@ -143,6 +143,13 @@ void printOutcomeUnknown(uint8_t rc, const std::string& signer) {
                "balance before you send it again: cesh query " << signer << "\n";
 }
 
+// The server makes no new file at `path` when the name in /f/<name>/ has a space.
+void printZoneNameHint(uint8_t rc, const std::string& path) {
+  if (rc == CES_ERROR_BAD_NAME && path.rfind("/f/", 0) == 0 &&
+      path.find(' ') < path.find('/', 3))
+    std::cerr << "Hint: in /f/<name>/, write an underscore for each space of the name\n";
+}
+
 // Strip ASCII C0/DEL and UTF-8 C1 (U+0080..U+009F, including 8-bit CSI U+009B)
 // control characters before printing remote-controlled strings to a terminal.
 std::string termSafe(const std::string& s) {
@@ -2809,6 +2816,7 @@ int ceshRun(int argc, char* argv[]) {
         }
         if (put.rc != CES_OK) {
           std::cerr << "Error: " << put.what << " failed: " << errorString(put.rc) << "\n";
+          printZoneNameHint(put.rc, remote);
           return 1;
         }
 
@@ -3273,6 +3281,7 @@ int ceshRun(int argc, char* argv[]) {
           uint8_t src = cc2.serviceCreate(p, res);
           if (src != CES_OK) {
             std::cerr << "SERVICE_CREATE Failed: " << errorString(src) << "\n";
+            printZoneNameHint(src, p.path);
             // Something was at the path before: this command made nothing.
             if (p.autoStart && src != CES_ERROR_PATH_CONFLICT && src != CES_ERROR_FILE_EXISTS)
               showStateAfterFailure(p.path);

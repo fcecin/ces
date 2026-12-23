@@ -41,6 +41,7 @@
 #include <ces/l2/think_backend.h>   // thinkValidUtf8
 #include <ces/buffer.h>
 #include <ces/ramfilestore.h>
+#include <ces/keynames.h>
 #include <ces/keys.h>
 #include <ces/server.h>
 #include <ces/types.h>
@@ -350,8 +351,9 @@ uint8_t validateCesFileName(const std::string& name) {
     }
   }
   // /f/, /p/, /s/ all accept any valid segment (already filtered by
-  // the dotfile / . / .. / length rules above). Asset-ownership check
-  // for /f/ and server-key check for /s/ happen in checkZoneOwnership.
+  // the dotfile / . / .. / length rules above). For a new file only,
+  // checkZoneOwnership checks the owner in /f/ and /s/, and createCore
+  // checks the form of the name in /f/.
   return CES_OK;
 }
 
@@ -2125,6 +2127,16 @@ CreateOutcome createCore(CesServer* server, const std::string& name,
   touchFilesInTheWay(server, name);
   uint8_t rc = checkPathConflict(cfg.cesFileStoreDir, name, /*createMode=*/true);
   if (rc != CES_OK) return { rc, 0, 0 };
+  // A name has one zone, at the form that the ledger stores. "My Zone" for
+  // "My_Zone" would be a second directory of the same name.
+  char zone;
+  std::string zoneName;
+  extractZoneAndNamespace(name, zone, zoneName);
+  if (zone == 'f') {
+    KeyNameData asked{};
+    std::memcpy(asked.data(), zoneName.data(), std::min(zoneName.size(), asked.size()));
+    if (KeyNames::normalize(asked) != asked) return { CES_ERROR_BAD_NAME, 0, 0 };
+  }
   const bool serverZone = isServerZone(name);
   const bool kvBacked = isKvBacked(type);
   const uint64_t storeBytes = kStoreBaseBytes + (kvBacked ? 0 : size);

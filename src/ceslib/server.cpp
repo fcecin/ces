@@ -7037,9 +7037,9 @@ void CesServer::_l2CheckFZoneOwner(
     bool ok = false;
     // The /f/<name>/ zone is owned SOLELY by the key_name holder: one source of
     // truth, unsquattable, no asset gate (an asset gate would be a second,
-    // racing source of truth for the same zone). The path segment is already
-    // the normalized (underscore) form; normalize is idempotent on it. A name
-    // that cannot be a key_name (empty or >32 bytes) has no owner and no zone.
+    // racing source of truth for the same zone). The path segment can be another
+    // form of the name, so normalize it. createCore refuses a new file there. A
+    // name that cannot be a key_name (empty or >32 bytes) has no owner and no zone.
     if (!fname.empty() && fname.size() <= KEYNAME_NAME_BYTES) {
       KeyNameData nm{};
       std::memcpy(nm.data(), fname.data(), fname.size());

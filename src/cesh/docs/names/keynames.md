@@ -25,7 +25,8 @@ belongs to one key, and each key has at most one name.
   are one name.
 - The key's account pays a daily rent for the name. If the account cannot
   pay, the name is free again.
-- The owner of a name owns the file zone `/f/<name>/`. When you give up a name
+- The owner of a name owns the file zone `/f/<name>/`. In the path, write an
+  underscore for each space: `/f/Ada_Lovelace/`. When you give up a name
   and another key takes it, your files and services in that zone end, with
   their data. The credits in them go back to you.
 - A name taken by another key gives `CES_ERROR_KEYNAME_TAKEN`.
