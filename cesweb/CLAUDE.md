@@ -25,7 +25,7 @@ src/resolver.js       Single-node resolver (`NodeResolver`) over config.node.
                       for / and /healthz.
 src/url.js            Clean URL grammar with zero <host>-<port> parsing.
 src/service_proxy.js  Zero-fork Compute Service HTTP proxy: pre-dial truth gate,
-                      singleflight wake coalescer, per-service concurrency queue,
+                      singleflight wake coalescer, concurrency queues for each service and visitor,
                       64 MiB Cache-Control micro-cache + in-flight GET coalescing,
                       strict 413 body limit, 408 after `max_body_seconds`,
                       Content-Length verification, and browser security header

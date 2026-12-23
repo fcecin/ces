@@ -215,7 +215,7 @@ test('50 concurrent readers on a hibernated service trigger EXACTLY 1 serviceSta
 });
 
 test('NOT_OWNER leader wake failure propagates to all waiting followers (no stampede) and triggers wake cooldown', async () => {
-  const { cfg, cleanup } = makeTempConfig();
+  const { cfg, cleanup } = makeTempConfig({ max_requests_per_visitor: 0 });
   let fakeNow = 10_000;
   let startCalls = 0;
   let luaCalls = 0;
@@ -1093,6 +1093,43 @@ test('the page cache counts the addresses that it keeps', async () => {
     }
     const kept = [...gw.serviceProxy.memCache.map.keys()].reduce((n, k) => n + k.length, 0);
     assert.ok(kept <= 1024 * 1024, `the keys alone have ${kept} bytes in a cache of 1 MB`);
+  } finally {
+    await gw.close();
+    cleanup();
+  }
+});
+
+test('one visitor with five slow services leaves places for the others', async () => {
+  const { cfg, cleanup } = makeTempConfig();
+  let answer;
+  const answered = new Promise((r) => { answer = r; });
+  let open = 0;
+  const fakeRpc = {
+    async serviceResolve(_node, target) {
+      return { exists: true, isService: true, state: 'online', acceptsConn: true, canWake: true, path: target };
+    },
+    async luaHttp(_node, params) {
+      if (params.target !== '/p/blog') {
+        open++;
+        await answered;
+      }
+      return { response_b64: httpResp('HTTP/1.1 200 OK', { 'Content-Length': '2' }, 'ok') };
+    },
+    async close() {},
+  };
+  const gw = createGateway(cfg, { rpc: fakeRpc, log: () => {} });
+  const { port } = await gw.listen();
+  const get = (ip, p) => rawHttpRequest(port, { path: p, headers: { 'X-Forwarded-For': ip } });
+  try {
+    const allCame = requests(gw, 40);
+    const slow = Array.from({ length: 40 }, (_, i) =>
+      get('198.51.100.1', `/service/%2Fp%2Fslow${i % 5}/${i}`));
+    await allCame;
+    assert.equal(open, 8, 'the gateway has 32 places for all visitors');
+    assert.equal((await get('198.51.100.2', '/service/%2Fp%2Fblog/')).status, 200);
+    answer();
+    const got = await Promise.all(slow);
+    assert.deepEqual(got.map((r) => r.status), Array(40).fill(200), 'the others waited for their turn');
   } finally {
     await gw.close();
     cleanup();

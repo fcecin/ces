@@ -19,6 +19,7 @@ export const DEFAULT_CONFIG = Object.freeze({
   page_sandbox: 'allow-downloads allow-popups allow-popups-to-escape-sandbox',
   max_body_bytes: 4194304,
   max_response_bytes: 8388608,
+  max_requests_per_visitor: 8,
   max_unread_mb: 128,
   max_open_requests: 2000,
   max_body_seconds: 180,
@@ -281,6 +282,7 @@ export function validateConfig(raw) {
     ['max_body_bytes', 0, MAX_BODY_BYTES_CAP],
     ['max_body_seconds', 0, 86400],
     ['max_response_bytes', 1024, MAX_RESPONSE_BYTES_CAP],
+    ['max_requests_per_visitor', 0, 1000],
     ['max_unread_mb', 0, 65536],
     ['max_open_requests', 0, 1000000],
     ['visitor_lookup_burst', 0, 1000000],
@@ -345,6 +347,10 @@ page_sandbox = "allow-downloads allow-popups allow-popups-to-escape-sandbox"
 # Hard ceilings: max_body_bytes <= 8323072, max_response_bytes <= 12578816.
 max_body_bytes = 4194304
 max_response_bytes = 8388608
+
+# The gateway runs 32 requests to services at a time. One visitor can have this many of
+# them open. The next ones wait for up to 5 s. 0 = no limit.
+max_requests_per_visitor = 8
 
 # A visitor can ask for pages and not read them. Each one keeps a connection, and an open file
 # or the page in memory. Over one of these limits, the answer that is open for the longest time

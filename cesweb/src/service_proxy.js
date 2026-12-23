@@ -564,6 +564,13 @@ export class ServiceProxy {
       maxQueue: opts.maxQueuePerService ?? 48,
       queueTimeoutMs: opts.queueTimeoutMs ?? 5000,
     });
+    // The places of one visitor. With only the gate above, a person with four slow
+    // services holds all lanes.
+    this.visitorGate = new ServiceConcurrencyGate({
+      maxConcurrent: this.config.max_requests_per_visitor || Infinity,
+      maxQueue: 48,
+      queueTimeoutMs: opts.queueTimeoutMs ?? 5000,
+    });
   }
 
   _getWakeState(key) {
@@ -1012,6 +1019,21 @@ export class ServiceProxy {
   }
 
   async handle(req, res, route, { clientIp = 'unknown' } = {}) {
+    const leave = await this.visitorGate.acquire(clientIp, res);
+    if (!leave) {
+      return this._sendServiceError(res, String(req.method || '').toUpperCase(), {
+        kind: 'busy',
+        detail: 'Your address has too many open requests to services. Try again shortly.',
+      });
+    }
+    try {
+      return await this._handle(req, res, route, clientIp);
+    } finally {
+      leave();
+    }
+  }
+
+  async _handle(req, res, route, clientIp) {
     const method = String(req.method || '').toUpperCase();
     if (!HTTP_METHOD_RE.test(method)) {
       return sendHtml(

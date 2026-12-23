@@ -163,6 +163,7 @@ readline.createInterface({ input: process.stdin }).on('line', (l) => {
 
   const cfg = validateConfig({
     listen: '127.0.0.1:0', cache_dir: path.join(dir, 'cache'), cesh: script, wallet: '/dev/null',
+    max_requests_per_visitor: 0,
   });
   let held = 0;
   let allHeld;
