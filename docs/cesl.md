@@ -216,9 +216,17 @@ and rejects cycles. (The VM itself supports call depth 256; hand-write
 casm with an explicit data-stack discipline if you truly need
 recursion.)
 
-Under the hood a call snapshots all 16 VM registers and `ret` restores
-them, so registers are automatically callee-saved and `r` carries the
-return value; nothing about this leaks into cesl semantics.
+A call saves all 16 VM registers, and the end of the function puts them
+back. Only `r` is new: it has the return value. So after a call, `s`,
+`arg0..arg3` and `peek(8)` (the price after `read_asset`) have their values
+from before the call, and not the results of a syscall that the function
+made. Read such a result in the same function, and return it or put it into
+a global variable:
+
+```
+fn pay(to, amt) { return try_transfer(to, amt); }   // 0 = paid
+if (pay(winner, PRIZE) != 0) { ... }
+```
 
 ## 8. Value builtins
 
@@ -337,8 +345,8 @@ none.
 | `gas_left` | read-only | remaining gas, current to the last op |
 | `allowance_left` | read-only | remaining spend allowance |
 | `start_time` | read-only | run start, microseconds since epoch |
-| `r`, `s` | read-only | VM result / status registers |
-| `arg0..arg3` | read-only | syscall argument/result cells |
+| `r`, `s` | read-only | VM result / status registers. `s` is of the last syscall in the same function (section 7) |
+| `arg0..arg3` | read-only | argument/result cells of the last syscall in the same function (section 7) |
 | `PRICE_UNIT` | const | 100000000 (8-decimal credit unit) |
 | `invoke_kind` | read-only | which event invoked this run (see below) |
 | `INVOKE_DIRECT`, `INVOKE_SCHEDULED` | const | direct `CES_RUN_ASSET` / scheduled run |

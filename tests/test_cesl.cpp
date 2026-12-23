@@ -259,6 +259,24 @@ BOOST_AUTO_TEST_CASE(SyscallBuiltins) {
   BOOST_CHECK_EQUAL(a.error, static_cast<uint64_t>(CESVM_ABORT));
 }
 
+// The end of a function puts the registers back. So the caller does not see the
+// status of a syscall in the function, and the function must return it.
+BOOST_AUTO_TEST_CASE(SyscallStatusDoesNotLeaveAFunction) {
+  struct H : CesVMHost {
+    uint8_t deposit(uint64_t) override { return 7; }
+  } host;
+  auto lost = runSrc("fn pay(n) { try_deposit(n); }\n"
+                     "pay(5);\n"
+                     "return s;\n", host);
+  BOOST_CHECK_EQUAL(lost.error, static_cast<uint64_t>(CESVM_OK));
+  BOOST_CHECK_EQUAL(lost.outU64(), 0u);
+
+  auto kept = runSrc("fn pay(n) { return try_deposit(n); }\n"
+                     "return pay(5);\n", host);
+  BOOST_CHECK_EQUAL(kept.error, static_cast<uint64_t>(CESVM_OK));
+  BOOST_CHECK_EQUAL(kept.outU64(), 7u);
+}
+
 BOOST_AUTO_TEST_CASE(PredeclaredContext) {
   CesVMHost host;
   host.input = {1, 0, 0, 0, 0, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0};

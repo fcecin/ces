@@ -80,6 +80,8 @@
  *             start_time allowance_left gas_left
  *   writable  output_len
  *   const     PRICE_UNIT
+ * The end of a function puts s and arg0..arg3 back. Read them in the function
+ * that made the syscall.
  */
 
 #include <ces/buffer.h>
