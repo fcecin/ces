@@ -4798,9 +4798,11 @@ CesServer::VmRunResult CesServer::executeVmRun(const VmRunRequest& req) {
   };
   // SYS_L2_CALL: the host already burned `value` (caller -> self) under the
   // undo log; buffer the call and post the drain on commit (below), so an
-  // aborted run rolls the burn back and never dispatches.
+  // aborted run rolls the burn back and never dispatches. The call takes its place
+  // now, so that the limit holds inside one run too.
   setup.l2CallFn = [&](PendingL2Call p) {
     newL2Calls.push_back(std::make_shared<PendingL2Call>(std::move(p)));
+    l2PendingVm_.fetch_add(1);
   };
   // A program's transfer to a hooked account: record it to fire the dest's WATCH
   // after this run commits (XFER_VM). The counterparty is the account that paid.
@@ -4938,12 +4940,11 @@ CesServer::VmRunResult CesServer::executeVmRun(const VmRunRequest& req) {
                 << BVAR(cx.dest) << BVAR(cx.peerKey);
       }
     }
-    // Fire deferred L2 calls: assign the call id, count the in-flight slot,
-    // and post the drain to rpcTaskIO_. The burn already committed above via
-    // the undo log; an aborted run never reaches here (newL2Calls discarded).
+    // Fire deferred L2 calls: assign the call id and post the drain to
+    // rpcTaskIO_. The burn already committed above via the undo log; an
+    // aborted run never reaches here (newL2Calls discarded).
     for (auto& sp : newL2Calls) {
       sp->callId = l2NextCallId_++;
-      l2PendingVm_.fetch_add(1);
       boost::asio::post(rpcTaskIO_, [this, sp]() { drainL2Call(sp); });
     }
     // Durably journal the VM's committed ledger mutations. VM syscalls mutate
@@ -4976,8 +4977,9 @@ CesServer::VmRunResult CesServer::executeVmRun(const VmRunRequest& req) {
       // Schedule entries: scheduledRuns_ is RAM-only, nothing to journal.
     }
   } else {
-    // Revert all atomic mutations.
+    // Revert all atomic mutations, and give the places of its L2 calls back.
     revert();
+    l2PendingVm_.fetch_sub(newL2Calls.size());
     out.rcode = CES_ERROR_VM_FAILED;
   }
 

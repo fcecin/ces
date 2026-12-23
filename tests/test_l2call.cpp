@@ -420,4 +420,43 @@ BOOST_AUTO_TEST_CASE(VmCallsDoNotBlockTheCallsOfPeople) {
     int(server->enqueueChannelL2Call(&mock, me(), 0, {}, nullptr)), int(CES_OK));
 }
 
+// The limit holds inside one run too. A run that fails gives its places back.
+BOOST_AUTO_TEST_CASE(OneRunTakesNoMorePlacesThanThereAre) {
+  mock.mode = MockL2Handler::Mode::Hold;
+  const auto disc = discOf(handlerName);
+  // Two calls, with the S of each one in the output.
+  const auto twoCalls = [&](bool fails) {
+    VmProgram pgm;
+    pgm.writeBytesToIo(32, disc.data(), disc.size());
+    for (uint64_t i = 0; i < 2; ++i) {
+      pgm.hostv(SYS_L2_CALL, {Imm(32), Imm(V), Imm(40), Imm(0), Imm(48), Imm(0), Imm(0)});
+      pgm.stb(Imm(CESVM_IO_OUTPUT * 8 + i), Ref(CESVM_CELL_S));
+    }
+    pgm.set(Imm(CESVM_IO_OUTPUT_LEN), Imm(2));
+    if (fails) pgm.abort();
+    pgm.term();
+    return pgm.buildBootBlock();
+  };
+  minx::Hash failing; failing.fill(0); failing[0] = 0xA5;
+  minx::Hash good; good.fill(0); good[0] = 0xA6;
+  CES_REQUIRE_OK(client->createAsset(failing, twoCalls(true), 1));
+  CES_REQUIRE_OK(client->createAsset(good, twoCalls(false), 1));
+
+  uint64_t vmError = 0, budgetUsed = 0;
+  ces::Bytes output;
+  CES_CHECK_RC_EQ(client->runAsset(failing, 10'000'000, {}, vmError, budgetUsed, output),
+                  CES_ERROR_VM_FAILED);
+  BOOST_REQUIRE_EQUAL(vmError, static_cast<uint64_t>(CESVM_ABORT));
+
+  const int64_t before = bal(me());
+  CES_REQUIRE_OK(client->runAsset(good, 10'000'000, {}, vmError, budgetUsed, output));
+  BOOST_REQUIRE_EQUAL(output.size(), 2u);
+  CES_CHECK_RC_EQ(output[0], CES_OK);
+  CES_CHECK_RC_EQ(output[1], CES_ERROR_QUEUE_FULL);
+  settleCalls();
+  BOOST_CHECK_EQUAL(mock.calls.load(), 1);
+  // The refused call took nothing.
+  BOOST_CHECK_EQUAL(before - bal(me()), static_cast<int64_t>(V + budgetUsed));
+}
+
 BOOST_AUTO_TEST_SUITE_END()
