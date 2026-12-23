@@ -1123,15 +1123,17 @@ ces.run()
                         lua(CES_ERROR_INSUFFICIENT_BALANCE));
       BOOST_CHECK_EQUAL(wallet(cr.programPubkey), reserve());
 
-      BOOST_REQUIRE(server->fileHandler()->creditBalance(home(alice) + name, 700));
-      BOOST_CHECK_EQUAL(wallet(cr.programPubkey), reserve() + 700);
+      // A deposit and a put pay the write fee on top.
+      const uint64_t fw = static_cast<uint64_t>(server->_config().feeFileWrite);
+      BOOST_REQUIRE(server->fileHandler()->creditBalance(home(alice) + name, fw + 700));
+      BOOST_CHECK_EQUAL(wallet(cr.programPubkey), reserve() + fw + 700);
       BOOST_CHECK_EQUAL(ask("deposit k 701"), lua(CES_ERROR_INSUFFICIENT_BALANCE));
-      BOOST_CHECK_EQUAL(wallet(cr.programPubkey), reserve() + 700);
+      BOOST_CHECK_EQUAL(wallet(cr.programPubkey), reserve() + fw + 700);
       BOOST_CHECK_EQUAL(ask("put k2 701"), "nil");
-      BOOST_CHECK_EQUAL(wallet(cr.programPubkey), reserve() + 700);
+      BOOST_CHECK_EQUAL(wallet(cr.programPubkey), reserve() + fw + 700);
       BOOST_CHECK_EQUAL(ask("stat k2"), "missing");
       checkStat(6000);
-      BOOST_CHECK_EQUAL(ask("deposit k 700"), "6700");   // the amount, and no write fee
+      BOOST_CHECK_EQUAL(ask("deposit k 700"), "6700");
       BOOST_CHECK_EQUAL(wallet(cr.programPubkey), reserve());
       BOOST_CHECK_EQUAL(ask("deposit k 1"), lua(CES_ERROR_INSUFFICIENT_BALANCE));
       BOOST_CHECK_EQUAL(ask("put k2 1"), "nil");

@@ -28,8 +28,8 @@ stops.
 - Nobody can take a deposit back from a key. So do not give one with each
   `put` on the same key. Look at `ttl_s` first, and pay when the key has not
   much time left, as in the examples below.
-- Each `put` pays a small write fee from the program's balance. A `deposit`
-  pays no fee and leaves the value, so use it to keep a key.
+- Each `put` pays a small write fee from the program's balance, for each KB of
+  the value. A `deposit` pays the same fee, because it writes the value again.
 - `ttl_s` is the number of seconds that the key's balance pays for at the price
   of now. `size` is the bytes of the value, and `owner` is the key of the
   store's owner in hex.

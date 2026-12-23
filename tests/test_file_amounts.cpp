@@ -542,4 +542,25 @@ BOOST_AUTO_TEST_CASE(AStrangerLearnsNothingAboutPrivateFiles) {
   CES_CHECK_OK(mine.deposit(box + "there", 1000, n));   // the owner can
 }
 
+// A deposit into a key writes its value again, so it pays the write fee of a put.
+BOOST_AUTO_TEST_CASE(ADepositPaysForItsWrite) {
+  const std::string source = home + "prog.lua", kv = home + "big.kv";
+  make(source);
+  FileExecReq r = req(kKvCreate, kv, owner);
+  r.sourceName = source;
+  CES_REQUIRE_OK(exec(r));
+  r = req(kKvPut, kv, owner);
+  r.sourceName = source;
+  r.key = {'k'};
+  r.value.assign(10 * 1024, 'v');
+  r.amount = 1000;
+  CES_REQUIRE_OK(exec(r));
+  const minx::Hash pk = other.getPublicKeyAsHash();
+  const int64_t before = server->_l2ProgramAccountBalanceSync(pk);
+  uint64_t cell = 0;
+  CES_REQUIRE_OK(theirs.kvDeposit(kv, {'k'}, 1, cell));
+  BOOST_CHECK_EQUAL(cell, 1001u);
+  BOOST_CHECK_EQUAL(before - server->_l2ProgramAccountBalanceSync(pk), 1 + 10 * 1000);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

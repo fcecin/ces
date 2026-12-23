@@ -3468,12 +3468,15 @@ KvDepositOutcome kvDepositCore(CesServer* server, const std::string& name,
   if (!kvCellParse(it->second, c)) return { CES_ERROR_INTERNAL, 0 };
   // Copy the user bytes before the update (c.user points into the stored value).
   const uint64_t funded = addAmounts(c.balance, amount);
+  // The log gets the full value again, as for a put.
+  const uint64_t writeCost =
+    isServerZone(name) ? 0 : kbCeil(c.userLen) * uint64_t(cfg.feeFileWrite);
   logkv::Bytes nv = kvCellBuild(funded, c.lastChargedUs, c.user, c.userLen);
 
   uint8_t status = CES_ERROR_INTERNAL;
   bool duplicate = false;
   server->_l2Transact([&](ces::LedgerTxn& t) {
-    L2ChargeResult ch = bill(t, amount);
+    L2ChargeResult ch = bill(t, addAmounts(amount, writeCost));
     if (ch.rc != CES_OK) { status = ch.rc; return; }
     if (ch.duplicate) { duplicate = true; status = CES_OK; return; }
     // Burned, not credited: the cell's prepaid-rent counter (updated below) is
