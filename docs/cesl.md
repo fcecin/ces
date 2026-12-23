@@ -86,7 +86,7 @@ else is true; comparison and logical operators produce 0 or 1.
 ## 4. Variables, constants, regions
 
 ```
-let x;             // one cell, uninitialized reads as 0
+let x;             // one cell, 0 each time that the line runs
 let y = expr;      // initialized
 let buf[27];       // region: 27 contiguous cells (216 bytes)
 const K = 3 * 7;   // compile-time constant (initializer must fold)
@@ -97,6 +97,7 @@ scratch space for the lifetime of the program; block scoping controls
 name visibility, not storage. Region sizes must be constant
 expressions. Redefinition in the same scope is an error; reserved
 names (keywords, builtins, syscalls) cannot be shadowed.
+A region in a loop or in a function keeps the values of its last pass.
 An inner block can use the name of an outer variable for a new one. The
 right side of its `let` still means the outer one: `let x = x + 1;`.
 

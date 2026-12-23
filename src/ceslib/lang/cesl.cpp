@@ -636,6 +636,9 @@ private:
       // is the fee of the outer scope.
       expr();
       pgm_.pop(Imm(cell));
+    } else if (!curFn_.empty() || !loops_.empty()) {
+      // This line can run again on the same static cell.
+      pgm_.set(Imm(cell), Imm(0));
     }
     define(name, {Sym::Var, cell, 0, 0});
     expectP(";");

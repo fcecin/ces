@@ -439,4 +439,33 @@ BOOST_AUTO_TEST_CASE(LetReadsTheOuterVariable) {
   BOOST_CHECK_THROW(ceslCompile("let n = n + 1; return n;"), CeslError);
 }
 
+// `let x;` reads as 0 each time that the line runs.
+BOOST_AUTO_TEST_CASE(BareLetIsZeroInEachPass) {
+  auto f = runSrc(R"(
+    fn bits(v) {
+      let n;
+      while (v != 0) { n = n + (v & 1); v = v >> 1; }
+      return n;
+    }
+    let first = bits(7);
+    return bits(7);
+  )");
+  BOOST_CHECK_EQUAL(f.error, static_cast<uint64_t>(CESVM_OK));
+  BOOST_CHECK_EQUAL(f.outU64(), 3u);
+
+  auto l = runSrc(R"(
+    let i = 0;
+    let hits = 0;
+    while (i < 3) {
+      let seen;
+      if (i == 0) { seen = 1; }
+      hits = hits + seen;
+      i = i + 1;
+    }
+    return hits;
+  )");
+  BOOST_CHECK_EQUAL(l.error, static_cast<uint64_t>(CESVM_OK));
+  BOOST_CHECK_EQUAL(l.outU64(), 1u);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
