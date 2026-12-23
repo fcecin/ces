@@ -1120,4 +1120,23 @@ BOOST_AUTO_TEST_CASE(TheFilesOfAStoreFollowItsDataDown) {
   BOOST_CHECK_EQUAL(s_(exec(r).value), "v");
 }
 
+// A server that dies during the compaction of a store leaves the file of the
+// snapshot that it did not finish. The next open removes it and loses nothing.
+BOOST_AUTO_TEST_CASE(ACutOffSnapshotGoesAtTheNextOpen) {
+  const std::string name = home() + "cut.kv";
+  createStore(name);
+  CES_REQUIRE_OK(put(name, "k", "v", 1'000'000'000'000ull));
+  server->stop();
+  const fs::path left = contentPath(name) / "tmp_snapshot_77_1234_00000000000000000001";
+  std::ofstream(left.string(), std::ios::binary) << std::string(4096, 'x');
+  restartServer();   // the second stop does nothing
+
+  auto r = req(KV_GET, name); r.key = b_("k");
+  auto rp = exec(r);
+  CES_REQUIRE_OK(rp.status);
+  BOOST_REQUIRE(rp.found);
+  BOOST_CHECK_EQUAL(s_(rp.value), "v");
+  BOOST_CHECK(!fs::exists(left));
+}
+
 BOOST_AUTO_TEST_SUITE_END()
