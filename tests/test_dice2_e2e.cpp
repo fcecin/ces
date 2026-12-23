@@ -261,4 +261,24 @@ BOOST_AUTO_TEST_CASE(RefusedBetIsRefunded) {
   BOOST_CHECK_LE(settledBalanceOf(houseH), houseStart);
 }
 
+// A house that has nothing but the refused bet pays it back, less the fee.
+BOOST_AUTO_TEST_CASE(AnEmptyHousePaysTheBetBackLessTheFee) {
+  const std::string path = "/h/" + hexOf(ownerKey.getPublicKeyAsHash()) + "/dice2.lua";
+  const auto housePk = deploy(path, slurpDice2(), BET / 2);
+  const uint64_t pid = launch(path);
+  minx::Hash houseH;
+  std::memcpy(houseH.data(), housePk.data(), 32);
+  const int64_t fee = static_cast<int64_t>(server->_config().feeTx);
+  const int64_t left = fee / 2;
+  BOOST_REQUIRE_GT(left, 0);
+  BOOST_REQUIRE(server->_l2DebitProgramAccountSync(houseH, balanceOf(houseH) - left).ok);
+
+  const minx::Hash betterH = betterKey.getPublicKeyAsHash();
+  const minx::Hash gw = gateway(1, BET);
+  const int64_t before = balanceOf(betterH);
+  const int64_t gas = placeBet(gw, pid);
+  BOOST_CHECK(waitUntil([&] { return balanceOf(betterH) == before - gas - (fee + 1 - left); }));
+  BOOST_CHECK_EQUAL(settledBalanceOf(houseH), 1);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

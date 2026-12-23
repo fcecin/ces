@@ -54,9 +54,24 @@ function on_l2call(payload, ctx)
   bets:send({ payer = ctx.payer, bet = ctx.value })
 end
 
+-- The most that a transfer to `key` costs the house: the fee, and for a key with no
+-- account the first three days of its rent. A caller who bet all the credits has none.
+local function cost_to(key)
+  local info, acc = ces.server_info(), ces.account_read(key)
+  if not info or not acc then return nil end
+  return info.fee_tx + (acc.balance == 0 and 3 * info.fee_account or 0)
+end
+
+-- The bet comes into the house right after its call ended, so look for it first: a
+-- transfer that the house cannot pay costs it an error fee. A house with nothing but the
+-- bet takes the cost from it, and keeps 1, so that its account stays.
 local function refund(payer, bet)
   for _ = 1, 25 do
-    if ces.transfer(payer, bet) then return true end
+    local house, cost = ces.account_read(HOUSE), cost_to(payer)
+    if house and cost and house.balance >= bet then
+      local amount = math.min(bet, house.balance - cost - 1)
+      return amount > 0 and ces.transfer(payer, amount)
+    end
     ces.sleep(200)
   end
   return false
@@ -70,8 +85,8 @@ local function play(payer, bet)
   -- The bet mints into the house only after its on_l2call returned, and may or
   -- may not have settled by now; the check spends standing bankroll only, so
   -- the house needs standing funds >= 2x the largest bet either way.
-  local house = ces.account_read(HOUSE)
-  if not house or house.balance < payout then
+  local house, cost = ces.account_read(HOUSE), cost_to(payer)
+  if not house or not cost or house.balance < payout + cost then
     if refund(payer, bet) then
       note(who .. " bet " .. bet .. " -> refused, refunded")
     else
