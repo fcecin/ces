@@ -823,7 +823,8 @@ protected:
         if (!(balance == 0 && nonce == 0)) {
           ab.balance = balance;
           ab.exists = true;
-          total += balance;
+          // Below 0 it is a bill that somebody has to pay to this key.
+          if (balance > 0) total += balance;
         }
         results.append(ab);
       }
@@ -1125,7 +1126,7 @@ private slots:
       // Recalculate total from merged data
       total = 0;
       for (auto& a : accounts_)
-        if (a.exists) total += a.balance;
+        if (a.exists && a.balance > 0) total += a.balance;
     } else {
       // Full query — replace everything
       accounts_ = accounts;
