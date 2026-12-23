@@ -8,6 +8,7 @@
 #define BOOST_TEST_DYN_LINK
 #include "test_common.h"
 #include "test_compute_wait.h"
+#include "test_e2e_common.h"
 
 #include <ces/account.h>
 #include <ces/buffer.h>
@@ -15,10 +16,14 @@
 #include <ces/client.h>
 #include <ces/keys.h>
 #include <ces/server.h>
+#include <ces/l2/compute_client.h>
+#include <ces/l2/compute_handler.h>
 #include <ces/l2/file_client.h>
+#include <ces/l2/file_handler.h>
 #include <ces/l2/mail_client.h>
 #include <ces/l2/mail_handler.h>
 
+#include <boost/algorithm/string/join.hpp>
 #include <boost/asio.hpp>
 #include <boost/test/unit_test.hpp>
 
@@ -232,6 +237,85 @@ BOOST_AUTO_TEST_CASE(ARefusedTextKeepsTheChannel) {
     CES_CHECK_RC_EQ(mc.send("u@example.com", "Hi", ces::Bytes(4 * 1024 * 1024, 'x'), ""),
                     CES_ERROR_BAD_INPUT);
   mc.disconnect();
+}
+BOOST_AUTO_TEST_SUITE_END()
+
+// With no price, no user sends through the relay of the operator, by a program
+// neither. The programs in /s/ do.
+BOOST_AUTO_TEST_SUITE(MailFreeTests)
+BOOST_AUTO_TEST_CASE(WithNoPriceOnlyTheServerSends) {
+  blog::init();
+  blog::set_level(blog::fatal);
+  const fs::path dir = makeUniqueTempDir("mailfree");
+  minx::Hash priv;
+  priv.fill(0xE5);
+  CesConfig cfg = makeTestConfig(dir, priv, std::numeric_limits<uint64_t>::max());
+  cfg.rpcAutoPort = true;
+  cfg.cesplexMounts = {
+    {"/ces/file/1", "builtin:file"},
+    {"/ces/compute/1", "builtin:compute"},
+    {"/ces/mail/1", "builtin:mail"},
+  };
+  cfg.cesFileStoreMaxBytes = 16ull * 1024 * 1024;
+  cfg.computeMaxInstances = 4;
+  cfg.cesComputeChildBinary = ces::e2e::findBinary("cesluajitd");
+  cfg.cesComputeWorkDir = (dir / "cescompute").string();
+  cfg.mailFeePerMB = 0;
+  auto server = std::make_unique<CesServer>(cfg);
+  std::vector<std::string> sent;
+  std::mutex mu;
+  server->_testSetMailSink([&](const CesServer::MailMessage& m) {
+    std::lock_guard<std::mutex> lk(mu);
+    sent.push_back(m.to);
+  });
+  BOOST_REQUIRE(server->start(0) > 0);
+  const uint16_t port = server->_rpcBoundPort();
+  const KeyPair user;
+  server->_brr(user.getPublicKeyAsHash(), 100'000'000'000);
+
+  CesMailClient mc;
+  CES_REQUIRE_OK(mc.connect("127.0.0.1", port, user));
+  CES_CHECK_RC_EQ(mc.send("user@example.com", "Hi", ces::Bytes{'x'}, ""), CES_ERROR_DISABLED);
+  mc.disconnect();
+
+  // A program that mails its name, and then answers the call.
+  const auto program = [](const std::string& to) {
+    return "function on_l2call() ces.mail.send{to='" + to + "', subject='s', body='b'} return 'sent' end "
+           "ces.run()";
+  };
+  const std::string theirs = "/h/" + user.getPublicKeyHexStr() + "/poster.lua";
+  const std::string src = program("program@example.com");
+  CesFileClient fc;
+  CES_REQUIRE_OK(fc.connect("localhost", port, user));
+  uint64_t bal = 0, cost = 0, startedAt = 0, own = 0, ours = 0;
+  CES_REQUIRE_OK(fc.create(theirs, src.size(), 0, 10'000'000'000, bal, cost));
+  CES_REQUIRE_OK(fc.write(theirs, 0, ces::Bytes(src.begin(), src.end()), bal));
+  fc.disconnect();
+  BOOST_REQUIRE(server->fileHandler()->writeServerFile("/s/poster.lua", program("server@example.com")));
+  CES_REQUIRE_OK(runSync(server->_rpcTaskIOExecutor(), [&] {
+    return server->computeHandler()->launchInternal("/s/poster.lua");
+  }));
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("localhost", port, user));
+  CES_REQUIRE_OK(cc.launch(theirs, own, startedAt));
+  std::vector<CesComputeClient::InstanceInfo> live;
+  CES_REQUIRE_OK(cc.instances("/s/poster.lua", live));
+  BOOST_REQUIRE_EQUAL(live.size(), 1u);
+  ours = live[0].pid;
+  for (const uint64_t pid : {own, ours}) {
+    ces::Bytes reply;
+    CES_REQUIRE_OK(cc.call(pid, 0, {}, reply));
+    BOOST_CHECK_EQUAL(std::string(reply.begin(), reply.end()), "sent");
+  }
+  cc.disconnect();
+  {
+    std::lock_guard<std::mutex> lk(mu);
+    BOOST_CHECK_EQUAL(boost::algorithm::join(sent, " "), "server@example.com");
+  }
+  server->stop();
+  server.reset();
+  boost::system::error_code ec;
+  fs::remove_all(dir, ec);
 }
 BOOST_AUTO_TEST_SUITE_END()
 

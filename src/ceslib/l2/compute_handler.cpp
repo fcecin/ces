@@ -1637,8 +1637,8 @@ void handleChildFrame(std::shared_ptr<Instance> inst) {
 #ifdef CES_MAIL
   if (tag == kIpcTagMailOut) {
     // ces.mail.send from a program. Routes into builtin:mail, which burns the
-    // program's OWN account per encoded MB (the charge is the anti-spam gate;
-    // no /s/ restriction). Payload:
+    // program's OWN account per encoded MB. With no price, only a program in
+    // /s/ sends. Payload:
     //   [u16 toLen][to][u16 subjLen][subject][u32 bodyLen][body]
     //   [u16 pathLen][attachment path]  (BE).
     const uint8_t* p = body.data() + kIpcHdr;
@@ -1663,7 +1663,8 @@ void handleChildFrame(std::shared_ptr<Instance> inst) {
         path.assign(reinterpret_cast<const char*>(p + off), pLen);
     }
     CesServer* sv = inst->owner->server_;
-    if (sv && sv->mailHandler()) {
+    if (sv && sv->mailHandler() &&
+        (isServerZone(inst->sourceName) || sv->mailHandler()->openToUsers())) {
       minx::Hash payer;
       std::memcpy(payer.data(), inst->programPubkey.data(), 32);
       sv->mailHandler()->mailSubmit(payer, to, subj, bdy, path, purchaseReserve(*inst));

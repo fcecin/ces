@@ -615,7 +615,8 @@ struct CesConfig {
   std::string mailPass;
 
   // Outbound mail charging (builtin:mail / ces.mail.send). mailFeePerMB is the
-  // credits burned per megabyte of encoded (on-the-wire) message; 0 = free.
+  // raw units burned per megabyte of encoded (on-the-wire) message. With 0, only
+  // the programs in /s/ can send.
   // mailMaxEncodedBytes caps one message's encoded size (default 20 MiB).
   uint64_t mailFeePerMB = 0;
   uint64_t mailMaxEncodedBytes = DEFAULT_MAIL_MAX_ENCODED_BYTES;

@@ -413,15 +413,17 @@ fee_file_read  = -1   # when -1: fee_file_rent / 8       (read, per KB)
 )"
 #ifdef CES_MAIL
        << R"(#
-# Outbound mail relay (ces.mail.send). Empty relay host = mail is logged and
-# dropped. Credentials ride AUTH LOGIN; STARTTLS is used when the relay
+# Outbound mail relay (mount "/ces/mail/1" = "builtin:mail"). Empty relay host =
+# mail is logged and dropped. With a price, each user can send mail through this
+# relay, with cesh or from a program. With mail_fee_per_mb = 0 only the programs
+# in /s/ can. Credentials ride AUTH LOGIN; STARTTLS is used when the relay
 # advertises it. Secure this file if you set a password.
 # mail_relay_host = ""      # e.g. "localhost"
 # mail_relay_port = )" << DEFAULT_MAIL_RELAY_PORT << R"(
 # mail_from       = ""      # e.g. "no-reply@your-domain.example"
 # mail_user       = ""      # SMTP AUTH user (empty = no AUTH)
 # mail_pass       = ""      # SMTP AUTH password (empty = no AUTH)
-# mail_fee_per_mb        = 0          # credits burned per MB of outgoing mail
+# mail_fee_per_mb        = 0          # raw units (1 credit = 100000000) burned per MB
 # mail_max_encoded_bytes = )" << DEFAULT_MAIL_MAX_ENCODED_BYTES << R"(   # 20 MiB cap on one message
 )"
 #endif
@@ -890,7 +892,8 @@ int main(int argc, char* argv[]) {
     app.add_option("--mailpass", optMailPass,
       "SMTP AUTH LOGIN password (empty = no AUTH)")->default_val("");
     app.add_option("--mailfeepermb", optMailFeePerMB,
-      "Credits burned per MB of outgoing mail (0 = free)")->default_val("0");
+      "Raw credit units burned per MB of outgoing mail (0 = only for programs in /s/)")
+      ->default_val("0");
     app.add_option("--mailmaxencodedbytes", optMailMaxEncodedBytes,
       "Max encoded size of one email, bytes")
       ->default_val(std::to_string(DEFAULT_MAIL_MAX_ENCODED_BYTES));

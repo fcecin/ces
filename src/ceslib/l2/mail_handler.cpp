@@ -96,6 +96,10 @@ void dispatchSend(std::shared_ptr<CesPlexRequest> req, ces::Bytes pre,
       req->error(CES_ERROR_INTERNAL);
       return;
     }
+    if (!self->openToUsers()) {
+      req->error(CES_ERROR_DISABLED);
+      return;
+    }
     minx::Hash signer = req->bound.boundPubkey.getHash();
     uint8_t status = self->mailSubmit(
         signer, to, subject, std::string(text->begin(), text->end()), path);
@@ -123,6 +127,10 @@ void MailHandler::serve(std::shared_ptr<minx::RudpStream> stream,
     dispatchSend(req, std::move(pre), self);
   };
   cesPlexServe(std::move(stream), std::move(bound), server_, std::move(proto));
+}
+
+bool MailHandler::openToUsers() const {
+  return server_->_config().mailFeePerMB > 0;
 }
 
 uint8_t MailHandler::mailSubmit(const minx::Hash& payer, const std::string& to,

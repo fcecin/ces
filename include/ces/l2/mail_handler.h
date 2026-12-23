@@ -35,6 +35,10 @@ class MailHandler : public CesPlexHandler {
       std::vector<std::pair<std::string, std::string>>& out) override;
   void stop() { stopped_ = true; }
 
+  // True when a user can send, with SEND or with ces.mail.send of a program
+  // outside /s/. With no price, only the programs in /s/ can.
+  bool openToUsers() const;
+
   // estimate -> max-size gate -> burn `payer` -> read attachment -> send.
   // `payer` is the account charged (burned), and the fee leaves `keep` in it
   // (the reserve of a service). Returns a CES status.
