@@ -132,7 +132,6 @@ extern "C" {
 #include <hyle/services/runtime.h>
 #include <hyle/services/schema.h>
 #include <hyle/core/crypto.h>
-#include <ces/util/kvcount.h>  // ces-side a/e counter over the canonical KV dump
 #endif
 
 namespace cesluajitd {

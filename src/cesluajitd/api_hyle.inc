@@ -58,14 +58,6 @@ static std::string g_hyle_chain;
 static uint64_t g_hyle_txs = 0;
 static uint64_t g_hyle_queries = 0;
 
-// The cells of the state by kind. To count them takes a copy of the state, and anybody can ask,
-// so they are counted one time for each height. No height yet: UINT64_MAX.
-struct HyleCells {
-  uint64_t height = UINT64_MAX;
-  uint64_t accounts = 0, entries = 0, pending = 0;
-};
-static HyleCells g_hyle_cells;
-
 // The clock of the chain, in seconds.
 static uint64_t hyle_now() {
   return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(
@@ -263,7 +255,6 @@ int lua_ces_hyle_start(lua_State* L) {
 
   g_hyle_txs = 0;
   g_hyle_queries = 0;
-  g_hyle_cells = {};
   g_hyle_node->app().add_on_commit(
       [](const hyle::services::CommitEvent& ev) { g_hyle_txs += ev.txs.size(); });
 
@@ -503,7 +494,6 @@ int lua_ces_hyle_net_start(lua_State* L) {
   g_hyle_node->app().set_now_fn(hyle_now);
   g_hyle_txs = 0;
   g_hyle_queries = 0;
-  g_hyle_cells = {};
   g_hyle_node->app().add_on_commit(
       [](const hyle::services::CommitEvent& ev) { g_hyle_txs += ev.txs.size(); });
   g_hyle_node->begin();
@@ -628,39 +618,22 @@ int lua_ces_hyle_self_secret(lua_State* L) {
   return 1;
 }
 
-// State exposes size()/canonical() but no iteration, so count a/e cells over the canonical KV dump.
-// The walk lives in ceslib (countCanonicalKvKeyPrefix), unit-tested there.
-static const HyleCells& hyle_cells() {
-  const uint64_t height = g_hyle_node->height();
-  if (g_hyle_cells.height != height) {
-    const auto canon = g_hyle_node->app().store().canonical();
-    const std::span<const uint8_t> dump(canon.data(), canon.size());
-    g_hyle_cells.accounts = ces::countCanonicalKvKeyPrefix(dump, hyle::services::ACCOUNT_PREFIX);
-    g_hyle_cells.entries = ces::countCanonicalKvKeyPrefix(dump, hyle::services::ENTRY_PREFIX);
-    g_hyle_cells.pending = ces::countCanonicalKvKeyPrefix(dump, hyle::services::PENDING_PREFIX);
-    g_hyle_cells.height = height;
-  }
-  return g_hyle_cells;
-}
-
 int lua_ces_hyle_info(lua_State* L) {
   ++g_hyle_queries;
   if (!g_hyle_node) { lua_pushnil(L); return 1; }
   const hyle::services::App& app = g_hyle_node->app();
-  const HyleCells& cells = hyle_cells();
-
   lua_newtable(L);
   lua_pushlstring(L, g_hyle_chain.data(), g_hyle_chain.size());
   lua_setfield(L, -2, "chain_id");
   hyle_set_u64(L, "height", g_hyle_node->height());
   hyle_set_u64(L, "last_block_time", app.last_timestamp());
-  hyle_set_u64(L, "accounts", cells.accounts);
-  hyle_set_u64(L, "entries", cells.entries);
+  hyle_set_u64(L, "accounts", app.store().count(hyle::services::ACCOUNT_PREFIX));
+  hyle_set_u64(L, "entries", app.store().count(hyle::services::ENTRY_PREFIX));
   hyle_set_u64(L, "txs", g_hyle_txs);
   hyle_set_u64(L, "queries", g_hyle_queries);
   hyle_set_u64(L, "mempool", app.mempool().size());
   hyle_set_u64(L, "sudo_minted", app.sudo_minted());
-  hyle_set_u64(L, "sudo_pending", cells.pending);
+  hyle_set_u64(L, "sudo_pending", app.store().count(hyle::services::PENDING_PREFIX));
   const uint64_t nmembers = g_hyle_node->node().member_count();
   hyle_set_u64(L, "validators", nmembers);
   hyle_set_u64(L, "quorum", (2 * nmembers) / 3 + 1);
