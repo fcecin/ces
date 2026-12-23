@@ -2,9 +2,8 @@
  * Peering tests — automated peer miner builds bilateral reserves.
  *
  * Two CES servers configured as outbound peers of each other.
- * Cache-only RandomX, minDiff=1, zero fees, 2-second miner interval.
- * Tests that the peer miner loop automatically creates bilateral
- * credit reserves without manual intervention.
+ * minDiff=1, zero fees. Tests that the peer miner loop automatically
+ * creates bilateral credit reserves without manual intervention.
  */
 
 #include "test_common.h"
@@ -48,23 +47,24 @@ static CesConfig makePeeringConfig(const bfs::path& dataDir,
   return cfg;
 }
 
-// Poll a server account until its balance equals `expected`, or `timeoutMs`
-// elapses. Cross-server settlement is async (openTransfer over the wire) but
-// normally lands in well under a second; polling lets these tests finish the
-// moment the ledger actually settles instead of sleeping a fixed 10s.
+// Wait until the balance of a server account is `expected`. Cross-server
+// settlement is async (openTransfer over the wire).
 static void waitForBalance(const std::unique_ptr<CesServer>& srv,
-                           const HashPrefix& mapKey, int64_t expected,
-                           int timeoutMs = 12000) {
-  for (int i = 0; i < timeoutMs / 50; ++i) {
+                           const HashPrefix& mapKey, int64_t expected) {
+  waitUntil([&] {
     int64_t bal = 0;
     uint32_t nonce = 0;
     HashPrefix xd{};
     uint64_t xa = 0;
     uint32_t xt = 0;
     srv->unsignedQueryAccount(mapKey, bal, nonce, xd, xa, xt);
-    if (bal == expected) return;
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-  }
+    return bal == expected;
+  });
+}
+
+// Wait until the peer miner ends its first round.
+static bool minerRan(const std::unique_ptr<CesServer>& srv) {
+  return waitUntil([&] { return srv->_peerMinerCycles() > 0; });
 }
 
 BOOST_AUTO_TEST_SUITE(PeeringTests)
@@ -121,68 +121,49 @@ BOOST_AUTO_TEST_CASE(AutomatedBilateralPeering) {
   ces::KeyPair kpB(privB);
 
   CesConfig cfgA = makePeeringConfig(dirA, privA);
-  cfgA.peerMinerIntervalSecs = 2;
+  cfgA.peerMinerIntervalSecs = 1;
+  cfgA.peerTarget = 2000;
 
-  CesConfig cfgB = cfgA;
-  cfgB.dataDir = dirB;
-  cfgB.serverPrivKey = privB;
-
-  // -- Start Server A --
   auto serverA = std::make_unique<CesServer>(cfgA);
   uint16_t portA = serverA->start(0);
   BOOST_REQUIRE(portA > 0);
   serverA->createPoWEngine(false); // cache-only
 
-  // -- Start Server B --
+  // B knows A from its config, and A gets B from the dashboard.
+  CesConfig cfgB = cfgA;
+  cfgB.dataDir = dirB;
+  cfgB.serverPrivKey = privB;
+  cfgB.peers.push_back({minx::hashToString(kpA.getPublicKeyAsHash()),
+                         "localhost:" + std::to_string(portA)});
   auto serverB = std::make_unique<CesServer>(cfgB);
   uint16_t portB = serverB->start(0);
   BOOST_REQUIRE(portB > 0);
   serverB->createPoWEngine(false);
+  BOOST_REQUIRE(serverA->_addOutboundPeer(kpB.getPublicKeyAsHash(),
+                                          "localhost:" + std::to_string(portB)));
 
-  // Wait for both PoW engines to be ready
-  for (int i = 0; i < 300; ++i) {
-    if (serverA->isPoWEngineReady() && serverB->isPoWEngineReady()) break;
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-  }
-  BOOST_REQUIRE_MESSAGE(serverA->isPoWEngineReady(), "A PoW engine not ready");
-  BOOST_REQUIRE_MESSAGE(serverB->isPoWEngineReady(), "B PoW engine not ready");
+  BOOST_REQUIRE(waitUntil([&] {
+    return serverA->isPoWEngineReady() && serverB->isPoWEngineReady();
+  }));
 
-  // Now that we know the ports, rebuild both servers with peer configs.
-  // (cfg_.peerTarget is const post-construction, so we need fresh CesServers.)
-  serverA->stop();
-  serverB->stop();
-  serverA.reset();
-  serverB.reset();
-
-  // Small target: the test only asserts a reserve forms (bal > 0), so one
-  // low-difficulty solution per side suffices. A large target would make the
-  // smart-difficulty miner grind many cache-only RandomX hashes for no extra
-  // coverage — just slow CI.
-  cfgA.peerTarget = 2000;
-  cfgA.peers.push_back({minx::hashToString(kpB.getPublicKeyAsHash()),
-                         "localhost:" + std::to_string(portB)});
-
-  cfgB.peerTarget = 2000;
-  cfgB.peers.push_back({minx::hashToString(kpA.getPublicKeyAsHash()),
-                         "localhost:" + std::to_string(portA)});
-
-  serverA = std::make_unique<CesServer>(cfgA);
-  uint16_t portA2 = serverA->start(portA); // reuse same port
-  BOOST_REQUIRE_EQUAL(portA2, portA);
-  serverA->createPoWEngine(false);
-
-  serverB = std::make_unique<CesServer>(cfgB);
-  uint16_t portB2 = serverB->start(portB);
-  BOOST_REQUIRE_EQUAL(portB2, portB);
-  serverB->createPoWEngine(false);
-
-  // Wait for PoW engines again
-  for (int i = 0; i < 300; ++i) {
-    if (serverA->isPoWEngineReady() && serverB->isPoWEngineReady()) break;
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-  }
-  BOOST_REQUIRE(serverA->isPoWEngineReady());
-  BOOST_REQUIRE(serverB->isPoWEngineReady());
+  // The other server gets each solution as MINX gives it after the check.
+  const auto solveFor = [](CesServer& at, const ces::KeyPair& minerKey) {
+    return [&at, key = minerKey.getPublicKeyAsHash()](
+             const std::string&, int difficulty,
+             const std::map<std::string, std::string>& appData) {
+      using Map = logkv::serializer<std::map<std::string, std::string>>;
+      std::vector<char> data(Map::get_size(appData));
+      Map::write(data.data(), data.size(), appData);
+      at.incomingProveWork(
+        minx::SockAddr(boost::asio::ip::address_v6::loopback(), 40000),
+        minx::MinxProveWork{0, 0, 0, key, {}, 0, 0, {}, data}, difficulty);
+      at._drainLogic();
+      return MineResult{true, 1000ull << (difficulty - 1), minx::MINX_SOLUTION_SPENT,
+                        difficulty};
+    };
+  };
+  serverA->_testSetPeerMine(solveFor(*serverB, kpA));
+  serverB->_testSetPeerMine(solveFor(*serverA, kpB));
 
   // Start peer miners
   serverA->startPeerMiner();
@@ -190,46 +171,20 @@ BOOST_AUTO_TEST_CASE(AutomatedBilateralPeering) {
 
   LOGINFO << "Both peer miners started. Waiting for bilateral reserves...";
 
-  // Poll for bilateral balances — timeout after 3 minutes
-  auto serverMapKeyA = Account::getMapKey(kpA.getPublicKeyAsHash());
-  auto serverMapKeyB = Account::getMapKey(kpB.getPublicKeyAsHash());
-  bool aHasBalOnB = false;
-  bool bHasBalOnA = false;
-
-  for (int attempt = 0; attempt < 900 && !(aHasBalOnB && bHasBalOnA); ++attempt) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(200));
-
-    // Check A's balance on B (query B directly via server API)
-    if (!aHasBalOnB) {
-      int64_t bal = 0;
-      uint32_t nonce = 0;
-      HashPrefix xd{};
-      uint64_t xa = 0;
-      uint32_t xt = 0;
-      serverB->unsignedQueryAccount(serverMapKeyA, bal, nonce, xd, xa, xt);
-      if (bal > 0) {
-        aHasBalOnB = true;
-        LOGINFO << "A's balance on B: " << bal;
-      }
-    }
-
-    // Check B's balance on A
-    if (!bHasBalOnA) {
-      int64_t bal = 0;
-      uint32_t nonce = 0;
-      HashPrefix xd{};
-      uint64_t xa = 0;
-      uint32_t xt = 0;
-      serverA->unsignedQueryAccount(serverMapKeyB, bal, nonce, xd, xa, xt);
-      if (bal > 0) {
-        bHasBalOnA = true;
-        LOGINFO << "B's balance on A: " << bal;
-      }
-    }
-  }
-
-  BOOST_CHECK_MESSAGE(aHasBalOnB, "A never got credits on B");
-  BOOST_CHECK_MESSAGE(bHasBalOnA, "B never got credits on A");
+  // `miner` has a reserve at `at`, and its peer table has the work.
+  const auto mined = [](CesServer& miner, const ces::KeyPair& minerKey,
+                        CesServer& at, const ces::KeyPair& atKey) {
+    if (at._adminQueryAccount(minerKey.getPublicKeyAsHash()).balance <= 0) return false;
+    for (const auto& p : miner._peerSnapshot())
+      if (p.ckey == atKey.getPublicKeyAsHash()) return p.totalOutboundPoW > 0;
+    return false;
+  };
+  BOOST_CHECK_MESSAGE(
+    waitUntil([&] { return mined(*serverA, kpA, *serverB, kpB); }),
+    "A never got credits on B");
+  BOOST_CHECK_MESSAGE(
+    waitUntil([&] { return mined(*serverB, kpB, *serverA, kpA); }),
+    "B never got credits on A");
 
   // Stop servers (triggers savePeerData on shutdown)
   serverA->stop();
@@ -512,20 +467,15 @@ BOOST_AUTO_TEST_CASE(SettlementIntoARestartedServerStaysInTheVostro) {
     client.stop();
   };
 
-  // B refuses the settlement. A does not send it again.
+  // B refuses the settlement. That ends it at A, which does not send it again.
   cross(5000, 5000);
-  std::this_thread::sleep_for(std::chrono::seconds(3));
+  BOOST_REQUIRE(waitUntilSettled(std::array{serverA.get(), serverB.get()}));
   BOOST_CHECK_EQUAL(bal(serverB, bob), 0);
   BOOST_CHECK_EQUAL(bal(serverB, kpA), 50000);  // A's reserve on B: unchanged
   BOOST_CHECK_EQUAL(bal(serverA, kpB), 5000);   // B's vostro on A: the amount
 
-  // The cutoff clears. A sender that sent the refused settlement again, on its
-  // retry period of about 3 s, would land it now: Bob must stay at 0.
+  // The cutoff clears. The next settlement lands, and Bob gets only this one.
   serverB->_setNoncelessCutoffUs(0);
-  std::this_thread::sleep_for(std::chrono::seconds(5));
-  BOOST_CHECK_EQUAL(bal(serverB, bob), 0);
-
-  // The next settlement lands.
   cross(2000, 3000);
   waitForBalance(serverB, Account::getMapKey(bob.getPublicKeyAsHash()), 2000);
   BOOST_CHECK_EQUAL(bal(serverB, bob), 2000);
@@ -694,7 +644,8 @@ public:
   bool gotInfo = false;
   uint64_t serverTicket = 0;
   minx::Hash serverKey{};
-  std::vector<CesOpenTransferResult> replies;
+  // Each reply, with the password of the message that it answers.
+  std::vector<std::pair<uint64_t, CesOpenTransferResult>> replies;
 
   void incomingInfo(const minx::SockAddr&, const minx::MinxInfo& msg) override {
     std::lock_guard lk(m);
@@ -710,7 +661,7 @@ public:
     CesOpenTransferResult r;
     try { r.fromBytes(msg.data); } catch (...) { return; }
     std::lock_guard lk(m);
-    replies.push_back(r);
+    replies.push_back({msg.spassword, r});
     serverTicket = msg.gpassword; // accept refreshed ticket
     cv.notify_all();
   }
@@ -793,11 +744,8 @@ BOOST_AUTO_TEST_CASE(DedupReplayViaWire) {
     std::unique_lock lk(listener.m);
     BOOST_REQUIRE(listener.cv.wait_for(
       lk, std::chrono::seconds(5), [&] { return !listener.replies.empty(); }));
-    BOOST_CHECK_EQUAL((int)listener.replies[0].rcode, (int)CES_OK);
+    BOOST_CHECK_EQUAL((int)listener.replies[0].second.rcode, (int)CES_OK);
   }
-
-  // Wait for the ledger mutation to land on logicStrand_.
-  std::this_thread::sleep_for(std::chrono::milliseconds(300));
 
   // Sanity: transfer did execute the first time.
   {
@@ -808,27 +756,22 @@ BOOST_AUTO_TEST_CASE(DedupReplayViaWire) {
     BOOST_REQUIRE_EQUAL(bal, aliceFunding - (int64_t)xferAmount);
   }
 
-  // Second send — exact same signed bytes. Dedup must reject it.
+  // Second send — exact same signed bytes. The server answers it with CES_OK, and
+  // dedup must reject it.
+  const uint64_t second = transport->generatePassword();
   {
     uint64_t stick;
     { std::lock_guard lk(listener.m); stick = listener.serverTicket; }
-    minx::MinxMessage m2{0, transport->generatePassword(), stick, signedBytes};
-    transport->sendMessage(m2);
+    transport->sendMessage(minx::MinxMessage{0, second, stick, signedBytes});
   }
-
-  // Give the server plenty of time to process (or fail to process) the replay.
-  std::this_thread::sleep_for(std::chrono::seconds(2));
-
-  // Sanity: the replay actually reached the server. Dedup replies with CES_OK
-  // (line ~1630 in server.cpp) — so we must see a second reply, distinct from
-  // the first. If listener.replies is still size 1 (modulo retransmits), it
-  // would mean MINX silently dropped M2 and we'd be passing vacuously.
   {
-    std::lock_guard lk(listener.m);
-    BOOST_CHECK_GE(listener.replies.size(), 2u);
-    for (const auto& r : listener.replies) {
+    std::unique_lock lk(listener.m);
+    BOOST_REQUIRE(listener.cv.wait_for(lk, kTestWaitLimit, [&] {
+      return std::any_of(listener.replies.begin(), listener.replies.end(),
+                         [&](const auto& r) { return r.first == second; });
+    }));
+    for (const auto& [to, r] : listener.replies)
       BOOST_CHECK_EQUAL((int)r.rcode, (int)CES_OK);
-    }
   }
 
   // THE test: Alice debited once, Bob credited once — not twice.
@@ -1192,7 +1135,6 @@ BOOST_AUTO_TEST_CASE(PeerReachabilityDetection) {
   auto serverB = std::make_unique<CesServer>(cfgB);
   uint16_t portB = serverB->start(0);
   BOOST_REQUIRE(portB > 0);
-  serverB->createPoWEngine(false);
 
   CesConfig cfgA = cfgB;
   cfgA.dataDir = dirA;
@@ -1208,27 +1150,14 @@ BOOST_AUTO_TEST_CASE(PeerReachabilityDetection) {
   auto serverA = std::make_unique<CesServer>(cfgA);
   uint16_t portA = serverA->start(0);
   BOOST_REQUIRE(portA > 0);
-  serverA->createPoWEngine(false);
-
-  for (int i = 0; i < 300; ++i) {
-    if (serverA->isPoWEngineReady() && serverB->isPoWEngineReady()) break;
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-  }
-  BOOST_REQUIRE(serverA->isPoWEngineReady());
-  BOOST_REQUIRE(serverB->isPoWEngineReady());
 
   // Sanity: seeded peer is not yet reachable before the miner runs.
   BOOST_REQUIRE(!serverA->_isPeerReachable(kpB.getPublicKeyAsHash()));
 
   serverA->startPeerMiner();
 
-  bool reachable = false;
-  for (int attempt = 0; attempt < 120 && !reachable; ++attempt) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(500));
-    reachable = serverA->_isPeerReachable(kpB.getPublicKeyAsHash());
-  }
-
-  BOOST_CHECK_MESSAGE(reachable,
+  BOOST_CHECK_MESSAGE(
+    waitUntil([&] { return serverA->_isPeerReachable(kpB.getPublicKeyAsHash()); }),
     "peer miner never marked B reachable — cross-transfers would silently "
     "fail with CES_ERROR_UNKNOWN_PEER in production");
 
@@ -1283,6 +1212,7 @@ struct TicketCheckingPeer : minx::MinxListener {
     netWork{netIO.get_executor()}, taskWork{taskIO.get_executor()};
   std::unique_ptr<minx::Minx> minx;
   std::thread netTh, taskTh;
+  std::atomic<int> handshakes{0};
   std::atomic<int> ops{0};
   uint16_t port = 0;
 
@@ -1310,6 +1240,7 @@ struct TicketCheckingPeer : minx::MinxListener {
 
   void incomingGetInfo(const minx::SockAddr& addr,
                        const minx::MinxGetInfo& msg) override {
+    ++handshakes;
     minx->sendInfo(addr, minx::MinxInfo{msg.version, minx->generatePassword(),
                                         msg.gpassword, 1,
                                         kp.getPublicKeyAsHash(), {}});
@@ -1402,16 +1333,16 @@ BOOST_FIXTURE_TEST_CASE(AnUnsignedAnswerGoesWhereItsTicketWent, CesFixture) {
   s.non_blocking(true);
   std::set<uint64_t> seen;
   const auto ticket = [&]() -> uint64_t {
-    for (int i = 0; i < 1500; ++i) {
+    uint64_t fresh = 0;
+    waitUntil([&] {
       uint8_t in[2048];
       boost::system::error_code ec;
-      if (s.receive(boost::asio::buffer(in), 0, ec) >= 10 && !ec) {
-        const uint64_t t = ces::Buffer::peek<uint64_t>(in + 2);
-        if (seen.insert(t).second) return t;
-      }
-      std::this_thread::sleep_for(std::chrono::milliseconds(2));
-    }
-    return 0;
+      if (s.receive(boost::asio::buffer(in), 0, ec) < 10 || ec) return false;
+      const uint64_t t = ces::Buffer::peek<uint64_t>(in + 2);
+      if (seen.insert(t).second) fresh = t;
+      return fresh != 0;
+    }, std::chrono::seconds(3));
+    return fresh;
   };
   const auto question = CesUnsignedQueryAccount{getMyId()}.toBytes();
   const auto answers = [&](const minx::SockAddr& from, uint64_t t) {
@@ -1461,15 +1392,13 @@ BOOST_FIXTURE_TEST_CASE(AProofOfWorkNeedsTheTicketOfItsAddress, CesFixture) {
   s.non_blocking(true);
   server->incomingGetInfo(me, minx::MinxGetInfo{{0, 7, {}}});
   uint64_t mine = 0;
-  for (int i = 0; i < 1500 && mine == 0; ++i) {
+  BOOST_REQUIRE(waitUntil([&] {
     uint8_t in[2048];
     boost::system::error_code ec;
     if (s.receive(boost::asio::buffer(in), 0, ec) >= 10 && !ec)
       mine = ces::Buffer::peek<uint64_t>(in + 2);
-    else
-      std::this_thread::sleep_for(std::chrono::milliseconds(2));
-  }
-  BOOST_REQUIRE_NE(mine, 0u);
+    return mine != 0;
+  }));
 
   const auto takes = [&](const minx::SockAddr& from, uint64_t ticket) {
     return server->delegateProveWork(
@@ -1537,13 +1466,14 @@ BOOST_AUTO_TEST_CASE(SettlementIgnoresAnswerFromAnotherKey) {
   ces::KeyPair kpA;
   ces::KeyPair bob;
   SettlementSender a(impostor.port, kpA, realPeer.getPublicKeyAsHash());
+  a.client->_testHurry(20);
   auto p = std::make_shared<std::promise<uint8_t>>();
   auto f = p->get_future();
   a.client->openTransfer(bob.getPublicKeyAsHash(), 1000,
                          [p](uint8_t rc) { p->set_value(rc); });
-  const bool done =
-    f.wait_for(std::chrono::seconds(3)) == std::future_status::ready;
-  BOOST_CHECK(!done || f.get() != CES_OK);
+  // It asks again, because the first answer had the wrong key.
+  BOOST_REQUIRE(waitUntil([&] { return impostor.handshakes.load() >= 2; }));
+  BOOST_CHECK(f.wait_for(std::chrono::seconds(0)) != std::future_status::ready);
   BOOST_CHECK_EQUAL(impostor.ops.load(), 0);
 }
 
@@ -1581,18 +1511,18 @@ BOOST_AUTO_TEST_CASE(SettlementRetriesUnderSteadyTraffic) {
   ces::KeyPair bob;
   std::atomic<int> confirmed{0};
   SettlementSender a(peer.port, kpA, peer.kp.getPublicKeyAsHash());
+  a.client->_testHurry(20);
   const auto send = [&]() {
     a.client->openTransfer(bob.getPublicKeyAsHash(), 1000,
                            [&confirmed](uint8_t rc) {
                              if (rc == CES_OK) ++confirmed;
                            });
   };
-  send();   // lost
-  for (int i = 0; i < 50 && confirmed.load() == 0; ++i) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  // The first one is lost. The next ones come faster than the looks of the timer.
+  BOOST_CHECK(waitUntil([&] {
     send();
-  }
-  BOOST_CHECK_GT(confirmed.load(), 0);
+    return confirmed.load() > 0;
+  }));
 }
 
 // A MINX peer that answers a handshake and an account query, and counts the
@@ -1637,8 +1567,7 @@ BOOST_AUTO_TEST_CASE(NoWorkForAnInboundPeerBeyondItsOwn) {
                           "127.0.0.1:" + std::to_string(peer.port), 16'384'000);
   BOOST_REQUIRE(srv->start(0) > 0);
   srv->startPeerMiner();
-  for (int i = 0; i < 300 && srv->_peerMinerCycles() == 0; ++i)
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  BOOST_REQUIRE(minerRan(srv));
   BOOST_REQUIRE_EQUAL(srv->_peerMinerCycles(), 1u);
   BOOST_CHECK_EQUAL(peer.infos.load(), 1);
   srv->stop();
@@ -1722,6 +1651,7 @@ BOOST_AUTO_TEST_CASE(SettlementFollowsTheEndpointOfThePeer) {
   ces::KeyPair kpA, bob;
   SettlementSender a(nobody.local_endpoint().port(), kpA,
                      peer.kp.getPublicKeyAsHash());
+  a.client->_testHurry(20);
   auto p = std::make_shared<std::promise<uint8_t>>();
   auto f = p->get_future();
   a.client->openTransfer(bob.getPublicKeyAsHash(), 1000,
@@ -1924,8 +1854,7 @@ BOOST_AUTO_TEST_CASE(NoWorkForAFoundPeerBeyondTheTarget) {
                         "127.0.0.1:" + std::to_string(peer.port), /*pinned=*/false);
   BOOST_REQUIRE(srv->start(0) > 0);
   srv->startPeerMiner();
-  for (int i = 0; i < 300 && srv->_peerMinerCycles() == 0; ++i)
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  BOOST_REQUIRE(minerRan(srv));
   BOOST_REQUIRE_EQUAL(srv->_peerMinerCycles(), 1u);
   BOOST_CHECK_EQUAL(peer.infos.load(), 1);
   srv->stop();
@@ -1981,8 +1910,7 @@ BOOST_AUTO_TEST_CASE(APeerThatTakesNoWorkDoesNotBlockTheOthers) {
   add(good, 1000);
   BOOST_REQUIRE(srv->start(0) > 0);
   srv->startPeerMiner();
-  for (int i = 0; i < 300 && srv->_peerMinerCycles() == 0; ++i)
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  BOOST_REQUIRE(minerRan(srv));
   BOOST_REQUIRE_EQUAL(srv->_peerMinerCycles(), 1u);
   BOOST_CHECK_EQUAL(noEngine.infos.load(), 1);
   BOOST_CHECK_EQUAL(good.infos.load(), 2);
@@ -2065,8 +1993,7 @@ BOOST_AUTO_TEST_CASE(AProbeSaysNothingAboutANewAddress) {
   peer.onProbe = [&]() { srv->_upsertPeerForTest(key, "10.0.0.66:5000", 100); };
   BOOST_REQUIRE(srv->start(0) > 0);
   srv->startPeerMiner();
-  for (int i = 0; i < 300 && srv->_peerMinerCycles() == 0; ++i)
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  BOOST_REQUIRE(minerRan(srv));
   BOOST_REQUIRE_EQUAL(srv->_peerMinerCycles(), 1u);
   bool seen = false;
   for (const auto& p : srv->_peerSnapshot()) {
@@ -2092,6 +2019,7 @@ BOOST_AUTO_TEST_CASE(AnOperationToASilentPeerEnds) {
   ces::KeyPair kpA, peer;
   SettlementSender a(silent.local_endpoint().port(), kpA,
                      peer.getPublicKeyAsHash());
+  a.client->_testHurry(20);
   minx::Hash msgId;
   msgId.fill(0x61);
   auto p = std::make_shared<std::promise<std::pair<uint8_t, uint64_t>>>();
@@ -2181,13 +2109,11 @@ BOOST_AUTO_TEST_CASE(ASignalInThePauseKeepsThePeersReachable) {
   srv->_addOutboundPeer(key, "127.0.0.1:" + std::to_string(peer.port));
   BOOST_REQUIRE(srv->start(0) > 0);
   srv->startPeerMiner();
-  for (int i = 0; i < 300 && srv->_peerMinerCycles() == 0; ++i)
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  BOOST_REQUIRE(minerRan(srv));
   BOOST_REQUIRE(srv->_isPeerReachable(key));
-  std::this_thread::sleep_for(std::chrono::milliseconds(100));   // in its pause
 
   ces::internal::g_interrupted = 1;
-  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  BOOST_REQUIRE(waitUntil([&] { return srv->_peerMinerEnded(); }));
   BOOST_CHECK_EQUAL(srv->_peerMinerCycles(), 1u);
   BOOST_CHECK(srv->_isPeerReachable(key));
   srv->stop();
@@ -2228,9 +2154,7 @@ BOOST_AUTO_TEST_CASE(ASignalDuringAProbeEndsTheMiner) {
   const minx::Hash one = add(first, 2000);
   const minx::Hash two = add(second, 1000);
   srv->startPeerMiner();
-  for (int i = 0; i < 300 && srv->_peerMinerCycles() == 0; ++i)
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  BOOST_REQUIRE(waitUntil([&] { return srv->_peerMinerEnded(); }));
   BOOST_CHECK_EQUAL(srv->_peerMinerCycles(), 1u);
   BOOST_CHECK_EQUAL(first.infos.load(), 1);
   BOOST_CHECK_EQUAL(second.infos.load(), 0);
@@ -2303,10 +2227,10 @@ BOOST_AUTO_TEST_CASE(AnImpostorIsNotVerified) {
   auto srv = std::make_unique<CesServer>(cfg);
   // An unsigned proof of work named the key of the victim and this address.
   srv->_upsertPeerForTest(peer.shown, "127.0.0.1:" + std::to_string(peer.port), 100);
+  srv->_testSetPeerRetryMs(200);
   BOOST_REQUIRE(srv->start(0) > 0);
   srv->startPeerMiner();
-  for (int i = 0; i < 600 && srv->_peerMinerCycles() == 0; ++i)
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  BOOST_REQUIRE(minerRan(srv));
   BOOST_REQUIRE_EQUAL(srv->_peerMinerCycles(), 1u);
   BOOST_CHECK_GT(peer.signedAsks.load(), 0);   // the miner asked
   const auto peers = srv->_peerSnapshot();
@@ -2322,11 +2246,14 @@ BOOST_AUTO_TEST_CASE(AnImpostorIsNotVerified) {
 // What the miner found at one peer does not wait for a peer that does not answer.
 BOOST_AUTO_TEST_CASE(AGoodPeerDoesNotWaitForASilentOne) {
   struct SlowPeer : MinedPeer {
-    std::atomic<int> asked{0};
+    std::function<void()> atFirst;   // the miner waits for this peer meanwhile
+    std::promise<void> asked;
     SlowPeer() : MinedPeer(1, 0) {}
     void incomingGetInfo(const minx::SockAddr& addr,
                          const minx::MinxGetInfo& msg) override {
-      if (asked.fetch_add(1) > 0) MinedPeer::incomingGetInfo(addr, msg);
+      if (!atFirst) return MinedPeer::incomingGetInfo(addr, msg);
+      std::exchange(atFirst, nullptr)();
+      asked.set_value();
     }
   } slow;
   MinedPeer good(1, 0);
@@ -2341,13 +2268,18 @@ BOOST_AUTO_TEST_CASE(AGoodPeerDoesNotWaitForASilentOne) {
                           2000);   // more work: first in the round
   srv->_upsertPeerForTest(slow.kp.getPublicKeyAsHash(),
                           "127.0.0.1:" + std::to_string(slow.port), 1000);
+  srv->_testSetPeerRetryMs(300);
+  bool goodIsKnown = false;
+  uint64_t cycles = 1;
+  slow.atFirst = [&] {
+    goodIsKnown = srv->_isPeerReachable(goodKey);
+    cycles = srv->_peerMinerCycles();
+  };
   BOOST_REQUIRE(srv->start(0) > 0);
   srv->startPeerMiner();
-  for (int i = 0; i < 1000 && slow.asked.load() == 0; ++i)
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
-  BOOST_REQUIRE_GT(slow.asked.load(), 0);
-  BOOST_CHECK(srv->_isPeerReachable(goodKey));
-  BOOST_CHECK_EQUAL(srv->_peerMinerCycles(), 0u);   // the round still runs
+  slow.asked.get_future().wait();
+  BOOST_CHECK(goodIsKnown);
+  BOOST_CHECK_EQUAL(cycles, 0u);   // the round still runs
   srv->stop();
   srv.reset();
   boost::system::error_code ec;

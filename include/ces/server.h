@@ -770,6 +770,7 @@ struct CesConfig {
 class CesRpcListener : public minx::MinxListener {};
 
 class CesServer;
+struct MineResult;
 
 // Defined in ces/l2/peer_handler.h; returned by _peerLinkTargets() for
 // the /ces/peer/1 mesh reconcile.
@@ -1426,6 +1427,15 @@ public:
   // cycle (0 = never), and a cumulative cycle count.
   uint64_t _peerMinerLastCycle() const { return lastPeerMinerCycle_.load(); }
   uint64_t _peerMinerCycles() const { return peerMinerCycles_.load(); }
+  // The loop of the miner ended: a stop, or a signal.
+  bool _peerMinerEnded() const { return peerMinerEnded_.load(); }
+  // Test hooks, before the miner starts: the wait for each answer of a peer, and
+  // what takes the place of the RandomX search.
+  using PeerMineFn = std::function<MineResult(
+    const std::string& address, int difficulty,
+    const std::map<std::string, std::string>& appData)>;
+  void _testSetPeerRetryMs(int ms) { peerRetryMs_ = ms; }
+  void _testSetPeerMine(PeerMineFn fn) { peerMine_ = std::move(fn); }
   // What the miner is doing RIGHT NOW: `mining` is true only while actually
   // computing a PoW solution (not merely looping/probing). When true, `peer`
   // and `difficulty` say where and at what target difficulty.
@@ -2723,6 +2733,9 @@ private:
   // that the otherwise-opaque peering thread is alive and working.
   std::atomic<uint64_t> lastPeerMinerCycle_{0};
   std::atomic<uint64_t> peerMinerCycles_{0};
+  std::atomic<bool> peerMinerEnded_{false};
+  int peerRetryMs_ = 0;    // _testSetPeerRetryMs; 0 = the default of CesClient
+  PeerMineFn peerMine_;    // _testSetPeerMine
   // Live "actively mining" state (vs. just looping/probing) for the dashboard —
   // set only around the mineOnce() call. Guarded by its own mutex (the string
   // can't be atomic); read off-thread by the web layer via _peerMinerActivity().

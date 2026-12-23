@@ -120,7 +120,7 @@ void CesClientAsync::gossip(const Hash& authorId, const Hash& msgId,
     op.kind = OpKind::Gossip;
     op.gcb = std::move(cb);
     op.deadline = std::chrono::steady_clock::now() +
-                  std::chrono::milliseconds(GOSSIP_DEADLINE_MS);
+                  std::chrono::milliseconds(GOSSIP_DEADLINE_MS / hurry_);
 
     CesGossip m;
     m.originId = keyPair_.getPublicKeyAsHash();
@@ -341,7 +341,7 @@ void CesClientAsync::sweep() {
   for (auto& ch : channels_) {
     if (ch.state == ChState::Handshaking) {
       anyActive = true;
-      if (now - ch.sentAt <= std::chrono::milliseconds(HANDSHAKE_RETRY_MS))
+      if (now - ch.sentAt <= std::chrono::milliseconds(HANDSHAKE_RETRY_MS / hurry_))
         continue;
       if (queue_.empty()) {
         ch.state = ChState::Idle;
@@ -366,7 +366,7 @@ void CesClientAsync::sweep() {
         fireOpCallback(done, CES_ERROR_TIMEOUT, 0);
         continue;
       }
-      int retryMs = isGossip ? GOSSIP_RETRY_MS : RETRY_MS;
+      int retryMs = (isGossip ? GOSSIP_RETRY_MS : RETRY_MS) / hurry_;
       if (now - ch.sentAt <= std::chrono::milliseconds(retryMs))
         continue;
       queue_.push_front(std::move(ch.currentOp));
@@ -386,7 +386,7 @@ void CesClientAsync::startSweepTimer() {
   // end under steady traffic.
   if (sweepArmed_) return;
   sweepArmed_ = true;
-  sweepTimer_.expires_after(std::chrono::seconds(1));
+  sweepTimer_.expires_after(std::chrono::milliseconds(SWEEP_MS / hurry_));
   sweepTimer_.async_wait([this](const boost::system::error_code& ec) {
     if (ec || closed_) return;
     sweepArmed_ = false;

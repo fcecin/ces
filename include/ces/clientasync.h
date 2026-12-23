@@ -71,6 +71,9 @@ public:
   // moves the time each held ticket was received back by `age`.
   void _testForgetTickets();
   void _testAgeTickets(std::chrono::steady_clock::duration age);
+  // Test hook: each retry, and the end of a gossip, comes `by` times sooner.
+  // Call it before the first op.
+  void _testHurry(int by) { hurry_ = by; }
 
   static constexpr size_t DEFAULT_CHANNELS = 16;
 
@@ -159,7 +162,9 @@ private:
 
   bool closed_ = false;
   bool sweepArmed_ = false;   // a wait of sweepTimer_ is pending
+  int hurry_ = 1;             // _testHurry
 
+  static constexpr int SWEEP_MS = 1000;
   static constexpr int RETRY_MS = 3000;
   static constexpr int HANDSHAKE_RETRY_MS = 2000;
   static constexpr size_t MAX_QUEUE = 50000;

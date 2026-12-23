@@ -8720,6 +8720,7 @@ void CesServer::peerMinerLoop() {
         peer.resolvedEndpoint = ep;
         peer.resolvedEndpointValid = true;
         CesClient client(ep, false);
+        if (peerRetryMs_ > 0) client.setRetryIntervalMs(peerRetryMs_);
         client.setKey(serverKeyPair_);  // to sign + pay for the verification query
         client.start(0);
         if (!client.connect()) {
@@ -8902,7 +8903,9 @@ void CesServer::peerMinerLoop() {
             auto mineT0 = std::chrono::steady_clock::now();
             // Chunked search so the dashboard sees live hashes-tried during a
             // long solve (a single solve at high difficulty can take minutes).
-            auto result = mineOnce(
+            auto result = peerMine_
+              ? peerMine_(peer.declaredAddress, mineDiff, appData)
+              : mineOnce(
                 client, mineDiff - peerDiff, appData, 1, nullptr,
                 [this](uint64_t tried) {
                   std::lock_guard<std::mutex> lk(peerMinerActivityMutex_);
@@ -8979,6 +8982,7 @@ void CesServer::peerMinerLoop() {
   }
 
   savePeerData();
+  peerMinerEnded_.store(true);
   LOGINFO << "peer miner loop stopped";
 }
 
