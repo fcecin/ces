@@ -2519,6 +2519,43 @@ BOOST_FIXTURE_TEST_CASE(AutoexecRunsOnlyWhatItsSignerInstalled, CesFixture) {
   BOOST_CHECK_EQUAL(int(server->_adminQueryAsset(counter).content[209]), 1);
 }
 
+// The packet in an autoexec asset is good at a start of the server only. The main port
+// refuses it, whoever sends it.
+BOOST_FIXTURE_TEST_CASE(AutoexecPacketIsNotGoodOnTheWire, CesFixture) {
+  minx::Hash counter;
+  counter.fill(0);
+  counter[0] = 0xF0; counter[1] = 0xC8;
+  VmProgram p;
+  Region key = p.allocHash();
+  Region buf = p.allocContent();
+  p.copySelfKeyTo(key);
+  p.readAndUpdateAsset(key, buf, [buf](VmProgram& b) {
+    b.ldbFromCell(buf, 209);
+    b.inc(Imm(CESVM_CELL_R));
+    b.stbInCell(buf, 209, Ref(CESVM_CELL_R));
+  });
+  p.term();
+  BOOST_REQUIRE_EQUAL(client->createAsset(counter, p.buildBootBlock(), 30), CES_OK);
+  const auto content = buildAutoexecContent(counter, 1'000'000'000, {}, clientKey,
+                                            client->getServerId());
+  BOOST_REQUIRE(content);
+  BOOST_REQUIRE_EQUAL(client->createAsset(buildAutoexecKey(getMyId()), *content, 30), CES_OK);
+  server->_drainLogic();
+  const auto runs = [&] { return int(server->_adminQueryAsset(counter).content[209]); };
+
+  const std::span<const uint8_t> bytes(content->data(), content->size());
+  minx::Bytes packet;
+  ces::Buffer::putBytes(packet, bytes.subspan(2, ces::Buffer::peek<uint16_t>(bytes, 0)));
+  // The system refuses a send to port 0, so no answer leaves the machine.
+  server->incomingMessage(testServerEp(0), minx::MinxMessage{0, 1, 0, packet});
+  server->_drainLogic();
+  BOOST_CHECK_EQUAL(runs(), 0);
+
+  server->_runAutoexecSync();
+  server->_drainLogic();
+  BOOST_CHECK_EQUAL(runs(), 1);
+}
+
 BOOST_AUTO_TEST_CASE(AutoexecContentInputCap) {
   // The whole signed run-request lives in one 210-byte asset cell, so input
   // that overflows it must be rejected, not silently truncated.

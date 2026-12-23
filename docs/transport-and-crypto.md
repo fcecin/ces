@@ -124,7 +124,7 @@ The server looks up the account by the first 8 bytes of the key, then checks the
 
 **Gossip.** Servers pass `CES_GOSSIP` messages along. Each hop signs again, so a message proves its last sender only, and its author field has no signature. A message id in a bounded cache stops repeats. The receiver also checks `serverId`, the time, and the signatures that it charged, as for the other `CES_NONCELESS` requests. The cutoff after a restart does not cover gossip (section 13).
 
-**Autoexec.** A server can keep a signed `CES_RUN_ASSET` request and run it at each boot, with no nonce and no time check. This is a deliberate exception to rule 3.
+**Autoexec.** A server can keep a signed `CES_RUN_ASSET` request and run it at each boot, with no nonce and no time check. This is a deliberate exception to rule 3. The request is public. `cesh` signs it with a time of the day before, so the main port refuses a copy of it.
 
 ## 6. The CesPlex bind
 

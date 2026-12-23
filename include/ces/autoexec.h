@@ -46,7 +46,9 @@ inline std::optional<AssetData> buildAutoexecContent(
   req.reqNonce = CES_NONCELESS;
   req.assetId = programAssetId;
   req.budget = budget;
-  req.time = getMicrosSinceEpoch();
+  // The asset is public, so the packet must be good at a start of the server only. A
+  // start looks at no time, and the main port refuses a time of the day before.
+  req.time = getMicrosSinceEpoch() - 24 * CES_NONCELESS_DEDUP_WINDOW_US;
   req.input = input;
   minx::Bytes packetBytes;
   try {
