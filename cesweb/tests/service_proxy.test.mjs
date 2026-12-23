@@ -459,6 +459,61 @@ test('per-service concurrency queue cancels queued POST-with-body on client disc
   }
 });
 
+test('the visitors of a page that cannot be shared do not wait for each other', async () => {
+  const { cfg, cleanup } = makeTempConfig();
+  const asked = []; // the requests that the service did not answer yet
+  const fakeRpc = {
+    async serviceResolve() {
+      return { exists: true, isService: true, state: 'online', acceptsConn: true, canWake: true, path: '/p/slow' };
+    },
+    luaHttp() { return new Promise((resolve, reject) => asked.push({ resolve, reject })); },
+    async close() {},
+  };
+  const gw = createGateway(cfg, { rpc: fakeRpc, log: () => {} });
+  const { port } = await gw.listen();
+  const visitors = [];
+  const visit = async (page) => {
+    const came = requests(gw);
+    visitors.push(rawHttpRequest(port, { path: `/service/slow/${page}` }));
+    await came;
+  };
+  const answer = (headers = {}) => asked.shift().resolve({
+    response_b64: httpResp('HTTP/1.1 200 OK', { 'Content-Length': '2', ...headers }, 'ok'),
+  });
+  try {
+    await visit('own');
+    await visit('own');
+    assert.equal(asked.length, 1, 'the second visitor waits, because the page can be one for both');
+    answer();
+    assert.equal((await visitors[0]).status, 200);
+    assert.equal(asked.length, 1, 'the answer was for one visitor only, so the second one asks too');
+    await visit('own');
+    assert.equal(asked.length, 2, 'the third visitor must not wait for the second one');
+
+    // A page that can be shared again takes the place of the mark.
+    answer({ 'Cache-Control': 'max-age=60' });
+    answer();
+    for (const r of await Promise.all(visitors)) assert.equal(r.status, 200);
+    await visit('own');
+    assert.equal(asked.length, 0);
+    assert.equal((await visitors[3]).status, 200);
+
+    // After a failed request, the visitors still share the next page.
+    await visit('shared');
+    await visit('shared');
+    asked.shift().reject(new RpcError('TIMEOUT', 'no answer', false));
+    assert.equal((await visitors[4]).status, 504);
+    await visit('shared');
+    assert.equal(asked.length, 1);
+    answer({ 'Cache-Control': 'max-age=60' });
+    for (const r of await Promise.all(visitors.slice(5))) assert.equal(r.status, 200);
+    assert.equal(asked.length, 0);
+  } finally {
+    await gw.close();
+    cleanup();
+  }
+});
+
 test('micro-cache: Vary:*/Cookie bypass, Vary:Accept keying, detached Buffer, parameterized private/no-cache, bare public no-cache, stripped conditional', async () => {
   // Unit checks for parseCacheableTtlMs & ArrayBuffer detachment.
   assert.equal(parseCacheableTtlMs('public'), 0, 'bare public without max-age must not invent TTL');

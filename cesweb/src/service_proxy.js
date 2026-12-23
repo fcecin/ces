@@ -1093,19 +1093,31 @@ export class ServiceProxy {
       ? `${baseCacheKey}\0accept:${reqAccept}`
       : baseCacheKey;
 
+    // A cache entry with `notShared` has no page. It marks an address where a visitor
+    // waited for another one, and the answer was for one visitor only.
+    let notShared = false;
     if (canUseCache) {
       const hit = this.memCache.get(lookupKey) || (lookupKey !== baseCacheKey ? this.memCache.get(baseCacheKey) : null);
-      if (hit && (!hit.varyAccept || hit.accept === reqAccept)) {
+      notShared = Boolean(hit && hit.notShared);
+      if (hit && !notShared && (!hit.varyAccept || hit.accept === reqAccept)) {
         return this._emitParsedResponse(req, res, hit.parsed);
       }
     }
 
     // Coalesce concurrent cacheable GET misses on the exact same URL.
     const inflightKey = lookupKey;
-    if (canUseCache && method === 'GET' && this.inflightGet.has(inflightKey)) {
+    if (canUseCache && method === 'GET' && !notShared && this.inflightGet.has(inflightKey)) {
       const shared = await this.inflightGet.get(inflightKey);
       if (shared && shared.cacheable && shared.parsed && (!shared.varyAccept || shared.accept === reqAccept)) {
         return this._emitParsedResponse(req, res, shared.parsed);
+      }
+      // For a minute, nobody waits here again. A failed request says nothing about the page.
+      if (shared && shared.parsed && !shared.cacheable) {
+        this.memCache.set(baseCacheKey, {
+          notShared: true,
+          size: baseCacheKey.length + 1024,
+          expiresAt: this.now() + 60_000,
+        });
       }
     }
 
