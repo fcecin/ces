@@ -489,7 +489,7 @@ static AssetData buildMoveProgram(bool deposit, uint64_t amount) {
 }
 
 // A program cannot pay an account that is gone, so it takes nothing from the
-// other one. The caller's account is gone when its budget takes all of it.
+// other one. A budget that takes all credits of the caller does not end its account.
 BOOST_FIXTURE_TEST_CASE(DepositAndWithdrawNeedBothAccounts, OverflowFixture) {
   KeyPair owner, caller, nobody;
   const minx::Hash callerKey = caller.getPublicKeyAsHash(), ownerKey = owner.getPublicKeyAsHash();
@@ -521,11 +521,11 @@ BOOST_FIXTURE_TEST_CASE(DepositAndWithdrawNeedBothAccounts, OverflowFixture) {
   BOOST_CHECK_EQUAL(before - bal(callerKey), gas + 1000);
   BOOST_CHECK_EQUAL(bal(ownerKey), ownerBal + 1000);
 
-  // The caller has no account: its budget is all that it has.
+  // The budget is all that the caller has. Its account stays, so the owner pays it.
   before = bal(callerKey);
   BOOST_CHECK(server->_executeScheduledRunSync(callerPfx, withdrawId, uint64_t(before), noCap, {}));
-  BOOST_CHECK(!server->_accountExists(callerKey));
-  BOOST_CHECK_EQUAL(bal(ownerKey), ownerBal + 1000);
+  BOOST_CHECK_GT(bal(callerKey), before - 1'000'000);
+  BOOST_CHECK_EQUAL(bal(ownerKey), ownerBal);
 }
 
 BOOST_FIXTURE_TEST_CASE(NetworkBillBeyondInt64NeverMints, OverflowFixture) {
@@ -721,6 +721,27 @@ BOOST_FIXTURE_TEST_CASE(AProgramDoesNotPayAnotherKey, OverflowFixture) {
   std::copy(pk.begin(), pk.begin() + 8, prefixOnly.begin());
   pay(0xD2, prefixOnly);
   BOOST_CHECK_EQUAL(bal(madeUp), 1010);
+}
+
+// A run for later whose budget is the whole balance gives the unused part back, as a
+// run on the wire does. Nobody signs it, so the nonce stays.
+BOOST_FIXTURE_TEST_CASE(ALaterRunGivesAWholeBalanceBudgetBack, OverflowFixture) {
+  KeyPair author, caller;
+  const minx::Hash ak = author.getPublicKeyAsHash(), k = caller.getPublicKeyAsHash();
+  fund(ak, 1'000'000'000);
+  fund(k, 10'000'000);
+  VmProgram p;
+  p.term();
+  minx::Hash prog;
+  prog.fill(0xBE);
+  CES_REQUIRE_OK(server->createAsset(ak, Account::getMapKey(ak), prog,
+                                     p.buildBootBlock(), /*days=*/5, 0));
+  server->_drainLogic();
+  BOOST_CHECK(server->_executeScheduledRunSync(
+    Account::getMapKey(k), prog, 10'000'000,
+    std::numeric_limits<uint64_t>::max(), {}));
+  BOOST_CHECK_GT(bal(k), 9'000'000);
+  BOOST_CHECK_EQUAL(server->_nonceOf(k), 0u);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

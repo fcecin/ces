@@ -138,13 +138,13 @@ void Accounts::ActiveAccount::debit(uint64_t totalAmount) {
   }
 }
 
-void Accounts::ActiveAccount::reserve(uint64_t amount) {
+void Accounts::ActiveAccount::reserve(uint64_t amount, bool signedOp) {
   if (!exists() || !balanceCovers(balance(), amount))
     return;
   parent.log_.changed(amount);
   parent.totalCredits_ -= static_cast<int64_t>(amount);
   data().setBalance(balance() - static_cast<int64_t>(amount));
-  data().setNonce(nonce() + 1);
+  if (signedOp) data().setNonce(nonce() + 1);
   parent.store_.persist(it);
   LOGTRACE << "reserve" << VAR(id) << VAR(amount);
 }

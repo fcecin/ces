@@ -9358,7 +9358,7 @@ bool CesServer::executeScheduledRun(ScheduledRun& run) {
   // A prepaid run (future-time wire CES_RUN_ASSET) was already debited at
   // submission, so it does not pay two times.
   if (!run.prepaid) {
-    origin.debitBill(run.budget);   // only a signed op moves the nonce
+    origin.reserve(run.budget, /*signedOp=*/false);
     accounts_.checkFlush();
   }
 
