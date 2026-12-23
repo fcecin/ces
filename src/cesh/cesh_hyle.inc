@@ -22,6 +22,7 @@
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <map>
 #include <optional>
 #include <set>
 #include <string>
@@ -238,6 +239,17 @@ int runHyle(const HyleCli& c) {
                  "propose|approve|submit");
   const std::string verb = c.args[1];
   const std::vector<std::string> op(c.args.begin() + 2, c.args.end());  // the verb's operands
+
+  // How many operands each verb takes. One too many is a value that the shell cut at its spaces.
+  // The rest must not get lost in silence. The verbs that relay their line are not here: the
+  // program checks them.
+  static const std::map<std::string, std::size_t> kOperands = {
+    {"get", 1},      {"account", 1}, {"entry", 1}, {"put", 2},     {"del", 1},
+    {"give", 2},     {"rip", 1},     {"mint", 2},  {"seize", 3},   {"propose", 0},
+    {"transfer", 2}, {"approve", 1}, {"submit", 0}};
+  if (const auto it = kOperands.find(verb); it != kOperands.end() && op.size() > it->second)
+    return hyErr(verb + " takes at most " + std::to_string(it->second) + " operand(s) and got " +
+                 std::to_string(op.size()) + ". Put quotes around a value with spaces");
 
   const bool isWrite = verb == "put" || verb == "del" || verb == "give" || verb == "transfer" ||
                        verb == "rip" || verb == "mint" || verb == "seize" ||

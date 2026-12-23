@@ -225,6 +225,15 @@ static void readNumbersAsDecimal(CLI::App& app) {
     readNumbersAsDecimal(*sub);
 }
 
+// CLI11 reads a word such as [10,20] as a list. It takes the brackets off, and cuts the
+// word at its commas. In the form [[1100,,2200]] the word stays whole.
+static std::string wholeWord(std::string_view word) {
+  if (word.size() < 2 || word.front() != '[' || word.back() != ']') return std::string(word);
+  std::string out = "[[";
+  for (const char c : word.substr(1, word.size() - 2)) out.append(2, c);
+  return out + "]]";
+}
+
 // =============================================================================
 // ceshRun: one cesh command. main() (cesh_main.cpp) calls it once; cesh chat
 // calls it again for each command (cesh_run.h).
@@ -1075,6 +1084,7 @@ int ceshRun(int argc, char* argv[]) {
   std::vector<std::string> hyle_args;
   std::string hyle_source_arg = "/s/hylesolo.lua";
   std::vector<std::string> hyle_in_tokens;
+  std::string hyle_in_arg;   // CLI11 target
   std::string hyle_out_arg;
   bool hyle_hex_arg = false;
   uint64_t hyle_fund_arg = 0;
@@ -1094,10 +1104,12 @@ int ceshRun(int argc, char* argv[]) {
     "(mint/seize/propose/approve are validator-only)")->required();
   cmd_hyle->add_option("--source", hyle_source_arg,
                        "list: compute source path to enumerate (default /s/hylesolo.lua).");
-  cmd_hyle->add_option("--in", hyle_in_tokens,
+  cmd_hyle->add_option("--in", hyle_in_arg,
                        "put value / submit op bytes, repeatable and appended in order: text:S | "
                        "hex:XX | file:PATH | bare text. Carries binary or large content a value "
-                       "cannot be typed as.");
+                       "cannot be typed as.")
+    ->each([&](const std::string& s) { hyle_in_tokens.push_back(s); })
+    ->take_all();
   cmd_hyle->add_option("--out", hyle_out_arg,
                        "get: write the raw value bytes to this file (default: stdout).");
   cmd_hyle->add_flag("--hex", hyle_hex_arg, "get: print the value as a hex string.");
@@ -1131,7 +1143,11 @@ int ceshRun(int argc, char* argv[]) {
   try {
     if (argc <= 1)
       throw CLI::CallForHelp();
-    app.parse(argc, argv);
+    std::vector<std::string> words;
+    for (int i = 0; i < argc; ++i) words.push_back(wholeWord(argv[i]));
+    std::vector<const char*> args;
+    for (const std::string& w : words) args.push_back(w.c_str());
+    app.parse(argc, args.data());
   } catch (const CLI::RequiredError& e) {
     auto subs = app.get_subcommands();
     if (!subs.empty()) {

@@ -1641,6 +1641,16 @@ BOOST_AUTO_TEST_CASE(Think_SaysThatTheReplyIsCut) {
   BOOST_CHECK(!has(run(), "the reply is cut"));
 }
 
+// The model gets a word in brackets as the person typed it.
+BOOST_AUTO_TEST_CASE(Think_KeepsAWordInBrackets) {
+  backend->replies = {{"1 2 3", {}}};
+  const auto r = ces::e2e::runShell(ceshPrefix() + " think sort '[3, 1,2]' '[[1]]'", 60);
+  BOOST_CHECK_EQUAL(r.exitCode, 0);
+  std::lock_guard<std::mutex> lk(backend->mu);
+  BOOST_REQUIRE_EQUAL(backend->prompts.size(), 1u);
+  BOOST_CHECK_EQUAL(backend->prompts[0], "sort [3, 1,2] [[1]]");
+}
+
 // Ctrl+C ends a chat that waits for the user's next line. ceslib's SIGINT
 // handler only sets a flag, and a chat that waits in getline never reads it.
 // The chat's stdin is a pipe that stays open, so the chat waits. Its banner

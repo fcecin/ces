@@ -972,6 +972,20 @@ BOOST_FIXTURE_TEST_CASE(CeshClientDrivesTheChain, HyleFixture) {
   // Error paths.
   e2e::assertContains(e2e::runShell(base + "info").out, "instance pid", "a verb without a pid");
   e2e::assertContains(e2e::runShell(ph + "put novalue").out, "needs a value", "put without a value");
+  // A word too much is not dropped in silence: nothing is published.
+  {
+    const auto r = e2e::runShell(ph + "put motto hello world --wait");
+    BOOST_TEST(r.exitCode == 1);
+    e2e::assertContains(r.out, "at most 2 operand", "a value with spaces and no quotes");
+    e2e::assertContains(e2e::runShell(ph + "entry motto").out, "not_found", "nothing is there");
+  }
+  // A value in brackets goes out as the person typed it, also when its number is another
+  // word of the command.
+  for (const std::string value : {"[10, 20,30]", "[500]"}) {
+    e2e::assertContains(
+      e2e::runExpect(ph + "put scores '" + value + "' --fund 500 --wait").out, "applied", value);
+    BOOST_TEST(e2e::runExpect(ph + "get scores").out == value);
+  }
   e2e::assertContains(e2e::runShell(ph + "entry nonesuch").out, "not_found", "read a missing key");
   // An amount is digits only. Text after the first digits does not make a smaller amount.
   const std::string balanceBefore = e2e::runExpect(phq + "account " + dstHex).out;
