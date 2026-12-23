@@ -236,7 +236,8 @@ the amount screened).
 Execution economics: the run gets a free gas grant (`hookFreeGrant`,
 minimum-compute at live rates, debited from no one) with the hooked account
 as caller and allowance 0 (a hook cannot spend its account through the
-caller lane). A WATCH may `SYS_REFILL` additional gas, funded by the hooked
+caller lane). A transfer of a program pays the grant of the watch that it
+starts from the budget of the run. A WATCH may `SYS_REFILL` additional gas, funded by the hooked
 account, capped by the cell's ceiling (trailer for inline, content[32..40)
 for pointer). That gas stays in the account until the charge at the end of
 the run, so the hook cannot give it away. GATES run as PURE PREDICATES:

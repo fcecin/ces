@@ -743,6 +743,9 @@ public:
   { notImpl("readAccountAliasId"); }
   // A transfer to a key with no account makes one, and pays its rent.
   virtual bool     accountExists(const HashPrefix&) { return true; }
+  // The free gas of the watch that a transfer of `amount` to `dest` starts, or
+  // 0. The run pays it.
+  virtual uint64_t creditHookFee(const minx::Hash&, uint64_t) { return 0; }
   virtual bool     readAsset(const minx::Hash&, HashPrefix&, AssetData&,
                              uint16_t&, uint32_t&)
   { notImpl("readAsset"); }

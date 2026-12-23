@@ -2122,6 +2122,9 @@ private:
   // One quantity, so the grant a screen gets and the floor it must clear are
   // provably identical.
   uint64_t hookFreeGrant();
+  // True when a program's transfer of `amount` to `dest` starts a watch there.
+  // The run of that program pays the grant.
+  bool creditFiresWatch(const minx::Hash& dest, uint64_t amount);
   // Re-entrancy guard: a hook never fires from inside a hook. logicStrand_-only,
   // so a plain bool suffices.
   bool inHook_ = false;

@@ -285,7 +285,8 @@ the reply.
 
 A `transfer` or an `owner_transfer` to a key with no account makes the
 account. The budget then also pays three days of account rent, as a
-transfer on the wire does. For a `cross_transfer`, the budget always pays
+transfer on the wire does. When the transfer starts a watch of the
+destination, the budget pays the free gas of that watch. For a `cross_transfer`, the budget always pays
 one more transfer fee and three days of account rent, because the other
 server can take them from this server's account there.
 

@@ -1135,9 +1135,10 @@ bool CesVM::billCredits(uint64_t raw) {
   return true;
 }
 
-// Three days of rent, as on the wire, when a transfer to `dest` makes an account.
-static uint64_t newAccountRent(CesVMHost& host, const minx::Hash& dest) {
-  if (host.accountExists(getHashPrefix(dest))) return 0;
+// What a transfer to `dest` costs above its fee: three days of rent when it makes
+// an account, as on the wire, or the gas of the watch that it starts.
+static uint64_t creditCost(CesVMHost& host, const minx::Hash& dest, uint64_t amount) {
+  if (host.accountExists(getHashPrefix(dest))) return host.creditHookFee(dest, amount);
   return computePrepayCost(host.feeAccountRaw, host.accountRentMultBp, 3, 0);
 }
 
@@ -1225,10 +1226,10 @@ void CesVM::hostCall(CesVMHost& host) {
     // user's allowance. Halts the VM (CESVM_BUDGET) if budget is
     // insufficient — symmetric with how bill() handles gas exhaustion.
     if (!billCredits(host.feeTx)) return;
-    const uint64_t rent = newAccountRent(host, dest);
-    if (!billCredits(rent)) return;
+    const uint64_t cost = creditCost(host, dest, io_[5]);
+    if (!billCredits(cost)) return;
     S() = host.transfer(dest, io_[5]);
-    if (S() != CES_OK) giveBackRent(host, rent);
+    if (S() != CES_OK) giveBackRent(host, cost);
     break;
   }
 
@@ -1241,10 +1242,10 @@ void CesVM::hostCall(CesVMHost& host) {
     readIoBytes(io_[4], dest.data(), dest.size());
     if (term_) return;
     if (!billCredits(host.feeTx)) return;
-    const uint64_t rent = newAccountRent(host, dest);
-    if (!billCredits(rent)) return;
+    const uint64_t cost = creditCost(host, dest, io_[5]);
+    if (!billCredits(cost)) return;
     S() = host.ownerTransfer(dest, io_[5]);
-    if (S() != CES_OK) giveBackRent(host, rent);
+    if (S() != CES_OK) giveBackRent(host, cost);
     break;
   }
 

@@ -726,6 +726,10 @@ public:
     return CES_OK;
   }
 
+  uint64_t creditHookFee(const minx::Hash& dest, uint64_t amount) override {
+    return server_.creditFiresWatch(dest, amount) ? server_.hookFreeGrant() : 0;
+  }
+
   uint8_t deposit(uint64_t amount) override {
     if (uint8_t rc = checkCredit(programOwnerPrefix_, amount); rc != CES_OK) return rc;
     auto ownerIt = server_.accounts_->find(programOwnerPrefix_);
@@ -4750,13 +4754,10 @@ CesServer::VmRunResult CesServer::executeVmRun(const VmRunRequest& req) {
     newL2Calls.push_back(std::make_shared<PendingL2Call>(std::move(p)));
   };
   // A program's SYS_TRANSFER to a hooked account: record it to fire the dest's
-  // WATCH after this run commits (XFER_VM). Skip while inside a hook (no
-  // cascades) and skip un-hooked dests cheaply (aliasId == 0). Counterparty is
-  // this run's caller (the account whose program moved the credit).
+  // WATCH after this run commits (XFER_VM). Counterparty is this run's caller
+  // (the account whose program moved the credit).
   setup.creditHookFn = [&](const minx::Hash& dest, uint64_t amount) {
-    if (inHook_ || amount < hookFreeGrant()) return;   // inbound dust floor
-    auto it = accounts_->find(Account::getMapKey(dest));
-    if (it != accounts_->end() && it->second.getAliasId() != 0)
+    if (creditFiresWatch(dest, amount))
       deferredHooks.push_back({dest, req.callerKey, amount});
   };
   // SYS_SCHEDULE: enqueue synchronously (so the program sees the real
@@ -4994,6 +4995,14 @@ uint64_t CesServer::hookFreeGrant() {
   uint64_t fq = discountFee(FeeKind::Query, cfg_.feeQuery);
   return CESVM_HOOK_GRANT_OPS * CESVM_COST_PER_OP * gasMult +
          CESVM_HOOK_GRANT_READS * (CESVM_COST_PER_SYSCALL * gasMult + fq);
+}
+
+bool CesServer::creditFiresWatch(const minx::Hash& dest, uint64_t amount) {
+  if (inHook_ || amount < hookFreeGrant()) return false;   // inbound dust floor
+  auto it = accounts_->find(Account::getMapKey(dest));
+  if (it == accounts_->end() || it->second.getAliasId() == 0) return false;
+  auto al = aliases_.get(it->second.getAliasId());
+  return al.exists() && aliasOpIsWatch(al.getOp());
 }
 
 // ----------------------------------------------------------------------------

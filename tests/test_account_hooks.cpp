@@ -495,6 +495,39 @@ BOOST_AUTO_TEST_CASE(ProgramTransferFiresWatch) {
   BOOST_CHECK_LT(after, before + 1'000'000);  // XFER_VM watch fired and charged
 }
 
+// The run of a program pays the free gas of each watch that it starts. An alias
+// that is no watch costs nothing.
+BOOST_AUTO_TEST_CASE(ProgramPaysTheGrantOfTheWatchesItStarts) {
+  const HashPrefix sendPfx = Account::getMapKey(send.getPublicKeyAsHash());
+  minx::Hash progId;
+  progId.fill(0x6B);
+  VmProgram pgm;
+  Region dest = pgm.allocHash();
+  pgm.copyFromInput(dest, 0);
+  for (int i = 0; i < 10; ++i) pgm.sysTransfer({dest, Imm(kAbove)});
+  pgm.term();
+  BOOST_REQUIRE_EQUAL(
+      server->createAsset(send.getPublicKeyAsHash(), sendPfx, progId,
+                          pgm.buildBootBlock(), /*days=*/2, 0),
+      static_cast<int>(CES_OK));
+  server->_drainLogic();
+
+  const minx::Hash to = recv.getPublicKeyAsHash();
+  auto costOfRun = [&] {
+    const int64_t before = bal(send);
+    BOOST_REQUIRE(server->_executeScheduledRunSync(
+        sendPfx, progId, 1'000'000'000, std::numeric_limits<uint64_t>::max(),
+        ces::Bytes(to.begin(), to.end())));
+    server->_drainLogic();
+    return before - bal(send) - 10 * static_cast<int64_t>(kAbove);
+  };
+  const int64_t plain = costOfRun();
+  installGate(gateAccept(), ALIAS_OP_HOOK_GATE);
+  BOOST_CHECK_EQUAL(costOfRun(), plain);
+  installHookOn(recv, gateAccept(), ALIAS_OP_HOOK_WATCH, 0, 0x5B);   // it ends at once
+  BOOST_CHECK_EQUAL(costOfRun() - plain, 10 * 36'000);   // the grant at the full price
+}
+
 // Only a signed request moves the nonce of an account. The gas of a hook and the
 // budget of a scheduled run do not, so a request that is on its way stays good.
 BOOST_AUTO_TEST_CASE(HookGasAndScheduledRunKeepTheNonce) {
