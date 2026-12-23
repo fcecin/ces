@@ -21,6 +21,7 @@
 #include <QStatusBar>
 #include <QPlainTextEdit>
 #include <QDateTime>
+#include <QDeadlineTimer>
 #include <QStandardPaths>
 #include <QDir>
 #include <QFile>
@@ -54,6 +55,7 @@
 #include <QFrame>
 #include <QLineEdit>
 
+#include <cstdlib>
 #include <iostream>
 #include <filesystem>
 #include <atomic>
@@ -1469,6 +1471,15 @@ public:
     stopAllWorkers();
   }
 
+  void stopAllWorkers() {
+    wantMining_ = false;
+    if (worker_) {
+      worker_->requestStop();
+      worker_->wait(cesqt_timing::kWorkerJoinTimeoutMs);
+      worker_ = nullptr;
+    }
+  }
+
 public slots:
   void refreshKeyList() {
     keyCombo_->blockSignals(true);
@@ -1686,15 +1697,6 @@ private:
     connect(worker_, &QThread::finished,
       worker_, &QObject::deleteLater);
     worker_->start();
-  }
-
-  void stopAllWorkers() {
-    wantMining_ = false;
-    if (worker_) {
-      worker_->requestStop();
-      worker_->wait(cesqt_timing::kWorkerJoinTimeoutMs);
-      worker_ = nullptr;
-    }
   }
 };
 
@@ -4415,6 +4417,19 @@ public:
 
   void setTrayIcon(QSystemTrayIcon* icon) { trayIcon_ = icon; }
 
+  // Ends the requests that still run, because Qt aborts the program when it deletes
+  // a thread that runs. The flag ends each wait of a client. False when a thread is
+  // still there, for example in the lookup of a name.
+  bool endWorkers() {
+    hide();
+    ces::internal::g_interrupted = 1;
+    miningWidget_->stopAllWorkers();
+    const QDeadlineTimer end(cesqt_timing::kWorkerJoinTimeoutMs);
+    for (auto* t : findChildren<QThread*>())
+      if (!t->wait(end)) return false;
+    return true;
+  }
+
 protected:
   void closeEvent(QCloseEvent* e) override {
     // Hide only when a tray is there to come back from. isVisible() is true
@@ -4805,7 +4820,12 @@ int main(int argc, char* argv[]) {
 
   window.show();
 
-  return app.exec();
+  const int rc = app.exec();
+  if (!window.endWorkers()) {
+    lockFile.unlock();
+    std::_Exit(rc);   // the wallet and the settings are saved at each change
+  }
+  return rc;
 }
 
 #include "main.moc"

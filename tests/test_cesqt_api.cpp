@@ -12,6 +12,7 @@
 #include <boost/asio/executor_work_guard.hpp>
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/ip/tcp.hpp>
+#include <boost/asio/ip/udp.hpp>
 #include <boost/asio/write.hpp>
 
 #include <array>
@@ -675,6 +676,25 @@ BOOST_AUTO_TEST_CASE(ANewSiteGetsItsFirstCredit) {
   BOOST_TEST(resp.find("pong") != std::string::npos);
   server->_drainLogic();
   BOOST_CHECK_EQUAL(before - server->_balanceOf(fundedKey.getPublicKeyAsHash()), 100'000'000);
+}
+
+// The program ends in order while a request still waits for its answer.
+BOOST_AUTO_TEST_CASE(AnEndDuringARequestIsNoCrash) {
+  namespace ip = boost::asio::ip;
+  boost::asio::io_context io;
+  // A server that takes each question and says nothing.
+  ip::udp::socket silent(io, ip::udp::endpoint(ip::address_v4::loopback(), 0));
+  const fs::path dir = tempDir / "quit";
+  fs::create_directories(dir);
+  std::ofstream((dir / "wallet").string()) << "00" << originKey.getPrivateKeyHexStr() << "\n";
+  std::ofstream((dir / "config.json").string())
+    << "{\"currentServer\":\"127.0.0.1:" << silent.local_endpoint().port() << "\"}";
+  ChildProcess gui("env QT_QPA_PLATFORM=offscreen " + cesqtBin + " --datadir " + dir.string() +
+                     " --rpcport " + std::to_string(rpcPort + 4000) + " --no-daemon",
+                   (tempDir / "quit.log").string());
+  BOOST_REQUIRE(waitUntil([&] { return silent.available() > 0; }));
+  BOOST_CHECK(gui.stop());
+  BOOST_CHECK_MESSAGE(gui.output().find("SIGABRT") == std::string::npos, gui.output());
 }
 
 BOOST_AUTO_TEST_SUITE_END()
