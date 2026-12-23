@@ -265,6 +265,7 @@ update of the asset (`cesh asset update`).
 | `write_alias(id, off, len, src)` | patch bytes into an alias as the run's programOwner principal |
 | `load_code_alias(id)` | append an alias's inline code area to the code space; yields the code offset |
 | `schedule_alias(id, budget, allowance, in_ptr, in_len, time_us)` | future run of an alias's inline program |
+| `l2_call(service, value, blob, blob_len, followup, budget, tag)` | paid call into a service, for example `builtin:compute`; `service` points to the first 8 bytes of the SHA-256 of its name, `followup` to the 32-byte key of a program that runs with the result (all zeros for none); allowance-bound |
 
 Each builtin dispatches with abort-on-error semantics: a failing
 syscall halts the run (`CESVM_ABORT`) and rolls back. Each also has a
@@ -281,7 +282,7 @@ one more transfer fee and three days of account rent, because the other
 server can take them from this server's account there.
 
 Spending syscalls (`transfer`, `deposit`, `buy_asset`,
-`cross_transfer`) draw from the caller's account and are capped by the
+`cross_transfer`, `l2_call`) draw from the caller's account and are capped by the
 run's allowance; `withdraw` and `owner_transfer` draw from the program
 owner's account, who consented by deploying the code.
 
@@ -304,6 +305,7 @@ owner's account, who consented by deploying the code.
 | `PRICE_UNIT` | const | 100000000 (8-decimal credit unit) |
 | `invoke_kind` | read-only | which event invoked this run (see below) |
 | `INVOKE_DIRECT`, `INVOKE_SCHEDULED` | const | direct `CES_RUN_ASSET` / scheduled run |
+| `INVOKE_L2_RETURN` | const | the followup run of an `l2_call` |
 | `INVOKE_XFER_IN`, `INVOKE_XFER_OUT`, `INVOKE_XFER_VM` | const | account-hook transfer events |
 | `INVOKE_SETTLE_IN`, `INVOKE_SETTLE_OUT` | const | account-hook cross-transfer events |
 

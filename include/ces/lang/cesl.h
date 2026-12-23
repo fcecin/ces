@@ -70,6 +70,7 @@
  *   refill(n) read_alias(id, off, len, dest)
  *   write_alias(id, off, len, src) load_code_alias(id)
  *   schedule_alias(id, budget, allowance, in_ptr, in_len, time_us)
+ *   l2_call(service, value, blob, blob_len, followup, budget, tag)
  * Each also has a try_ variant (try_transfer, ...) that dispatches via
  * hostv and yields S (the CES error code) instead of aborting.
  *

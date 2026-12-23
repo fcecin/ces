@@ -339,7 +339,7 @@ BOOST_AUTO_TEST_CASE(AllSyscallsCompile) {
       "rpc(0,0,0,0,0,0,0)", "owner_transfer(0,0)", "deposit(0)", "withdraw(0)",
       "update_asset_meta(0,0,0)", "refill(0)",
       "read_alias(0,0,0,0)", "write_alias(0,0,0,0)", "load_code_alias(0)",
-      "schedule_alias(0,0,0,0,0,0)",
+      "schedule_alias(0,0,0,0,0,0)", "l2_call(0,0,0,0,0,0,0)",
   };
   for (const char* c : calls) {
     std::string src = std::string(c) + "; return 0;";
@@ -349,6 +349,28 @@ BOOST_AUTO_TEST_CASE(AllSyscallsCompile) {
   // Wrong arity is a compile error.
   BOOST_CHECK_THROW(ceslCompile("refill(0,0); return 0;"), CeslError);
   BOOST_CHECK_THROW(ceslCompile("transfer(0); return 0;"), CeslError);
+}
+
+// A program can make a paid call to a service, and knows the run that comes back.
+BOOST_AUTO_TEST_CASE(PaidCallToAService) {
+  struct CallHost : CesVMHost {
+    uint64_t value = 0;
+    uint32_t tag = 0;
+    uint8_t l2call(const uint8_t*, uint64_t v, const uint8_t*, std::size_t, const minx::Hash&,
+                   uint64_t, uint32_t t) override {
+      value = v;
+      tag = t;
+      return CES_OK;
+    }
+  } host;
+  auto r = runSrc("let a[8]; l2_call(a, 500, a, 8, a, 1000, 7); return invoke_kind == INVOKE_L2_RETURN;",
+                  host);
+  BOOST_CHECK_EQUAL(r.error, static_cast<uint64_t>(CESVM_OK));
+  BOOST_CHECK_EQUAL(r.outU64(), 0u);
+  BOOST_CHECK_EQUAL(host.value, 500u);
+  BOOST_CHECK_EQUAL(host.tag, 7u);
+  host.invokeKind = INVOKE_L2_RETURN;
+  BOOST_CHECK_EQUAL(runSrc("return invoke_kind == INVOKE_L2_RETURN;", host).outU64(), 1u);
 }
 
 // The refill syscall grows the run's gas budget and yields the granted amount.

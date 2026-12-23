@@ -75,6 +75,7 @@ const std::unordered_map<std::string, uint64_t>& syscallTable() {
     {"READ_ALIAS", SYS_READ_ALIAS}, {"WRITE_ALIAS", SYS_WRITE_ALIAS},
     {"LOAD_CODE_ALIAS", SYS_LOAD_CODE_ALIAS},
     {"SCHEDULE_ALIAS", SYS_SCHEDULE_ALIAS},
+    {"L2_CALL", SYS_L2_CALL},
   };
   return t;
 }

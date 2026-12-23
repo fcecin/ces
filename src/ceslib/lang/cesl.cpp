@@ -64,6 +64,7 @@ const std::unordered_map<std::string, SysCall>& sysTable() {
     {"write_alias",          {SYS_WRITE_ALIAS, 4}},
     {"load_code_alias",      {SYS_LOAD_CODE_ALIAS, 1, true}},
     {"schedule_alias",       {SYS_SCHEDULE_ALIAS, 6}},
+    {"l2_call",              {SYS_L2_CALL, 7}},
   };
   return t;
 }
@@ -344,6 +345,7 @@ private:
     g["invoke_kind"]      = {Sym::RoVar, CESVM_IO_INVOKE_KIND, 0, 0};
     g["INVOKE_DIRECT"]     = {Sym::Const, 0, 0, INVOKE_DIRECT};
     g["INVOKE_SCHEDULED"]  = {Sym::Const, 0, 0, INVOKE_SCHEDULED};
+    g["INVOKE_L2_RETURN"]  = {Sym::Const, 0, 0, INVOKE_L2_RETURN};
     g["INVOKE_XFER_IN"]    = {Sym::Const, 0, 0, INVOKE_HOOK_XFER_IN};
     g["INVOKE_XFER_OUT"]   = {Sym::Const, 0, 0, INVOKE_HOOK_XFER_OUT};
     g["INVOKE_XFER_VM"]    = {Sym::Const, 0, 0, INVOKE_HOOK_XFER_VM};

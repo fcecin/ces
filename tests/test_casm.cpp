@@ -161,6 +161,7 @@ BOOST_AUTO_TEST_CASE(AliasSyscallNames) {
   BOOST_CHECK_NO_THROW(
     casmAssemble("hostv SCHEDULE_ALIAS, 0, 0, 0, 0, 0, 0\nterm\n"));
   BOOST_CHECK_NO_THROW(casmAssemble("hostv REFILL, 0\nterm\n"));
+  BOOST_CHECK_NO_THROW(casmAssemble("hostv L2_CALL, 0, 0, 0, 0, 0, 0, 0\nterm\n"));
 }
 
 BOOST_AUTO_TEST_CASE(ErrorsCarryLineNumbers) {
