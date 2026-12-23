@@ -107,6 +107,31 @@ BOOST_AUTO_TEST_CASE(VerifiedAddressStickyAgainstInboundPoW) {
   BOOST_CHECK(!entry().second);
 }
 
+// The IP address of a peer's host name is the same place, until the peer gets another
+// address. Then it is a claim like each other one, and the last claim wins.
+BOOST_AUTO_TEST_CASE(AChangedAddressForgetsTheOldPlace) {
+  bfs::path dir = makeUniqueTempDir("ces_peer_oldplace");
+  minx::Hash priv; priv.fill(0xDC);
+  auto srv = std::make_unique<CesServer>(makePeeringConfig(dir, priv));
+  minx::Hash key; key.fill(0x71);
+  srv->_testAddPeerWithRpc(key, "peer.example:5000",
+                           boost::asio::ip::make_address("10.0.0.7"), 0);
+  const auto entry = [&] { return srv->_peerSnapshot().at(0); };
+
+  srv->_upsertPeerForTest(key, "10.0.0.7:5000", 100);
+  BOOST_CHECK_EQUAL(entry().declaredAddress, "peer.example:5000");
+
+  srv->_upsertPeerForTest(key, "evil.example:5000", 100);
+  BOOST_CHECK_EQUAL(entry().declaredAddress, "evil.example:5000");
+  BOOST_CHECK_EQUAL(entry().resolvedIP, "");   // nobody looked there yet
+
+  srv->_upsertPeerForTest(key, "10.0.0.7:5000", 100);
+  BOOST_CHECK_EQUAL(entry().declaredAddress, "10.0.0.7:5000");
+  srv.reset();
+  boost::system::error_code ec;
+  bfs::remove_all(dir, ec);
+}
+
 BOOST_AUTO_TEST_CASE(AutomatedBilateralPeering) {
   blog::init();
   blog::set_level(blog::info);

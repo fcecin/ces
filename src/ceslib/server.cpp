@@ -7533,6 +7533,7 @@ void CesServer::upsertPeer(const minx::Hash& ckey, const std::string& address,
         p.verified = false;
         p.reachable = false;
         p.lastCheckTime = 0;
+        p.resolvedIP = boost::asio::ip::address();   // it belongs to the old address
       }
       p.totalInboundPoW += inboundCredit;
       if (payback) p.inboundPayback += inboundCredit;
