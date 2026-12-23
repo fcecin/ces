@@ -2925,6 +2925,7 @@ public slots:
 
 signals:
   void statusMessage(const QString& msg, int timeout);
+  void creditsSpent();
 
 private slots:
   void onAssetSelected(int index) {
@@ -3203,6 +3204,7 @@ private:
         if (ok) {
           setStatus(successMsg + "!", "#4ec9b0");
           log(successMsg);
+          emit creditsSpent();
           // Auto-query to refresh cached data
           if (idx >= 0 && idx < config_.trackedAssets.size() &&
               assetCombo_->currentIndex() == idx) {
@@ -4100,8 +4102,7 @@ public:
             accountIndex == accountWidget_->selectedAccountIndex()) {
           accountWidget_->setBalance(newBalance);
         }
-        // Trigger wallet refresh to update aggregate
-        walletWidget_->queryAllFull();
+        refreshBalances();
       });
 
     // Create Asset tab
@@ -4115,6 +4116,7 @@ public:
     connect(createAssetWidget_, &CreateAssetWidget::assetCreated,
       this, [this](const QString&, const QString&) {
         assetsWidget_->refreshAssetList();
+        refreshBalances();
       });
 
     // Assets tab
@@ -4123,6 +4125,8 @@ public:
       this, [this](const QString& msg, int timeout) {
         statusBar()->showMessage(msg, timeout);
       });
+    connect(assetsWidget_, &AssetsWidget::creditsSpent,
+      this, &MainWindow::refreshBalances);
 
     // Marketplace tab
     marketplaceWidget_ = new MarketplaceWidget(*keyManager_, config_, console_);
@@ -4136,6 +4140,7 @@ public:
     connect(marketplaceWidget_, &MarketplaceWidget::assetBought,
       this, [this](const QString&, const QString&) {
         assetsWidget_->refreshAssetList();
+        refreshBalances();
       });
 
     // Server manager tab
@@ -4658,6 +4663,7 @@ void ConsoleWidget::execCommand(const QString& cmd) {
       appendError("Transfer failed (connection error).");
     } else if (r->rc == 0) {
       appendCmd(QString("Sent! New balance: %1").arg(formatAmount(r->newBalance)));
+      app_->refreshBalances();
       // Update transfer history
       app_->config().pushTransferDest(destHex);
     } else if (r->rc == ces::CES_ERROR_TIMEOUT) {

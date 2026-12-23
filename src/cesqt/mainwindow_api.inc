@@ -45,7 +45,6 @@ QString currentServer() const { return config_.currentServer; }
 int selectedAccount() const {
   return accountWidget_->selectedAccountIndex();
 }
-void querySelectedAccount() { accountWidget_->querySelected(); }
 AccountWidget* accountWidget() { return accountWidget_; }
 
 struct BalanceResult { int64_t balance = 0; };
@@ -82,7 +81,12 @@ std::optional<BalanceResult> queryAccountSync(int idx) {
 }
 
 // -- Wallet aggregate --
-void refreshWalletBalance() { walletWidget_->queryAllFull(); }
+// Credits were spent: ask for the selected account and for all accounts. The
+// Transfer page follows the answer of the second one.
+void refreshBalances() {
+  accountWidget_->querySelected();
+  walletWidget_->queryAllFull();
+}
 
 struct WalletAccountInfo { int index; QString pubKey; QString fullPubKey;
                            int64_t balance; bool exists; };
