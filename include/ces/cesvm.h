@@ -42,7 +42,7 @@
  *   0  NOP                  S=ok
  *   1  READ_ACCOUNT         io[4]=prefix_ptr → R=balance, io[5]=nonce, io[6]=aliasId (0 = none), S=ok
  *   2  TRANSFER             io[4]=dest_key_ptr, io[5]=amount → S=error_code
- *   3  READ_ASSET           io[4]=key_ptr, io[5]=owner_out, io[6]=content_out → io[7]=balance (raw u16: bits 0..12 days, bit 13 immut, bit 14 aowned, bit 15 priv), io[8]=price, S=ok/ASSET_NOT_FOUND
+ *   3  READ_ASSET           io[4]=key_ptr, io[5]=owner_out, io[6]=content_out → io[7]=balance (raw u16: bits 0..11 days, bit 12 owner-pays, bit 13 immut, bit 14 aowned, bit 15 priv), io[8]=price, S=ok/ASSET_NOT_FOUND
  *   4  CREATE_ASSET_RANDOM  io[4]=content_ptr, io[5]=days, io[6]=key_out_ptr → S=ok
  *   5  UPDATE_ASSET         io[4]=key_ptr, io[5]=content_ptr → S=error_code
  *   6  FUND_ASSET           io[4]=key_ptr, io[5]=days → S=error_code
@@ -412,8 +412,9 @@ enum CesVMSyscall : uint64_t {
 // local/account_hooks_design.md.
 enum CesVMInvoke : uint64_t {
   INVOKE_DIRECT        = 0,   // CES_RUN_ASSET (also the zero-init default).
-  INVOKE_SCHEDULED     = 1,   // SYS_SCHEDULE fire.
-  INVOKE_AUTOEXEC      = 2,   // boot autoexec.
+  INVOKE_SCHEDULED     = 1,   // SYS_SCHEDULE, a CES_RUN_ASSET for later, a boot
+                              // autoexec, the followup of a SYS_RPC.
+  INVOKE_AUTOEXEC      = 2,   // reserved: no run has this kind.
   INVOKE_DIRECT_ALIAS  = 3,   // CES_RUN_ALIAS (public inline-program run).
   INVOKE_SCHEDULED_ALIAS = 4, // SYS_SCHEDULE_ALIAS fire.
   INVOKE_L2_RETURN     = 5,   // SYS_L2_CALL resolution (delivered / refunded).
@@ -656,7 +657,7 @@ static constexpr uint64_t CESVM_IO_BUDGET_REMAINING = 1021;
 // execute() preloads it from host.invokeKind. Zero-init means INVOKE_DIRECT,
 // so a program that never reads this cell behaves exactly as before. Programs
 // that do read it dispatch on how they were invoked (direct call, scheduled,
-// autoexec, account hook). See CesVMInvoke.
+// account hook). See CesVMInvoke.
 static constexpr uint64_t CESVM_IO_INVOKE_KIND = 1022;
 // The run's programOwner principal (8-byte account prefix; all-zero = no
 // principal). Informational copy for the program; authorization always reads

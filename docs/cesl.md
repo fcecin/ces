@@ -38,10 +38,11 @@ A cesl program is bytecode stored in an asset. Anyone who can sign a
 
 The program runs on the server's logic strand, serialized with all
 other ledger operations. Every mutation it makes goes through an undo
-log: if the program crashes (overflow, failed require, out of gas,
-segfault), everything rolls back and the caller pays gas used plus a
-crash fee. If it terminates normally, mutations commit and up to 1024
-bytes of **output** return to the caller.
+log: if the program crashes (overflow, out of gas, segfault),
+everything rolls back and the caller pays gas used plus a crash fee. A
+failed `require`, an `abort()` or a failing syscall also rolls everything
+back, and costs only the gas used. If the program terminates normally,
+mutations commit and up to 1024 bytes of **output** return to the caller.
 
 A message of `send_client` is not a mutation. It leaves the server at
 once, and a run that fails later cannot take it back. To tell the caller
@@ -250,7 +251,7 @@ update of the asset (`cesh asset update`).
 | `deposit(amt)` | caller -> program owner; allowance-bound |
 | `withdraw(amt)` | program owner -> caller |
 | `owner_transfer(dest, amt)` | program owner pays |
-| `read_asset(key, owner_out, content_out)` | balance/price land in `arg3`/io[8] |
+| `read_asset(key, owner_out, content_out)` | balance/price land in `arg3`/io[8]; the days are `arg3 & 0xFFF`, and the bits above are flags |
 | `create_asset(key, content, days)` | |
 | `create_asset_random(content, days, key_out)` | |
 | `create_asset_range(count, days, key_out)` | atomic N account-owned cells at a random prefix; cell 0 holds `count` |
@@ -366,9 +367,20 @@ Read `invoke_kind` to see which event fired, and the event descriptor from the
 | `input[4]` | amount |
 | `input[5]` | this account's balance at fire time (pre for a gate, post for a watch) |
 
-A run that is not a hook reads `invoke_kind == INVOKE_DIRECT`. An inbound
-transfer worth less than the cost of screening it fires no hook at all (the
-dust floor). Examples: `lang/examples/hook_gate.cesl`, `hook_watch.cesl`.
+Compare `invoke_kind` with the event that you want, as in `invoke_kind ==
+INVOKE_XFER_IN`. `invoke_kind != INVOKE_DIRECT` does not mean that a transfer
+happened. A run that is no hook can also be `INVOKE_SCHEDULED` (a run for a
+later time), `INVOKE_L2_RETURN` or `INVOKE_RPC_RETURN` (section 9), 3 (a run of
+an alias) or 4 (a scheduled run of an alias). Anyone can start such a run, and make its `input`
+look like an event.
+
+The event is about the account in `caller_key`. Any account can use an immutable
+program as its own hook. So a program that books payments must also compare
+`caller_key` with the account that gets them.
+
+An inbound transfer worth less than the cost of screening it fires no hook at
+all (the dust floor). Examples: `lang/examples/hook_gate.cesl`,
+`hook_watch.cesl`.
 
 Some payments fire no hook, and a gate does not see each transfer. The list is
 in `docs/aliases.md`, section 4.3.
@@ -385,9 +397,9 @@ for syscalls, signature checks, and per-cell/per-byte work; see the
 `CESVM_COST_*` constants in `cesvm.h`), multiplied by the server's gas
 multiplier and drawn from the prepaid budget. Ledger-mutating syscalls
 additionally bill the protocol fee of the equivalent wire op (feeTx,
-feeAsset rent, feeQuery). Unused budget is refunded; a crashed run
-forfeits a crash fee. Code size is money twice: bytes occupy asset
-space (rent) and ops burn gas every run.
+feeAsset rent, feeQuery). Unused budget is refunded; a run that crashes
+forfeits a crash fee, and a run that aborts does not. Code size is money
+twice: bytes occupy asset space (rent) and ops burn gas every run.
 
 ## 12. Deployment
 
@@ -476,8 +488,8 @@ wrong).
 A run ends in one of the `CesVMError` codes (`cesvm.h`): `0` OK,
 `OVERFLOW` (checked arithmetic wrapped), `ABORT` (require/abort/failed
 syscall), `DIVZERO`, `BUDGET` (out of gas), `SEGFAULT` (bad address,
-stack over/underflow), `OPLIMIT`, and friends. Anything nonzero rolled
-back. Compile-time errors from cesc carry `line N:` positions.
+stack overflow), `UNDERFLOW` (pop of an empty stack), and friends. Anything
+nonzero rolled back. Compile-time errors from cesc carry `line N:` positions.
 
 ## 15. Limits
 

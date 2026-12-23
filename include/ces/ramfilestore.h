@@ -221,7 +221,9 @@ uint8_t ramfileWrite(CesClient& client, const std::vector<minx::Hash>& keys,
 uint8_t ramfileRehash(CesClient& client, const minx::Hash& headKey);
 
 /**
- * Resize a file. Truncate if shorter, zero-extend if longer, nop if same.
+ * Resize a file. Truncate if shorter, extend if longer, nop if same. New chunks
+ * are zeros. A shrink keeps the old bytes in the chunks, and they come back when
+ * the file grows again.
  * Requires scan file keys. Updates keys vector (may grow on extend; never
  * shrinks — truncated chunks stay linked as reusable capacity).
  * Zeroes head hash (dirty).
