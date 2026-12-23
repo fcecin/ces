@@ -84,6 +84,7 @@ struct LuaConnCtx : std::enable_shared_from_this<LuaConnCtx> {
   std::deque<std::shared_ptr<ces::Bytes>> writeQueue;
   bool writing = false;
   bool closeAfterWrites = false;
+  bool aborted = false;   // the program did not end it
   std::size_t waiting = 0;   // sent to the program and not taken yet
   std::size_t unread = 0;    // in writeQueue
   bool readPaused = false;   // no read is armed (see kMaxWaitingBytes)
@@ -114,7 +115,9 @@ void LuaHandler::teardownConn(std::shared_ptr<LuaConnCtx> ctx, uint8_t reason,
   }
   // Graceful close so the user's dial sees a clean EOF instead of idle GC.
   if (ctx->stream) {
-    ctx->stream->shutdown(kRudpStreamCloseTimeout);
+    ctx->stream->shutdown(kRudpStreamCloseTimeout,
+                          ctx->aborted ? minx::Rudp::CloseReason::ABORTED
+                                       : minx::Rudp::CloseReason::APPLICATION);
     ctx->stream.reset();
   }
 }
@@ -509,7 +512,7 @@ void LuaHandler::stop() {
     ctx->closed = true;
     dropQueue(*ctx);
     if (ctx->stream) {
-      ctx->stream->shutdown(kRudpStreamCloseTimeout);
+      ctx->stream->shutdown(kRudpStreamCloseTimeout, minx::Rudp::CloseReason::ABORTED);
       ctx->stream.reset();
     }
   }
@@ -559,7 +562,7 @@ bool LuaHandler::dropSlowestReader() {
   // A graceful close waits for the write in flight, and that one never ends.
   auto stream = worst->stream;
   teardownConn(worst, kCloseReasonInternal, /*notifyChild=*/true);
-  if (stream) stream->close();
+  if (stream) stream->close(minx::Rudp::CloseReason::ABORTED);
   return true;
 }
 
@@ -571,7 +574,7 @@ void LuaHandler::handleConnClose(uint64_t pid, uint64_t connId) {
   kickConnWrite(it->second);
 }
 
-void LuaHandler::onInstanceDying(uint64_t pid) {
+void LuaHandler::onInstanceDying(uint64_t pid, bool clean) {
   // The program is gone, so each connection routed to it ends, after the bytes
   // that the program wrote before. closeAfterWrites keeps the end from the child.
   // kickConnWrite can take a connection out of conns_, so collect them first.
@@ -579,6 +582,7 @@ void LuaHandler::onInstanceDying(uint64_t pid) {
   for (const auto& [key, ctx] : conns_)
     if (key.first == pid) ending.push_back(ctx);
   for (const auto& ctx : ending) {
+    if (!ctx->closeAfterWrites) ctx->aborted = !clean;
     ctx->closeAfterWrites = true;
     kickConnWrite(ctx);
   }

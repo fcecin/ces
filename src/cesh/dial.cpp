@@ -185,7 +185,7 @@ bool resolvePeer(const std::string& host, uint16_t port,
   return true;
 }
 
-// The exit code for the end of the channel. eof is a close of the other side.
+// The exit code for the end of the channel. eof is a clean close of the other side.
 // After any other end, the output can be a part of the answer.
 int exitCodeForEnd(const boost::system::error_code& ec,
                    const minx::RudpStream& stream) {
@@ -193,7 +193,7 @@ int exitCodeForEnd(const boost::system::error_code& ec,
   std::cerr << "Error: the program did not close the connection. "
             << (stream.getCloseReason() == minx::Rudp::CloseReason::IDLE
                   ? "Nothing came from the server for a minute.\n"
-                  : "The server lost it, for example in a restart.\n");
+                  : "The program ended, or the server dropped the connection.\n");
   return 1;
 }
 

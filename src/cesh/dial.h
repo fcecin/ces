@@ -13,7 +13,8 @@
 // Exit codes:
 //   0  clean (peer closed, or stdin EOF then peer closed)
 //   1  generic / unknown error, stdout is gone, or the channel ended with no
-//      close of the peer (nothing came for 60 s, or the server restarted)
+//      clean close (nothing came for 60 s, the program failed, or the server
+//      restarted)
 //   2  CES_ERROR_COMPUTE_INSTANCE_NOT_FOUND on ATTACH
 //   3  CES_ERROR_NOT_LISTENING on ATTACH
 //   4  bind handshake failure (network / sig / NACK)

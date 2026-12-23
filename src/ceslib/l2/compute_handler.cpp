@@ -183,6 +183,7 @@ constexpr uint8_t kIpcTagNetUsage     = 0x15;  // child -> server (channel usage
 constexpr uint8_t kIpcTagDirectConns  = 0x23;  // child -> server ([u32 open dials into the program])
 constexpr uint8_t kIpcTagDirectOpen   = 0x24;  // child -> server ([32B key] of a new dial into the program)
 constexpr uint8_t kIpcTagNetUnpaid    = 0x25;  // server -> child ([8B payer]: end its dials)
+constexpr uint8_t kIpcTagEnded        = 0x26;  // child -> server (the program ended by itself)
 
 // Extension contract (must match cesluajitd TAG_EXT_*).
 constexpr uint8_t kIpcTagExtRegister    = 0x0d;  // child → server
@@ -540,6 +541,7 @@ struct Instance : std::enable_shared_from_this<Instance> {
   // The child closed its end. Nothing goes out any more, and the reader takes
   // what the child wrote before.
   bool writeEnded = false;
+  bool endedByItself = false;   // ces.exit(), or the end of the main chunk
   // Inbound-frame read state.
   std::array<uint8_t, 4> rxLenBuf{};
   ces::Bytes rxBodyBuf;
@@ -1087,7 +1089,7 @@ void killByPid(ComputeHandler& H, uint64_t pid) {
   // still find it (and so the bytes-and-onClosed cascade fires
   // while the supervisor is still in a coherent state).
   if (CesServer* sv = H.server_; sv && sv->luaHandler())
-    sv->luaHandler()->onInstanceDying(pid);
+    sv->luaHandler()->onInstanceDying(pid, inst->endedByItself);
   if (inst->worker) {
     auto w = inst->worker;
     w->isolates.erase(pid);
@@ -1831,6 +1833,10 @@ void handleChildFrame(std::shared_ptr<Instance> inst) {
     const char* msg = reinterpret_cast<const char*>(body.data() + kIpcHdr + 1);
     inst->lastLog.assign("[host] ").append(msg, mlen);  // host-side death diagnostic
     emitHostLog(inst->pid, inst->sourceName, level, msg, mlen);
+    return;
+  }
+  if (tag == kIpcTagEnded) {
+    if (!inst->worker) inst->endedByItself = true;
     return;
   }
   if (tag == kIpcTagDirectConns) {
@@ -3976,6 +3982,7 @@ void handleWorkerFrame(std::shared_ptr<WorkerProc> w) {
                    << VAR(w->workerId) << VAR(pid) << VAR(int(reason))
                    << SVAR(inst->sourceName) << SVAR(diag);
       }
+      inst->endedByItself = reason == 0;
       workerIsolateEnded(w, pid, diag);
     }
     return;

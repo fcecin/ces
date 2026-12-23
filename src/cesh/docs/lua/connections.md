@@ -33,7 +33,8 @@ ces.run()
   and the callbacks of one connection run in order.
 - A connection with no bytes for a minute ends. A `cesh dial` keeps its
   connection open as long as its input is open.
-- `cesh dial` exits with 0 when the program closes the connection. When the
+- `cesh dial` exits with 0 when the program closes the connection or calls
+  `ces.exit()`. When an error or missing credits end the program, when the
   server is gone, or when nothing comes for a minute after the end of the
   input, it says so and exits with 1. So a program for scripts calls
   `conn:close()` after the last bytes of its answer.

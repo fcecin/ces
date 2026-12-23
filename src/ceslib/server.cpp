@@ -6928,7 +6928,7 @@ void CesServer::cesplexReportUsage(const HashPrefix& payer,
       if (ok || !rpcRudp_ || rpcRudp_->sessionToken(peer, channelId) != token) return;
       LOGDEBUG << "netbill: insufficient funds → close"
                << SVAR(peer) << VAR(channelId) << VAR(amount);
-      rpcRudp_->closeChannel(peer, channelId);
+      rpcRudp_->closeChannel(peer, channelId, minx::Rudp::CloseReason::ABORTED);
     },
     rpcTaskIO_.get_executor());
 }

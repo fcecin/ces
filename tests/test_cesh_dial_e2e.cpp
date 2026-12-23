@@ -310,6 +310,7 @@ struct DialFixture {
     cfg.feeComputeSlotSec = 1;
     luajitBin = ces::e2e::findBinary("cesluajitd");
     cfg.cesComputeChildBinary = luajitBin;
+    cfg.cesComputeWorkerBinary = ces::e2e::findBinary("cesluaworkerd");
     cfg.cesComputeUser = "";
     cfg.cesComputeWorkDir = (tempDir / "cescompute").string();
 
@@ -349,6 +350,22 @@ struct DialFixture {
     CES_REQUIRE_OK(cc.launch(path, instId, startedAt));
     cc.disconnect();
     return instId;
+  }
+
+  uint64_t startMicroService(const std::string& path, const std::string& code) {
+    CesComputeClient cc;
+    CES_REQUIRE_OK(cc.connect("localhost", rpcPort, ownerKey));
+    CesComputeClient::ServiceCreateParams p;
+    p.path = path;
+    p.codePath = code;
+    p.initialDeposit = 100'000'000;
+    p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::Manual);
+    p.tier = static_cast<uint8_t>(ServiceTier::Micro);
+    p.autoStart = true;
+    CesComputeClient::ServiceCreateResult made;
+    CES_REQUIRE_OK(cc.serviceCreate(p, made));
+    cc.disconnect();
+    return made.pid;
   }
 
   void killScript(uint64_t pid) {
@@ -499,6 +516,41 @@ BOOST_AUTO_TEST_CASE(ALostDialIsNoCleanEnd) {
       "stderr: " << said);
   }
   killScript(pid);
+}
+
+// A program that fails closes nothing, so a dial into it ends with 1. A program that
+// ends with ces.exit() ends with 0. Both hold in a process of its own and in a worker.
+BOOST_AUTO_TEST_CASE(AFailedProgramIsNoCleanEnd) {
+  const std::string home = "/h/" + ownerKey.getPublicKeyHexStr() + "/";
+  uploadScript(home + "part.lua",
+               "ces.conn.set_listener({ on_data = function(conn, data)\n"
+               "  conn:write('half\\n')\n"
+               "  if data == 'end\\n' then ces.exit() end\n"
+               "  error('no more')\n"
+               "end })\n"
+               "ces.conn.run()\n");
+  for (const bool micro : {false, true}) {
+    for (const bool fails : {false, true}) {
+      uint64_t pid = 0;
+      if (micro) {
+        pid = startMicroService(home + (fails ? "bad" : "good"), home + "part.lua");
+      } else {
+        pid = launchScript(home + "part.lua");
+      }
+      BOOST_REQUIRE(ces::waitInstanceListening(*server, pid));
+      DialChild ch = spawnCeshDial(ces::e2e::findCeshBinary(), ownerWalletInline(ownerKey),
+                                   rpcPort, pid, /*verbose=*/false);
+      BOOST_REQUIRE(writeAll(ch.stdinW, fails ? "ask\n" : "end\n", 4));
+      BOOST_CHECK_EQUAL(readLine(ch.stdoutR, ces::kTestWaitLimit), "half");
+      int status = 0;
+      BOOST_REQUIRE(waitForExit(ch.pid, status, ces::kTestWaitLimit));
+      ch.pid = -1;
+      BOOST_CHECK(WIFEXITED(status));
+      BOOST_CHECK_MESSAGE(WEXITSTATUS(status) == (fails ? 1 : 0),
+                          "micro " << micro << ", fails " << fails << ": exit "
+                                   << WEXITSTATUS(status));
+    }
+  }
 }
 
 // Parse the HELLO line of `cesh dial --extsign`: "HELLO <keyHex> <challenge>".

@@ -135,6 +135,7 @@ struct LuaRpcConn {
   ces::HashPrefix payer{};          // who pays for an inbound one
   bool closing = false;
   bool closeAfterWrites = false;
+  bool aborted = false;             // the program did not end it
   size_t queuedBytes = 0;           // sum of writeQ payloads; bounded by the cap
   std::array<uint8_t, 4096> readBuf{};
   size_t held() const { return queuedBytes + writeQ.size() * kLuaRpcWriteOverhead; }
@@ -199,7 +200,9 @@ void luarpc_drain_writes(uint64_t id, std::shared_ptr<LuaRpcConn> c) {
   if (c->writeQ.empty()) {
     if (c->closeAfterWrites) {
       c->closeAfterWrites = false;
-      c->stream->shutdown(ces::kRudpStreamCloseTimeout);
+      c->stream->shutdown(ces::kRudpStreamCloseTimeout,
+                          c->aborted ? minx::Rudp::CloseReason::ABORTED
+                                     : minx::Rudp::CloseReason::APPLICATION);
     }
     return;
   }
@@ -243,12 +246,14 @@ void luarpc_drop_slow(uint64_t id, std::shared_ptr<LuaRpcConn> c) {
   if (!c->closing) luarpc_push({LuaRpcEvent::Type::Closed, id, {}, {}});
   c->closing = true;
   luarpc_forget(id);
-  c->stream->shutdown(ces::kRudpStreamCloseTimeout);
+  c->stream->shutdown(ces::kRudpStreamCloseTimeout, minx::Rudp::CloseReason::ABORTED);
   // shutdown() waits for the write in flight, and a reader that takes nothing never
   // ends that one. So close the stream in any case after the same time.
   auto timer = std::make_shared<boost::asio::steady_timer>(
       *g_luarpc_io, std::chrono::milliseconds(ces::kRudpStreamCloseTimeout) / g_hurry);
-  timer->async_wait([timer, c](const boost::system::error_code&) { c->stream->close(); });
+  timer->async_wait([timer, c](const boost::system::error_code&) {
+    c->stream->close(minx::Rudp::CloseReason::ABORTED);
+  });
 }
 
 // Called from Lua → hop to the endpoint strand to enqueue + send.
@@ -301,7 +306,7 @@ void luarpc_end_payer(const Frame& f) {
     std::vector<std::shared_ptr<LuaRpcConn>> unpaid;   // the end of a read takes a conn out of the map
     for (const auto& [id, c] : g_luarpc_conns)
       if (c->inbound && c->payer == payer) unpaid.push_back(c);
-    for (const auto& c : unpaid) c->stream->close();
+    for (const auto& c : unpaid) c->stream->close(minx::Rudp::CloseReason::ABORTED);
   });
 }
 
@@ -554,20 +559,21 @@ void luarpc_ensure_endpoint() {
   }
 }
 
-// The end of the program: end each direct conn as conn:close() does, so the other
-// side gets what the program wrote and then the end. It waits at most
-// kRudpStreamCloseTimeout, so a peer that reads nothing cannot hold the end.
-void luarpc_end_conns() {
+// The end of the program: the other side of each direct conn gets what the program
+// wrote and then the end, which is clean when the program ended by itself. It waits at
+// most kRudpStreamCloseTimeout, so a peer that reads nothing cannot hold the end.
+void luarpc_end_conns(bool clean) {
   if (!g_luarpc_io) return;
   const auto until = std::chrono::steady_clock::now() + ces::kRudpStreamCloseTimeout;
   for (;;) {
     auto left = std::make_shared<std::promise<size_t>>();
     auto fut = left->get_future();
     // Behind each write that the program posted before.
-    boost::asio::post(*g_luarpc_io, [left]() {
+    boost::asio::post(*g_luarpc_io, [left, clean]() {
       for (auto& [id, c] : g_luarpc_conns) {
         if (c->closing) continue;
         c->closing = true;
+        c->aborted = !clean;
         c->closeAfterWrites = true;
         luarpc_drain_writes(id, c);
       }
@@ -583,8 +589,8 @@ void luarpc_end_conns() {
 
 // The end of the program: end the direct conns, and report what each channel that is
 // still open used since its last report.
-void luarpc_end() {
-  luarpc_end_conns();
+void luarpc_end(bool clean) {
+  luarpc_end_conns(clean);
   if (g_luarpc_meter) g_luarpc_meter->reportNow();
 }
 }  // namespace

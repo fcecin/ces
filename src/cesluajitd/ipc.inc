@@ -20,6 +20,7 @@ constexpr uint8_t  TAG_NET_USAGE     = 0x15;  // child -> server (channel usage,
 constexpr uint8_t  TAG_DIRECT_CONNS  = 0x23;  // child -> server ([u32 open inbound direct conns])
 constexpr uint8_t  TAG_DIRECT_OPEN   = 0x24;  // child -> server ([32B key] of a new inbound direct conn)
 constexpr uint8_t  TAG_NET_UNPAID    = 0x25;  // server -> child ([8B payer]: end its inbound direct conns)
+constexpr uint8_t  TAG_ENDED         = 0x26;  // child -> server (the program ended by itself)
 
 // Extension contract (ces.extension_admin{}). REGISTER/REP/DISABLE_SELF flow child →
 // server; REQ/CONFIG flow server → child. EXT_REQ carries a corr_id the child

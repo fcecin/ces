@@ -641,19 +641,20 @@ static void give_back_unstarted_calls() {
 }
 
 // End the IPC. The server first gets the channel usage and the calls that did not
-// start. Then this reads until the server closes the socket, so the server reads all
-// of it.
-static void end_ipc() {
+// start, and learns if the program ended by itself. Then this reads until the server
+// closes the socket, so the server reads all of it.
+static void end_ipc(bool clean) {
   flush_net_usage();
   give_back_unstarted_calls();
+  if (clean) write_frame(TAG_ENDED, 0, nullptr, 0);
   ::shutdown(g_sock_fd, SHUT_WR);
   char buf[4096];
   while (::read(g_sock_fd, buf, sizeof buf) > 0) {}
 }
 
 [[noreturn]] static void end_process(int code) {
-  luarpc_end();
-  end_ipc();
+  luarpc_end(code == 0);
+  end_ipc(code == 0);
   ::_exit(code);
 }
 

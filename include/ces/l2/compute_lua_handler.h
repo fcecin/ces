@@ -49,7 +49,9 @@ public:
   void handleConnClose(uint64_t pid, uint64_t connId);
   // The program takes `len` bytes that waited for it.
   void handleConnTaken(uint64_t pid, uint64_t connId, std::size_t len);
-  void onInstanceDying(uint64_t pid);
+  // `clean` is false when the program did not end by itself. Its users then read an
+  // error at the end and not eof, because the output can be a part.
+  void onInstanceDying(uint64_t pid, bool clean);
 
   // The bytes of the users that went to their programs so far, the ones that the
   // programs took, and the connections that the server does not read because their
