@@ -4095,7 +4095,6 @@ void handle_spawn(Worker& w, const uint8_t* body, size_t len) {
     if (load_program(*raw, L2, src, src_len) != 0) {
       std::string err = lua_err_str(L2);
       host_log(raw, 4, "load failed: " + err);
-      emit_spawn_ack_if_needed(raw, SPAWN_STATUS_LOAD, err);
       mark_dead(raw, EXIT_REASON_ERROR, err);
       return;
     }
@@ -4231,8 +4230,27 @@ void give_back_unstarted_calls(Worker& w, const Isolate& iso) {
   }
 }
 
+void send_stats(Worker& w) {
+  w.last_stats_ns = mono_now_ns();
+  uint64_t rss = read_self_rss_bytes();
+  std::vector<uint8_t> body;
+  body.reserve(8 + 4 + w.isolates.size() * 24);
+  put_u64(body, rss);
+  put_u32(body, static_cast<uint32_t>(w.isolates.size()));
+  for (auto& [id, iso] : w.isolates) {
+    put_u64(body, id);
+    put_u64(body, static_cast<uint64_t>(iso->budget.used));
+    put_u64(body, iso->cpu_ns_delta);
+    iso->cpu_ns_delta = 0;
+  }
+  w.enqueue_frame(0, TAG_WORKER_STATS, 0, body.data(), body.size());
+}
+
 void reap_dead_isolates(Worker& w) {
   if (w.reap_list.empty()) return;
+  // The server makes the last bill of an isolate when it hears that it ended. The bill
+  // needs the time since the last report.
+  send_stats(w);
   auto list = std::move(w.reap_list);
   w.reap_list.clear();
   for (uint64_t id : list) {
@@ -4271,22 +4289,7 @@ void reap_dead_isolates(Worker& w) {
 }
 
 void maybe_send_stats(Worker& w) {
-  uint64_t now_ns = mono_now_ns();
-  if (now_ns - w.last_stats_ns < w.stats_interval_ns) return;
-  w.last_stats_ns = now_ns;
-
-  uint64_t rss = read_self_rss_bytes();
-  std::vector<uint8_t> body;
-  body.reserve(8 + 4 + w.isolates.size() * 24);
-  put_u64(body, rss);
-  put_u32(body, static_cast<uint32_t>(w.isolates.size()));
-  for (auto& [id, iso] : w.isolates) {
-    put_u64(body, id);
-    put_u64(body, static_cast<uint64_t>(iso->budget.used));
-    put_u64(body, iso->cpu_ns_delta);
-    iso->cpu_ns_delta = 0;
-  }
-  w.enqueue_frame(0, TAG_WORKER_STATS, 0, body.data(), body.size());
+  if (mono_now_ns() - w.last_stats_ns >= w.stats_interval_ns) send_stats(w);
 }
 
 int compute_poll_timeout_ms(const Worker& w) {

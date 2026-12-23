@@ -2644,4 +2644,47 @@ BOOST_AUTO_TEST_CASE(TheCallsThatWaitForAWorkerHaveALimit) {
   cc.disconnect();
 }
 
+// A service that ends between two reports of its worker pays for its CPU: one that ends
+// by itself, and one that uses up its time at its top.
+BOOST_AUTO_TEST_CASE(AServiceThatEndsPaysForItsLastCpu) {
+  ScaleServer env([](CesConfig& cfg) {
+    cfg.computeMaxInstances = 4;
+    cfg.computeWorkerCount = 1;
+    cfg.feeComputeCpuSec = 1'000'000'000;   // 1 raw for each nanosecond
+    cfg.feeComputeRssByteDay = 0;
+  });
+  env.uploadFile(env.alice, "/p/brief.lua",
+                 "local x = 0\nfor i = 1, 2000000 do x = x + i end\nces.exit()\n");
+  env.uploadFile(env.alice, "/p/spin.lua", "while true do end\n");
+  env.server->computeHandler()->testSetWorkerTimes(std::chrono::seconds(9),
+                                                   std::chrono::seconds(5));
+  constexpr int64_t kDeposit = 50'000'000'000;
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", env.rpcPort, env.alice));
+  auto make = [&](const std::string& name) {
+    CesComputeClient::ServiceCreateParams p;
+    p.path = name + "@alice";
+    p.codePath = "/p/" + name + ".lua";
+    p.initialDeposit = kDeposit;
+    CesComputeClient::ServiceCreateResult r;
+    CES_REQUIRE_OK(cc.serviceCreate(p, r));
+    minx::Hash wallet{};
+    std::memcpy(wallet.data(), r.programPubkey.data(), 32);
+    return wallet;
+  };
+  auto paid = [&](const minx::Hash& wallet) {
+    return kDeposit - env.server->_l2ProgramAccountBalanceSync(wallet);
+  };
+  const minx::Hash brief = make("brief"), spin = make("spin");
+
+  uint64_t pid = 0, at = 0;
+  CES_REQUIRE_OK(cc.serviceStart("brief@alice", pid, at));
+  BOOST_REQUIRE(waitInstanceGone(*env.server, pid));
+  BOOST_CHECK_GE(paid(brief), 1'000'000);     // 2 million steps take far more than 1 ms
+
+  CES_CHECK_RC_EQ(cc.serviceStart("spin@alice", pid, at), CES_ERROR_INTERNAL);
+  BOOST_CHECK_GE(paid(spin), 100'000'000);    // the top of a program may use 200 ms
+  cc.disconnect();
+}
+
 BOOST_AUTO_TEST_SUITE_END()
