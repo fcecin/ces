@@ -238,12 +238,12 @@ Fire points:
   `SYS_OWNER_TRANSFER`. Watch only. It fires after the run of the program
   commits.
 
-A gate runs for `CES_TRANSFER` only, so `cesh transfer --open` goes past it.
+A gate runs for `CES_TRANSFER` only, so `cesh transfer --open` and `ces.transfer`
+of a Lua program go past it.
 
-Nothing else fires a hook. `SYS_DEPOSIT`, `SYS_WITHDRAW`, `ces.transfer` of a
-Lua program, the price of a sold asset, mined credits and gossip change a
-balance with no event. What a VM program pays has no event on the side that
-pays. That is the caller for `SYS_TRANSFER` and `SYS_CROSS_TRANSFER`, and the
+Nothing else fires a hook. `SYS_DEPOSIT`, `SYS_WITHDRAW`, the price of a sold
+asset, mined credits and gossip change a balance with no event. What a VM
+program pays has no event on the side that pays. That is the caller for `SYS_TRANSFER` and `SYS_CROSS_TRANSFER`, and the
 owner of the program for `SYS_OWNER_TRANSFER`. So a watch is no complete
 history of an account.
 

@@ -14,6 +14,7 @@
 #include <ces/util/vmprogram.h>
 
 #include <array>
+#include <future>
 
 using namespace ces;
 
@@ -590,6 +591,34 @@ BOOST_AUTO_TEST_CASE(ProgramTransferFiresWatch) {
   int64_t after = bal(recv);
   BOOST_CHECK_GT(after, before);              // received the program transfer
   BOOST_CHECK_LT(after, before + 1'000'000);  // XFER_VM watch fired and charged
+}
+
+// ces.transfer of a Lua program runs the watches that a transfer of a person runs.
+BOOST_AUTO_TEST_CASE(ATransferOfALuaProgramRunsTheWatches) {
+  const AssetData burn =
+    burnHook(/*iters=*/2000, /*refillReq=*/10'000'000, /*crash=*/false);
+  installHookOn(recv, burn, ALIAS_OP_HOOK_WATCH, /*ceiling=*/20'000'000, 0x5A);
+  installHookOn(send, burn, ALIAS_OP_HOOK_WATCH, /*ceiling=*/20'000'000, 0x5B);
+
+  // A person pays. The gas that each watch takes from its account is in the numbers.
+  int64_t recvBefore = bal(recv), sendBefore = bal(send);
+  BOOST_REQUIRE_EQUAL(sendToRecv(kAbove), static_cast<int>(CES_OK));
+  const int64_t got = bal(recv) - recvBefore, paid = sendBefore - bal(send);
+  BOOST_REQUIRE_LT(got, static_cast<int64_t>(kAbove));
+  BOOST_REQUIRE_GT(paid, static_cast<int64_t>(kAbove + BASE_FEE_TRANSACTION));
+
+  // The same payment as a program makes it.
+  recvBefore = bal(recv);
+  sendBefore = bal(send);
+  std::promise<uint8_t> done;
+  server->_l2Transfer(send.getPublicKeyAsHash(), recv.getPublicKeyAsHash(), kAbove,
+                      [&](uint8_t rc, int64_t) { done.set_value(rc); },
+                      server->_taskIOExecutor());
+  const uint8_t rc = done.get_future().get();
+  server->_drainLogic();
+  CES_CHECK_OK(rc);
+  BOOST_CHECK_EQUAL(bal(recv) - recvBefore, got);
+  BOOST_CHECK_EQUAL(sendBefore - bal(send), paid);
 }
 
 // The run of a program pays the free gas of each watch that it starts. An alias

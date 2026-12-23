@@ -6751,6 +6751,9 @@ void CesServer::_l2Transfer(
       uint8_t rc = self->transfer(originKey, destKey, amount,
                                   TransferMode::Open, 0,
                                   CES_NONCELESS, newBal);
+      // An Open transfer runs no hook. This one is a local transfer, so its watches
+      // run here, as in transfer().
+      if (rc == CES_OK) self->fireXferWatches(originKey, destKey, amount);
       boost::asio::post(cbExecutor,
         [cb, rc, newBal]() { cb(rc, newBal); });
     });
