@@ -3676,10 +3676,11 @@ private:
       activeLen = utf8.size();
     }
 
+    // One arg() for all: a chain would take "%2F" in the text for a place of
+    // its own.
     return QString("%1 (%2/%3 bytes):\n  UTF-8: %4\n  Binary: %5")
-      .arg(name).arg(activeLen).arg(fieldSize)
-      .arg(tryUtf8Render(bytes))
-      .arg(bytesToHexSpaced(bytes));
+      .arg(QString(name), QString::number(activeLen), QString::number(fieldSize),
+           tryUtf8Render(bytes), bytesToHexSpaced(bytes));
   }
 };
 
@@ -3860,8 +3861,8 @@ private slots:
 
     setStatus("Query OK.", "#4ec9b0");
     log(QString("Market query: %1 | owner %2 | %3 days | %4")
-      .arg(tmp.keyDisplay()).arg(owner.left(16) + "...")
-      .arg(days).arg(priceStr));
+      .arg(tmp.keyDisplay(), QString(owner.left(16) + "..."),
+           QString::number(days), priceStr));
   }
 
   void onBuy() {
