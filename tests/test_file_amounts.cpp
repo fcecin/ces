@@ -35,6 +35,8 @@ namespace {
 // The files that were written to the disk under the name of a new sidecar.
 std::mutex g_writtenMu;
 std::set<ino_t> g_written;
+// Runs on the thread of the server while the first bytes of a sidecar go to the disk.
+std::function<void()> g_atSidecar;
 
 }  // namespace
 
@@ -44,8 +46,10 @@ extern "C" int sync_file_range(int fd, off64_t at, off64_t bytes, unsigned int f
   const ssize_t n = ::readlink(("/proc/self/fd/" + std::to_string(fd)).c_str(), name, sizeof name);
   struct stat st{};
   const std::string_view file(name, n > 0 ? static_cast<size_t>(n) : 0);
-  if ((file.find("/.sidecar.tmp.") != std::string_view::npos || file.ends_with("/.store.toml.tmp")) &&
-      ::fstat(fd, &st) == 0 && st.st_size > 0) {
+  const bool sidecar = file.find("/.sidecar.tmp.") != std::string_view::npos;
+  if ((sidecar || file.ends_with("/.store.toml.tmp")) && ::fstat(fd, &st) == 0 &&
+      st.st_size > 0) {
+    if (sidecar && g_atSidecar) g_atSidecar();
     std::lock_guard lk(g_writtenMu);
     g_written.insert(st.st_ino);
   }
@@ -561,6 +565,31 @@ BOOST_AUTO_TEST_CASE(ASidecarIsWrittenBeforeItsRename) {
   uint64_t price = 0;
   CES_REQUIRE_OK(mine.setPrice(name, 5, price));
   BOOST_CHECK(written());
+}
+
+// The key of a new file is in its sidecar only. So the deposit moves after the
+// sidecar, and a stop before it loses nothing. The content comes later too, so the
+// name is not taken by a file that nobody can use.
+BOOST_AUTO_TEST_CASE(ADepositMovesWhenTheKeyIsOnTheDisk) {
+  const std::string name = home + "new.txt";
+  const fs::path content = dir / "cesfilestore" / name.substr(1);
+  const minx::Hash pk = owner.getPublicKeyAsHash();
+  const int64_t before = server->_l2ProgramAccountBalanceSync(pk);
+  int64_t during = 0;
+  bool contentThere = true;
+  g_atSidecar = [&] {
+    during = server->_l2ProgramAccountBalanceSync(pk);
+    contentThere = fs::exists(content);
+  };
+  uint64_t bal = 0, cost = 0;
+  const uint8_t rc = mine.create(name, 1, 0, 1'000'000'000, bal, cost);
+  g_atSidecar = nullptr;
+  CES_REQUIRE_OK(rc);
+  BOOST_CHECK_GT(during, before - 100'000'000);
+  BOOST_CHECK(!contentThere);
+  BOOST_CHECK(fs::exists(content));
+  BOOST_CHECK_LE(server->_l2ProgramAccountBalanceSync(pk), before - 1'000'000'000);
+  BOOST_CHECK_GT(bal, 900'000'000u);
 }
 
 // The store file has the price of the past. Its bytes go to the disk before its

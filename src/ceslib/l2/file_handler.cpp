@@ -2158,9 +2158,10 @@ struct ServiceSidecarInit {
 void touchFilesInTheWay(CesServer* server, const std::string& name);
 
 // CREATE core, shared by both adapters and createService; runs after the async
-// zone gate. Off-strand: path/cap/GC/upfront checks, keypair gen, file + sidecar
-// write. One transaction: dedup, charge (feeQuery + initialDeposit), account mint.
-// `payer` gets the deposit back when the disk work fails (nullptr: nobody paid).
+// zone gate. Off-strand: path/cap/GC/upfront checks, keypair gen, sidecar + file
+// write. Two transactions: dedup and feeQuery before the disk work, and the deposit
+// of `payer` (nullptr: nobody pays) after it, when the key of the new account is on
+// the disk.
 CreateOutcome createCore(CesServer* server, const std::string& name,
                          uint64_t size, uint64_t pricePerKb,
                          uint64_t initialDeposit, const minx::Hash& caller,
@@ -2218,10 +2219,8 @@ CreateOutcome createCore(CesServer* server, const std::string& name,
     L2ChargeResult c = bill(t, costDebited);
     if (c.rc != CES_OK) { status = c.rc; return; }
     if (c.duplicate) { duplicate = true; status = CES_OK; return; }
-    // Flat files and Compute Services hold a real, withdrawable balance in a
-    // program account. Plain kv files hold none (prepaid rent burned per cell).
-    if (hasProgramAccount(type))
-      t.credit(progPub, static_cast<int64_t>(programAccountInitial));
+    // `payer` can pay all of it, and keeps the deposit until the disk work is done.
+    if (payer) t.credit(*payer, static_cast<int64_t>(initialDeposit));
     status = CES_OK;
   });
   if (status != CES_OK) return { status, 0, 0 };
@@ -2230,45 +2229,8 @@ CreateOutcome createCore(CesServer* server, const std::string& name,
   auto cPath = resolveContentPath(cfg.cesFileStoreDir, name);
   auto sPath = resolveSidecarPath(cfg.cesFileStoreDir, name);
   std::error_code ec;
-  // The disk work comes after the charge. When it fails, the deposit goes back:
-  // only this call knows the key of the new account.
-  auto fail = [&]() -> CreateOutcome {
-    std::error_code rm;
-    if (kvBacked) {
-      std::lock_guard<std::mutex> lk(server->fileHandler()->kv_->mutex);
-      server->fileHandler()->kv_->dropKeyLocked(cPath.string());
-      std::filesystem::remove_all(cPath, rm);
-    } else {
-      std::filesystem::remove(cPath, rm);
-    }
-    if (initialDeposit > 0) {
-      server->_l2Transact([&](ces::LedgerTxn& t) {
-        const int64_t left = t.balance(progPub);
-        if (left > 0) t.debitAccount(progPub, static_cast<uint64_t>(left));
-        if (payer) t.credit(*payer, static_cast<int64_t>(initialDeposit));
-      });
-    }
-    return { CES_ERROR_INTERNAL, 0, 0 };
-  };
   std::filesystem::create_directories(cPath.parent_path(), ec);
-  if (ec) return fail();
-  if (kvBacked) {
-    // kv and service content is a directory: the driver creates it, logkv uses it.
-    std::filesystem::create_directory(cPath, ec);
-    if (ec) return fail();
-    bool opened = false;
-    {
-      std::lock_guard<std::mutex> lk(server->fileHandler()->kv_->mutex);
-      // GC removes a store's directory and leaves its handle in the cache.
-      server->fileHandler()->kv_->dropKeyLocked(cPath.string());
-      opened = kvStoreOpenLocked(server, cfg.cesFileStoreDir, name) != nullptr;
-    }
-    if (!opened) return fail();
-  } else {
-    if (!std::ofstream(cPath, std::ios::binary | std::ios::trunc)) return fail();
-    std::filesystem::resize_file(cPath, size, ec);
-    if (ec) return fail();
-  }
+  if (ec) return { CES_ERROR_INTERNAL, 0, 0 };
 
   Sidecar s{};
   s.version = kSidecarVersion;
@@ -2293,7 +2255,48 @@ CreateOutcome createCore(CesServer* server, const std::string& name,
   s.created_us = getMicrosSinceEpoch();
   s.modified_us = s.created_us;
   markRentCharged(s, s.created_us, server->fileHandler()->rentIndex());
-  if (!writeSidecar(sPath, s)) return fail();
+  // The sidecar comes before the content. After a stop between the two the name is
+  // free, because checkPathConflict looks for the content.
+  if (!writeSidecar(sPath, s)) return { CES_ERROR_INTERNAL, 0, 0 };
+  auto fail = [&](uint8_t why = CES_ERROR_INTERNAL) -> CreateOutcome {
+    std::error_code rm;
+    if (kvBacked) {
+      std::lock_guard<std::mutex> lk(server->fileHandler()->kv_->mutex);
+      server->fileHandler()->kv_->dropKeyLocked(cPath.string());
+      std::filesystem::remove_all(cPath, rm);
+    } else {
+      std::filesystem::remove(cPath, rm);
+    }
+    std::filesystem::remove(sPath, rm);
+    return { why, 0, 0 };
+  };
+  if (kvBacked) {
+    // kv and service content is a directory: the driver creates it, logkv uses it.
+    std::filesystem::create_directory(cPath, ec);
+    if (ec) return fail();
+    bool opened = false;
+    {
+      std::lock_guard<std::mutex> lk(server->fileHandler()->kv_->mutex);
+      // GC removes a store's directory and leaves its handle in the cache.
+      server->fileHandler()->kv_->dropKeyLocked(cPath.string());
+      opened = kvStoreOpenLocked(server, cfg.cesFileStoreDir, name) != nullptr;
+    }
+    if (!opened) return fail();
+  } else {
+    if (!std::ofstream(cPath, std::ios::binary | std::ios::trunc)) return fail();
+    std::filesystem::resize_file(cPath, size, ec);
+    if (ec) return fail();
+  }
+  // Flat files and Compute Services hold a real, withdrawable balance in a program
+  // account. Plain kv files hold none (prepaid rent burned per cell).
+  if (initialDeposit > 0) {
+    bool paid = true;
+    server->_l2Transact([&](ces::LedgerTxn& t) {
+      if (payer) paid = t.debitAccount(*payer, initialDeposit);
+      if (paid) t.credit(progPub, static_cast<int64_t>(programAccountInitial));
+    });
+    if (!paid) return fail(CES_ERROR_INSUFFICIENT_BALANCE);
+  }
   if (serverZone && type == kFileTypeService) {
     topUpProgramAccountToCap(server, s);
   }
