@@ -180,6 +180,7 @@ struct AppConfig {
   }
 
   void load() {
+    bool listSaved = false;
     QFile f(configPath());
     if (f.exists() && f.open(QIODevice::ReadOnly)) {
       QJsonParseError err;
@@ -201,6 +202,7 @@ struct AppConfig {
         for (auto v : obj.value("trackedAssets").toArray())
           trackedAssets.append(TrackedAsset::fromJson(v.toObject()));
         servers.clear();
+        listSaved = obj.contains("servers");
         for (auto v : obj.value("servers").toArray())
           servers.append(v.toString());
         serverInfo.clear();
@@ -209,9 +211,9 @@ struct AppConfig {
           serverInfo[it.key()] = it.value().toArray();
       }
     }
-    const QString defEntry = defaultEntry();
-    if (!servers.contains(defEntry))
-      servers.prepend(defEntry);
+    // A new user starts with the public server. A person who removed it from
+    // the list does not get it back.
+    if (!listSaved) servers.prepend(defaultEntry());
   }
 
   void save() const {

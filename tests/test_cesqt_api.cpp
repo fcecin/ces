@@ -413,7 +413,7 @@ BOOST_AUTO_TEST_CASE(AWalletThatDoesNotLoadIsNotWrittenOver) {
     std::ofstream w((dir / "wallet").string());
     w << text;
     std::ofstream cfg((dir / "config.json").string());
-    cfg << "{\"currentServer\":\"localhost:" << serverPort << "\"}";
+    cfg << "{\"currentServer\":\"localhost:" << serverPort << "\",\"servers\":[]}";
   }
 
   const uint16_t port = static_cast<uint16_t>(rpcPort + 1000);
@@ -523,7 +523,7 @@ BOOST_AUTO_TEST_CASE(AQueryWithNoAnswerIsAnError) {
     std::ofstream w((dir / "wallet").string());
     w << "00" << originKey.getPrivateKeyHexStr() << " " << testOrigin << "\n";
     std::ofstream cfg((dir / "config.json").string());
-    cfg << "{\"currentServer\":\"localhost:" << silent.port << "\"}";
+    cfg << "{\"currentServer\":\"localhost:" << silent.port << "\",\"servers\":[]}";
   }
   const uint16_t port = static_cast<uint16_t>(rpcPort + 2000);
   const fs::path log = tempDir / "silent.log";
@@ -556,7 +556,7 @@ BOOST_AUTO_TEST_CASE(AnAssetCannotMakeTheWindowOpenAFile) {
     std::ofstream w((dir / "wallet").string());
     w << "00" << originKey.getPrivateKeyHexStr() << " " << testOrigin << "\n";
     std::ofstream cfg((dir / "config.json").string());
-    cfg << "{\"currentServer\":\"" << serverAddr << "\",\"trackedAssets\":[{\"assetKey\":\""
+    cfg << "{\"currentServer\":\"" << serverAddr << "\",\"servers\":[],\"trackedAssets\":[{\"assetKey\":\""
         << std::string(64, '1') << "\",\"server\":\"" << serverAddr
         << "\",\"known\":true,\"owner\":\"0011223344556677\",\"contentHex\":\"" << hex
         << "\",\"days\":5}]}";
@@ -688,7 +688,7 @@ BOOST_AUTO_TEST_CASE(AServerThatIsAwayDoesNotStopTheWindow) {
   std::ofstream((dir / "wallet").string())
     << "00" << originKey.getPrivateKeyHexStr() << " " << testOrigin << "\n";
   std::ofstream((dir / "config.json").string())
-    << "{\"currentServer\":\"127.0.0.1:" << silent.local_endpoint().port() << "\"}";
+    << "{\"currentServer\":\"127.0.0.1:" << silent.local_endpoint().port() << "\",\"servers\":[]}";
   const uint16_t port = static_cast<uint16_t>(rpcPort + 5000);
   const fs::path log = tempDir / "away.log";
   const pid_t pid = startCesqt(cesqtBin, dir, port, log);
@@ -713,7 +713,7 @@ BOOST_AUTO_TEST_CASE(AnEndDuringARequestIsNoCrash) {
   fs::create_directories(dir);
   std::ofstream((dir / "wallet").string()) << "00" << originKey.getPrivateKeyHexStr() << "\n";
   std::ofstream((dir / "config.json").string())
-    << "{\"currentServer\":\"127.0.0.1:" << silent.local_endpoint().port() << "\"}";
+    << "{\"currentServer\":\"127.0.0.1:" << silent.local_endpoint().port() << "\",\"servers\":[]}";
   ChildProcess gui("env QT_QPA_PLATFORM=offscreen " + cesqtBin + " --datadir " + dir.string() +
                      " --rpcport " + std::to_string(rpcPort + 4000) + " --no-daemon",
                    (tempDir / "quit.log").string());

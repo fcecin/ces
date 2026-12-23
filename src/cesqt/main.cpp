@@ -1924,6 +1924,8 @@ public slots:
         worker, &QObject::deleteLater);
       worker->start();
     }
+    if (config_.servers.isEmpty())  // no answer will come
+      QTimer::singleShot(0, this, &ServerManagerWidget::allPingsDone);
     refreshTable();
   }
 
