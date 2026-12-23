@@ -60,21 +60,12 @@ public:
   }
 
   ces::Bytes recvMsg(int timeoutMs = 5000) {
-    // Set a timeout via socket option
-    struct timeval tv;
-    tv.tv_sec = timeoutMs / 1000;
-    tv.tv_usec = (timeoutMs % 1000) * 1000;
-    setsockopt(sock_.native_handle(), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-
+    const std::chrono::milliseconds limit(timeoutMs);
     uint8_t header[2];
-    boost::system::error_code ec;
-    asio::read(sock_, asio::buffer(header, 2), ec);
-    if (ec)
+    if (!ces::readWithin(sock_.native_handle(), header, 2, limit))
       return {};
-    uint16_t len = ces::Buffer::peek<uint16_t>(header);
-    ces::Bytes buf(len);
-    asio::read(sock_, asio::buffer(buf), ec);
-    if (ec)
+    ces::Bytes buf(ces::Buffer::peek<uint16_t>(header));
+    if (!ces::readWithin(sock_.native_handle(), buf.data(), buf.size(), limit))
       return {};
     return buf;
   }

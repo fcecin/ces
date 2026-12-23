@@ -4,8 +4,13 @@
 
 #pragma once
 
+#include <poll.h>
+#include <sys/socket.h>
+
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
+#include <cstddef>
 #include <thread>
 
 namespace ces {
@@ -28,6 +33,28 @@ bool waitUntil(F&& cond,
     std::this_thread::sleep_for(std::min(pause, every));
     if (pause < every) pause += pause / 2;
   }
+}
+
+// Reads `size` bytes from a blocking socket. False when they do not come in `limit`. A
+// read of Boost.Asio does not end at SO_RCVTIMEO, because it waits again after it.
+inline bool readWithin(int fd, void* to, std::size_t size,
+                       std::chrono::milliseconds limit) {
+  auto* at = static_cast<char*>(to);
+  const auto end = std::chrono::steady_clock::now() + limit;
+  while (size > 0) {
+    const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+        end - std::chrono::steady_clock::now());
+    if (left.count() <= 0) return false;
+    pollfd p{fd, POLLIN, 0};
+    const int ready = ::poll(&p, 1, static_cast<int>(left.count()));
+    if (ready < 0 && errno == EINTR) continue;
+    if (ready <= 0) return false;
+    const ssize_t n = ::recv(fd, at, size, 0);
+    if (n <= 0) return false;
+    at += n;
+    size -= static_cast<std::size_t>(n);
+  }
+  return true;
 }
 
 }  // namespace ces

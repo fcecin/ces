@@ -183,38 +183,34 @@ void wsClientSend(BoostTcp::socket& sock, const std::string& payload) {
   boost::asio::write(sock, boost::asio::buffer(f));
 }
 
-// Read exactly n bytes (blocking).
-bool readN(BoostTcp::socket& sock, std::string& out, size_t n) {
+// Read exactly n bytes.
+bool readN(BoostTcp::socket& sock, std::string& out, size_t n,
+           std::chrono::seconds limit) {
   out.resize(n);
-  boost::system::error_code ec;
-  size_t got = boost::asio::read(sock, boost::asio::buffer(out.data(), n), ec);
-  if (ec) {
-    BOOST_TEST_MESSAGE("ws read error: " << ec.message() << " got=" << got
-                                         << " want=" << n);
-  }
-  return !ec && got == n;
+  return ces::readWithin(sock.native_handle(), out.data(), n, limit);
 }
 
 // Read one server frame; returns false on error. TEXT payloads land in `text`
 // (empty for control frames, which are skipped by the caller loop).
-bool wsClientRead(BoostTcp::socket& sock, std::string& text) {
+bool wsClientRead(BoostTcp::socket& sock, std::string& text,
+                  std::chrono::seconds limit) {
   text.clear();
   std::string hdr;
-  if (!readN(sock, hdr, 2)) return false;
+  if (!readN(sock, hdr, 2, limit)) return false;
   uint8_t op = hdr[0] & 0x0F;
   uint64_t len = static_cast<uint8_t>(hdr[1]) & 0x7F;
   if (len == 126) {
     std::string ext;
-    if (!readN(sock, ext, 2)) return false;
+    if (!readN(sock, ext, 2, limit)) return false;
     len = (uint64_t(uint8_t(ext[0])) << 8) | uint8_t(ext[1]);
   } else if (len == 127) {
     std::string ext;
-    if (!readN(sock, ext, 8)) return false;
+    if (!readN(sock, ext, 8, limit)) return false;
     len = 0;
     for (int i = 0; i < 8; i++) len = (len << 8) | uint8_t(ext[i]);
   }
   std::string payload;
-  if (len && !readN(sock, payload, len)) return false;
+  if (len && !readN(sock, payload, len, limit)) return false;
   if (op == 0x1) text = std::move(payload);
   return true;
 }
@@ -222,14 +218,11 @@ bool wsClientRead(BoostTcp::socket& sock, std::string& text) {
 // Read messages until one contains `needle` (or the deadline passes).
 bool wsWaitFor(BoostTcp::socket& sock, const std::string& needle,
                std::string& out, int seconds = 8) {
-  // Bound each read via a socket-level receive timeout.
-  timeval tv{seconds, 0};
-  ::setsockopt(sock.native_handle(), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-  auto deadline = std::chrono::steady_clock::now() +
-                  std::chrono::seconds(seconds);
+  const std::chrono::seconds limit(seconds);
+  const auto deadline = std::chrono::steady_clock::now() + limit;
   while (std::chrono::steady_clock::now() < deadline) {
     std::string text;
-    if (!wsClientRead(sock, text)) return false;
+    if (!wsClientRead(sock, text, limit)) return false;
     if (!text.empty() && text.find(needle) != std::string::npos) {
       out = std::move(text);
       return true;

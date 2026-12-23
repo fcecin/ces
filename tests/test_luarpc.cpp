@@ -90,6 +90,8 @@ struct LuaRpcFixture {
     cfg.computePortBase = findFreeUdpPortRange(portCount);
     cfg.computePortCount = portCount;
     cfg.feeComputeSlotSec = 1;
+    cfg.feeComputeCpuSec = 0;   // a busy machine takes more CPU time
+    cfg.feeComputeRssByteDay = 0;
     cfg.cesComputeChildBinary = ces::e2e::findBinary("cesluajitd");
     cfg.cesComputeWorkDir = (dir / "cescompute").string();
     if (memMax != 0) cfg.computeProcessMemMax = memMax;
