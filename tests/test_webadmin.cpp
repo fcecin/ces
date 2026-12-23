@@ -25,6 +25,8 @@
 #include <sstream>
 #include <utility>
 
+#include <sys/resource.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 
 using namespace ces::testhttp;
@@ -805,6 +807,39 @@ BOOST_AUTO_TEST_CASE(PeersGiveTheNumberOfBans) {
   auto list = httpReq(port, "GET", "/api/peers");
   BOOST_CHECK(has(list.body, "\"banned\":1"));
   BOOST_CHECK(!has(list.body, "peer-bad.example"));
+}
+
+// An accept that fails, as with no free file descriptor, does not close the dashboard.
+BOOST_AUTO_TEST_CASE(TheDashboardAcceptsAgainAfterAFailure) {
+  uint64_t before = 0, hi = 0;
+  ces::LogRing::instance().since(UINT64_MAX, before);
+  boost::asio::io_context io;
+  boost::asio::ip::tcp::socket visitor(io);
+  visitor.open(boost::asio::ip::tcp::v4());
+  const int fd = visitor.native_handle();
+  const timeval limit{10, 0};
+  BOOST_REQUIRE_EQUAL(::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof limit), 0);
+  rlimit all{};
+  BOOST_REQUIRE_EQUAL(::getrlimit(RLIMIT_NOFILE, &all), 0);
+  const int next = ::dup(fd);   // the lowest free number
+  ::close(next);
+  rlimit none = all;
+  none.rlim_cur = static_cast<rlim_t>(next);
+  BOOST_REQUIRE_EQUAL(::setrlimit(RLIMIT_NOFILE, &none), 0);
+  visitor.connect({boost::asio::ip::address_v4::loopback(), port});
+  const bool failed = waitUntil([&] {
+    for (const auto& l : ces::LogRing::instance().since(before, hi))
+      if (has(l.text, "web accept failed")) return true;
+    return false;
+  });
+  ::setrlimit(RLIMIT_NOFILE, &all);
+  BOOST_CHECK(failed);
+
+  const std::string ask = "GET /api/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+  BOOST_REQUIRE_EQUAL(::send(fd, ask.data(), ask.size(), MSG_NOSIGNAL), ssize_t(ask.size()));
+  std::string start(12, '\0');
+  ::recv(fd, start.data(), start.size(), MSG_WAITALL);
+  BOOST_CHECK_EQUAL(start, "HTTP/1.1 200");
 }
 
 // The page names the unit of each number: an asset price is stored in whole

@@ -71,7 +71,7 @@ public:
   // Start listening. Returns true on success.
   bool listen(const std::string& socketPath);
 
-  // Stop accepting and close all sessions.
+  // Stop accepting. The thread of the io_context must have ended.
   void stop();
 
 private:
@@ -81,6 +81,7 @@ private:
   CesServer& server_;
   std::unique_ptr<boost::asio::local::stream_protocol::acceptor> acceptor_;
   std::string socketPath_;
+  bool acceptFails_ = false;  // one log line until an accept works again
 };
 
 } // namespace ces

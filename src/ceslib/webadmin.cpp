@@ -48,6 +48,7 @@
 #include <string>
 #include <algorithm>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <arpa/inet.h>
@@ -2408,12 +2409,21 @@ void WebAdmin::doAccept() {
                    boost::asio::ip::tcp::socket socket) {
       auto al = wAlive.lock();
       if (!al || !al->load(std::memory_order_acquire)) return;
+      if (ec == boost::asio::error::operation_aborted) return;
       if (ec) {
-        if (ec != boost::asio::error::operation_aborted) {
-          LOGDEBUG << "web accept error" << SVAR(ec.message());
+        // For example no free file descriptor. That can pass, so accept again soon.
+        if (!std::exchange(acceptFails_, true)) {
+          LOGWARNING << "web accept failed" << SVAR(ec.message());
         }
+        auto again = std::make_shared<boost::asio::steady_timer>(
+          io_, std::chrono::milliseconds(200));
+        again->async_wait([this, wAlive, again](boost::system::error_code) {
+          auto al = wAlive.lock();
+          if (al && al->load(std::memory_order_acquire)) doAccept();
+        });
         return;
       }
+      acceptFails_ = false;
       std::make_shared<WebAdminSession>(std::move(socket), server_, *this)
         ->start();
       doAccept();

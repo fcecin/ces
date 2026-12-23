@@ -2101,10 +2101,10 @@ int main(int argc, char* argv[]) {
     webadmin.reset();
   }
   if (cesco) {
-    cesco->stop();
     cescoIO.stop();
     if (cescoThread.joinable())
       cescoThread.join();
+    cesco->stop();
     cesco.reset();
   }
 #ifdef CES_AGENT

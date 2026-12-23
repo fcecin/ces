@@ -217,6 +217,8 @@ private:
   bool public_ = false;   // set in listen(), before the first accept
   bool logSinkInstalled_ = false;
 
+  bool acceptFails_ = false;  // one log line until an accept works again
+
   // WS state (guarded by wsMu_ so multi-threaded webIO contexts stay safe).
   mutable std::mutex wsMu_;
   std::map<WebAdminSession*, std::weak_ptr<WebAdminSession>> wsSessions_;

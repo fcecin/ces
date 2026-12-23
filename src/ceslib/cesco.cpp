@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <iomanip>
 #include <sstream>
+#include <utility>
 
 LOG_MODULE("cesco");
 
@@ -350,12 +351,18 @@ void Cesco::doAccept() {
   acceptor_->async_accept(
     [this](boost::system::error_code ec,
            boost::asio::local::stream_protocol::socket socket) {
+      if (ec == boost::asio::error::operation_aborted) return;
       if (ec) {
-        if (ec != boost::asio::error::operation_aborted) {
-          LOGDEBUG << "cesco accept error" << SVAR(ec);
+        // For example no free file descriptor. That can pass, so accept again soon.
+        if (!std::exchange(acceptFails_, true)) {
+          LOGWARNING << "cesco accept failed" << SVAR(ec.message());
         }
+        auto again = std::make_shared<boost::asio::steady_timer>(
+          io_, std::chrono::milliseconds(200));
+        again->async_wait([this, again](boost::system::error_code) { doAccept(); });
         return;
       }
+      acceptFails_ = false;
       LOGDEBUG << "cesco new connection";
       auto session = std::make_shared<CescoSession>(
         std::move(socket), server_);
