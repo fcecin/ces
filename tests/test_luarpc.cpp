@@ -1556,6 +1556,24 @@ BOOST_FIXTURE_TEST_CASE(FileClientErrors, LuaRpcFixture) {
   BOOST_CHECK_EQUAL(bal, 45);
 }
 
+// A client that cannot open its service gives the code that the manual names, in the main
+// chunk and in a task. This server runs no model, and its key is not 32 times an x.
+BOOST_FIXTURE_TEST_CASE(AFailedDialGivesItsCode, LuaRpcFixture) {
+  const std::string path = "/h/" + ownerKey.getPublicKeyHexStr() + "/dialcodes.bin";
+  deploy(path,
+    "local A = '127.0.0.1:" + std::to_string(rpcPort) + "'\n"
+    "local function codes()\n"
+    "  local tc, model = ces.think_client(A)\n"
+    "  local fc, key = ces.file_client(A, string.rep('x', 32))\n"
+    "  local ok = not tc and not fc and model == ces.err.PROTO_REJECTED and key == ces.err.INTERNAL\n"
+    "  return ok and 'ok' or tostring(model) .. ' ' .. tostring(key)\n"
+    "end\n"
+    "local main = codes()\n"
+    "function on_l2call() return main .. ', ' .. codes() end\n"
+    "ces.run()\n");
+  BOOST_CHECK_EQUAL(callText(launch(path), ""), "ok, ok");
+}
+
 // Permanent-disable contract: no compute port range → no rpc endpoint → the
 // outbound file_client must fail (nil + string err), not hang or retry.
 BOOST_FIXTURE_TEST_CASE(FileClientNoRpcPort, LuaNoPortFixture) {

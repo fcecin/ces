@@ -37,10 +37,21 @@ port. `ces.ping` gives `rpc_port`.
 | `ces.compute_client(rpc_addr [, server_key])` | A handle on the server's programs |
 | `ces.think_client(rpc_addr [, server_key])` | A handle on the server's model (see [Language model](think.md)) |
 
-Each returns `nil, error` when it cannot open the service. Give the
-`server_key` (from `ces.ping`) so that the program checks that it talks to
-that server. A handle does one call at a time: a second call while one
-waits fails. A handle that rests opens its connection again at the next
+Each returns `nil` and a code of `ces.err` when it cannot open the service:
+
+| Code | Meaning |
+| --- | --- |
+| `PROTO_REJECTED` | The server does not run that service |
+| `UNREACHABLE` | No server answered there |
+| `INTERNAL` | The server has another key than `server_key` |
+| `QUEUE_FULL` | The program has 64 handles open there |
+
+An address that does not resolve gives `nil` and a text, and so does a
+program that has no rpc port.
+
+Give the `server_key` (from `ces.ping`) so that the program checks that it
+talks to that server. A handle does one call at a time: a second call while
+one waits fails. A handle that rests opens its connection again at the next
 call. End it with `h:close()`, which tells the server. A program can have
 64 handles open at one server at a time, and a server can allow fewer.
 

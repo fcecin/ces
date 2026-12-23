@@ -70,19 +70,13 @@ int client_push_err(lua_State* L, uint8_t rc) {
   return 2;
 }
 
-// Lazy-open the endpoint, resolve addr, build + bind a CesPlexChannel for
-// `proto`, signed by the program key. Null + err on any failure.
-// Resolve + bind a CesPlexChannel for `proto`. The caller MUST have called
-// luarpc_ensure_endpoint() first (on the Lua thread) — this is safe to run on a
-// worker thread (the offload path) precisely because it does not touch the lazy
-// endpoint setup, only the already-built g_luarpc_io/rudp/signer.
+// Resolve + bind a CesPlexChannel for `proto`, signed by the program key. Null on
+// any failure, and `fail` then gives Lua the reason: the CES code of the bind, or a
+// text for an address that does not resolve. The endpoint must be open (client_dial).
+// It runs on a worker thread too.
 std::unique_ptr<ces::CesPlexChannel> client_open_channel(
     const std::string& addr, const uint8_t* pk, const char* proto,
-    std::string& err) {
-  if (!g_luarpc_io || !g_luarpc_rudp || !g_luarpc_signer) {
-    err = "networking disabled: instance has no rpc port";
-    return nullptr;
-  }
+    OffloadDeliver& fail) {
   minx::SockAddr peer;
   try {
     auto ep = ces::Resolver::resolveUdp(addr);
@@ -92,7 +86,7 @@ std::unique_ptr<ces::CesPlexChannel> client_open_channel(
                                            a.to_v4());
     peer = minx::SockAddr(a, ep.port());
   } catch (const std::exception&) {
-    err = "address resolve failed";
+    fail = deliverUnresolved();
     return nullptr;
   }
   auto ch = std::make_unique<ces::CesPlexChannel>(*g_luarpc_io, g_luarpc_rudp);
@@ -106,7 +100,7 @@ std::unique_ptr<ces::CesPlexChannel> client_open_channel(
   }
   uint8_t rc = ch->select(peer, proto, *g_luarpc_signer);
   if (rc != ces::CES_OK) {
-    err = "bind rejected (rc=" + std::to_string(static_cast<int>(rc)) + ")";
+    fail = deliverCode(rc);
     // Destroy the half-open channel on the endpoint strand (its RudpStream is
     // touched there), not here on the Lua thread.
     boost::asio::post(*g_luarpc_io, [c = std::move(ch)]() { (void)c; });
@@ -491,13 +485,10 @@ int client_dial(lua_State* L, const std::string& addr, const uint8_t* pk,
     g_parked.insert(co);
     g_pool_client.submit(co, [addr, pkbuf, hasPk, protoStr, makeHandle]()
                                 -> OffloadDeliver {
-      std::string err;
+      OffloadDeliver fail;
       auto ch = client_open_channel(addr, hasPk ? pkbuf.data() : nullptr,
-                                    protoStr.c_str(), err);
-      if (!ch)
-        return [err](lua_State* L) {
-          lua_pushnil(L); lua_pushlstring(L, err.data(), err.size()); return 2;
-        };
+                                    protoStr.c_str(), fail);
+      if (!ch) return fail;
       auto holder =
         std::make_shared<std::unique_ptr<ces::CesPlexChannel>>(std::move(ch));
       return [holder, makeHandle](lua_State* L) -> int {
@@ -507,9 +498,9 @@ int client_dial(lua_State* L, const std::string& addr, const uint8_t* pk,
     return lua_yield(L, 0);
   }
 
-  std::string err;
-  auto ch = client_open_channel(addr, pk, proto, err);
-  if (!ch) { lua_pushnil(L); lua_pushstring(L, err.c_str()); return 2; }
+  OffloadDeliver fail;
+  auto ch = client_open_channel(addr, pk, proto, fail);
+  if (!ch) return fail(L);
   return makeHandle(L, std::move(ch));
 }
 
