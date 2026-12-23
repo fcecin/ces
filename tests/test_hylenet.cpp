@@ -114,7 +114,7 @@ std::string hylenetSource(const std::vector<minx::Hash>& validators) {
     "  fee_transfer = 1, fee_entry = 1, fee_sudo = 1, rent_rate = 0, rip_bounty = 0,\n"
     "  member_cap = 8, member_floor = 1,\n"
     "}\n"
-    "if not ok then ces.log(4, 'net.start: ' .. tostring(err)) end\n"
+    "if not ok then ces.log('error', 'net.start: ' .. tostring(err)) end\n"
     "ces.every(5, function() ces.hyle.net.tick() end)\n"
     "local function hex(s)\n"
     "  return (s:gsub('.', function(c) return string.format('%02x', c:byte()) end))\n"

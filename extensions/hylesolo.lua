@@ -557,7 +557,7 @@ local function refund(payer, raw)
     if ces.transfer(payer, raw) then return end
     ces.sleep(200)
   end
-  ces.log(4, "hyle sale: could not give back " .. raw .. " raw to " .. hex(payer))
+  ces.log("error", "hyle sale: could not give back " .. raw .. " raw to " .. hex(payer))
 end
 
 function on_l2call(memo, ctx)

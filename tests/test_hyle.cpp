@@ -133,10 +133,12 @@ struct HyleFixture {
   std::unique_ptr<PlexLuaPeer> peer;
   std::unique_ptr<PlexLineReader> lines;
 
-  explicit HyleFixture(uint64_t rentRate = 0, int paceMs = 5, const std::string& extraConf = "")
+  explicit HyleFixture(uint64_t rentRate = 0, int paceMs = 5, const std::string& extraConf = "",
+                       const std::string& prelude = "")
       : user(hyleKeyOf(userKey)) {
     const std::string bin = ces::e2e::findBinary("cesluajitd");
-    startExtNode(node, 0, bin, "hylesolo", confFor(rentRate, paceMs) + extraConf);
+    startExtNode(node, 0, bin, "hylesolo", confFor(rentRate, paceMs) + extraConf,
+                 /*computePorts=*/0, /*mainPort=*/0, prelude);
     node.server->_brr(userKey.getPublicKeyAsHash(), 10'000'000'000);
     node.server->_drainLogic();
 
@@ -331,6 +333,34 @@ BOOST_AUTO_TEST_CASE(EachSaleInOneBlockTimeIsDelivered) {
     BOOST_TEST(text.rfind("ok ", 0) == 0u, text);
   }
   BOOST_TEST(f.balOf(f.user.pub) == 3000u);
+}
+
+// A refund that cannot be made does not end the chain.
+BOOST_AUTO_TEST_CASE(ARefundThatFailsLeavesTheChainUp) {
+  // No transfer works, the tries come quickly, and `height` says when the program gave up.
+  HyleFixture f(0, 5, "", R"lua(
+do
+  local sleep, log, height = ces.sleep, ces.log, ces.hyle.height
+  local gaveUp = false
+  ces.transfer = function() return nil, 1 end
+  ces.sleep = function(ms) return sleep(ms / 100) end
+  ces.log = function(...)
+    log(...)
+    if (select(-1, ...)):find("could not give back", 1, true) then gaveUp = true end
+  end
+  ces.hyle.height = function() return gaveUp and -1 or height() end
+end
+)lua");
+  // The validator has 1000000000, so 2000000010 of this must go back.
+  CesComputeClient cc;
+  cc.setServerPubkey(f.node.server->_serverKeyPair().getPublicKeyAsHash());
+  CES_REQUIRE_OK(cc.connect("localhost", f.node.rpcPort, f.userKey));
+  ces::Bytes reply;
+  CES_REQUIRE_RC_EQ(cc.call(f.pid, 3'000'000'000, ces::Bytes{'b', 'u', 'y'}, reply), CES_OK);
+  cc.disconnect();
+
+  BOOST_TEST(waitUntil([&] { return f.cmd("height") == "ok -1"; }));
+  BOOST_TEST(f.cmd("info").rfind("ok ", 0) == 0u);
 }
 
 // The validator has 1000000000. A buyer of more gets what is there, and the rest comes back.
