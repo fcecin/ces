@@ -1681,6 +1681,9 @@ public:
   // with `bytes` of text and attachment. Ask before the charge.
   bool mailHasRoom(uint64_t bytes) const;
   void _testSetMailSink(std::function<void(const MailMessage&)> sink);
+  // Log the mails that the relay did not take, on the metrics pulse. The threads
+  // that deliver do not log, because they can outlive the log.
+  void logLostMails();
 
   // Charge (burn) `price` from `payer` for one outbound mail. Returns false if
   // the account can't cover it and leave `keep` (nothing is burned then). Blocking;

@@ -5809,6 +5809,9 @@ void CesServer::runMetricsTickOnce() {
 // Body of one tick. Touches mutable net-sampler doubles, must run on
 // taskIO_ to serialize with the timer-driven invocation.
 void CesServer::metricsCompute() {
+#ifdef CES_MAIL
+  logLostMails();
+#endif
   // tps: average ops/sec across the 60s window.
   uint64_t tpsAvg = tpsGauge_.average();
   constexpr uint64_t kU16Max = std::numeric_limits<uint16_t>::max();
@@ -6632,6 +6635,8 @@ struct MailQueue {
   std::deque<Job> waiting;
   uint64_t bytes = 0;   // the texts and attachments in `waiting`
   int threads = 0;
+  uint64_t lost = 0;    // the mails that the relay did not take
+  std::string reason;   // of the last one
 };
 MailQueue& mailQueue() {
   static auto* q = new MailQueue;
@@ -6655,6 +6660,8 @@ void deliverMails() {
       q.waiting.pop_front();
       q.bytes -= job.mail.body.size() + job.mail.attachmentData.size();
     }
+    bool sent = false;
+    std::string reason = "refused";
     try {
       ces::MailAttachment att;
       const bool hasAtt = !job.mail.attachmentName.empty();
@@ -6662,13 +6669,33 @@ void deliverMails() {
         att.filename = job.mail.attachmentName;
         att.data = std::move(job.mail.attachmentData);
       }
-      ces::smtpSend(job.relay, job.mail.to, job.mail.subject, job.mail.body,
-                    hasAtt ? &att : nullptr, nullptr);
+      sent = ces::smtpSend(job.relay, job.mail.to, job.mail.subject,
+                           job.mail.body, hasAtt ? &att : nullptr, &reason);
     } catch (...) {}
+    if (!sent) {
+      std::lock_guard<std::mutex> lk(q.mu);
+      ++q.lost;
+      q.reason = std::move(reason);
+    }
   }
 }
 
 }  // namespace
+
+void CesServer::logLostMails() {
+  uint64_t lost = 0;
+  std::string reason;
+  {
+    MailQueue& q = mailQueue();
+    std::lock_guard<std::mutex> lk(q.mu);
+    lost = std::exchange(q.lost, 0);
+    reason.swap(q.reason);
+  }
+  if (lost > 0) {
+    LOGWARNING << "mail: the relay did not take it, so it is lost"
+               << VAL("mails", lost) << SVAR(reason);
+  }
+}
 
 bool CesServer::mailHasRoom(uint64_t bytes) const {
   if (mailSink_ || cfg_.mailRelayHost.empty()) return true;

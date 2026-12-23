@@ -27,6 +27,11 @@
 
 #include <boost/algorithm/string/join.hpp>
 #include <boost/asio.hpp>
+#include <boost/log/attributes/value_extraction.hpp>
+#include <boost/log/core.hpp>
+#include <boost/log/sinks/sync_frontend.hpp>
+#include <boost/log/sinks/text_ostream_backend.hpp>
+#include <boost/make_shared.hpp>
 #include <boost/test/unit_test.hpp>
 
 #include <atomic>
@@ -576,6 +581,53 @@ BOOST_AUTO_TEST_CASE(ABurstUsesFewConnections) {
   }
   // Two at a time, and the relay can still count the two that just ended.
   BOOST_CHECK_LE(relay.most.load(), 4);
+  boost::system::error_code ec;
+  fs::remove_all(dir, ec);
+}
+
+// The relay does not take a mail. The sender paid already, so the operator must see it.
+BOOST_AUTO_TEST_CASE(ALostMailIsInTheLog) {
+  blog::init();
+  blog::set_level(blog::fatal);
+  // A port where nobody listens any more.
+  using tcp = boost::asio::ip::tcp;
+  boost::asio::io_context io;
+  tcp::acceptor gone(io, tcp::endpoint(boost::asio::ip::address_v4::loopback(), 0));
+  const fs::path dir = makeUniqueTempDir("maillost");
+  minx::Hash priv;
+  priv.fill(0xE9);
+  CesConfig cfg = makeTestConfig(dir, priv, std::numeric_limits<uint64_t>::max());
+  cfg.mailRelayHost = "127.0.0.1";
+  cfg.mailRelayPort = gone.local_endpoint().port();
+  cfg.mailFrom = "relay@ces";
+  gone.close();
+
+  namespace bl = boost::log;
+  using Backend = bl::sinks::text_ostream_backend;
+  std::atomic<bool> seen{false};
+  auto sink = boost::make_shared<bl::sinks::synchronous_sink<Backend>>();
+  sink->set_formatter([&](const bl::record_view& rec, bl::formatting_ostream&) {
+    if (auto m = bl::extract<std::string>("Message", rec))
+      if (m.get().find("mail: the relay") != std::string::npos) seen = true;
+  });
+  {
+    CesServer server(cfg);
+    server.start(0);
+    bl::core::get()->add_sink(sink);
+    blog::set_level("csv", blog::warning);
+    CesServer::MailMessage m;
+    m.to = "u@example.com";
+    m.subject = "News";
+    m.body = "Body";
+    server.mailDeliver(m);
+    BOOST_CHECK(waitUntil([&] {
+      server.runMetricsTickOnce();
+      return seen.load();
+    }));
+    blog::set_level("csv", blog::fatal);
+    bl::core::get()->remove_sink(sink);
+    server.stop();
+  }
   boost::system::error_code ec;
   fs::remove_all(dir, ec);
 }
