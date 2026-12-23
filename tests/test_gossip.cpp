@@ -592,6 +592,39 @@ BOOST_AUTO_TEST_CASE(GossipFanoutDegreeLimit) {
   BOOST_CHECK_EQUAL(mk("d0", 0), kPeers * kCap);  // degree 0: every peer
 }
 
+// A proof of work can name any key and the address of any live server. Such an entry
+// gets no gossip. A peer that signed with its key gets it, and one of the operator too.
+BOOST_AUTO_TEST_CASE(AProofOfWorkMakesNoGossipPeer) {
+  blog::init();
+  auto dir = makeUniqueTempDir("ces_gossip_madeup");
+  minx::Hash priv;
+  priv.fill(0x9F);
+  CesConfig cfg = makeGossipConfig(dir, priv);
+  cfg.maxPeerReserveDisturbance = 1000;   // one leg takes this much
+  CesServer srv(cfg);
+  BOOST_REQUIRE(srv.start(0) > 0);
+  const auto fanned = [&] {
+    return srv.originateGossip(ces::Bytes{'x'}, 1'000'000, Hash{});
+  };
+
+  const minx::Hash miner = ces::KeyPair().getPublicKeyAsHash();
+  srv._testAddPeerWithRpc(miner, "127.0.0.1:1",
+                          boost::asio::ip::make_address("127.0.0.1"), 0,
+                          /*outbound=*/false);
+  BOOST_REQUIRE(srv._isPeerReachable(miner));
+  BOOST_CHECK_EQUAL(fanned(), 0u);
+
+  BOOST_REQUIRE(srv._setPeerVerifiedForTest(miner, true));
+  BOOST_CHECK_EQUAL(fanned(), 1000u);
+
+  srv._markPeerReachable(ces::KeyPair().getPublicKeyAsHash(), "127.0.0.1:2");
+  BOOST_CHECK_EQUAL(fanned(), 2000u);
+
+  srv.stop();
+  boost::system::error_code ec;
+  bfs::remove_all(dir, ec);
+}
+
 // One hop carries the largest message that a gossip takes, 1024 bytes.
 BOOST_AUTO_TEST_CASE(GossipOfTheLargestSizeReachesThePeer) {
   blog::init();

@@ -7121,6 +7121,8 @@ CesServer::FanoutPlan CesServer::computeGossipFanout(uint64_t budget,
     std::lock_guard lock(peerTableMutex_);
     for (const auto& p : peerTable_) {
       if (!p.reachable || p.declaredAddress.empty()) continue;
+      // As in _isPeerByKey. The sender of a PoW chose the key and the address.
+      if (!p.outbound && !p.verified) continue;
       if (p.ckey == excludeKey) continue;
       if (p.bannedUntil != 0 && minx::getSecsSinceEpoch() < p.bannedUntil) continue;
       uint64_t cap = p.ourBalanceThere >= 0
@@ -7616,6 +7618,7 @@ void CesServer::_markPeerReachable(const minx::Hash& ckey,
       p.resolvedEndpoint = ep;
       p.resolvedEndpointValid = true;
       p.reachable = true;
+      p.outbound = true;
       return;
     }
   }
