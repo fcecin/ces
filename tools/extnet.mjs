@@ -5,7 +5,7 @@
 // sims): extnet wires the full CesPlex/L2 stack (file/lua/compute/peer) plus the
 // chosen /s/ extensions (coalition, peerclusterer, peerfunder, discovery) and stands
 // up a real multi-process network with NO actual mining -- the PoW engine runs at
-// min_difficulty=1 (cache-only) so main-port probes/tickets work, peer_target=0 so
+// min_difficulty=1 (cache-only) as on a real node, peer_target=0 so
 // nothing mints, accounts are pre-funded offline, and peer PoW is seeded in
 // peerdata.toml. It is for exercising the extension stack end to end across genuine
 // OS processes (coalition formation, grief/ban, discovery, clustering) and monitoring
@@ -123,7 +123,7 @@ function buildConfig(node, i) {
     `min_difficulty = 1`,
     `pow_delay = 0`,
     `nonceless_delay = 0`,     // a test network restarts often: no restart cutoff
-    `no_pow_engine = false`,   // engine ON (diff=1, cache-only) so main-port probes/tickets work;
+    `no_pow_engine = false`,   // engine ON (diff=1, cache-only), as on a real node;
     `cache_only_pow = true`,   // peer_target=0 + pre-funded => nothing actually mints
     `threads = 1`,
     `min_accounts = 1000`,

@@ -411,6 +411,8 @@ Four stores, one for each ledger table: `accounts_`, `assets_`, `aliases_`, `key
 
 Serialization modes are thread-local, set before each `store.update()`: a `Full` mode (creation/snapshot) plus narrower modes for hot paths (balance+nonce, transfer, content, meta, balance-only) and `None` for deletion. `updateAssetFast` skips the WAL; content survives via snapshot only.
 
+Each task on `logicStrand_` ends with `FlushAtEnd`: the assets, aliases and names write their events to the log file, and the accounts do it when more credits than `flush_value` moved. A log that takes no writes (a full disk) stops no operation (`TableLog`): the change is in memory, and its event stays in the store until a later write.
+
 Snapshots: the log grows until `max_log_size_gb`, then `forkSave` (`fork(2)`, child writes `.snapshot` while the parent serves). Graceful shutdown, cesco snapshot, and daily maintenance also fire one. Recovery loads the newest `.snapshot` and replays the WAL suffix. 30s debounce, but not for the daily maintenance: its pass writes no events, so only its snapshot has it.
 
 ## Concurrency model
