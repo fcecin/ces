@@ -136,6 +136,11 @@ size_t lineOf(const std::string& src, const std::string& what) {
   return 1 + std::count(src.begin(), src.begin() + at, '\n');
 }
 
+// Wait until `c` got `n` messages.
+bool waitMessages(LuaDialer::Conn& c, size_t n) {
+  return c.waitFor([&](const std::string& got) { return Monitor(got).kinds.size() >= n; });
+}
+
 }  // namespace
 
 BOOST_FIXTURE_TEST_SUITE(Vs1E2E, loadtest::LoadableFixture)
@@ -347,11 +352,12 @@ local ok, err = pcall(checks)
 ces = real
 ces.conn.set_listener({ on_open = function(c)
   c:write(ok and 'vs1 checks ok\n' or ('vs1 checks failed: ' .. tostring(err) .. '\n'))
+  c:close()
 end })
 ces.run()
 )LUA");
   BOOST_REQUIRE(waitInstanceListening(*server, pid));
-  const std::string out = dial(pid);
+  const std::string out = dial(pid)->untilEnd();
   BOOST_CHECK_MESSAGE(out == "vs1 checks ok\n", out);
   kill(pid);
 }
@@ -370,11 +376,11 @@ s:put(12, 4, 0x2588)
 s:write(10, 3, 'wxyz')
 s:fill(1, 4, 2, 1, '#')
 s:blit(5, 3, {'ab', 'cd'})
-ces.conn.set_listener({ on_open = function(c) s:ship(c) end })
+ces.conn.set_listener({ on_open = function(c) s:ship(c) c:close() end })
 ces.run()
 )LUA");
   BOOST_REQUIRE(waitInstanceListening(*server, pid));
-  const Monitor m(dial(pid));
+  const Monitor m(dial(pid)->untilEnd());
   BOOST_REQUIRE_MESSAGE(m.error.empty(), m.error);
   BOOST_CHECK((m.kinds == std::vector<int>{1, 3, 2}));
   BOOST_CHECK_EQUAL(m.cols, 12);
@@ -406,6 +412,7 @@ ces.conn.set_listener({ on_data = function(c, d)
       c:write('text [' .. e.text .. ']\n')
     else
       c:write('focus ' .. tostring(e.on) .. ' ' .. e.time .. '\n')
+      if e.on then c:close() end   -- the last event of the test
     end
   end
 end })
@@ -416,7 +423,7 @@ ces.run()
                                     key(2, 2 | 8, 4294967295u, " ") + key(1, 4, 7, "\xc3\xa7") +
                                     pointer(1, 2, 0, 0, 8) + pointer(3, 0, 79, 24, 9) +
                                     pointer(2, 1, 1, 2, 12) + text("ls -l\n\xc3\xa7") + focus(false, 10) +
-                                    focus(true, 11));
+                                    focus(true, 11))->untilEnd();
   BOOST_CHECK_EQUAL(out,
                     "key down [ArrowLeft] S 1000\n"
                     "key repeat [a]  1001\n"
@@ -441,20 +448,26 @@ local function show(c)
   s:write(1, 1, 'a' .. n.a .. ' b' .. n.b .. ' c' .. n.c)
   s:ship(c)
 end
-local keys = vs1.keys(170, 50, function(c, k)
+local keys = vs1.keys(17, 5, function(c, k)
   n[k] = n[k] + 1
   show(c)
 end)
 ces.conn.set_listener({
   on_open = show,
-  on_data = function(c, d) for e in vs1.events(c, d) do keys:feed(c, e) end end,
+  on_data = function(c, d)
+    for e in vs1.events(c, d) do keys:feed(c, e) end
+    ces.sleep(0)    -- the tasks of the keys start
+    ces.sleep(18)   -- a key that did not stop makes a step after 17 ms
+    c:close()
+  end,
   on_close = function(c) s:forget(c); keys:forget(c) end,
 })
 ces.run()
 )LUA");
   BOOST_REQUIRE(waitInstanceListening(*server, pid));
-  const Monitor m(dial(pid, key(1, 0, 1000, "a") + key(2, 0, 1040, "a") + key(1, 0, 5000, "b") +
-                                key(2, 0, 5280, "b") + key(3, 0, 6000, "c") + key(2, 0, 6400, "c")));
+  const Monitor m(dial(pid, key(1, 0, 1000, "a") + key(2, 0, 1004, "a") + key(1, 0, 5000, "b") +
+                                key(2, 0, 5028, "b") + key(3, 0, 6000, "c") + key(2, 0, 6040, "c"))
+                      ->untilEnd());
   BOOST_REQUIRE_MESSAGE(m.error.empty(), m.error);
   BOOST_CHECK_EQUAL(m.row(1), "a1 b4 c0");
   kill(pid);
@@ -468,7 +481,7 @@ local s = vs1.new(30, 6)
 s:title('crash')
 s:write(1, 4, 'HELLO')
 local ticks = 0
-ces.every(5, function() ticks = ticks + 1; s:write(1, 6, 'tick ' .. ticks) end)
+function on_l2call() ticks = ticks + 1; s:write(1, 6, 'tick ' .. ticks) end
 ces.conn.set_listener({
   on_open = function(c) s:ship(c) end,
   on_data = function(c, d)
@@ -485,39 +498,53 @@ ces.run()
   uint64_t pid = launch("crash.lua", src);
   BOOST_REQUIRE(waitInstanceListening(*server, pid));
 
-  const Monitor first(dial(pid, key(1, 0, 1, "q")));
+  call(pid);   // tick 1
+  auto one = dial(pid, key(1, 0, 1, "q"));
+  BOOST_CHECK(waitMessages(*one, 4));
+  // The program goes on, and its writes do not change the screen any more.
+  call(pid);
+  auto two = dial(pid);
+  BOOST_CHECK(waitMessages(*two, 3));
+  const uint64_t taken = server->luaHandler()->testFlow().taken;
+  const std::string z = key(1, 0, 2, "z");
+  auto three = dial(pid, z);
+  BOOST_CHECK(waitUntil([&] { return server->luaHandler()->testFlow().taken == taken + z.size(); }));
+  call(pid);   // its answer comes after all that the program wrote for that key
+  BOOST_CHECK(waitInstanceListening(*server, pid));
+  kill(pid);
+
+  const Monitor first(one->untilEnd());
   BOOST_REQUIRE_MESSAGE(first.error.empty(), first.error);
   BOOST_CHECK((first.kinds == std::vector<int>{1, 3, 2, 2}));
   BOOST_CHECK_EQUAL(first.row(1), err);
   BOOST_CHECK_EQUAL(first.row(4), "HELLO");
   BOOST_CHECK_EQUAL(first.title, "crash");
 
-  BOOST_REQUIRE(waitUntil([&] { return Monitor(dial(pid)).row(6).rfind("tick ", 0) == 0; }));
-  const Monitor later(dial(pid));
+  const Monitor later(two->untilEnd());
   BOOST_REQUIRE_MESSAGE(later.error.empty(), later.error);
   BOOST_CHECK((later.kinds == std::vector<int>{1, 3, 2}));
   BOOST_CHECK_EQUAL(later.row(1), err);
   BOOST_CHECK_EQUAL(later.row(4), "HELLO");
-  BOOST_CHECK(later.row(6).rfind("tick ", 0) == 0);
+  BOOST_CHECK_EQUAL(later.row(6), "tick 1");
 
-  const Monitor last(dial(pid, key(1, 0, 2, "z")));
+  const Monitor last(three->untilEnd());
   BOOST_REQUIRE_MESSAGE(last.error.empty(), last.error);
   BOOST_CHECK((last.kinds == std::vector<int>{1, 3, 2}));
   BOOST_CHECK(last.cells == later.cells);
-  BOOST_CHECK(waitInstanceListening(*server, pid));
-  kill(pid);
 }
 
 BOOST_AUTO_TEST_CASE(ACrashBeforeAScreen) {
   deployFromRepo("vs1/vs1.lua");
   uint64_t pid = launch("early.lua", "local vs1 = ces.load('vs1/vs1.lua')\nlocal t = nil\nt.x = 1\n");
   BOOST_REQUIRE(waitInstanceListening(*server, pid));
-  const Monitor m(dial(pid));
+  auto viewer = dial(pid);
+  BOOST_CHECK(waitMessages(*viewer, 2));
+  kill(pid);
+  const Monitor m(viewer->untilEnd());
   BOOST_REQUIRE_MESSAGE(m.error.empty(), m.error);
   BOOST_CHECK_EQUAL(m.cols, 80);
   BOOST_CHECK_EQUAL(m.rows, 25);
   BOOST_CHECK_MESSAGE(m.row(1).rfind("program:3: attempt to index", 0) == 0, m.row(1));
-  kill(pid);
 }
 
 // The viewer saw the first-made screen last, so a fault that ships screens in
@@ -537,16 +564,20 @@ ces.conn.set_listener({
 ces.run()
 )LUA");
   BOOST_REQUIRE(waitInstanceListening(*server, pid));
-  const Monitor m(dial(pid, "k"));
+  auto one = dial(pid, "k");
+  BOOST_CHECK(waitMessages(*one, 5));   // two for each screen, and the error
+  auto two = dial(pid);
+  BOOST_CHECK(waitMessages(*two, 2));
+  kill(pid);
+  const Monitor m(one->untilEnd());
   BOOST_REQUIRE_MESSAGE(m.error.empty(), m.error);
   BOOST_CHECK_EQUAL(m.cols, 10);
   BOOST_CHECK_EQUAL(m.row(1), "x");
   BOOST_CHECK_EQUAL(m.row(2), "screen a");
-  const Monitor later(dial(pid));
+  const Monitor later(two->untilEnd());
   BOOST_REQUIRE_MESSAGE(later.error.empty(), later.error);
   BOOST_CHECK_EQUAL(later.cols, 10);
   BOOST_CHECK_EQUAL(later.row(2), "screen a");
-  kill(pid);
 }
 
 BOOST_AUTO_TEST_CASE(AHandlerOfTheProgramReplacesTheOneOfVs1) {
@@ -563,13 +594,15 @@ ces.conn.set_listener({
 ces.run()
 )LUA");
   BOOST_REQUIRE(waitInstanceListening(*server, pid));
-  const Monitor m(dial(pid, "k"));
+  auto viewer = dial(pid, "k");
+  BOOST_CHECK(waitMessages(*viewer, 3));
+  kill(pid);
+  const Monitor m(viewer->untilEnd());
   BOOST_REQUIRE_MESSAGE(m.error.empty(), m.error);
   BOOST_CHECK_EQUAL(m.row(1), "ab cdefghi");
   BOOST_CHECK_EQUAL(m.row(2), "jk");
   BOOST_CHECK_EQUAL(m.row(3), "xy");
   BOOST_CHECK_EQUAL(m.row(4), "four");
-  kill(pid);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

@@ -90,14 +90,13 @@ say('number ' .. try(42))
 local _, e = pcall(function() ces.load('t/missing.lua') end)
 say('where ' .. e)
 ces.spawn(function()
-  local info
-  ces.spawn(function() info = ces.server_info() or 'none' end)
+  local info = ces.chan()
+  ces.spawn(function() info:send(ces.server_info() or 'none') end)
   ces.sleep(0)
   say('task ' .. try('t/task.lua'))
-  while not info do ces.sleep(10) end
-  say('info ' .. type(info))
+  say('info ' .. type((info:recv())))
   local report = table.concat(lines, '\n') .. '\nend\n'
-  ces.conn.set_listener({ on_open = function(c) c:write(report) end })
+  ces.conn.set_listener({ on_open = function(c) c:write(report) c:close() end })
 end)
 ces.run()
 )LUA";
@@ -105,7 +104,7 @@ ces.run()
   const size_t line = 1 + std::count(src.begin(), src.begin() + src.find(where), '\n');
   uint64_t pid = launch("load.lua", src);
   BOOST_REQUIRE(waitInstanceListening(*server, pid));
-  const std::string out = dial(pid);
+  const std::string out = dial(pid)->untilEnd();
   has(out, "once true 1 1\n");
   has(out, "inner true\n");
   has(out, "none = true\n");
@@ -137,11 +136,11 @@ BOOST_AUTO_TEST_CASE(AnErrorOfALoadIsAnErrorOfTheProgram) {
   BOOST_CHECK(waitInstanceGone(*server, launch("gone.lua", "ces.load('t/gone.lua')\nces.run()\n")));
   uint64_t pid = launch("caught.lua",
     "ces.on_error(function(e)\n"
-    "  ces.conn.set_listener({ on_open = function(c) c:write('caught ' .. e .. '\\n') end })\n"
+    "  ces.conn.set_listener({ on_open = function(c) c:write('caught ' .. e .. '\\n') c:close() end })\n"
     "end)\n"
     "ces.load('t/fails.lua')\n");
   BOOST_REQUIRE(waitInstanceListening(*server, pid));
-  has(dial(pid), "caught t/fails.lua:1: broken\n");
+  has(dial(pid)->untilEnd(), "caught t/fails.lua:1: broken\n");
   kill(pid);
 }
 
@@ -164,10 +163,10 @@ BOOST_AUTO_TEST_CASE(ALoadableIsAFileOfS) {
 
   uint64_t pid = launch("m.lua",
     "local a, b = ces.load('t/copied.lua'), ces.load('t/put.lua')\n"
-    "ces.conn.set_listener({ on_open = function(c) c:write(a .. ' ' .. b .. '\\n') end })\n"
+    "ces.conn.set_listener({ on_open = function(c) c:write(a .. ' ' .. b .. '\\n') c:close() end })\n"
     "ces.run()\n");
   BOOST_REQUIRE(waitInstanceListening(*server, pid));
-  has(dial(pid), "copied put\n");
+  has(dial(pid)->untilEnd(), "copied put\n");
   kill(pid);
 }
 
@@ -182,10 +181,10 @@ BOOST_AUTO_TEST_CASE(ASidecarIsNoLoadable) {
   uint64_t pid = launch("key.lua",
     "local ok = pcall(ces.load, 't/a.lua.sidecar.toml')\n"
     "local report = 'ok ' .. tostring(ok) .. ' key ' .. tostring(program_privkey) .. '\\n'\n"
-    "ces.conn.set_listener({ on_open = function(c) c:write(report) end })\n"
+    "ces.conn.set_listener({ on_open = function(c) c:write(report) c:close() end })\n"
     "ces.run()\n");
   BOOST_REQUIRE(waitInstanceListening(*server, pid));
-  has(dial(pid), "ok false key nil\n");
+  has(dial(pid)->untilEnd(), "ok false key nil\n");
   kill(pid);
 }
 

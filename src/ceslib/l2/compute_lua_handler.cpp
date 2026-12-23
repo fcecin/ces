@@ -20,6 +20,7 @@
 #include <ces/cesplex/wire.h>
 #include <ces/server.h>
 #include <ces/types.h>
+#include <ces/util/sync_call.h>
 
 #include <minx/blog.h>
 #include <minx/rudp/rudp_stream.h>
@@ -457,6 +458,7 @@ void LuaHandler::dataReadLoop(std::shared_ptr<LuaConnCtx> ctx) {
         ctx->waiting += n + kPieceOverhead;
         if (ComputeHandler* h = server_->computeHandler())
           h->sendConnDataIn(ctx->pid, ctx->connId, ctx->readBuf.data(), n);
+        givenBytes_ += n;
       }
       if (ctx->waiting > kMaxWaitingBytes || ctx->unread > kMaxUnreadBytes) {
         ctx->readPaused = true;
@@ -475,11 +477,21 @@ void LuaHandler::resumeRead(std::shared_ptr<LuaConnCtx> ctx) {
 }
 
 void LuaHandler::handleConnTaken(uint64_t pid, uint64_t connId, std::size_t len) {
+  takenBytes_ += len;
   auto it = conns_.find({pid, connId});
   if (it == conns_.end()) return;
   auto ctx = it->second;
   ctx->waiting -= std::min(ctx->waiting, len + kPieceOverhead);
   resumeRead(ctx);
+}
+
+LuaHandler::TestFlow LuaHandler::testFlow() {
+  return runSync(server_->_rpcTaskIOExecutor(), [&] {
+    TestFlow f{givenBytes_, takenBytes_, 0};
+    for (const auto& [key, ctx] : conns_)
+      if (ctx->readPaused) ++f.held;
+    return f;
+  });
 }
 
 void LuaHandler::serve(std::shared_ptr<minx::RudpStream> stream,

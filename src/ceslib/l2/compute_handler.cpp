@@ -162,11 +162,6 @@ constexpr uint16_t kAppPayloadMax = 1024;
 // t=0 as usual.
 constexpr uint64_t kUpfrontSeconds = 15 * 60;
 
-// Socket-accept timeout for the cesluad-style handshake (ms). If the
-// child fails to connect back within this window we SIGKILL it and
-// return CES_ERROR_INTERNAL.
-constexpr int kAcceptTimeoutMs = 2000;
-
 // IPC tags (mirror cesluajitd/main.cpp).
 constexpr uint8_t kIpcTagBootstrap = 0x00;
 constexpr uint8_t kIpcTagDeliver   = 0x01;
@@ -3145,11 +3140,10 @@ struct LaunchAccept {
 // frame, arm the IPC reader, invoke `done(id)`. On any failure:
 // `done(0)` after tearing down whatever was allocated.
 //
-// The connect-back is awaited via async_accept bounded by a
-// kAcceptTimeoutMs timer — it must NEVER block rpcTaskIO_, which also
+// The connect-back is awaited via async_accept bounded by an
+// acceptTimeout_ timer: it must NEVER block rpcTaskIO_, which also
 // drives every other CesPlex channel, ChannelMeter, and the
-// supervisor. (The old synchronous poll()-accept stalled all of them
-// for up to kAcceptTimeoutMs on every launch.)
+// supervisor.
 //
 // Caller has already validated source-file existence + ownership and
 // (if applicable) debited the upfront commitment fee from file_balance.
@@ -3298,9 +3292,9 @@ void allocateAndSpawnInstance(
     return;
   }
 
-  // Deadline: the child must connect back within kAcceptTimeoutMs. On
+  // Deadline: the child must connect back within acceptTimeout_. On
   // expiry, abort the accept, reap the child, tear the instance down.
-  st->timer->expires_after(std::chrono::milliseconds(kAcceptTimeoutMs));
+  st->timer->expires_after(H->acceptTimeout_);
   st->timer->async_wait([st](const boost::system::error_code& tec) {
     if (tec || st->finished) return;
     st->finished = true;
@@ -3983,7 +3977,7 @@ std::shared_ptr<WorkerProc> spawnWorkerProc(ComputeHandler& H) {
 
   H.workers_.push_back(w);
 
-  w->acceptTimer->expires_after(std::chrono::milliseconds(3000));
+  w->acceptTimer->expires_after(H.workerAcceptTimeout_);
   w->acceptTimer->async_wait([w](const boost::system::error_code& tec) {
     if (tec || w->connected || w->dead) return;
     LOGWARNING << "worker accept timed out" << VAR(w->workerId);

@@ -8,6 +8,7 @@
 #include "test_common.h"
 #include "test_compute_wait.h"
 #include "test_e2e_common.h"
+#include "test_loadable_common.h"   // LuaDialer
 
 #include <ces/alias.h>
 #include <ces/buffer.h>
@@ -23,16 +24,11 @@
 #include <ces/util/hex.h>
 #include <ces/util/sync_call.h>
 
-#include <boost/asio/buffer.hpp>
-#include <boost/asio/executor_work_guard.hpp>
-#include <boost/asio/io_context.hpp>
-#include <boost/asio/post.hpp>
-#include <boost/asio/read.hpp>
-#include <boost/asio/write.hpp>
-#include <minx/minx.h>
-#include <minx/rudp/rudp.h>
-#include <minx/rudp/rudp_stream.h>
 #include <toml++/toml.hpp>
+
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include <chrono>
 #include <cstring>
@@ -74,6 +70,8 @@ struct ServiceFixture {
   KeyPair alice;
   KeyPair bob;
   KeyPair visitor;
+
+  LuaDialer dialer;
 
   // `tweak` changes the config before the server starts.
   explicit ServiceFixture(const std::function<void(CesConfig&)>& tweak = {}) {
@@ -210,157 +208,23 @@ struct ServiceFixture {
     fc.disconnect();
   }
 
-  // Raw /ces/lua/1 ATTACH_BY_NAME (verb 0x02) helper for testing direct stream
-  // wake-on-call & greeting + round-trip echo.
+  // Dial `target` by name, send `sendData`, take the first bytes that come back, and
+  // leave.
   uint8_t attachByNameExchange(const KeyPair& who, const std::string& target,
                                const std::string& sendData,
                                std::string& outGreeting,
                                std::string& outRecv) {
     outGreeting.clear();
     outRecv.clear();
-
-    struct NoopL : minx::MinxListener {};
-    struct RudpL : minx::Rudp::Listener {
-      minx::Minx* m = nullptr;
-      void onSend(const minx::SockAddr& p, const minx::Bytes& b) override {
-        if (m) m->sendExtension(p, b);
-      }
-    };
-    NoopL nl;
-    minx::MinxConfig mc{};
-    mc.instanceName = "tst-attach";
-    mc.randomXVMsToKeep = 0;
-    mc.randomXInitThreads = 0;
-    mc.trustLoopback = true;
-    minx::Minx mx(&nl, mc);
-
-    RudpL rl;
-    rl.m = &mx;
-    minx::RudpConfig rcfg{};
-    rcfg.maxChannelsPerPeer = 2;
-    rcfg.baseTickInterval = std::chrono::milliseconds(1);
-    minx::Rudp rudp(&rl, rcfg);
-
-    minx::MinxStdExtensions stdExt;
-    stdExt.registerExtension(
-        minx::Rudp::KEY_V0,
-        [&](const minx::SockAddr& p, uint64_t k, const minx::Bytes& pay) {
-          rudp.onPacket(p, k, pay, getMicrosSinceEpoch());
-        });
-    mx.setExtensionHandler(std::move(stdExt).build());
-
-    boost::asio::io_context netIO, taskIO;
-    uint16_t bp = mx.openSocket(boost::asio::ip::address_v6::any(), 0, netIO, taskIO);
-    BOOST_REQUIRE_GT(bp, 0);
-    auto ng = boost::asio::make_work_guard(netIO);
-    auto tg = boost::asio::make_work_guard(taskIO);
-    std::thread nt([&]() { netIO.run(); });
-    std::thread tt([&]() { taskIO.run(); });
-
-    auto timer = std::make_shared<boost::asio::steady_timer>(taskIO);
-    std::function<void()> tickFn;
-    tickFn = [&]() {
-      timer->expires_after(std::chrono::milliseconds(2));
-      timer->async_wait([&](const boost::system::error_code& ec) {
-        if (ec) return;
-        rudp.tick(getMicrosSinceEpoch());
-        tickFn();
-      });
-    };
-    boost::asio::post(taskIO, tickFn);
-
-    auto addr = boost::asio::ip::make_address_v6(
-        boost::asio::ip::v4_mapped,
-        boost::asio::ip::make_address_v4("127.0.0.1"));
-    minx::SockAddr peer(addr, rpcPort);
-    uint32_t chId = 424242;
-
-    auto resPr = std::make_shared<std::promise<uint8_t>>();
-    auto resFut = resPr->get_future();
-
-    boost::asio::post(taskIO, [&]() {
-      rudp.tick(getMicrosSinceEpoch());
-      auto strm = std::make_shared<minx::RudpStream>(taskIO.get_executor());
-      if (!rudp.registerChannel(peer, chId, strm)) {
-        resPr->set_value(CES_ERROR_INTERNAL); return;
-      }
-      asyncClientBind(strm, "/ces/lua/1", who, std::nullopt,
-        [&, strm](BindError err, ServerHello, BindDigest bd) {
-          if (err != BindError::None) {
-            resPr->set_value(CES_ERROR_PROTO_REJECTED); return;
-          }
-          constexpr uint8_t kVerbAttachByName = 0x02;
-          ces::Bytes pre;
-          ces::Buffer::put<uint16_t>(pre, static_cast<uint16_t>(target.size()));
-          pre.insert(pre.end(), target.begin(), target.end());
-          Signature sig = signPerOp(who, kVerbAttachByName,
-                                    std::span<const uint8_t>(pre.data(), pre.size()),
-                                    bd);
-          auto wire = std::make_shared<minx::Bytes>(
-              CES_PLEX_VERB_SIZE + CES_PLEX_PREAMBLE_LEN_SIZE + pre.size() + sig.size());
-          minx::Buffer wb(*wire);
-          wb.put<uint8_t>(kVerbAttachByName);
-          wb.put<uint32_t>(static_cast<uint32_t>(pre.size()));
-          wb.put(std::span<const uint8_t>(pre.data(), pre.size()));
-          wb.put(sig);
-
-          boost::asio::async_write(*strm, boost::asio::buffer(*wire),
-            [&, strm, wire](const boost::system::error_code& ec, std::size_t) {
-              if (ec) { resPr->set_value(CES_ERROR_INTERNAL); return; }
-              auto stBuf = std::make_shared<std::array<uint8_t, 1>>();
-              boost::asio::async_read(*strm, boost::asio::buffer(*stBuf),
-                [&, strm, stBuf](const boost::system::error_code& ec2, std::size_t) {
-                  if (ec2) { resPr->set_value(CES_ERROR_INTERNAL); return; }
-                  uint8_t st = (*stBuf)[0];
-                  if (st != CES_OK) { resPr->set_value(st); return; }
-                  auto hd = std::make_shared<std::array<uint8_t, 12>>();
-                  boost::asio::async_read(*strm, boost::asio::buffer(*hd),
-                    [&, strm, hd](const boost::system::error_code& ec3, std::size_t) {
-                      if (ec3) { resPr->set_value(CES_ERROR_INTERNAL); return; }
-                      uint32_t glen = ces::Buffer::peek<uint32_t>(
-                          std::span<const uint8_t>(hd->data(), hd->size()), 8);
-                      auto rest = std::make_shared<ces::Bytes>(
-                          glen + CES_PLEX_RESP_TRAILER_SIZE);
-                      boost::asio::async_read(*strm, boost::asio::buffer(*rest),
-                        [&, strm, rest, glen](const boost::system::error_code& ec4, std::size_t) {
-                          if (ec4) { resPr->set_value(CES_ERROR_INTERNAL); return; }
-                          if (glen > 0)
-                            outGreeting.assign(
-                                reinterpret_cast<const char*>(rest->data()), glen);
-                          auto outBuf = std::make_shared<std::string>(sendData);
-                          boost::asio::async_write(*strm, boost::asio::buffer(*outBuf),
-                            [&, strm, outBuf](const boost::system::error_code& ec5, std::size_t) {
-                              if (ec5) { resPr->set_value(CES_ERROR_INTERNAL); return; }
-                              auto rx = std::make_shared<std::array<uint8_t, 256>>();
-                              strm->async_read_some(boost::asio::buffer(*rx),
-                                [&, strm, rx](const boost::system::error_code& ec6, std::size_t n) {
-                                  if (!ec6 && n > 0)
-                                    outRecv.assign(
-                                        reinterpret_cast<const char*>(rx->data()), n);
-                                  strm->close();
-                                  resPr->set_value(ec6 ? CES_ERROR_INTERNAL : CES_OK);
-                                });
-                            });
-                        });
-                    });
-                });
-            });
-        });
-    });
-
-    uint8_t rc = CES_ERROR_TIMEOUT;
-    if (resFut.wait_for(std::chrono::seconds(10)) == std::future_status::ready)
-      rc = resFut.get();
-
-    timer->cancel();
-    mx.closeSocket(false);
-    ng.reset();
-    tg.reset();
-    netIO.stop();
-    taskIO.stop();
-    nt.join();
-    tt.join();
-    return rc;
+    auto c = dialer.dial(who, rpcPort, target);
+    const uint8_t rc = c->status();
+    if (rc != CES_OK) return rc;
+    outGreeting = c->greeting();
+    c->send(sendData);
+    const bool came = c->waitFor([](const std::string& got) { return !got.empty(); });
+    outRecv = c->got();
+    c->close();
+    return came ? CES_OK : CES_ERROR_INTERNAL;
   }
 };
 
@@ -1438,13 +1302,13 @@ ces.run()
   // The 60 seconds of slot fee that a wake_on_call start pays.
   const uint64_t wake = 60 * kSlotFee;
 
-  // The wallet has 50'000 above the reserve, and a tick bills 100'000 for
-  // each 100 ms. The supervisor takes the 50'000 and ends the Activation.
-  lowerWallet(cr.programPubkey, reserve() + 50'000);
+  // The wallet has 500 above the reserve, and a tick bills 1 for each
+  // microsecond. The supervisor takes the 500 and ends the Activation.
+  lowerWallet(cr.programPubkey, reserve() + 500);
   BOOST_REQUIRE(waitUntil([&] {
     tick();
     return !running(cr.pid);
-  }, kTestWaitLimit, std::chrono::milliseconds(100)));
+  }));
   BOOST_CHECK_EQUAL(walletNow(), reserve());
 
   // The service is there, asleep, with its cells. A touch takes nothing.
@@ -1713,7 +1577,7 @@ ces.run()
   // the program has the second gossip.
   BOOST_REQUIRE(waitUntil([&] {
     return cc.callByName("crier@alice", 0, {}, rep) == CES_OK && !rep.empty();
-  }, kTestWaitLimit, std::chrono::milliseconds(50)));
+  }));
   BOOST_CHECK_EQUAL(strOf(rep), "small");
   BOOST_CHECK_EQUAL(walletNow(), start);
   cc.disconnect();
@@ -1739,13 +1603,15 @@ BOOST_FIXTURE_TEST_CASE(AStopBillLeavesTheReserve, ServiceBillFixture) {
   minx::Hash prog{};
   std::memcpy(prog.data(), cr.programPubkey.data(), 32);
 
-  // A hold makes each bill of a tick wait, so the fees stay pending. After
-  // the second tick they are more than the 50'000 above the reserve.
-  lowerWallet(cr.programPubkey, reserve() + 50'000);
+  // A hold makes each bill of a tick wait, so the fees stay pending, until they are
+  // more than the 1'000 above the reserve. STAT gives the wallet without them.
+  lowerWallet(cr.programPubkey, reserve() + 1'000);
   server->accountHolds().add(prog, 1'000'000'000'000ull);
-  tick();
-  std::this_thread::sleep_for(std::chrono::milliseconds(200));
-  tick();
+  CesComputeClient::InstanceInfo info;
+  BOOST_REQUIRE(waitUntil([&] {
+    tick();
+    return cc.stat(cr.pid, info) == CES_OK && info.fileBalance < reserve();
+  }));
   server->accountHolds().remove(prog, 1'000'000'000'000ull);
   BOOST_REQUIRE(running(cr.pid));
   BOOST_REQUIRE_GE(wallet(cr.programPubkey), reserve());
@@ -1864,7 +1730,7 @@ ces.run()
 BOOST_FIXTURE_TEST_CASE(ShellRentIsOnFourKiBAndTheCellsPayTheirOwn, ServiceRentFixture) {
   const std::string code = R"lua(
 function on_l2call(memo)
-  ces.kv:put("poor", "x", 100)
+  ces.kv:put("poor", "x", 1)
   ces.kv:put("rich", string.rep("y", 60000), 2000000000)
   ces.kv:put("gift", "z", 100)
   return "filled"
@@ -1886,6 +1752,7 @@ ces.run()
   ces::Bytes rep;
   CES_REQUIRE_OK(cc.callByName("cells@alice", 0, {}, rep));
   BOOST_REQUIRE_EQUAL(strOf(rep), "filled");
+  const uint64_t filledUs = getMicrosSinceEpoch();
   stopService(cc, "cells@alice");
   const std::string svc = home(alice) + "cells";
   FileHandler* fh = server->fileHandler();
@@ -1917,9 +1784,8 @@ ces.run()
                  1'000'000'000u);
 
   // The sweep counts the rent of each cell down in its header. "poor" (21
-  // bytes, 100 prepaid) is dry after 0.42 s and goes. The wallet does not
-  // move.
-  std::this_thread::sleep_for(std::chrono::milliseconds(700));
+  // bytes, 1 prepaid) is dry after 4.2 ms and goes. The wallet does not move.
+  BOOST_REQUIRE(waitUntil([&] { return getMicrosSinceEpoch() > filledUs + 5000; }));
   fh->sweepKvRent();
   BOOST_CHECK_EQUAL(walletNow(), w0);
   CES_CHECK_RC_EQ(ownerFc.kvDeposit(svc, bytesOf("poor"), 1, cell),
@@ -2156,6 +2022,8 @@ BOOST_AUTO_TEST_CASE(ResolveReportsCanWakeAndLowBalanceWithoutWaking) {
 // hibernated/offline service reject before debiting the caller's wake/query fee.
 BOOST_AUTO_TEST_CASE(AttachByNameToStarvedOrManualServiceTakesZeroCallerCredits) {
   BOOST_REQUIRE_GT(server->_config().feeQuery, 0);
+  // The network is free, so a balance shows the fee of a wake or a call only.
+  server->_testSetFeeMult(FeeKind::Net, 0);
   const std::string code = R"lua(
 ces.conn.set_listener({
   on_data = function(conn, d)
@@ -2279,11 +2147,19 @@ ces.run()
   CesComputeClient::ServiceCreateResult cr;
   CES_REQUIRE_OK(cc.serviceCreate(p, cr));
 
-  for (int i = 0; i < 260; ++i) {
-    BOOST_TEST_CONTEXT("connection " << i) {
-      std::string greeting, recv;
-      CES_REQUIRE_OK(attachByNameExchange(visitor, "closer@alice", "hi\n", greeting, recv));
-      BOOST_REQUIRE_EQUAL(recv, "ECHO:hi\n");
+  // Six at a time, because a server takes 8 from one socket. The end comes from the
+  // program.
+  for (int i = 0; i < 264; i += 6) {
+    BOOST_TEST_CONTEXT("connections from " << i) {
+      std::vector<std::shared_ptr<LuaDialer::Conn>> some;
+      for (int k = 0; k < 6; ++k) {
+        some.push_back(dialer.dial(visitor, rpcPort, "closer@alice"));
+        some.back()->send("hi\n");
+      }
+      for (auto& c : some) {
+        CES_REQUIRE_OK(c->status());
+        BOOST_REQUIRE_EQUAL(c->untilEnd(), "ECHO:hi\n");
+      }
     }
   }
   cc.disconnect();
@@ -2348,7 +2224,6 @@ ces.run()
         std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - t0).count());
     peak = std::max(peak, server->computeHandler()->totalWorkerRssBytes());
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
   }
   caller.join();
   BOOST_CHECK_LT(slowest, 2000);
@@ -2357,20 +2232,56 @@ ces.run()
 }
 
 namespace {
-// Each child binary waits 1 s and then runs the real one, so a second verb comes
-// in the middle of a start.
+// Each child binary waits at a gate, a FIFO, and then runs the real one. So a second
+// verb comes in the middle of a start.
 struct SlowStartFixture : ServiceFixture {
   SlowStartFixture() : ServiceFixture([](CesConfig& c) {
     const fs::path dir = fs::path(c.cesComputeWorkDir).parent_path();
+    const std::string gate = (dir / "gate").string();
+    BOOST_REQUIRE_EQUAL(::mkfifo(gate.c_str(), 0600), 0);
     auto slow = [&](const std::string& name, const std::string& real) {
       const fs::path bin = dir / name;
-      std::ofstream(bin.string()) << "#!/bin/sh\nsleep 1\nexec '" << real << "' \"$@\"\n";
+      std::ofstream(bin.string()) << "#!/bin/sh\n[ -p '" << gate << "' ] && read -r line < '"
+                                  << gate << "'\nexec '" << real << "' \"$@\"\n";
       fs::permissions(bin, fs::owner_all);
       return bin.string();
     };
     c.cesComputeChildBinary = slow("slow-child", c.cesComputeChildBinary);
     c.cesComputeWorkerBinary = slow("slow-worker", ces::e2e::findBinary("cesluaworkerd"));
-  }) {}
+  }) {
+    runSync(server->_rpcTaskIOExecutor(), [&] {
+      server->computeHandler()->testSetAcceptTimeout(kTestWaitLimit);
+    });
+  }
+
+  // Let the child at the gate go on, and each later one.
+  void openGate() {
+    const std::string gate = (tempDir / "gate").string();
+    int fd = -1;   // it opens when a child has the other end
+    BOOST_CHECK(waitUntil([&] {
+      return (fd = ::open(gate.c_str(), O_WRONLY | O_NONBLOCK | O_CLOEXEC)) >= 0;
+    }));
+    fs::remove(gate);
+    BOOST_CHECK_EQUAL(::write(fd, "\n", 1), 1);
+    ::close(fd);
+  }
+
+  // The verbs that wait for the start of the service `name` of alice: the start, and
+  // each one that came after it.
+  size_t waiting(const std::string& name) {
+    return runSync(server->_rpcTaskIOExecutor(), [&]() -> size_t {
+      const auto& wakes = server->computeHandler()->pendingWakes_;
+      const auto it = wakes.find(home(alice) + name);
+      return it == wakes.end() ? 0 : it->second.size();
+    });
+  }
+  // `later` waits for the start too, or it had its answer too early.
+  bool cameDuringStart(const std::string& name, const std::future<uint8_t>& later) {
+    return waitUntil([&] {
+      return waiting(name) == 2 ||
+             later.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+    });
+  }
 
   static CesComputeClient::ServiceCreateParams manual(const std::string& path,
                                                       const std::string& code,
@@ -2394,15 +2305,19 @@ BOOST_FIXTURE_TEST_CASE(AStopDuringAStartStopsTheService, SlowStartFixture) {
   CesComputeClient::ServiceCreateResult cr;
   CES_REQUIRE_OK(a.serviceCreate(manual("slow@alice", "/p/v1.lua", ServiceTier::Dedicated), cr));
 
-  std::thread starter([&] {
-    uint64_t pid = 0, at = 0;
-    (void)a.serviceStart("slow@alice", pid, at);
+  uint64_t pid = 0, at = 0;
+  auto start = std::async(std::launch::async, [&] {
+    return a.serviceStart("slow@alice", pid, at);
   });
-  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  BOOST_CHECK(waitUntil([&] { return waiting("slow") == 1; }));
   bool wasRunning = false;
-  const uint8_t rc = b.serviceStop("slow@alice", wasRunning);
-  starter.join();
-  CES_CHECK_OK(rc);
+  auto stop = std::async(std::launch::async, [&] {
+    return b.serviceStop("slow@alice", wasRunning);
+  });
+  BOOST_CHECK(cameDuringStart("slow", stop));
+  openGate();
+  start.wait();
+  CES_CHECK_OK(stop.get());
   BOOST_CHECK(wasRunning);
   CesComputeClient::ServiceResolveInfo ri;
   CES_REQUIRE_OK(b.resolve("slow@alice", ri));
@@ -2421,20 +2336,22 @@ BOOST_FIXTURE_TEST_CASE(AnUpgradeDuringAStartRunsTheNewCode, SlowStartFixture) {
   CesComputeClient::ServiceCreateResult cr;
   CES_REQUIRE_OK(a.serviceCreate(manual("slow@alice", "/p/v1.lua", ServiceTier::Dedicated), cr));
 
-  std::thread starter([&] {
-    uint64_t pid = 0, at = 0;
-    (void)a.serviceStart("slow@alice", pid, at);
+  uint64_t pid = 0, at = 0;
+  auto start = std::async(std::launch::async, [&] {
+    return a.serviceStart("slow@alice", pid, at);
   });
-  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  BOOST_CHECK(waitUntil([&] { return waiting("slow") == 1; }));
   CesComputeClient::ServiceUpdateParams u;
   u.target = "slow@alice";
   u.updateCode = true;
   u.codePath = "/p/v2.lua";
   u.restart = true;
   CesComputeClient::ServiceUpdateResult ur;
-  const uint8_t rc = b.serviceUpdate(u, ur);
-  starter.join();
-  CES_CHECK_OK(rc);
+  auto upgrade = std::async(std::launch::async, [&] { return b.serviceUpdate(u, ur); });
+  BOOST_CHECK(cameDuringStart("slow", upgrade));
+  openGate();
+  start.wait();
+  CES_CHECK_OK(upgrade.get());
   ces::Bytes rep;
   CES_REQUIRE_OK(b.callByName("slow@alice", 0, {}, rep));
   BOOST_CHECK_EQUAL(strOf(rep), "v2");
@@ -2447,31 +2364,32 @@ BOOST_FIXTURE_TEST_CASE(AnUpgradeDuringAStartRunsTheNewCode, SlowStartFixture) {
 // server goes on.
 BOOST_FIXTURE_TEST_CASE(TwoStopsDuringAMicroStartGetAnswers, SlowStartFixture) {
   uploadFile(alice, "/p/loads.lua",
-             "ces.sleep(3000)\nfunction on_l2call() return 'up' end\nces.run()\n");
+             "ces.chan():recv(1e9)\nfunction on_l2call() return 'up' end\nces.run()\n");
   CesComputeClient a, b, c;
   for (auto* k : {&a, &b, &c}) CES_REQUIRE_OK(k->connect("127.0.0.1", rpcPort, alice));
   CesComputeClient::ServiceCreateResult cr;
   CES_REQUIRE_OK(a.serviceCreate(manual("slow@alice", "/p/loads.lua", ServiceTier::Micro), cr));
 
-  std::thread starter([&] {
-    uint64_t pid = 0, at = 0;
-    (void)a.serviceStart("slow@alice", pid, at);
+  uint64_t pid = 0, at = 0;
+  auto start = std::async(std::launch::async, [&] {
+    return a.serviceStart("slow@alice", pid, at);
   });
-  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  BOOST_CHECK(waitUntil([&] { return waiting("slow") == 1; }));
   bool first = false, second = false;
-  uint8_t rc1 = 0xff;
-  std::thread early([&] { rc1 = b.serviceStop("slow@alice", first); });
+  auto early = std::async(std::launch::async, [&] {
+    return b.serviceStop("slow@alice", first);
+  });
+  BOOST_CHECK(cameDuringStart("slow", early));
+  openGate();
   // RESOLVE gives a pid from the moment when the worker has the instance.
   CesComputeClient::ServiceResolveInfo ri;
   const bool up = waitUntil([&] {
     return c.resolve("slow@alice", ri) == CES_OK && ri.pid != 0;
-  }, std::chrono::seconds(4));
-  const uint8_t rc2 = c.serviceStop("slow@alice", second);
-  early.join();
-  starter.join();
+  });
+  CES_CHECK_OK(c.serviceStop("slow@alice", second));
+  CES_CHECK_OK(early.get());
+  start.wait();
   BOOST_REQUIRE(up);
-  CES_CHECK_OK(rc1);
-  CES_CHECK_OK(rc2);
   BOOST_CHECK(second);
   CES_REQUIRE_OK(c.resolve("slow@alice", ri));
   BOOST_CHECK_EQUAL(ri.pid, 0u);
@@ -2502,7 +2420,6 @@ ces.run()
   p.path = "keep@alice";
   p.codePath = "/p/keep.lua";
   p.initialDeposit = 50'000'000;
-  p.idleSleepS = 1;
   CesComputeClient::ServiceCreateResult cr;
   CES_REQUIRE_OK(cc.serviceCreate(p, cr));
   auto ask = [&](const std::string& memo) {
@@ -2513,13 +2430,13 @@ ces.run()
 
   BOOST_CHECK_EQUAL(ask("put"), "true");
   CesComputeClient::ServiceResolveInfo ri;
-  BOOST_REQUIRE(waitUntil(
-      [&] { return cc.resolve(p.path, ri) == CES_OK && ri.pid == 0; },
-      std::chrono::seconds(15), std::chrono::milliseconds(200)));
+  CES_REQUIRE_OK(cc.resolve(p.path, ri));
+  BOOST_REQUIRE_GT(ri.pid, 0u);
+  server->computeHandler()->testMakeIdle(ri.pid);
+  BOOST_REQUIRE(waitInstanceGone(*server, ri.pid));
 
   // The next visitor starts the program, and the recipe pays for the post.
-  BOOST_CHECK(waitUntil([&] { return std::stoll(ask("balance")) >= 5'000'000; },
-                        std::chrono::seconds(5), std::chrono::milliseconds(200)));
+  BOOST_CHECK(waitUntil([&] { return std::stoll(ask("balance")) >= 5'000'000; }));
   cc.disconnect();
 }
 
@@ -2527,14 +2444,15 @@ ces.run()
 // both tiers.
 BOOST_AUTO_TEST_CASE(ASlowProgramGetsAllOfAnUpload) {
   const std::string code = R"lua(
-local got = 0
+local got, go = 0, ces.chan()
 ces.conn.set_listener({
   on_data = function(conn, data)
-    if got == 0 then ces.sleep(1500) end
+    if got == 0 then go:recv(60000) end
     got = got + #data
     if data:sub(-1) == "!" then conn:write("got " .. got) end
   end
 })
+function on_l2call() go:send(true) end
 ces.run()
 )lua";
   uploadFile(alice, "/p/slow.lua", code);
@@ -2551,10 +2469,19 @@ ces.run()
     p.autoStart = true;
     CesComputeClient::ServiceCreateResult cr;
     CES_REQUIRE_OK(cc.serviceCreate(p, cr));
-    const std::string upload = std::string(800'000, 'x') + "!";
-    std::string greeting, recv;
-    CES_REQUIRE_OK(attachByNameExchange(visitor, name + "@alice", upload, greeting, recv));
-    BOOST_CHECK_EQUAL(recv, "got 800001");
+    auto dial = dialer.dial(visitor, rpcPort, name + "@alice");
+    CES_REQUIRE_OK(dial->status());
+    dial->send(std::string(800'000, 'x') + "!");
+    // The program is still at its first piece when the server stops to read.
+    BOOST_CHECK(waitUntil([&] {
+      return server->luaHandler()->testFlow().held == 1 || dial->ended();
+    }));
+    BOOST_CHECK(!dial->ended());
+    ces::Bytes rep;
+    CES_REQUIRE_OK(cc.callByName(name + "@alice", 0, {}, rep));
+    BOOST_CHECK(dial->waitFor([](const std::string& got) { return !got.empty(); }));
+    BOOST_CHECK_EQUAL(dial->got(), "got 800001");
+    dial->close();
   }
   cc.disconnect();
 }
@@ -2641,37 +2568,36 @@ BOOST_FIXTURE_TEST_CASE(ANewFileDoesNotPayForTheOldProgram, ServiceBillFixture) 
   minx::Hash prog{};
   std::memcpy(prog.data(), key.data(), 32);
 
-  // A hold makes the bill of the tick wait, so more than 200'000 stay open.
+  // A hold makes the bills of the ticks wait, until 1000 or more are open. STAT
+  // gives the wallet without them.
   lowerWallet(key, 1000);
   server->accountHolds().add(prog, 1'000'000'000'000ull);
-  std::this_thread::sleep_for(std::chrono::milliseconds(200));
-  tick();
+  CesComputeClient::InstanceInfo info;
+  BOOST_REQUIRE(waitUntil([&] {
+    tick();
+    return cc.stat(pid, info) == CES_OK && info.fileBalance == 0;
+  }));
   server->accountHolds().remove(prog, 1'000'000'000'000ull);
   BOOST_REQUIRE(running(pid));
 
-  // 100 days of rent on 47 bytes are more than 1000. The new file has less than
-  // the open bill, so a debit would delete it.
+  // 100 days of rent on 47 bytes are more than 1000. A debit of the open bill would
+  // take most of the 1500 of the new file, or delete it.
   ageRent(path, 100 * kDayUs);
-  uploadFile(alice, path, "new text", /*deposit=*/50'000);
+  uploadFile(alice, path, "new text", /*deposit=*/1500);
   BOOST_REQUIRE(waitInstanceGone(*server, pid));
   BOOST_REQUIRE(server->fileHandler()->readProgramPubkey(path, key));
-  BOOST_CHECK_GT(wallet(key), 40'000u);
+  BOOST_CHECK_GT(wallet(key), 1400u);
   cc.disconnect();
 }
 
-struct ServiceShortIdleFixture : ServiceFixture {
-  ServiceShortIdleFixture()
-      : ServiceFixture([](CesConfig& c) { c.rpcRudpChannelIdleSecs = 2; }) {}
-};
-
 // A callback that writes in a loop ends when its visitor leaves, and then on_close runs.
-BOOST_FIXTURE_TEST_CASE(AWriteLoopEndsWhenTheVisitorLeaves, ServiceShortIdleFixture) {
+BOOST_AUTO_TEST_CASE(AWriteLoopEndsWhenTheVisitorLeaves) {
   uploadFile(alice, "/p/clock.lua", R"lua(
 local left, closed = 0, 0
 ces.conn.set_listener({
   on_open = function(conn)
     local ok, err = true
-    while ok do ok, err = conn:write("tick") ces.sleep(20) end
+    while ok do ok, err = conn:write("tick") ces.sleep(1) end
     if err == "closed" then left = left + 1 end
   end,
   on_close = function() closed = closed + 1 end,
@@ -2708,7 +2634,7 @@ ces.run()
         if (cc.callByName(name, 0, {}, rep) != CES_OK) return false;
         said.assign(rep.begin(), rep.end());
         return said == "1:1";
-      }, std::chrono::seconds(20), std::chrono::milliseconds(100)));
+      }));
       BOOST_CHECK_EQUAL(said, "1:1");
       cc.disconnect();
     }
@@ -2721,13 +2647,18 @@ BOOST_AUTO_TEST_CASE(AProgramThatLoopsAtItsTopGetsItsEvents) {
   uploadFile(alice, "/p/loop.lua", R"lua(
 ces.conn.set_listener({ on_data = function(conn, data) conn:write("got " .. data) end })
 function on_l2call() return "called" end
-while true do ces.sleep(20) end
+while true do ces.sleep(1) end
 )lua");
   CesComputeClient cc;
   CES_REQUIRE_OK(cc.connect("127.0.0.1", rpcPort, alice));
   CesComputeClient::ServiceCreateParams p;
   p.path = "loop@alice";
   p.codePath = "/p/loop.lua";
+  // The start waits this long for a ces.run.
+  runSync(server->_rpcTaskIOExecutor(), [&] {
+    server->computeHandler()->testSetWorkerTimes(std::chrono::milliseconds(500),
+                                                 std::chrono::milliseconds(20));
+  });
   p.initialDeposit = 20'000'000;
   p.autoStart = true;
   CesComputeClient::ServiceCreateResult cr;
@@ -2745,11 +2676,13 @@ while true do ces.sleep(20) end
 // at the top. They come after ces.run.
 BOOST_AUTO_TEST_CASE(AProgramThatLoadsGetsItsEventsAfterTheLoad) {
   uploadFile(alice, "/p/notes.lua", R"lua(
+ces.kv:put("go", "x", 0)
 local note = "not loaded"
 ces.conn.set_listener({ on_data = function(conn) conn:write(note) end })
-ces.every(50, function() ces.kv:put("note", note, 1000) end)
+ces.every(1, function() ces.kv:put("note", note, 1000) end)
+-- It loads until the test pays for "go", and past the first tick of ces.every.
 local t0 = ces.now()
-while ces.now() - t0 < 1500000 do ces.kv:get("other") end
+repeat until ces.kv:stat("go").balance > 0 and ces.now() - t0 > 2000
 note = ces.kv:get("note") or "first"
 ces.run()
 )lua");
@@ -2766,25 +2699,34 @@ ces.run()
       CesComputeClient::ServiceCreateResult cr;
       CES_REQUIRE_OK(cc.serviceCreate(p, cr));
 
-      std::atomic<uint8_t> startRc{CES_ERROR_INTERNAL};
-      std::thread starter([&] {          // on micro it returns when the program is ready
+      CesFileClient fc;
+      CES_REQUIRE_OK(fc.connect("127.0.0.1", rpcPort, alice));
+
+      auto start = std::async(std::launch::async, [&] {   // on micro, until the program is ready
         CesComputeClient c;
-        if (c.connect("127.0.0.1", rpcPort, alice) != CES_OK) return;
         uint64_t pid = 0, at = 0;
-        startRc = c.serviceStart(name, pid, at);
+        uint8_t rc = c.connect("127.0.0.1", rpcPort, alice);
+        if (rc == CES_OK) rc = c.serviceStart(name, pid, at);
         c.disconnect();
+        return rc;
       });
       CesComputeClient::ServiceResolveInfo ri;
-      const bool listens = waitUntil([&] {
+      BOOST_REQUIRE(waitUntil([&] {
         return cc.resolve(name, ri) == CES_OK && ri.acceptsConn;
-      });
-      std::string greeting, recv;
-      const uint8_t rc = attachByNameExchange(visitor, name, "?", greeting, recv);
-      starter.join();
-      BOOST_REQUIRE(listens);
-      CES_CHECK_OK(startRc.load());
-      CES_CHECK_OK(rc);
-      BOOST_CHECK_EQUAL(recv, "first");
+      }));
+
+      // The visitor speaks while the program loads. Then the load ends.
+      const uint64_t given = server->luaHandler()->testFlow().given;
+      auto dial = dialer.dial(visitor, rpcPort, name);
+      CES_REQUIRE_OK(dial->status());
+      dial->send("?");
+      BOOST_REQUIRE(waitUntil([&] { return server->luaHandler()->testFlow().given > given; }));
+      uint64_t cell = 0;
+      CES_REQUIRE_OK(fc.kvDeposit(ri.path, bytesOf("go"), 1, cell));
+      BOOST_CHECK(dial->waitFor([](const std::string& got) { return !got.empty(); }));
+      BOOST_CHECK_EQUAL(dial->got(), "first");
+      CES_CHECK_OK(start.get());
+      fc.disconnect();
       stopService(cc, name);
       cc.disconnect();
     }

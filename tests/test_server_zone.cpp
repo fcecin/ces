@@ -23,10 +23,9 @@
 #include <ces/server.h>
 
 #include <array>
-#include <chrono>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
-#include <thread>
 
 using namespace ces;
 
@@ -309,9 +308,10 @@ BOOST_AUTO_TEST_CASE(ServerZoneServesAReplacedFile) {
   for (const std::string& body : {std::string("version 1"), std::string("version 2 is much longer"),
                                   std::string("v3"), std::string("v4")}) {
     BOOST_TEST_CONTEXT(body) {
-      // The clock of the file system is a little behind.
-      std::this_thread::sleep_for(std::chrono::milliseconds(20));
       std::ofstream(content.string(), std::ios::binary | std::ios::trunc) << body;
+      // The clock of the file system is a little behind, so set the time of the copy.
+      std::filesystem::last_write_time(content.string(),
+                                       std::filesystem::file_time_type::clock::now());
       CES_REQUIRE_OK(fc->stat(name, si));
       BOOST_CHECK_EQUAL(si.size, body.size());
       BOOST_CHECK_GT(si.modifiedUs, last);

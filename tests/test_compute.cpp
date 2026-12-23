@@ -600,10 +600,9 @@ BOOST_AUTO_TEST_CASE(FileDeletionKillsInstance) {
   // Explicitly delete the source file via the file handler.
   CES_REQUIRE_OK(deleteSource(ownerKey, ownerPath));
 
-  // Deletion callback runs on rpcTaskIO_ — give it time to land.
-  std::this_thread::sleep_for(std::chrono::milliseconds(250));
+  // The deletion ends the instance of the file.
+  BOOST_CHECK(waitInstanceGone(*server, instId));
 
-  // The file is gone; STAT on the path now returns FILE_NOT_FOUND.
   // LIST on the owner key must show no instances referencing the
   // deleted source.
   std::vector<CesComputeClient::InstanceInfo> list;
@@ -695,16 +694,9 @@ BOOST_AUTO_TEST_CASE(InstanceCatalogTracksServerZonePidSet) {
     ss << f.rdbuf();
     return ss.str();
   };
-  auto waitFor = [&](auto pred) {
-    for (int i = 0; i < 100; ++i) {
-      if (pred()) return true;
-      std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    }
-    return false;
-  };
 
   // Boot generated the empty catalog.
-  BOOST_REQUIRE(waitFor([&]() { return fs::exists(catalog); }));
+  BOOST_REQUIRE(waitUntil([&]() { return fs::exists(catalog); }));
   BOOST_CHECK(readCatalog().find("No public instances") != std::string::npos);
 
   // A non-/s/ instance must not appear.
@@ -718,16 +710,16 @@ BOOST_AUTO_TEST_CASE(InstanceCatalogTracksServerZonePidSet) {
 
   // An /s/ extension launch adds its row.
   BOOST_REQUIRE(server->fileHandler()->writeServerFile("/s/cat.lua", "-- x"));
-  std::string err;
-  BOOST_REQUIRE_MESSAGE(server->computeHandler()->enableExtension("/s/cat.lua", err),
-                        "enableExtension: " << err);
-  BOOST_REQUIRE(waitFor(
+  CES_REQUIRE_OK(runSync(server->_rpcTaskIOExecutor(), [&] {
+    return server->computeHandler()->launchInternal("/s/cat.lua");
+  }));
+  BOOST_REQUIRE(waitUntil(
     [&]() { return readCatalog().find("/s/cat.lua") != std::string::npos; }));
   BOOST_CHECK(readCatalog().find("/h/") == std::string::npos);
 
   // Killing it removes the row.
   server->computeHandler()->killBySource("/s/cat.lua");
-  BOOST_REQUIRE(waitFor(
+  BOOST_REQUIRE(waitUntil(
     [&]() { return readCatalog().find("/s/cat.lua") == std::string::npos; }));
   BOOST_CHECK(readCatalog().find("No public instances") != std::string::npos);
 
@@ -996,6 +988,10 @@ BOOST_AUTO_TEST_CASE(ComputeLaunchAcceptTimeoutIsClean) {
   std::string ownerPath = "/h/" + ownerKey.getPublicKeyHexStr() + "/prog.bin";
 
   server->_drainLogic();
+
+  runSync(server->_rpcTaskIOExecutor(), [&] {
+    server->computeHandler()->testSetAcceptTimeout(std::chrono::milliseconds(20));
+  });
 
   // Source file, funded so the upfront commitment fee clears.
   uint64_t outBal = 0;

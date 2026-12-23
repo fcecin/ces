@@ -51,6 +51,16 @@ public:
   void handleConnTaken(uint64_t pid, uint64_t connId, std::size_t len);
   void onInstanceDying(uint64_t pid);
 
+  // The bytes of the users that went to their programs so far, the ones that the
+  // programs took, and the connections that the server does not read because their
+  // program is behind. Any thread.
+  struct TestFlow {
+    uint64_t given = 0;
+    uint64_t taken = 0;
+    std::size_t held = 0;
+  };
+  TestFlow testFlow();
+
 private:
   using ConnKey = std::pair<uint64_t, uint64_t>;   // (pid, conn_id)
 
@@ -77,6 +87,8 @@ private:
   CesServer* server_;
   std::map<ConnKey, std::shared_ptr<LuaConnCtx>> conns_;
   uint64_t unreadTotal_ = 0;   // the sum of LuaConnCtx::unread
+  uint64_t givenBytes_ = 0;    // for testFlow
+  uint64_t takenBytes_ = 0;    // for testFlow
 };
 
 } // namespace ces
