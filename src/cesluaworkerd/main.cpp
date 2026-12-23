@@ -3368,7 +3368,11 @@ void resume_coro(Isolate* iso, lua_State* co, int nargs, uint64_t budget_ns) {
         size_t rl = 0;
         const char* rs = lua_tolstring(co, ret, &rl);
         if (rs) {
-          if (rl > ces::CES_L2_CALL_MAX_REPLY) rl = ces::CES_L2_CALL_MAX_REPLY;
+          if (rl > ces::CES_L2_CALL_MAX_REPLY) {
+            host_log(iso, 3, "on_l2call: a reply of " + std::to_string(rl) +
+                             " bytes is cut at 64 KB");
+            rl = ces::CES_L2_CALL_MAX_REPLY;
+          }
           rb.insert(rb.end(), rs, rs + rl);
         }
       } else {

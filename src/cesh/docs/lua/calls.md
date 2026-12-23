@@ -16,13 +16,15 @@ end
 ces.run()
 ```
 
-- `memo` is the bytes that the caller sent.
+- `memo` is the bytes that the caller sent, at most 64 KB.
 - `info.payer` is the caller's key (32 raw bytes).
 - `info.value` is what the caller paid, in raw.
 - `info.callid` is the number of the call.
 - The value that `on_l2call` returns is the reply: a string, or a number as
   text. `nil` gives an empty reply. Of more than one value, the first string or
   number is the reply.
+- A reply has at most 64 KB. A longer one is cut there, and the caller gets no
+  error. Give long data in parts, or over a [connection](connections.md).
 - The payment goes into the program's balance after `on_l2call` returns.
 - The caller pays also when `on_l2call` fails with an error, and gets an
   empty reply. With no error handler (see [Errors](errors.md)), the error

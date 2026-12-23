@@ -349,7 +349,11 @@ static void resume_coro(lua_State* mainL, lua_State* co, int nargs) {
       // Reply ceiling: the host truncates further for a VM caller; a channel
       // caller gets up to this many bytes.
       if (rs) {
-        if (rl > ces::CES_L2_CALL_MAX_REPLY) rl = ces::CES_L2_CALL_MAX_REPLY;
+        if (rl > ces::CES_L2_CALL_MAX_REPLY) {
+          host_log(3, "on_l2call: a reply of " + std::to_string(rl) +
+                      " bytes is cut at 64 KB");
+          rl = ces::CES_L2_CALL_MAX_REPLY;
+        }
         rb.insert(rb.end(), rs, rs + rl);
       }
     }
