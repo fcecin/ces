@@ -3966,6 +3966,10 @@ void CesServer::incomingMessage(const SockAddr& addr, const MinxMessage& msg) {
           if (rc == CES_OK && req.amount >= hookFreeGrant())  // inbound floor
             fireAccountHook(req.destKey, ALIAS_OP_HOOK_WATCH,
                             INVOKE_HOOK_SETTLE_IN, req.originId, req.amount);
+          // For the sender it is a local transfer out, as in transfer().
+          if (rc == CES_OK)
+            fireAccountHook(req.originId, ALIAS_OP_HOOK_WATCH,
+                            INVOKE_HOOK_XFER_OUT, req.destKey, req.amount);
           // Record the dedup only once the transfer has committed: a NONCELESS
           // open-transfer that failed (e.g. insufficient balance) leaves no
           // event and must stay retryable so a later attempt can land.

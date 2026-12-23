@@ -491,6 +491,42 @@ BOOST_AUTO_TEST_CASE(OpenModeTransferBypassesGate) {
   BOOST_CHECK_EQUAL(bal(recv), before + 5000);       // delivered
 }
 
+// An open transfer is a local transfer for its sender, so it runs the watch of
+// the sender.
+BOOST_AUTO_TEST_CASE(OpenTransferFiresTheWatchOfItsSender) {
+  // It burns gas (visible as a charge) for an outgoing local transfer only.
+  VmProgram w;
+  VmLabel top = w.label(), done = w.label();
+  w.eq(Ref(CESVM_IO_INVOKE_KIND), Imm(INVOKE_HOOK_XFER_OUT));
+  w.jf(Ref(CESVM_CELL_R), done);
+  w.sysRefill({Imm(10'000'000)});
+  w.set(Imm(CESVM_CELL_GPR0), Imm(2000));
+  w.place(top);
+  w.dec(Imm(CESVM_CELL_GPR0));
+  w.jt(Ref(CESVM_CELL_GPR0), top);
+  w.place(done);
+  w.term();
+  installHookOn(send, w.buildBootBlock(), ALIAS_OP_HOOK_WATCH,
+                /*ceiling=*/20'000'000, 0x5F);
+
+  CesOpenTransfer req;
+  req.originId = send.getPublicKeyAsHash();
+  req.serverId = Account::getMapKey(server->_serverKeyPair().getPublicKeyAsHash());
+  req.reqNonce = server->_nonceOf(req.originId) + 1;
+  req.destKey = recv.getPublicKeyAsHash();
+  req.amount = kAbove;
+  const int64_t mine = bal(send), theirs = bal(recv);
+  server->incomingMessage(
+    minx::SockAddr(boost::asio::ip::address_v6::loopback(), 40000),
+    minx::MinxMessage{0, 0, 0, req.toBytes(send)});
+  server->_drainLogic();
+
+  BOOST_CHECK_EQUAL(bal(recv), theirs + static_cast<int64_t>(kAbove));
+  const int64_t left = mine - static_cast<int64_t>(kAbove + BASE_FEE_TRANSACTION);
+  BOOST_CHECK_LT(bal(send), left - 100'000);      // the gas of the watch
+  BOOST_CHECK_GE(bal(send), left - 20'000'000);   // within its ceiling
+}
+
 // XFER_VM: a program's SYS_TRANSFER to a hooked account fires the dest's WATCH
 // (deferred, after the program run commits). Observed via a refilling watch
 // that charges the receiver. Program transfers cannot be gated, only watched.
