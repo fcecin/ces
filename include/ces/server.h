@@ -2401,7 +2401,7 @@ private:
     // alias's inline program (assetId ignored; op re-checked at fire time).
     uint32_t aliasId = 0;
     // Invoke kind the fired run self-describes as (INVOKE_SCHEDULED for cron;
-    // INVOKE_L2_RETURN for a SYS_L2_CALL resolution followup).
+    // INVOKE_L2_RETURN and INVOKE_RPC_RETURN for the followup of a call).
     uint64_t invokeKind = INVOKE_SCHEDULED;
   };
   // Map key: (timeUs, seq) tuple. `timeUs` sorts entries by their firing

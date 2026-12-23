@@ -260,7 +260,10 @@ enum CesVMSyscall : uint64_t {
   //     excess response bytes are silently truncated).
   //   - Schedules a followup VM program via scheduleRun with a 48-byte
   //     input: [u32 tag][u32 status][u32 wire_body_len][u32 bytes_written]
-  //     [32 file_head_key].
+  //     [32 file_head_key]. The run has the kind INVOKE_RPC_RETURN, which only
+  //     the server gives. Anyone can make a call with a file that they can
+  //     write and your program as the followup. So use a file that the caller
+  //     cannot write, and compare the key with it before you trust the status.
   //
   // io layout:
   //   io[4]  = host cell ptr     (cell index of ASCII host/IP bytes)
@@ -409,6 +412,7 @@ enum CesVMInvoke : uint64_t {
   INVOKE_DIRECT_ALIAS  = 3,   // CES_RUN_ALIAS (public inline-program run).
   INVOKE_SCHEDULED_ALIAS = 4, // SYS_SCHEDULE_ALIAS fire.
   INVOKE_L2_RETURN     = 5,   // SYS_L2_CALL resolution (delivered / refunded).
+  INVOKE_RPC_RETURN    = 6,   // SYS_RPC resolution (answer or error).
 
   // Account-hook subrange.
   INVOKE_HOOK_XFER_IN  = 16,  // a local transfer credited this account.

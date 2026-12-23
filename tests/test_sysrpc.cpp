@@ -842,6 +842,54 @@ BOOST_AUTO_TEST_CASE(SmallRpc_Ipv4Host) {
   BOOST_CHECK_MESSAGE(matched, "no response from an IPv4 host");
 }
 
+// Anybody can schedule a run with the input of a call that failed. Only the end of a
+// real call has the kind INVOKE_RPC_RETURN, so the followup can tell them apart.
+BOOST_AUTO_TEST_CASE(AFollowupKnowsTheEndOfItsCall) {
+  const minx::Hash marker = KeyPair().getPublicKeyAsHash();
+  server->_brr(marker, 1000);
+  server->_drainLogic();
+  const auto paid = [&] { return server->_l2ProgramAccountBalanceSync(marker) - 1000; };
+
+  minx::Hash fileKey{}; fileKey[0] = 0xC7;
+  const ces::Bytes body(20, 'x');
+  CES_REQUIRE_OK(ramfilePut(*client, fileKey, body.data(), body.size(), 1));
+
+  // The followup wants its own file in the input. Then it pays the kind of its run.
+  VmProgram f;
+  const Region file = f.allocHash(), dest = f.allocHash();
+  f.writeBytesToIo(file.cell, fileKey.data(), fileKey.size());
+  f.writeBytesToIo(dest.cell, marker.data(), marker.size());
+  f.cmp(Imm(CESVM_IO_INPUT + 2), file, Imm(4));
+  f.require(Ref(CESVM_CELL_R));
+  f.sysTransfer({dest, Ref(CESVM_IO_INVOKE_KIND)});
+  f.term();
+  minx::Hash followupKey{}; followupKey[0] = 0xC8;
+  CES_REQUIRE_OK(client->createAsset(followupKey, f.buildBootBlock(), 1));
+
+  ces::Bytes forged(48, 0);
+  ces::Buffer::pokeLE<uint32_t>(forged.data() + 4, CES_ERROR_TIMEOUT);
+  std::memcpy(forged.data() + 16, fileKey.data(), fileKey.size());
+  BOOST_REQUIRE(server->_executeScheduledRunSync(
+    getMyId(), followupKey, 1'000'000, std::numeric_limits<uint64_t>::max(), forged));
+  BOOST_CHECK_EQUAL(paid(), int64_t(INVOKE_SCHEDULED));
+
+  std::promise<uint8_t> ended;
+  server->_rpcCompletionObserver = [&](uint8_t status) { ended.set_value(status); };
+  minx::Hash gatewayKey{}; gatewayKey[0] = 0xC9;
+  CES_REQUIRE_OK(client->createAsset(gatewayKey, buildGatewayProgram(), 1));
+  uint64_t vmError = 0, budgetUsed = 0;
+  ces::Bytes output;
+  CES_REQUIRE_OK(client->runAsset(gatewayKey, 10'000'000,
+                                  buildGatewayInput(mockPort, fileKey, followupKey),
+                                  vmError, budgetUsed, output));
+  BOOST_REQUIRE_EQUAL(vmError, CESVM_OK);
+  auto status = ended.get_future();
+  BOOST_REQUIRE(status.wait_for(ces::kTestWaitLimit) == std::future_status::ready);
+  CES_CHECK_RC_EQ(status.get(), CES_OK);
+  server->_testCronTick(ces::getMicrosSinceEpoch());   // the followup had its turn
+  BOOST_CHECK_EQUAL(paid(), int64_t(INVOKE_SCHEDULED + INVOKE_RPC_RETURN));
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 // ---------------------------------------------------------------------------

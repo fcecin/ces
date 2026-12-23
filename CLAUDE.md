@@ -387,6 +387,8 @@ Three-stage flow: `queueRpc` (logicStrand) reads the request from a ramfile and 
 
 The request and the response are `[u32 BE length][body]` on the bound channel. They have no signature, no time and no key of their own. So the target sees the server as the sender of each program's call. The follow-up VM run receives the status and the response file-head key.
 
+The follow-up run has the kind `INVOKE_RPC_RETURN`, which only the server gives. A program tells the end of its call from a scheduled run by it, because who schedules a run chooses its input. The program also compares the file-head key with its own file, one that the caller cannot write, because anybody can make a call with a file that they can write and this program as the follow-up. Tests: `SysRpcTests/AFollowupKnowsTheEndOfItsCall`.
+
 Backpressure: `rpcMaxPending` / `rpcMaxRequestBytes` / `rpcMaxResponseBytes` / `rpcResponseTimeoutMs`. RUDP-level pacing via `rpcRudpBytesPerSecond` / `rpcRudpBurstBytes`.
 
 ## Persistence (logkv)

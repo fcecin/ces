@@ -265,7 +265,7 @@ update of the asset (`cesh asset update`).
 | `load_code(key)` | append an asset's 210 bytes to the code space |
 | `send_client(id, ptr, len)` | push to a connected client. It goes out at once, also when the run fails later |
 | `schedule(key, budget, allowance, in_ptr, in_len, time_us)` | future run |
-| `rpc(host, hostlen, port, filehead, followup, budget, tag)` | |
+| `rpc(host, hostlen, port, filehead, followup, budget, tag)` | call to a service outside CES. `filehead` points to the key of a ramfile that has the request and then gets the answer. `followup` points to the key of a program that runs at the end of the call |
 | `refill(n)` | account hooks: draw up to `n` more gas from the account (sidecar-capped); yields the amount granted |
 | `read_alias(id, off, len, dest)` | windowed read of an alias's value image into cells at `dest`; yields `len` |
 | `write_alias(id, off, len, src)` | patch bytes into an alias as the run's programOwner principal |
@@ -292,6 +292,17 @@ the reply.
 `schedule` and `schedule_alias` keep the run in the memory of the server. A
 restart drops it. A program that queues itself again each day needs an autoexec
 asset (`cesh autoexec install`), which runs at each start of the server.
+
+The followup of an `rpc` runs with `invoke_kind == INVOKE_RPC_RETURN`. Only the
+server gives this kind. Anyone can schedule a run of your program with any input,
+but that run has the kind `INVOKE_SCHEDULED`. The low 32 bits of `input[0]` are
+the tag, and `input[0] >> 32` is the status: 0 for an answer, or the CES error
+code. The low 32 bits of `input[1]` are the length of the answer, and
+`input[1] >> 32` is how much of it is in the file. `input[2]` to `input[5]` are
+the key of the file. Anyone can make an `rpc` with a file that they can write and
+your program as the followup. So use a file that belongs to you or to your
+program, and not to the caller. Compare the key with it before you trust the
+status.
 
 A `transfer` or an `owner_transfer` to a key with no account makes the
 account. The budget then also pays three days of account rent, as a
@@ -325,6 +336,7 @@ owner's account, who consented by deploying the code.
 | `invoke_kind` | read-only | which event invoked this run (see below) |
 | `INVOKE_DIRECT`, `INVOKE_SCHEDULED` | const | direct `CES_RUN_ASSET` / scheduled run |
 | `INVOKE_L2_RETURN` | const | the followup run of an `l2_call` |
+| `INVOKE_RPC_RETURN` | const | the followup run of an `rpc` |
 | `INVOKE_XFER_IN`, `INVOKE_XFER_OUT`, `INVOKE_XFER_VM` | const | account-hook transfer events |
 | `INVOKE_SETTLE_IN`, `INVOKE_SETTLE_OUT` | const | account-hook events: an open transfer in, a cross-transfer out |
 

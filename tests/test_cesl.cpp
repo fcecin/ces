@@ -373,6 +373,20 @@ BOOST_AUTO_TEST_CASE(PaidCallToAService) {
   BOOST_CHECK_EQUAL(runSrc("return invoke_kind == INVOKE_L2_RETURN;", host).outU64(), 1u);
 }
 
+// The followup of an rpc knows its kind, and reads the tag and the status.
+BOOST_AUTO_TEST_CASE(EndOfAnRpc) {
+  CesVMHost host;
+  host.invokeKind = INVOKE_RPC_RETURN;
+  host.input.assign(48, 0);
+  host.input[0] = 7;                   // the tag
+  host.input[4] = CES_ERROR_TIMEOUT;   // the status
+  const auto r = runSrc("require(invoke_kind == INVOKE_RPC_RETURN);\n"
+                        "require((input[0] & 0xffffffff) == 7);\n"
+                        "return input[0] >> 32;\n", host);
+  BOOST_CHECK_EQUAL(r.error, static_cast<uint64_t>(CESVM_OK));
+  BOOST_CHECK_EQUAL(r.outU64(), uint64_t{CES_ERROR_TIMEOUT});
+}
+
 // The refill syscall grows the run's gas budget and yields the granted amount.
 BOOST_AUTO_TEST_CASE(RefillSyscallGrantsBudget) {
   struct RefillHost : CesVMHost {

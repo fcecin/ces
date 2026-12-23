@@ -346,6 +346,7 @@ private:
     g["INVOKE_DIRECT"]     = {Sym::Const, 0, 0, INVOKE_DIRECT};
     g["INVOKE_SCHEDULED"]  = {Sym::Const, 0, 0, INVOKE_SCHEDULED};
     g["INVOKE_L2_RETURN"]  = {Sym::Const, 0, 0, INVOKE_L2_RETURN};
+    g["INVOKE_RPC_RETURN"] = {Sym::Const, 0, 0, INVOKE_RPC_RETURN};
     g["INVOKE_XFER_IN"]    = {Sym::Const, 0, 0, INVOKE_HOOK_XFER_IN};
     g["INVOKE_XFER_OUT"]   = {Sym::Const, 0, 0, INVOKE_HOOK_XFER_OUT};
     g["INVOKE_XFER_VM"]    = {Sym::Const, 0, 0, INVOKE_HOOK_XFER_VM};

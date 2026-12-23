@@ -9333,10 +9333,9 @@ bool CesServer::executeScheduledRun(ScheduledRun& run) {
     vreq.selfAssetKey       = run.assetId;
     vreq.programOwnerPrefix = programAsset.data().principal();
     vreq.code = ces::Bytes(programContent.begin(), programContent.end());
-    // Scheduled / autoexec / RPC-followup runs all fire through this path;
-    // they self-describe as SCHEDULED (autoexec, a boot-time scheduled run,
-    // shares it). A distinct AUTOEXEC kind would need a flag on the run
-    // record. A SYS_L2_CALL resolution followup carries INVOKE_L2_RETURN.
+    // Scheduled and autoexec runs self-describe as SCHEDULED, and who schedules
+    // one chooses its input. The followups of SYS_L2_CALL and SYS_RPC have kinds
+    // of their own, because the server writes their input.
     vreq.invokeKind         = run.invokeKind;
   }
 
@@ -9641,7 +9640,8 @@ void CesServer::completeRpc(std::shared_ptr<PendingRpc> pending,
 
   if (scheduleRun(pending->callerPrefix, pending->followupProgramKey,
                    pending->followupBudget, pending->followupAllowance,
-                   input, 0) != CES_OK) {
+                   input, 0, /*prepaid=*/false, /*aliasId=*/0,
+                   INVOKE_RPC_RETURN) != CES_OK) {
     LOGDEBUG << "completeRpc: failed to schedule followup (queue full)"
              << SVAR(pending->followupProgramKey);
   }
