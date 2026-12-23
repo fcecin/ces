@@ -634,7 +634,10 @@ local function on_msg(from, payload)
     local pubs = {}
     for _, e in ipairs(list) do
       pubs[#pubs + 1] = e.pubkey
-      if e.speaker and not heard[e.pubkey] then heard[e.pubkey] = now_ms() end
+      -- Only a peer can be a member, and a list can name any number of other keys.
+      if e.speaker and peer_set[e.pubkey] and not heard[e.pubkey] then
+        heard[e.pubkey] = now_ms()
+      end
     end
     view[from] = pubs
     ph_of[from] = body:sub(-32)

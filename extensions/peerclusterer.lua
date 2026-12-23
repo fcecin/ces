@@ -88,7 +88,7 @@ end
 --   heard   : pubkey -> ms of the last pheromone of that peer (a confirmed
 --             speaker; only these count toward closing a cluster). It goes when
 --             the peer is silent for dud_timeout_ms.
---   named   : pubkey -> set of the speakers in the last list of that peer
+--   named   : pubkey -> speaker -> address, from the last list of that peer
 --   vouched : pubkey -> true for the nodes that a heard speaker names as
 --             speakers now (candidate eligibility; never recruit a non-speaker)
 --   added_at: pubkey -> ms timestamp for peers the clusterer ITSELF added (so it
@@ -161,8 +161,7 @@ ces.peer.listen(SERVICE, function(from, payload)
   local pubs, speakers = {}, {}
   for _, e in ipairs(list) do
     pubs[#pubs + 1] = e.pubkey
-    addr[e.pubkey] = e.address
-    if e.speaker then speakers[e.pubkey] = true; vouched[e.pubkey] = true end
+    if e.speaker then speakers[e.pubkey] = e.address end
   end
   view[from], named[from] = pubs, speakers
   if first then ces.peer.send(from, SERVICE, my_frame()) end
@@ -213,7 +212,7 @@ local function tick()
   end
   for k in pairs(vouched) do vouched[k] = nil end
   for k, speakers in pairs(named) do
-    if heard[k] then for q in pairs(speakers) do vouched[q] = true end
+    if heard[k] then for q, a in pairs(speakers) do vouched[q], addr[q] = true, a end
     else named[k] = nil end
   end
 

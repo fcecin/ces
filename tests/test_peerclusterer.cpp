@@ -462,4 +462,9 @@ BOOST_AUTO_TEST_CASE(ASilentMemberIsReplaced) {
   stopAll(nodes);
 }
 
+// A list can name any number of servers. The program keeps the last list of each peer.
+BOOST_AUTO_TEST_CASE(ListsOfAPeerTakeNoMemory) {
+  BOOST_TEST(ces::exttest::growthFromPeerLists("peerclusterer", "") < 30'000'000);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

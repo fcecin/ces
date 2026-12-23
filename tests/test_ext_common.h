@@ -16,17 +16,21 @@
 #include <ces/keys.h>
 #include <ces/server.h>
 #include <ces/l2/peer_handler.h>
+#include <ces/util/sync_call.h>
 
 #include <boost/asio/ip/address.hpp>
 #include <boost/test/unit_test.hpp>
 
 #include <fstream>
 #include <memory>
+#include <random>
 #include <set>
 #include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
+
+#include <unistd.h>
 
 namespace ces {
 namespace exttest {
@@ -201,6 +205,64 @@ inline void stopExt(ExtNode& n) {
   if (n.server) n.server->stop();
   boost::system::error_code ec;
   fs::remove_all(n.dir, ec);
+}
+
+// How many bytes of memory the extension `name` has more after a peer sent it 60 lists of
+// 7000 servers each. `head` comes before each list. No tick runs meanwhile.
+inline int64_t growthFromPeerLists(const std::string& name, const std::string& head) {
+  const std::string bin = ces::e2e::findBinary("cesluajitd");
+  std::vector<std::unique_ptr<ExtNode>> nodes;
+  for (int i = 0; i < 2; ++i) nodes.push_back(std::make_unique<ExtNode>());
+  // The status says how many lists the program has read.
+  startExtNode(*nodes[0], 0, bin, name, "tick_ms = 3600000\n", 0, 0, R"lua(
+do
+  local admin, listen, lists = ces.extension_admin, ces.peer.listen, 0
+  ces.peer.listen = function(service, fn)
+    return listen(service, function(...) fn(...) lists = lists + 1 end)
+  end
+  ces.extension_admin = function(spec)
+    local status = spec.status
+    spec.status = function() local s = status() s.lists = tostring(lists) return s end
+    return admin(spec)
+  end
+end
+)lua");
+  startExtNode(*nodes[1], 1, bin, "", "");
+  const uint64_t pid = waitExtListening(*nodes[0], name);
+  meshPeers(nodes);
+
+  const auto ospid = nodes[0]->server->computeHandler()->testInstanceOsPid(pid);
+  auto resident = [&] {
+    int64_t total = 0, pages = 0;
+    std::ifstream("/proc/" + std::to_string(ospid) + "/statm") >> total >> pages;
+    return pages * ::sysconf(_SC_PAGESIZE);
+  };
+  const int64_t before = resident();
+  constexpr int kLists = 60, kServers = 7000;
+  std::mt19937_64 rng(1);
+  for (int i = 0; i < kLists; ++i) {
+    // [u16 count], then for each server [32 key][u8 it speaks][u16 length of the address]
+    std::string list = head;
+    list += static_cast<char>(kServers >> 8);
+    list += static_cast<char>(kServers & 0xFF);
+    for (int k = 0; k < kServers; ++k) {
+      for (int w = 0; w < 4; ++w) {
+        const uint64_t r = rng();
+        list.append(reinterpret_cast<const char*>(&r), sizeof(r));
+      }
+      list += std::string("\1\0\0", 3);
+    }
+    runSync(nodes[1]->server->_rpcTaskIOExecutor(), [&] {
+      nodes[1]->server->peerHandler()->sendMessage(
+        nodes[0]->pub, name, reinterpret_cast<const uint8_t*>(list.data()), list.size());
+    });
+  }
+  BOOST_REQUIRE(waitUntil([&] {
+    return extStat(nodes[0]->server.get(), name, "lists") == kLists;
+  }));
+  const int64_t growth = resident() - before;
+  for (auto& n : nodes) stopExt(*n);
+  return growth;
 }
 
 }  // namespace exttest

@@ -237,4 +237,9 @@ BOOST_AUTO_TEST_CASE(AVoteForAnUnknownGroupIsNotRelayed) {
   for (auto& n : nodes) stopExt(*n);
 }
 
+// A list can name any number of servers. The program does not remember them all.
+BOOST_AUTO_TEST_CASE(ListsOfAPeerTakeNoMemory) {
+  BOOST_TEST(growthFromPeerLists("coalition", std::string(1, '\0')) < 30'000'000);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
