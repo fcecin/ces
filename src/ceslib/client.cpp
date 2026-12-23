@@ -1374,6 +1374,12 @@ void CesClient::incomingInfo(const minx::SockAddr& addr,
   const uint8_t flags = hasFlags ? buf.get<uint8_t>() : 0;
   serverPowEngine_ = hasFlags ? (flags & 0x01) : -1;
   serverRefusesNonceless_ = (flags & 0x02) != 0;
+  if (msg.data.size() >= 16) {
+    const uint64_t there = buf.get<uint64_t>(), here = getMicrosSinceEpoch();
+    if (here > there + CES_NONCELESS_FUTURE_DRIFT_US ||
+        here + CES_NONCELESS_DEDUP_WINDOW_US < there)
+      serverRefusesNonceless_ = true;
+  }
   serverMinPoWTimestamp_ =
     minx::getSecsSinceEpoch() + serverMinSecsPoW_ * SECS_PER_MIN;
   ++serverInfoGen_;

@@ -5538,18 +5538,21 @@ void CesServer::incomingGetInfo(const SockAddr& addr, const MinxGetInfo& msg) {
   uint16_t rpcPort = rpcBoundPort_;
   // bit 0: a PoW engine exists (mining submissions can be verified).
   // bit 1: this server restarted and refuses nonceless requests now.
-  // Appended after the original 7 bytes; older clients read only those.
+  // Then the clock of this server: it refuses a nonceless request whose time is too far
+  // from it. Appended after the original 7 bytes; older clients read only those.
   uint8_t powFlags = hasPoWEngine() ? 0x01 : 0x00;
-  if (getMicrosSinceEpoch() < noncelessCutoffUs_.load()) powFlags |= 0x02;
+  const uint64_t clockUs = getMicrosSinceEpoch();
+  if (clockUs < noncelessCutoffUs_.load()) powFlags |= 0x02;
 
   minx::Bytes rdata(sizeof(minSecsPoW) + sizeof(pendingPoWs) + sizeof(tps) +
-              sizeof(rpcPort) + sizeof(powFlags));
+              sizeof(rpcPort) + sizeof(powFlags) + sizeof(clockUs));
   minx::Buffer rces(rdata);
   rces.put(minSecsPoW);
   rces.put(pendingPoWs);
   rces.put(tps);
   rces.put(rpcPort);
   rces.put(powFlags);
+  rces.put(clockUs);
   auto rmsg =
     MinxInfo{msg.version,  named(minx_->generatePassword(), addr),     msg.gpassword,
              cfg_.minDiff, serverKeyPair_.getPublicKeyAsHash(), std::move(rdata)};
@@ -9099,7 +9102,13 @@ void CesServer::peerMinerLoop() {
         // peer table (and ces.peers()) expose where to reach the peer's CesPlex
         // handlers, no separate ces.ping needed on the discovery hot path.
         peer.rpcPort = client.getServerRpcPort();
-        peer.settles = !client.getServerRefusesNonceless();
+        const bool refuses = client.getServerRefusesNonceless();
+        if (refuses && peer.settles) {
+          LOGINFO << "peer miner: " << peer.declaredAddress
+                  << " refuses settlements now. It restarted, or its clock and the one "
+                     "of this server are too far apart";
+        }
+        peer.settles = !refuses;
         peerDiff = client.getMinDifficulty();
         takesWork = client.getServerPowEngine() != 0 && peerDiff <= maxDiff &&
                     client.getMinSecsPoW() == 0;   // else it is in its pow_delay

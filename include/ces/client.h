@@ -315,8 +315,9 @@ public:
   // Server PoW engine presence: 1 = present, 0 = absent (mining submissions
   // are dropped), -1 = unknown (server predates the INFO flags byte).
   int8_t getServerPowEngine() const { return serverPowEngine_; }
-  // The server restarted and refuses nonceless requests for some minutes, so a
-  // settlement that is sent to it now is lost.
+  // The server refuses a nonceless request with the time of now: it restarted some
+  // minutes ago, or its clock and ours are too far apart. A settlement that is sent to
+  // it now is lost.
   bool getServerRefusesNonceless() const { return serverRefusesNonceless_; }
   const minx::Hash& getServerKey() const { return serverKey_; }
   HashPrefix getServerId() const { return Account::getMapKey(serverKey_); }

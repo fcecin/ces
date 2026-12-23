@@ -39,3 +39,7 @@ A server that restarted refuses the credits from other servers for about 10
 minutes. The origin server learns this within a minute, and then refuses with
 `CES_ERROR_QUEUE_FULL` too. In the first minute it can still take the credits,
 and they do not arrive.
+
+When the clocks of the two servers are more than 5 minutes apart, the transfer
+fails with `CES_ERROR_QUEUE_FULL` too, until the operator of the server with the
+wrong clock sets it.

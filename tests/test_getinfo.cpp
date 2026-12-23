@@ -333,4 +333,46 @@ BOOST_AUTO_TEST_CASE(AConnectedClientKeepsTheServerKey) {
   fs::remove_all(dir, ec);
 }
 
+// A server refuses a settlement whose time is too far from its clock. Its INFO has the
+// clock, so the sender knows it before it takes the credits.
+BOOST_AUTO_TEST_CASE(AServerWithAnotherClockRefusesSettlements) {
+  const auto ep = testServerEp(9508);
+  const auto refuses = [&](int64_t aheadUs) {
+    minx::Bytes data(16);
+    minx::Buffer buf(data);
+    buf.setWritePos(8);
+    buf.put<uint64_t>(getMicrosSinceEpoch() + aheadUs);
+    CesClient client(ep, false);
+    client.incomingInfo(ep, minx::MinxInfo{0, 0, 0, 1, makeHash("a server"), data});
+    return client.getServerRefusesNonceless();
+  };
+  constexpr int64_t kMinute = 60'000'000;
+  BOOST_CHECK(!refuses(0));
+  BOOST_CHECK(!refuses(-4 * kMinute));   // it takes a time 5 minutes ahead of its clock
+  BOOST_CHECK(refuses(-6 * kMinute));
+  BOOST_CHECK(!refuses(59 * kMinute));   // and one that is an hour old
+  BOOST_CHECK(refuses(61 * kMinute));
+}
+
+// The INFO of a server has its clock.
+BOOST_FIXTURE_TEST_CASE(TheInfoHasTheClock, CesFixture) {
+  boost::asio::io_context io;
+  boost::asio::ip::udp::socket s(
+    io, minx::SockAddr(boost::asio::ip::address_v6::loopback(), 0));
+  s.non_blocking(true);
+  const uint64_t before = getMicrosSinceEpoch();
+  server->incomingGetInfo(s.local_endpoint(), minx::MinxGetInfo{{0, 7, {}}});
+  uint8_t in[2048];
+  size_t n = 0;
+  BOOST_REQUIRE(waitUntil([&] {
+    boost::system::error_code ec;
+    n = s.receive(boost::asio::buffer(in), 0, ec);
+    return !ec && n > 0;
+  }));
+  // 51 bytes of MINX, then 8 bytes, then the clock.
+  BOOST_REQUIRE_EQUAL(n, 67u);
+  const uint64_t clock = ces::Buffer::peek<uint64_t>(in + 59);
+  BOOST_CHECK(clock >= before && clock <= getMicrosSinceEpoch());
+}
+
 BOOST_AUTO_TEST_SUITE_END()
