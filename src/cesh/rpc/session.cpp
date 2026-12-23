@@ -293,7 +293,12 @@ uint8_t Session::open(std::unique_ptr<CesPlexClient>& plex, Clock::time_point us
     auto fresh = std::make_unique<CesPlexClient>();
     fresh->setServerPubkey(expected);
     fresh->setDeadline(ctx_.deadline);
-    const uint8_t rc = fresh->connect(key_.host, targetPort, protocol, kp);
+    uint8_t rc = CES_ERROR_UNREACHABLE;
+    try {
+      rc = fresh->connect(key_.host, targetPort, protocol, kp);
+    } catch (const std::exception& e) {   // no free descriptor, as in dial()
+      throw RpcError("UNREACHABLE", true, e.what());
+    }
     if (rc != CES_OK) {
       const BindError bindErr = fresh->lastBindError();
       fresh->disconnect();

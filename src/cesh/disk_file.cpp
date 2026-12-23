@@ -90,6 +90,8 @@ DiskPut putDiskFileChunks(const std::function<CesClient&()>& getMain, CesFileCli
   // For each path in /m/ the server says NOT_OWNER, to its owner too, with a file
   // there or not. So a put there tries the CREATE.
   const bool hidden = src == CES_ERROR_NOT_OWNER && remote.rfind("/m/", 0) == 0;
+  // The steps so far only ask. After this answer, the next ones change the file.
+  out.onlyAsked = src != CES_OK && src != CES_ERROR_FILE_NOT_FOUND && !hidden;
   if (src == CES_OK) {
     if (!serverZone) {
       // Anyone can pay a deposit, and only the owner can write. So without this

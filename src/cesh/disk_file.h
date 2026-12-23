@@ -15,6 +15,7 @@ struct DiskPut {
   uint8_t rc = 0;        // CES_OK, or why the step `what` failed
   std::string what;
   bool changed = false;  // a step before the failure changed the file or its balance
+  bool onlyAsked = true; // it ended at a question: no step that changes something went out
 };
 
 // Create `remote` with `bytes`, or give it these bytes. `deposit` is raw credits

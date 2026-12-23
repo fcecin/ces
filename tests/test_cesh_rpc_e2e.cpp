@@ -464,6 +464,19 @@ BOOST_AUTO_TEST_CASE(FilesRoundTripBinary) {
   rpc->err("file_get", p({{"path", "blob.bin"}}), "FILE_NOT_FOUND", true);
 }
 
+// An upload that got no answer to its first question changed nothing.
+BOOST_AUTO_TEST_CASE(AnUploadThatOnlyAskedCanBeSentAgain) {
+  const json::object put = p({{"path", "asked.txt"}, {"data", "one"}, {"deposit", 5'000'000}});
+  rpc->ok("file_put", put);   // now the connection is open
+  std::promise<void> release;
+  boost::asio::post(server->_rpcTaskIOExecutor(), [f = release.get_future().share()] { f.wait(); });
+  json::object again = put;
+  again["timeout_ms"] = 200;
+  rpc->err("file_put", again, "TIMEOUT", true);
+  release.set_value();
+  rpc->ok("file_put", put);
+}
+
 BOOST_AUTO_TEST_CASE(AServiceFromCreateToDestroy) {
   auto code = [](const std::string& tag) {
     return "function on_l2call(memo)\n"

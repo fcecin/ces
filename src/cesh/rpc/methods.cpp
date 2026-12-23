@@ -398,7 +398,8 @@ json::object filePut(Session& s, Params& p) {
   });
   if (!localErr.empty()) throw RpcError("LOCAL_FILE", !put.changed, localErr);
   if (put.what.empty()) check("file_put", rc);   // the connection failed
-  if (put.rc != CES_OK) fail("file_put: " + put.what, put.rc, !put.changed && refused(put.rc));
+  if (put.rc != CES_OK)
+    fail("file_put: " + put.what, put.rc, put.onlyAsked || (!put.changed && refused(put.rc)));
   // Nobody can stat the private zone, its owner included.
   if (path.rfind("/m/", 0) == 0) return {{"remote", path}, {"owner", s.signerHex()}};
   try {
@@ -462,7 +463,9 @@ json::object fileDeposit(Session& s, Params& p) {
   p.done();
   if (targetBalance.has_value()) {
     std::vector<ServerInfoEntry> bEntries;
-    check("file_deposit", s.main().queryBuiltinInfo("file", bEntries));
+    // A question. When it fails, no deposit was sent.
+    if (const uint8_t rc = s.main().queryBuiltinInfo("file", bEntries); rc != CES_OK)
+      fail("file_deposit", rc, true);
     bool hasTarget = false;
     for (const auto& e : bEntries) {
       if (e.key == "depositTarget" && e.value == "1") {
