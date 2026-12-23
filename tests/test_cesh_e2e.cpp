@@ -1687,6 +1687,25 @@ BOOST_AUTO_TEST_CASE(KeysAddWritesAKeyThatTheWalletHas) {
   }
 }
 
+// `keys gen -w` lists the new keys with the numbers of this run. When the file gives them
+// other numbers, cesh says so.
+BOOST_AUTO_TEST_CASE(KeysGenSaysTheNumberInTheFile) {
+  const std::string file = (tempDir / "numbers.dat").string();
+  auto first = run(cmdNoWallet("keys gen 2 -w " + file));
+  BOOST_REQUIRE_EQUAL(first.exitCode, 0);
+  assertNotContains(first.out, "first new key is", "a new file has the same numbers");
+
+  // This run has no wallet, so it lists [@0]. The file has two keys already.
+  auto second = run(cmdNoWallet("keys gen -w " + file));
+  BOOST_REQUIRE_EQUAL(second.exitCode, 0);
+  assertContains(second.out, "first new key is @2");
+
+  // The wallet of the environment has one key, so this run lists [@1].
+  auto third = run(cmd("keys gen -w " + file));
+  BOOST_REQUIRE_EQUAL(third.exitCode, 0);
+  assertContains(third.out, "first new key is @3");
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 // ============================================================================

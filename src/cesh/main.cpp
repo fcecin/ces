@@ -1513,6 +1513,12 @@ int ceshRun(int argc, char* argv[]) {
         if (kept > 0)
           std::cout << "The " << kept << " key(s) already in "
                     << savePath.string() << " stay in it.\n";
+        // The list above has the numbers of this run. The new keys are the last ones
+        // of the file.
+        const int first = out.size() - (wallet.size() - walletPreloaded);
+        if (cmd_keys_gen->parsed() && first != walletPreloaded)
+          std::cout << "With -r " << savePath.string()
+                    << ", the first new key is @" << first << ".\n";
       };
       try {
         if (walletExplicit || samePath || walletPreloaded == 0) {
