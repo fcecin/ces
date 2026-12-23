@@ -954,24 +954,12 @@ public:
                         const std::string& server) override {
     if (!crossSink_) return CES_ERROR_DISABLED;
     minx::Hash peerKey{};
-    bool peerFound = false;
-    bool covered = false;
-    {
-      std::lock_guard lock(server_.peerTableMutex_);
-      for (auto& p : server_.peerTable_) {
-        if (p.declaredAddress == server && p.reachable) {
-          peerKey = p.ckey;
-          covered = p.settles && reserveCovers(p, amount);
-          peerFound = true;
-          break;
-        }
-      }
+    if (uint8_t rc = server_.findSettlementPeer(server, amount, peerKey);
+        rc != CES_OK) {
+      LOGDEBUG << "VM cross-transfer: no peer takes it" << SVAR(server)
+               << VAR(int(rc));
+      return rc;
     }
-    if (!peerFound) {
-      LOGDEBUG << "VM cross-transfer: unknown/unreachable peer" << SVAR(server);
-      return CES_ERROR_UNKNOWN_PEER;
-    }
-    if (!covered) return CES_ERROR_QUEUE_FULL;
     auto* settlementClient = server_.getOrCreateSettlementClient(server, peerKey);
     if (!settlementClient || settlementClient->load() >= 95) {
       LOGDEBUG << "VM cross-transfer: settlement queue full" << SVAR(server);
@@ -2926,33 +2914,13 @@ uint8_t CesServer::crossTransfer(const minx::Hash& originKey,
 
   // 2. Find peer in table
   minx::Hash peerKey{};
-  bool peerFound = false;
-  bool covered = false;
-  {
-    std::lock_guard lock(peerTableMutex_);
-    for (auto& p : peerTable_) {
-      if (p.declaredAddress == destServer && p.reachable) {
-        peerKey = p.ckey;
-        covered = p.settles && reserveCovers(p, amount);
-        peerFound = true;
-        break;
-      }
-    }
-  }
-  if (!peerFound) {
+  rc = findSettlementPeer(destServer, amount, peerKey);
+  if (rc != CES_OK) {
     origin.chargeError(errFee);
     outOriginBalance = origin.balance();
-    LOGDEBUG << "crossTransfer: unknown/unreachable peer" << VAR(destServer);
-    return CES_ERROR_UNKNOWN_PEER;
-  }
-  // The peer would refuse the settlement, and the credits would stay in its
-  // vostro here.
-  if (!covered) {
-    origin.chargeError(errFee);
-    outOriginBalance = origin.balance();
-    LOGDEBUG << "crossTransfer: the peer restarted, or the reserve there is too small"
-             << VAR(amount);
-    return CES_ERROR_QUEUE_FULL;
+    LOGDEBUG << "crossTransfer: no peer takes it" << VAR(destServer) << VAR(amount)
+             << VAR(int(rc));
+    return rc;
   }
 
   // 3. Resolve the settlement client and check queue capacity. A null
@@ -7643,6 +7611,22 @@ void CesServer::moveReserve(const minx::Hash& peerKey, int64_t delta) {
       p.ourBalanceThere = std::max<int64_t>(p.ourBalanceThere + delta, 0);
 }
 
+uint8_t CesServer::findSettlementPeer(const std::string& address, uint64_t amount,
+                                      minx::Hash& outKey) {
+  std::lock_guard lock(peerTableMutex_);
+  const PeerEntry* peer = nullptr;
+  for (const auto& p : peerTable_)
+    if (p.reachable && p.declaredAddress == address &&
+        (!peer || (p.pinned && !peer->pinned)))
+      peer = &p;
+  if (!peer) return CES_ERROR_UNKNOWN_PEER;
+  outKey = peer->ckey;
+  // Else the peer would refuse the settlement, and the credits would stay in its
+  // vostro here.
+  return peer->settles && reserveCovers(*peer, amount) ? CES_OK
+                                                       : CES_ERROR_QUEUE_FULL;
+}
+
 bool CesServer::_isPeerByKey(const minx::Hash& ckey) {
   std::lock_guard lock(peerTableMutex_);
   for (const auto& p : peerTable_) {
@@ -8897,17 +8881,22 @@ void CesServer::peerMinerLoop() {
         const OpenProbe probe(*this, client);
         client.setKey(serverKeyPair_);  // to sign + pay for the verification query
         client.start(0);
-        if (!client.connect()) {
+        const bool answered = client.connect();
+        // A server with another key is not this peer. Anybody can name the address of
+        // a server in a proof of work, with another key.
+        if (!answered || client.getServerKey() != peer.ckey) {
           // A stop ends the wait for the answer. That says nothing about this peer.
           if (!peerMinerRunning_ || ces::interrupted()) break;
           peer.reachable = false;
           peer.pingFailures++;
           peer.lastCheckTime = minx::getSecsSinceEpoch();
+          const char* what = answered ? "peer miner: another key answers at "
+                                      : "peer miner: unreachable ";
           if (wasReachable || !everChecked)
-            LOGINFO << "peer miner: unreachable " << peer.declaredAddress
+            LOGINFO << what << peer.declaredAddress
                     << " failures=" << peer.pingFailures;
           else
-            LOGDEBUG << "peer miner: unreachable " << peer.declaredAddress
+            LOGDEBUG << what << peer.declaredAddress
                      << " failures=" << peer.pingFailures;
           client.stop();
           continue;

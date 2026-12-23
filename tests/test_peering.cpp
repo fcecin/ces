@@ -1980,6 +1980,83 @@ BOOST_AUTO_TEST_CASE(ACrossTransferEndsABillOnThePeer) {
   bfs::remove_all(dir, ec);
 }
 
+// Anybody can name the address of a server in a proof of work, with another key. The
+// server there shows its own key, so no cross-transfer goes to that claim.
+BOOST_AUTO_TEST_CASE(ACrossTransferNeverPaysAFalseClaim) {
+  bfs::path dirA = makeUniqueTempDir("ces_claim_a");
+  bfs::path dirB = makeUniqueTempDir("ces_claim_b");
+  minx::Hash privA; privA.fill(0xA9);
+  minx::Hash privB; privB.fill(0xB9);
+  const minx::Hash keyA = ces::KeyPair(privA).getPublicKeyAsHash();
+  const minx::Hash keyB = ces::KeyPair(privB).getPublicKeyAsHash();
+  const ces::KeyPair stranger, alice, bob;
+  const minx::Hash claim = stranger.getPublicKeyAsHash();
+  const minx::Hash ak = alice.getPublicKeyAsHash();
+  const minx::Hash bk = bob.getPublicKeyAsHash();
+
+  CesConfig cfgA = makePeeringConfig(dirA, privA);
+  cfgA.peerTarget = 0;
+  cfgA.peerMinerIntervalSecs = 3600;   // one cycle
+  auto serverA = std::make_unique<CesServer>(cfgA);
+  auto serverB = std::make_unique<CesServer>(makePeeringConfig(dirB, privB));
+  const uint16_t portB = serverB->start(0);
+  BOOST_REQUIRE(portB > 0);
+  serverB->_brr(keyA, 50'000);   // the reserve of A on B
+  serverB->_drainLogic();
+  const std::string addrB = "127.0.0.1:" + std::to_string(portB);
+  serverA->_upsertPeerForTest(claim, addrB, 2000);   // more work: first in the round
+  serverA->_upsertPeerForTest(keyB, addrB, 1000);
+  BOOST_REQUIRE(serverA->start(0) > 0);
+  serverA->_brr(ak, 10'000);
+  serverA->startPeerMiner();
+  BOOST_REQUIRE(minerRan(serverA));
+  BOOST_CHECK(!serverA->_isPeerReachable(claim));
+  BOOST_CHECK(serverA->_isPeerReachable(keyB));
+
+  serverA->_drainLogic();
+  int64_t left = 0;
+  CES_CHECK_OK(serverA->crossTransfer(ak, bk, 1000, addrB, 0, left));
+  BOOST_CHECK_EQUAL(serverA->_balanceOf(claim), 0);
+  BOOST_CHECK_EQUAL(serverA->_balanceOf(keyB), 1000);
+  waitForBalance(serverB, Account::getMapKey(bk), 1000);
+  BOOST_CHECK_EQUAL(serverB->_balanceOf(bk), 1000);
+  serverA->stop();
+  serverB->stop();
+  serverA.reset();
+  serverB.reset();
+  boost::system::error_code ec;
+  bfs::remove_all(dirA, ec);
+  bfs::remove_all(dirB, ec);
+}
+
+// Two entries of the peer table can look reachable at one address. The one of the
+// operator gets the cross-transfer.
+BOOST_AUTO_TEST_CASE(TheOperatorsPeerGoesBeforeAnotherClaim) {
+  bfs::path dir = makeUniqueTempDir("ces_claim_order");
+  minx::Hash priv; priv.fill(0xAB);
+  auto srv = std::make_unique<CesServer>(makePeeringConfig(dir, priv));
+  const ces::KeyPair stranger, peer, alice, bob;
+  const minx::Hash claim = stranger.getPublicKeyAsHash();
+  const minx::Hash pk = peer.getPublicKeyAsHash();
+  const minx::Hash ak = alice.getPublicKeyAsHash();
+  const std::string addr = "127.0.0.1:9";
+  srv->_markPeerReachable(claim, addr);
+  srv->_addOutboundPeer(pk, addr);
+  srv->_markPeerReachable(pk, addr);
+  BOOST_REQUIRE(srv->start(0) > 0);
+  srv->_brr(ak, 10'000);
+  srv->_drainLogic();
+
+  int64_t left = 0;
+  CES_CHECK_OK(srv->crossTransfer(ak, bob.getPublicKeyAsHash(), 1000, addr, 0, left));
+  BOOST_CHECK_EQUAL(srv->_balanceOf(claim), 0);
+  BOOST_CHECK_EQUAL(srv->_balanceOf(pk), 1000);
+  srv->stop();
+  srv.reset();
+  boost::system::error_code ec;
+  bfs::remove_all(dir, ec);
+}
+
 // A cross-transfer that this server cannot pay at the peer is refused before the
 // debit. The reserve is the last reading of the peer miner.
 BOOST_AUTO_TEST_CASE(ACrossTransferOverTheReserveTakesNothing) {

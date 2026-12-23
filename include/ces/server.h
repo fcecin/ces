@@ -2752,6 +2752,11 @@ private:
             static_cast<uint64_t>(p.ourBalanceThere) >= amount);
   }
   void moveReserve(const minx::Hash& peerKey, int64_t delta);
+  // The key of the reachable peer at `address` that takes a settlement of `amount`.
+  // CES_ERROR_UNKNOWN_PEER when no peer is there, and CES_ERROR_QUEUE_FULL when it
+  // would refuse the settlement. A peer of the operator goes before other claims.
+  uint8_t findSettlementPeer(const std::string& address, uint64_t amount,
+                             minx::Hash& outKey);
 
   std::mutex peerTableMutex_;
   std::vector<PeerEntry> peerTable_;
