@@ -344,7 +344,7 @@ Client: `cesh hyle` (`src/cesh/cesh_hyle.inc`, `--hyle` build only) drives a cha
 
 ## Payment accounts
 
-Created via `CES_CREATE_PAYMENT`. Cost = `feeTx + (2 + days) * feeAccount`; the creator does not pay the amount. New account: `balance = -amount`, `nonce = 1 + days` (expiry countdown). Daily maintenance decrements the nonce; the account is deleted at nonce <= 1. `settlePayment`: an incoming transfer must match the exact `|balance|`; on match, balance is set to amount and nonce cleared. A mined solution for the key also ends the bill: the account opens with the mined credits less one `feeAccount`, as a new one does, because anybody can open a bill on a key that has no account.
+Created via `CES_CREATE_PAYMENT`. Cost = `feeTx + (2 + days) * feeAccount`; the creator does not pay the amount. New account: `balance = -amount`, `nonce = 1 + days` (expiry countdown). Daily maintenance decrements the nonce; the account is deleted at nonce <= 1. `settlePayment`: an incoming transfer must match the exact `|balance|`; on match, balance is set to amount and nonce cleared. A mined solution for the key also ends the bill: the account opens with the mined credits less one `feeAccount`, as a new one does, because anybody can open a bill on a key that has no account. Each credit that is no transfer ends it too, and the account opens with the full amount (`ActiveAccount::credit`): a cross-transfer to a peer, the toll of a gossip, a deposit into a file, a refund. The peer miner reads a bill on the key of its server as a reserve of 0, so it mines there.
 
 ## Daily maintenance
 

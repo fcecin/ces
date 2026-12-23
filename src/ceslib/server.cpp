@@ -978,8 +978,8 @@ public:
       return CES_ERROR_QUEUE_FULL;
     }
     HashPrefix peerPrefix = Account::getMapKey(peerKey);
-    // Not checkCredit: a payment account of 1 unit on the key of a peer must not
-    // stop the cross-transfers to it.
+    // Not checkCredit: a payment account on the key of a peer must not stop the
+    // cross-transfers to it. creditAccount ends it.
     if (creditWouldOverflow(readAccountBalance(peerPrefix), amount))
       return CES_ERROR_BALANCE_OVERFLOW;
     if (uint8_t rc = debitCaller(amount); rc != CES_OK) {
@@ -1207,11 +1207,9 @@ private:
     return checkCredit(prefix, amount);
   }
 
-  // Add `amount` to `acc`. The exact amount settles a payment account, as
-  // ActiveAccount::settlePayment does.
+  // Add `amount` to `acc`. It ends a payment account, as ActiveAccount::credit does.
   static void creditAccount(Account& acc, uint64_t amount) {
-    if (acc.getBalance() < 0 &&
-        amount == static_cast<uint64_t>(-acc.getBalance())) {
+    if (acc.getBalance() < 0 && amount > 0) {
       acc.setBalance(static_cast<int64_t>(amount));
       acc.setNonce(0);
       return;
@@ -8925,7 +8923,9 @@ void CesServer::peerMinerLoop() {
         uint32_t nonce = 0;
         uint8_t rc = client.queryAccount(serverMapKey, balance, nonce);
         if (!peerMinerRunning_ || ces::interrupted()) break;
-        peer.ourBalanceThere = (rc == CES_OK) ? balance : -1;
+        // A balance below 0 is a bill that somebody opened on our key. It holds no
+        // credits, and our next solution ends it. -1 is no reading.
+        peer.ourBalanceThere = (rc == CES_OK) ? std::max<int64_t>(balance, 0) : -1;
 
         // Verification toll, paid once. A peer becomes `verified` only after a
         // SIGNED, paid server-info whose reply authenticates against its key —

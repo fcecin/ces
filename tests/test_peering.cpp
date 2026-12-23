@@ -14,6 +14,7 @@
 #include <ces/clientasync.h>
 #include <ces/util/ctrlc.h>
 #include <ces/util/resolver.h>
+#include <ces/util/vmprogram.h>
 #include <ces/util/wallet.h>
 #include <toml++/toml.hpp>
 #include <boost/asio/ip/address.hpp>
@@ -1556,6 +1557,7 @@ struct MinedPeer : TicketCheckingPeer {
   const int engineAnswers;   // how many answers say that a PoW engine is there
   const uint8_t delayMinutes;   // until it takes a proof of work
   std::atomic<int> infos{0};
+  std::atomic<int64_t> balance{0};   // of the account that is asked for
   MinedPeer(uint8_t diff, int engine, uint8_t delay = 0)
     : difficulty(diff), engineAnswers(engine), delayMinutes(delay) {}
 
@@ -1574,10 +1576,35 @@ struct MinedPeer : TicketCheckingPeer {
     try { req.fromBytes(msg.data); } catch (...) { return; }
     CesUnsignedQueryAccountResult res{};
     res.queryId = req.accountMapKey;
+    res.bal = balance;
     minx->sendMessage(addr, minx::MinxMessage{msg.version, minx->generatePassword(),
                                               msg.gpassword, res.toBytes()});
   }
 };
+
+// A bill on the key of this server at a peer is a reserve of 0, and not a missing
+// reading. The miner works there, and its solution ends the bill.
+BOOST_AUTO_TEST_CASE(ABillAtAPeerDoesNotStopTheMiner) {
+  bfs::path dir = makeUniqueTempDir("ces_billed");
+  minx::Hash priv; priv.fill(0xE8);
+  CesConfig cfg = makePeeringConfig(dir, priv);
+  cfg.peerTarget = 1'000'000;
+  cfg.peerMinerIntervalSecs = 3600;   // one cycle
+  MinedPeer peer(1, 1);
+  peer.balance = -1;
+  auto srv = std::make_unique<CesServer>(cfg);
+  srv->_addOutboundPeer(peer.kp.getPublicKeyAsHash(),
+                        "127.0.0.1:" + std::to_string(peer.port));
+  BOOST_REQUIRE(srv->start(0) > 0);
+  srv->startPeerMiner();
+  BOOST_REQUIRE(minerRan(srv));
+  BOOST_CHECK_EQUAL(peer.infos.load(), 2);   // the probe, and the handshake to mine
+  BOOST_CHECK_EQUAL(srv->_peerSnapshot().at(0).ourBalanceThere, 0);
+  srv->stop();
+  srv.reset();
+  boost::system::error_code ec;
+  bfs::remove_all(dir, ec);
+}
 
 // An inbound peer gets no more work than it proved. This one proved one
 // solution of difficulty 15, and takes none below 24.
@@ -1861,6 +1888,60 @@ BOOST_AUTO_TEST_CASE(ACrossTransferPaysForTheReserve) {
   const int64_t price = 2 * BASE_FEE_TRANSACTION + 3 * BASE_FEE_ACCOUNT;
   BOOST_CHECK_EQUAL(left, 1'000'000'000 - 1000 - price);
   BOOST_CHECK_EQUAL(srv->_balanceOf(peer.getPublicKeyAsHash()), 1000);
+  srv->stop();
+  srv.reset();
+  boost::system::error_code ec;
+  bfs::remove_all(dir, ec);
+}
+
+// Anybody can open a bill on the key of a peer that has no account here. A
+// cross-transfer to the peer ends the bill, and the peer gets the full amount, from a
+// person and from a program.
+BOOST_AUTO_TEST_CASE(ACrossTransferEndsABillOnThePeer) {
+  bfs::path dir = makeUniqueTempDir("ces_cross_bill");
+  minx::Hash priv;
+  priv.fill(0xA8);
+  CesConfig cfg = makePeeringConfig(dir, priv);
+  cfg.feeAsset = 0;
+  auto srv = std::make_unique<CesServer>(cfg);
+  BOOST_REQUIRE(srv->start(0) > 0);
+  ces::KeyPair alice, bob, peer, other;
+  const minx::Hash ak = alice.getPublicKeyAsHash(), bk = bob.getPublicKeyAsHash(),
+                   pk = peer.getPublicKeyAsHash(), ok = other.getPublicKeyAsHash();
+  const std::string addr = "127.0.0.1:9", otherAddr = "127.0.0.1:10";
+  srv->_brr(ak, 1'000'000'000);
+  srv->_drainLogic();
+  int64_t left = 0;
+  for (const auto& [key, at] : {std::pair(pk, addr), std::pair(ok, otherAddr)}) {
+    CES_REQUIRE_OK(srv->transfer(ak, key, 5'000, CesServer::TransferMode::Payment, 255,
+                                 0, left));
+    srv->_markPeerReachable(key, at);
+  }
+  const int64_t total = srv->_getTotalCredits();
+
+  CES_CHECK_OK(srv->crossTransfer(ak, bk, 1'000, addr, 0, left));
+  srv->_drainLogic();
+  BOOST_CHECK_EQUAL(srv->_balanceOf(pk), 1'000);
+  BOOST_CHECK_EQUAL(srv->_nonceOf(pk), 0u);
+  BOOST_CHECK_EQUAL(srv->_getTotalCredits(), total);
+
+  VmProgram p;
+  Region dest = p.allocHash();
+  Region at = p.alloc(8);
+  p.writeBytesToIo(dest.cell, bk.data(), bk.size());
+  p.writeBytesToIo(at.cell, otherAddr);
+  p.sysCrossTransfer({.destKeyPtr = dest, .amount = Imm(2'000), .serverPtr = at});
+  p.term();
+  minx::Hash progId;
+  progId.fill(0xC7);
+  const HashPrefix alicePfx = Account::getMapKey(ak);
+  CES_REQUIRE_OK(srv->createAsset(ak, alicePfx, progId, p.buildBootBlock(), /*days=*/100, 0));
+  BOOST_CHECK(srv->_executeScheduledRunSync(alicePfx, progId, 10'000'000,
+                                            std::numeric_limits<uint64_t>::max(), {}));
+  srv->_drainLogic();
+  BOOST_CHECK_EQUAL(srv->_balanceOf(ok), 2'000);
+  BOOST_CHECK_EQUAL(srv->_getTotalCredits(),
+                    srv->_balanceOf(ak) + srv->_balanceOf(pk) + srv->_balanceOf(ok));
   srv->stop();
   srv.reset();
   boost::system::error_code ec;

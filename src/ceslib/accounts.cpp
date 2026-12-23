@@ -213,9 +213,10 @@ void Accounts::ActiveAccount::credit(uint64_t amount) {
   if (!exists())
     return;
   int64_t current = balance();
-  // The exact amount settles a payment account.
-  if (current < 0 && amount == static_cast<uint64_t>(-current)) {
-    settlePayment(amount);
+  // A credit ends a payment account. A transfer brings its exact amount (creditError).
+  // What the server itself owes to the key would vanish in the debt.
+  if (current < 0 && amount > 0) {
+    settlePayment(std::min<uint64_t>(amount, BALANCE_MAX));
     return;
   }
   parent.log_.changed(amount);
