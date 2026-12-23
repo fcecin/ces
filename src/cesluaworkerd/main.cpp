@@ -225,9 +225,9 @@ constexpr size_t   kMaxTxBytesPerIsolate  = 2u * 1024u * 1024u;
 // to its connections can still save its state, and two tasks can save 1 MB each.
 constexpr size_t   kMaxTxBytesWithCalls   = 2u * kMaxTxBytesPerIsolate;
 constexpr size_t   kMaxPatternSubject     = 256u * 1024u;
-constexpr size_t   kMaxPatternLen         = 256u;
+constexpr size_t   kMaxPatternLen         = 64u;   // a step can read all of a [set]
 constexpr size_t   kMaxPatternQuantifiers = 6u;
-constexpr size_t   kMaxPatternOptionals   = 8u;
+constexpr size_t   kMaxPatternOptionals   = 2u;    // each one doubles the steps
 constexpr uint32_t kMaxFullCpuStreak      = 10u;
 constexpr size_t   kMaxResumesPerStep     = 32u;
 // One turn of the loop reads at most this much from the host.
@@ -1107,7 +1107,8 @@ bool pattern_is_cheap(const char* pat, size_t plen, size_t slen, bool forceUnanc
       ++i;
       continue;
     }
-    if ((i == 0 && c == '^') || (i + 1 == plen && c == '$')) {
+    // gmatch takes a `^` at the start for a plain character.
+    if ((i == 0 && c == '^' && !forceUnanchored) || (i + 1 == plen && c == '$')) {
       itemQuantifiable = false;
     } else {
       itemQuantifiable = true;

@@ -1354,6 +1354,12 @@ function on_l2call(memo)
     local x, y, t = s .. "x", s .. "y", {}
     for i = 1, 4096 do t[i] = i % 2 == 0 and x or y end
     table.sort(t)
+  elseif memo == "optional" then
+    -- Each `?` gives two ways.
+    string.rep("a", 2000):find(".-" .. string.rep("[bcdefghijklmnopqrstuvwxyz_a]?", 8) .. "b")
+  elseif memo == "caret" then
+    -- In gmatch a `^` at the start is a plain character.
+    for _ in string.rep("^", 65536):gmatch("^*b") do end
   end
   local t = {1, 2}
   table.insert(t, 3)
@@ -1386,7 +1392,8 @@ ces.run()
   CES_REQUIRE_OK(cc.callByName("long@alice", 0, {}, rep));
   BOOST_CHECK_EQUAL(std::string(rep.begin(), rep.end()), "0,1,2,3:3:4:4");
 
-  for (const std::string memo : {"find", "insert", "loop", "number", "sort"}) {
+  for (const std::string memo :
+       {"find", "insert", "loop", "number", "sort", "optional", "caret"}) {
     BOOST_TEST_CONTEXT(memo) {
       std::atomic<bool> ended{false};
       std::thread caller([&] {
