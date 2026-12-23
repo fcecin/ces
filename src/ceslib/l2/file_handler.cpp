@@ -741,6 +741,7 @@ struct Sidecar {
   uint32_t service_idle_sleep_s = kDefaultServiceIdleSleepS;
   uint8_t service_tier = static_cast<uint8_t>(ServiceTier::Micro);
   uint64_t service_mem_max = 0;
+  bool service_started = false;   // see FileHandler::setServiceStarted
   // Optional operator quarantine metadata (written only when quarantined).
   // When true, wire/program READ/STAT/WRITE/APPEND/RESIZE/KV return
   // FILE_NOT_FOUND while admin inspection/release/delete remain available.
@@ -956,6 +957,7 @@ ServiceMeta sidecarToServiceMeta(const Sidecar& s) {
   m.isService = (s.type == kFileTypeService);
   m.hasCodePin = isNonZero32(s.service_code_sha256);
   m.allowForeignUnpinned = s.service_allow_foreign_unpinned;
+  m.started = s.service_started;
   return m;
 }
 
@@ -1038,6 +1040,7 @@ bool writeSidecar(const std::filesystem::path& path, const Sidecar& s) {
     tbl.insert_or_assign("service_tier", static_cast<int64_t>(s.service_tier));
     tbl.insert_or_assign("service_mem_max",
                          static_cast<int64_t>(s.service_mem_max));
+    if (s.service_started) tbl.insert_or_assign("service_started", true);
   }
   if (s.quarantined) {
     tbl.insert_or_assign("quarantined", true);
@@ -1169,6 +1172,7 @@ bool readSidecar(const std::filesystem::path& path, Sidecar& s) {
       s.service_tier = static_cast<uint8_t>(tier);
     if (getU64("service_mem_max", memMax))
       s.service_mem_max = memMax;
+    s.service_started = tbl["service_started"].value_or<bool>(false);
   }
   s.quarantined = tbl["quarantined"].value_or<bool>(false);
   if (s.quarantined) {
@@ -7560,6 +7564,8 @@ FileHandler::ServiceUpdateResp FileHandler::updateService(
     sc.service_code_sha256 = newCodeSha;
     sc.service_allow_foreign_unpinned = newAllowForeignUnpinned;
     if (req.updateWakePolicy) sc.service_wake_policy = req.wakePolicy;
+    if (sc.service_wake_policy != static_cast<uint8_t>(ServiceWakePolicy::Manual))
+      sc.service_started = false;
     if (req.updateIdleSleepS) sc.service_idle_sleep_s = req.idleSleepS;
     if (req.updateTier)       sc.service_tier = req.tier;
     if (req.updateMemMax)     sc.service_mem_max = req.memMax;
@@ -7605,6 +7611,32 @@ FileHandler::ServiceDestroyResp FileHandler::destroyService(
   resp.status = out.status;
   resp.refunded = out.refunded;
   return resp;
+}
+
+bool FileHandler::setServiceStarted(const std::string& path, bool started) {
+  if (!server_) return false;
+  const auto sPath = resolveSidecarPath(server_->_config().cesFileStoreDir, path);
+  Sidecar sc{};
+  if (!readSidecar(sPath, sc) || sc.type != kFileTypeService) return true;   // it is gone
+  started = started &&
+            sc.service_wake_policy == static_cast<uint8_t>(ServiceWakePolicy::Manual);
+  if (sc.service_started == started) return true;
+  sc.service_started = started;
+  if (!writeSidecar(sPath, sc)) {
+    LOGWARNING << "service: the start state is not saved" << SVAR(path) << VAR(started);
+    return false;
+  }
+  indexSidecar(this, sc);
+  return true;
+}
+
+std::vector<std::string> FileHandler::startedServices() {
+  std::vector<std::string> out;
+  std::lock_guard<std::mutex> lk(serviceIndexMutex_);
+  for (const auto& [owner, services] : servicesByOwner_)
+    for (const auto& [path, meta] : services)
+      if (meta.started) out.push_back(path);
+  return out;
 }
 
 bool FileHandler::findPathByProgramPubkey(

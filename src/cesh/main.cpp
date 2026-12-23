@@ -885,7 +885,9 @@ int ceshRun(int argc, char* argv[]) {
   cmd_csvc_create->add_option("--deposit", svc_deposit_arg,
       "Initial credits deposited into the service wallet (raw units)");
   cmd_csvc_create->add_option("--wake", svc_wake_arg,
-      "Wake policy: manual, wake_on_call (default: wake_on_call)");
+      "Wake policy: wake_on_call (default; a call starts it, and it sleeps when idle) "
+      "or manual (runs from `service start` to `service stop`; after a restart of the "
+      "server it starts again and pays its start fee again)");
   cmd_csvc_create->add_option("--idle-sleep", svc_idle_sleep_arg,
       "Idle seconds before wake_on_call auto-hibernates (default: 600)");
   cmd_csvc_create->add_option("--tier", svc_tier_arg,

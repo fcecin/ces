@@ -182,6 +182,12 @@ public:
   // extensions. Must be called from rpcTaskIO_'s strand (launchExtensions is).
   void regenerateInstanceCatalogNow();
 
+  // Start the manual services again that ran when the server stopped, one after the
+  // other. Each one pays for its start. Must be called from rpcTaskIO_'s strand.
+  void restartManualServices();
+  void startServicesFrom(std::shared_ptr<const std::vector<std::string>> paths,
+                         std::size_t at);
+
   // Enable an extension by source path: idempotent, singleton, thread-safe. Marshals
   // onto rpcTaskIO_ (blocking post+wait) so the launch is serialized with the IPC
   // readers/kills, and refuses a duplicate if the source already has a live instance

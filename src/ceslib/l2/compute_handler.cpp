@@ -1074,6 +1074,12 @@ void killByPid(ComputeHandler& H, uint64_t pid) {
       fhDebitBalance(H.server_, inst->sourceName, pd, nullptr,
                      /*collectPartial=*/true);
   }
+  // It ended, so the next start of the server leaves it off. A service that lost its
+  // worker did not end by itself, and comes back then.
+  if (!H.stopped_.load() && inst->isService && !inst->hibernating &&
+      inst->wakePolicy == static_cast<uint8_t>(ServiceWakePolicy::Manual) &&
+      !(inst->worker && inst->worker->dead))
+    if (FileHandler* fh = fileHOf(H.server_)) fh->setServiceStarted(inst->sourceName, false);
   // Tear down any /ces/lua/1 connections routed to this instance
   // before we drop the registry entry, so the lua handler can
   // still find it (and so the bytes-and-onClosed cascade fires
@@ -5443,7 +5449,7 @@ void dispatchServiceUpdate(std::shared_ptr<ReqCtx> ctx, ces::Bytes pre) {
   };
 
   const bool wantRestart = (mask & kSvcUpdateMaskRestart) != 0;
-  afterPendingStart(*H, resolved.path, [ctx, H, path = resolved.path, meta = r.meta,
+  afterPendingStart(*H, resolved.path, [ctx, H, fh, path = resolved.path, meta = r.meta,
                                         wantRestart, sendOk]() {
     // Check if an Activation is currently live for this service.
     uint64_t livePid = 0;
@@ -5472,6 +5478,8 @@ void dispatchServiceUpdate(std::shared_ptr<ReqCtx> ctx, ces::Bytes pre) {
         it->second->tier = meta.tier;
         it->second->memMax = meta.memMax;
         started = it->second->startedAtUs;
+        // It can become manual while it runs.
+        if (!it->second->hibernating) fh->setServiceStarted(path, true);
       }
     }
     sendOk(livePid, started);
@@ -5574,6 +5582,11 @@ void dispatchServiceStop(std::shared_ptr<ReqCtx> ctx, ces::Bytes pre) {
       std::vector<uint64_t> ids(it->second.begin(), it->second.end());
       wasRunning = ids.empty() ? 0 : 1;
       for (uint64_t pid : ids) killByPid(*H, pid);
+    }
+    // Also when nothing runs: the start of the server can still have it in line.
+    FileHandler* fh = reqServer(ctx)->fileHandler();
+    if (fh && !fh->setServiceStarted(path, false)) {
+      sendErrorAndLoop(ctx, CES_ERROR_INTERNAL); return;
     }
     sendResponseAndLoop(ctx, CES_OK, ces::Bytes(1, wasRunning));
   });
@@ -6147,6 +6160,40 @@ uint8_t ComputeHandler::launchInternal(const std::string& name) {
       }
     });
   return CES_OK;
+}
+
+void ComputeHandler::restartManualServices() {
+  FileHandler* fh = fileHOf(server_);
+  if (!fh || !tickRunning_.load()) return;
+  auto paths = std::make_shared<const std::vector<std::string>>(fh->startedServices());
+  if (!paths->empty()) {
+    LOGINFO << "starting the manual services again" << " services=" << paths->size();
+  }
+  startServicesFrom(std::move(paths), 0);
+}
+
+void ComputeHandler::startServicesFrom(
+    std::shared_ptr<const std::vector<std::string>> paths, std::size_t at) {
+  FileHandler* fh = fileHOf(server_);
+  if (!fh || !tickRunning_.load() || at >= paths->size()) return;
+  const std::string path = (*paths)[at];
+  // The next one is a task of its own, so the other work goes on between two starts.
+  auto next = [server = server_, paths, at]() {
+    boost::asio::post(server->_rpcTaskIOExecutor(), [server, paths, at]() {
+      if (ComputeHandler* H = server->computeHandler()) H->startServicesFrom(paths, at + 1);
+    });
+  };
+  // Its owner can have stopped it while it waited.
+  ServiceMeta meta;
+  if (!fh->readServiceMeta(path, meta) || !meta.started) { next(); return; }
+  ensureServiceRunning(path, /*autoWake=*/false, [fh, path, next](uint8_t rc, uint64_t) {
+    if (rc != CES_OK) {
+      LOGINFO << "manual service not started again" << SVAR(path) << VAR(int(rc));
+    }
+    // Its credits ended. After each other error, the next start of the server tries again.
+    if (rc == CES_ERROR_COMPUTE_FUND_TOO_LOW) fh->setServiceStarted(path, false);
+    next();
+  });
 }
 
 void ComputeHandler::onApplicationMsg(
@@ -6725,12 +6772,16 @@ void ComputeHandler::ensureServiceRunning(
   opts.tier = meta.tier;
   opts.memMax = meta.memMax;
 
-  auto finishWake = [this, servicePath, upfront, serverZone](uint64_t pid, bool hostFailure) {
+  const bool manual = meta.wakePolicy == static_cast<uint8_t>(ServiceWakePolicy::Manual);
+  auto finishWake = [this, servicePath, upfront, serverZone, manual](uint64_t pid,
+                                                                     bool hostFailure) {
     if (pid == 0 && hostFailure && upfront > 0 && !serverZone && server_) {
       // Refund upfront commitment only on host/worker failure (never on tenant
       // script errors).
       fhCreditBalance(server_, servicePath, upfront);
     }
+    if (pid != 0 && manual)
+      if (FileHandler* files = fileHOf(server_)) files->setServiceStarted(servicePath, true);
     // The idle time counts from the end of the start.
     if (auto live = instances_.find(pid); live != instances_.end())
       live->second->lastActiveUs = getMicrosSinceEpoch();

@@ -79,7 +79,8 @@ ces.every(86400000, keep)
 - With no visitor for longer than a key lives, the key goes. Give such keys
   more credits, or let the service run all the time: `cesh compute service
   policy <service> --wake manual`, and then `cesh compute service start
-  <service>`.
+  <service>`. After a restart of the server it starts again by itself, and
+  pays 15 minutes of its slot again.
 
 ## High scores
 

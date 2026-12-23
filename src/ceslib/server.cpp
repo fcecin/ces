@@ -1825,8 +1825,12 @@ uint16_t CesServer::start(uint16_t serverPort) {
         }
       }
 
-      // Deploy + launch /s/ extensions on the supervisor strand.
-      boost::asio::post(rpcTaskIO_, [this]() { launchExtensions(); });
+      // Deploy + launch /s/ extensions on the supervisor strand, then start the
+      // manual services of the users again.
+      boost::asio::post(rpcTaskIO_, [this]() {
+        launchExtensions();
+        if (computeHandler_) computeHandler_->restartManualServices();
+      });
     }
 
     // Register the Rudp family with a MinxStdExtensions builder.

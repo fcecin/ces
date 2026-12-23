@@ -189,6 +189,20 @@ struct ServiceFixture {
     if (ri.pid != 0) BOOST_REQUIRE(waitInstanceGone(*server, ri.pid));
   }
 
+  // Stop the server, and start a new one on the same files. `between` runs while the
+  // old one is stopped.
+  void restart(const std::function<void()>& between = {}) {
+    const CesConfig cfg = server->_config();
+    server->stop();
+    if (between) between();
+    server.reset();
+    server = std::make_unique<CesServer>(cfg);
+    serverPort = server->start(0);
+    BOOST_REQUIRE_GT(serverPort, 0);
+    rpcPort = server->_rpcBoundPort();
+    BOOST_REQUIRE_GT(rpcPort, 0);
+  }
+
   void overwriteFile(const KeyPair& who, const std::string& path,
                      const std::string& content) {
     CesFileClient fc;
@@ -3325,6 +3339,163 @@ BOOST_AUTO_TEST_CASE(ALaunchDoesNotShowAPrivateFile) {
   cc.disconnect();
 }
 
+// A start of the server starts the manual services that ran when it stopped, and each
+// one pays its start fee one time. A service stays off when its owner stopped it, when
+// it ended by itself, or when its credits ended. A wake_on_call service waits for a call,
+// also one that was manual before.
+BOOST_FIXTURE_TEST_CASE(AManualServiceRunsAgainAfterARestartOfTheServer, ServiceBillFixture) {
+  uploadFile(alice, "/p/bot.lua",
+             "function on_l2call(m) if m == 'end' then ces.exit() end return 'up' end\n"
+             "ces.run()\n");
+  constexpr uint64_t kDeposit = 3'000'000'000;
+  constexpr uint64_t kStartFee = 900 * kSlotFee;   // 15 minutes
+  std::vector<std::array<uint8_t, 32>> bots;
+  std::vector<uint64_t> before;
+  {
+    CesComputeClient cc;
+    CES_REQUIRE_OK(cc.connect("127.0.0.1", rpcPort, alice));
+    auto start = [&](const std::string& name, ServiceTier tier, ServiceWakePolicy wake) {
+      CesComputeClient::ServiceCreateParams p;
+      p.path = name + "@alice";
+      p.codePath = "/p/bot.lua";
+      p.initialDeposit = kDeposit;
+      p.wakePolicy = static_cast<uint8_t>(wake);
+      p.tier = static_cast<uint8_t>(tier);
+      p.autoStart = true;
+      CesComputeClient::ServiceCreateResult r;
+      CES_REQUIRE_OK(cc.serviceCreate(p, r));
+      return r;
+    };
+    for (const ServiceTier tier : {ServiceTier::Micro, ServiceTier::Dedicated}) {
+      const std::string t = std::to_string(int(tier));
+      start("stopped" + t, tier, ServiceWakePolicy::Manual);
+      stopService(cc, "stopped" + t + "@alice");
+
+      auto r = start("ended" + t, tier, ServiceWakePolicy::Manual);
+      ces::Bytes rep;
+      cc.callByName("ended" + t + "@alice", 0, bytesOf("end"), rep);
+      BOOST_REQUIRE(waitInstanceGone(*server, r.pid));
+
+      r = start("poor" + t, tier, ServiceWakePolicy::Manual);
+      lowerWallet(r.programPubkey, reserve());
+      server->computeHandler()->testForceIdleCheck();
+      BOOST_REQUIRE(!running(r.pid));
+      // It could pay for a start again.
+      BOOST_REQUIRE(server->fileHandler()->creditBalance(home(alice) + "poor" + t, kDeposit));
+
+      r = start("bot" + t, tier, ServiceWakePolicy::Manual);
+      bots.push_back(r.programPubkey);
+      // Ctrl+C and systemd signal the process of a program too, before the server stops.
+      if (const int os = server->computeHandler()->testInstanceOsPid(r.pid)) {
+        ::kill(os, SIGINT);
+        ::kill(os, SIGTERM);
+      }
+      CES_REQUIRE_OK(cc.callByName("bot" + t + "@alice", 0, {}, rep));
+    }
+    auto setPolicy = [&](const std::string& name, ServiceWakePolicy wake, bool withRestart) {
+      CesComputeClient::ServiceUpdateParams up;
+      up.target = name + "@alice";
+      up.updateWakePolicy = true;
+      up.wakePolicy = static_cast<uint8_t>(wake);
+      up.restart = withRestart;
+      CesComputeClient::ServiceUpdateResult ur;
+      CES_REQUIRE_OK(cc.serviceUpdate(up, ur));
+    };
+    start("late", ServiceTier::Micro, ServiceWakePolicy::WakeOnCall);
+    setPolicy("late", ServiceWakePolicy::Manual, false);
+    start("turned0", ServiceTier::Micro, ServiceWakePolicy::Manual);
+    setPolicy("turned0", ServiceWakePolicy::WakeOnCall, false);
+    start("turned1", ServiceTier::Micro, ServiceWakePolicy::Manual);
+    setPolicy("turned1", ServiceWakePolicy::WakeOnCall, true);
+
+    start("sleeper", ServiceTier::Micro, ServiceWakePolicy::WakeOnCall);
+    start("zz", ServiceTier::Micro, ServiceWakePolicy::Manual);
+    cc.disconnect();
+  }
+  restart([&] {
+    for (const auto& bot : bots) {
+      minx::Hash key{};
+      std::memcpy(key.data(), bot.data(), 32);
+      before.push_back(static_cast<uint64_t>(server->_balanceOf(key)));
+    }
+  });
+
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", rpcPort, alice));
+  auto state = [&](const std::string& name) {
+    CesComputeClient::ServiceResolveInfo ri;
+    CES_REQUIRE_OK(cc.resolve(name + "@alice", ri));
+    return static_cast<ServiceRunState>(ri.state);
+  };
+  // The server starts them one after the other, by name, so "zz" is the last one.
+  BOOST_REQUIRE(waitUntil([&] { return state("zz") == ServiceRunState::Online; }));
+  for (const std::string name : {"bot0", "bot1", "late"}) {
+    BOOST_TEST_CONTEXT(name) {
+      BOOST_CHECK(state(name) == ServiceRunState::Online);
+      ces::Bytes rep;
+      CES_CHECK_OK(cc.callByName(name + "@alice", 0, {}, rep));
+      BOOST_CHECK_EQUAL(strOf(rep), "up");
+    }
+  }
+  for (const std::string name :
+       {"stopped0", "stopped1", "ended0", "ended1", "poor0", "poor1"})
+    BOOST_CHECK_MESSAGE(state(name) == ServiceRunState::Offline, name);
+  for (const std::string name : {"sleeper", "turned0", "turned1"})
+    BOOST_CHECK_MESSAGE(state(name) == ServiceRunState::Hibernated, name);
+  for (size_t i = 0; i < bots.size(); ++i) {
+    const uint64_t paid = before[i] - wallet(bots[i]);
+    BOOST_CHECK_GE(paid, kStartFee);
+    BOOST_CHECK_LT(paid, 2 * kStartFee);
+  }
+  cc.disconnect();
+}
+
+// The start of the server starts the services one after the other. A stop also reaches
+// one that still waits for its turn.
+BOOST_AUTO_TEST_CASE(AStopReachesAServiceThatWaitsForItsStart) {
+  const std::string gate = "/p/gate";
+  uploadFile(alice, gate, "x");
+  uploadFile(alice, "/p/gated.lua",
+             "while not ces.file_stat('" + gate + "') do end\nces.run()\n");
+  uploadFile(alice, "/p/plain.lua", "ces.run()\n");
+  {
+    CesComputeClient cc;
+    CES_REQUIRE_OK(cc.connect("127.0.0.1", rpcPort, alice));
+    for (const std::string name : {"a", "b", "c"}) {
+      CesComputeClient::ServiceCreateParams p;
+      p.path = name + "@alice";
+      p.codePath = name == "a" ? "/p/gated.lua" : "/p/plain.lua";
+      p.initialDeposit = 20'000'000;
+      p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::Manual);
+      p.autoStart = true;
+      CesComputeClient::ServiceCreateResult r;
+      CES_REQUIRE_OK(cc.serviceCreate(p, r));
+    }
+    cc.disconnect();
+    CesFileClient fc;
+    CES_REQUIRE_OK(fc.connect("127.0.0.1", rpcPort, alice));
+    uint64_t refunded = 0;
+    CES_REQUIRE_OK(fc.deleteFile(gate, refunded));
+    fc.disconnect();
+  }
+  restart();
+
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", rpcPort, alice));
+  CesComputeClient::ServiceResolveInfo ri;
+  auto runs = [&](const std::string& target) {
+    return cc.resolve(target, ri) == CES_OK && ri.pid != 0;
+  };
+  // "a" loads until the gate is there, and the other two wait for it.
+  BOOST_REQUIRE(waitUntil([&] { return runs("a@alice"); }));
+  bool wasRunning = false;
+  CES_CHECK_OK(cc.serviceStop("b@alice", wasRunning));
+  uploadFile(alice, gate, "x");
+  BOOST_CHECK(waitUntil([&] { return runs("c@alice"); }));
+  BOOST_CHECK(!runs("b@alice"));
+  cc.disconnect();
+}
+
 // A server where a program of 8 MB costs some 800 credits a second for its memory.
 struct CostlyMemoryFixture : ServiceFixture {
   CostlyMemoryFixture()
@@ -3353,6 +3524,41 @@ BOOST_FIXTURE_TEST_CASE(ALargeBillDoesNotWaitForTheTick, CostlyMemoryFixture) {
   }, std::chrono::seconds(10)));
   cc.disconnect();
   fc.disconnect();
+}
+
+// A service that becomes manual while it falls asleep does not run, so the next start of
+// the server leaves it off.
+BOOST_AUTO_TEST_CASE(AServiceThatFallsAsleepDoesNotCountAsStarted) {
+  uploadFile(alice, "/p/doze.lua",
+             "ces.kv:put('go', 'x', 0)\n"
+             "function on_sleep() repeat until ces.kv:stat('go').balance > 0 end\n"
+             "ces.run()\n");
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", rpcPort, alice));
+  CesComputeClient::ServiceCreateParams p;
+  p.path = "doze@alice";
+  p.codePath = "/p/doze.lua";
+  p.initialDeposit = 20'000'000;
+  p.autoStart = true;
+  CesComputeClient::ServiceCreateResult cr;
+  CES_REQUIRE_OK(cc.serviceCreate(p, cr));
+  server->computeHandler()->testMakeIdle(cr.pid);
+
+  CesComputeClient::ServiceUpdateParams up;
+  up.target = p.path;
+  up.updateWakePolicy = true;
+  up.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::Manual);
+  CesComputeClient::ServiceUpdateResult ur;
+  CES_REQUIRE_OK(cc.serviceUpdate(up, ur));
+  BOOST_CHECK(server->fileHandler()->startedServices().empty());
+
+  CesFileClient fc;
+  CES_REQUIRE_OK(fc.connect("127.0.0.1", rpcPort, alice));
+  uint64_t cell = 0;
+  CES_CHECK_OK(fc.kvDeposit(home(alice) + "doze", bytesOf("go"), 1, cell));
+  BOOST_CHECK(waitInstanceGone(*server, cr.pid));
+  fc.disconnect();
+  cc.disconnect();
 }
 
 BOOST_AUTO_TEST_SUITE_END()

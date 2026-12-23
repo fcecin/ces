@@ -109,6 +109,7 @@ struct ServiceMeta {
   bool isService = false;                // true iff sidecar type == kFileTypeService
   bool hasCodePin = false;               // true iff codeSha256 is non-zero
   bool allowForeignUnpinned = false;     // true iff owner explicitly unpinned foreign codePath
+  bool started = false;                  // see FileHandler::setServiceStarted
 };
 
 // ---------------------------------------------------------------------------
@@ -429,6 +430,12 @@ public:
                                     const ces::PublicKey& signer,
                                     uint32_t reqNonce,
                                     uint64_t reqSigHash);
+
+  // Save that the manual service at `path` runs, or that it ended. The next start of
+  // the server starts the ones that run (startedServices). For a wake_on_call service
+  // this saves false. Returns false when the disk does not take it.
+  bool setServiceStarted(const std::string& path, bool started);
+  std::vector<std::string> startedServices();
 
   // O(1) reverse lookup: program_pubkey -> CES path (services and flat files).
   bool findPathByProgramPubkey(const std::array<uint8_t, 32>& programPubkey,
