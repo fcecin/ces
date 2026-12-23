@@ -3129,7 +3129,7 @@ function renderPeers(d){
   };
   $('#peerSummary').innerHTML=`<span class="feat on">${cOut} outbound</span><span class="feat ${cIn?'on':''}">${cIn} inbound</span><span class="feat ${cRch?'on':''}">${cRch} reachable</span>`;
   const dir=p=>{let b='';if(p.outbound)b+='<span class="badge out">OUT</span> ';if(p.inbound)b+='<span class="badge in">IN</span>';return b||'<span class="muted">—</span>';};
-  $('#peerTbl').innerHTML=`<tr><th>dir</th><th>address</th><th>key</th><th>reach</th><th title="our reserve on them — what they owe us">our bal (cr)</th><th title="their vostro here — what we owe them">their bal (cr)</th><th title="our lifetime PoW on them (H_out)">our PoW (cr)</th><th title="their lifetime PoW on us (H_in)">their PoW (cr)</th><th>last check</th><th>fails</th><th title="L2-reported grief score; banned peers shown red">grief</th><th>rpc link</th><th></th></tr>`+
+  if(!$('#peerTbl:active'))$('#peerTbl').innerHTML=`<tr><th>dir</th><th>address</th><th>key</th><th>reach</th><th title="our reserve on them — what they owe us">our bal (cr)</th><th title="their vostro here — what we owe them">their bal (cr)</th><th title="our lifetime PoW on them (H_out)">our PoW (cr)</th><th title="their lifetime PoW on us (H_in)">their PoW (cr)</th><th>last check</th><th>fails</th><th title="L2-reported grief score; banned peers shown red">grief</th><th>rpc link</th><th></th></tr>`+
     (d.peers.length?d.peers.map(p=>`<tr>
       <td style="white-space:nowrap">${dir(p)}</td>
       <td class="copy" title="click: copy address + load it (with the key) into Add peer" onclick="useAddr('${jsq(p.key)}','${jsq(p.address||'')}')">${esc(p.address||'—')}${(p.resolvedIP&&!(p.address||'').includes(p.resolvedIP))?'<br><span class="muted mono" style="font-size:11px">&rarr; '+esc(p.resolvedIP)+'</span>':''}</td>
@@ -3476,7 +3476,7 @@ async function loadFile(){let fs,cfg;try{fs=await api('/api/filestore');cfg=awai
   const fqSec=$('#fileQuarSec');
   if(fqSec){
     fqSec.style.display=fq.length?'':'none';
-    $('#fileQuarTbl').innerHTML=renderQuarTable(fq,'loadFile',fs.quarantine_total);
+    setTable('#fileQuarTbl',renderQuarTable(fq,'loadFile',fs.quarantine_total));
   }
 }
 async function loadCompute(){
@@ -3762,6 +3762,9 @@ async function extConfigReset(name){
   catch(e){toast('server error','err');}
 }
 
+// Write a table only when it changed. New buttons between the press and the release
+// of the mouse button take the click away, and the pushes of a scan come all the time.
+function setTable(sel,h){const el=$(sel);if(el.shown!==h){el.innerHTML=h;el.shown=h;}}
 /* quarantine table (shared by File and Agent tabs) */
 // `total`: all files in quarantine. The server sends the newest 200.
 function renderQuarTable(q,after,total){
@@ -3816,7 +3819,7 @@ function renderAgents(d){
   if(!d.enabled){
     if(wb)wb.style.display='none';
     $('#agHint').innerHTML='Enable <span class="mono">[agent]</span> (<span class="mono">enabled = true</span>) in your server TOML config and restart.';
-    $('#agQuarTbl').innerHTML=renderQuarTable(q,'loadAgents',d.quarantine_total);
+    setTable('#agQuarTbl',renderQuarTable(q,'loadAgents',d.quarantine_total));
     return;
   }
   if(wb)wb.style.display='';
@@ -3872,7 +3875,7 @@ function renderAgents(d){
     const missing=!t.ffmpeg||(!t.pdftotext&&!t.pdftoppm);
     toolsEl.innerHTML='<span>Extractors:</span>'+pill('zip/gzip',true)+pill('vision',!!t.vision_inline)+pill('video/resize (ffmpeg)',!!t.ffmpeg)+pill('pdf (poppler)',!!(t.pdftotext||t.pdftoppm))+pill('av (clamav)',!!t.clamav)+(missing?'<span class="muted"> — install optional tools via <code>./tools/install-agent-tools.sh</code></span>':'');
   }
-  $('#agQuarTbl').innerHTML=renderQuarTable(q,'loadAgents',d.quarantine_total);
+  setTable('#agQuarTbl',renderQuarTable(q,'loadAgents',d.quarantine_total));
 }
 async function agSendChat(){
   const inp=$('#agInput'), btn=$('#agSendBtn');

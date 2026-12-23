@@ -923,4 +923,12 @@ BOOST_AUTO_TEST_CASE(TheHostCheckTakesEachLoopbackAddress) {
       httpReq(port, "GET", "/api/status", "", host + p).status, 403);
 }
 
+// A push of a view does not take the click on a button of the quarantine list.
+BOOST_AUTO_TEST_CASE(TheQuarantineListIsWrittenOnlyWhenItChanged) {
+  const std::string page = httpReq(port, "GET", "/").body;
+  BOOST_CHECK(has(page, "setTable('#fileQuarTbl',"));
+  BOOST_CHECK(!has(page, "QuarTbl').innerHTML="));
+  BOOST_CHECK(has(page, "if(!$('#peerTbl:active'))"));
+}
+
 BOOST_AUTO_TEST_SUITE_END()
