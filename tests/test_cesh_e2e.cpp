@@ -1675,6 +1675,18 @@ BOOST_AUTO_TEST_CASE(AQuietReadOfAMissingAliasGivesNoData) {
   BOOST_CHECK_EQUAL(r.out, "");
 }
 
+// `keys add` writes its key to the file also when the wallet in use has it
+// already. The other keys of that wallet stay out of the file.
+BOOST_AUTO_TEST_CASE(KeysAddWritesAKeyThatTheWalletHas) {
+  for (int i = 0; i < 2; ++i) {   // the second one finds the key in the file
+    auto r = run(cmdBoth("keys add " + fundedWalletHex + " -w one_key.dat"));
+    BOOST_CHECK_EQUAL(r.exitCode, 0);
+    const std::string now = run(cmdNoWallet("-r one_key.dat keys list -p")).out;
+    assertContains(now, fundedPubHex());
+    assertNotContains(now, "[@1]", "one key, one time");
+  }
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 // ============================================================================

@@ -1502,13 +1502,13 @@ int ceshRun(int argc, char* argv[]) {
         samePath = std::filesystem::weakly_canonical(savePath, ec) ==
                    std::filesystem::weakly_canonical(walletLoadedPath, ec);
       }
-      // Adds the keys from `from` on to the file. Its own keys stay.
-      auto addToFile = [&](int from) {
+      // Adds the keys of `src` from `from` on to the file. Its own keys stay.
+      auto addToFile = [&](const Wallet& src, int from) {
         Wallet out;
         if (std::filesystem::exists(savePath)) out.loadFromFile(savePath);
         const int kept = out.size();
-        for (int i = from; i < wallet.size(); ++i)
-          out.addKey(wallet.keyHex(i), KeyAlgo::ED25519, wallet.label(i));
+        for (int i = from; i < src.size(); ++i)
+          out.addKey(src.keyHex(i), KeyAlgo::ED25519, src.label(i));
         out.saveToFile(savePath);
         if (kept > 0)
           std::cout << "The " << kept << " key(s) already in "
@@ -1517,22 +1517,26 @@ int ceshRun(int argc, char* argv[]) {
       try {
         if (walletExplicit || samePath || walletPreloaded == 0) {
           if (samePath) wallet.saveToFile(savePath);
-          else          addToFile(0);
+          else          addToFile(wallet, 0);
           std::cout << "Saved wallet to " << savePath.string() << "\n";
           if (walletPreloaded > 0 && !samePath)
             std::cout << "Note: " << walletPreloaded
                       << " pre-existing key(s) from the -r wallet were saved"
                          " too.\n";
         } else if (wallet.size() > walletPreloaded) {
-          addToFile(walletPreloaded);
+          addToFile(wallet, walletPreloaded);
           std::cout << "Saved " << wallet.size() - walletPreloaded
                     << " new key(s) to " << savePath.string() << " ("
                     << walletPreloaded
                     << " resident wallet key(s) NOT copied; use -r to"
                        " merge them explicitly)\n";
         } else {
-          std::cout << "No new keys; nothing saved to " << savePath.string()
-                    << "\n";
+          // `keys add` of a key that the wallet in use has. The file can be
+          // without it.
+          Wallet named;
+          named.addKey(keys_add_arg, algo);
+          addToFile(named, 0);
+          std::cout << "Saved 1 key to " << savePath.string() << "\n";
         }
       } catch (const std::exception& e) {
         std::cerr << "Error: " << e.what() << "\n";
