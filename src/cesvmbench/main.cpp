@@ -11,7 +11,7 @@
  * Build: cmake target "cesvmbench". Run on a RELEASE build; the gas
  * constants in cesvm.h were calibrated against release numbers.
  *
- *   ./cesvmbench [prog|ops|sys|crypto]
+ *   ./cesvmbench [prog|ops|sys|crypto|all] [rounds of ops and sys]
  *
  * This is NOT a unit test — it produces human-readable benchmark output.
  */
@@ -24,8 +24,10 @@
 
 #include <cryptopp/sha.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <iomanip>
 #include <iostream>
@@ -62,6 +64,7 @@ static void push4(ces::Bytes& code, uint32_t val) {
 struct NullVmHost : CesVMHost {
   int64_t  readAccountBalance(const HashPrefix&) override { return 1000000; }
   uint32_t readAccountNonce  (const HashPrefix&) override { return 0; }
+  uint32_t readAccountAliasId(const HashPrefix&) override { return 0; }
   bool readAsset(const minx::Hash&, HashPrefix& owner, AssetData& content,
                  uint16_t& balance, uint32_t& price) override {
     owner.fill(0x11);
@@ -315,7 +318,7 @@ static void runPrograms(CesVMHost& host) {
 int main(int argc, char** argv) {
   blog::init();
   blog::set_level(blog::none);
-  constexpr uint32_t N = 1'000'000;
+  const uint32_t N = (argc > 2) ? std::max(1, std::atoi(argv[2])) : 1'000'000;
 
   std::string section = (argc > 1) ? argv[1] : "all";
   bool all = (section == "all");

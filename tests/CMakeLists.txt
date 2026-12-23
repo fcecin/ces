@@ -55,7 +55,7 @@ endif()
 
 # E2E tests need the binaries they shell out to, plus the compute
 # child stub (the handler fork+execs cescompmockd).
-add_dependencies(cestests cesh cesc cesproxy cescompmockd cesluajitd cesluaworkerd)
+add_dependencies(cestests cesh cesc cesproxy cesvmbench cescompmockd cesluajitd cesluaworkerd)
 # The ceshd wire tests use its client side (src/ceshd/ceshd.cpp). The E2E
 # tests start ceshd, so they build only when ceshd builds (CES_CESHD).
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")

@@ -3,6 +3,7 @@
  */
 
 #include "test_common.h"
+#include "test_e2e_common.h"
 #include <ces/autoexec.h>
 #include <ces/buffer.h>
 #include <ces/cesvm.h>
@@ -4047,6 +4048,15 @@ BOOST_AUTO_TEST_CASE(DifferentialFastVsReferenceCore) {
     output[0] = input[0] +% input_len;
     output_len = 8;
   )"), 1000000, 1, ces::Bytes{1, 2, 3, 4, 5, 6, 7, 8, 9});
+}
+
+// cesvmbench has a VM host of its own. When a syscall asks the host for something
+// that it does not have, the tool aborts. A short run gets to the last syscall.
+BOOST_AUTO_TEST_CASE(TheBenchmarkMeasuresEachSyscall) {
+  auto r = ces::e2e::runShell(ces::e2e::findBinary("cesvmbench") + " sys 10");
+  BOOST_CHECK_EQUAL(r.exitCode, 0);
+  ces::e2e::assertContains(r.out, "SYS_CREATE_ASSET ");
+  ces::e2e::assertNotContains(r.out, "WARNING");
 }
 
 // Regression: buildAutoexecContent must RETURN nullopt (not throw) when the
