@@ -28,7 +28,8 @@
 --   keys:forget(conn)                        -- in on_close
 --
 -- vs1.keys calls the function once at a key down, then every 50 ms after
--- 170 ms until the key up, counted on the viewer's clock. Repeats are ignored.
+-- 170 ms until the key up, counted on the viewer's clock. Repeats are ignored,
+-- and so is a key down while 16 keys of the viewer are down.
 --
 -- VS1 sets vs1.fault as ces.on_error when it loads. On an error it writes the
 -- message over the screens from the top left, sends each viewer the screen it
@@ -228,6 +229,10 @@ function STEPS:feed(conn, e)
   if e.type == "focus" and not e.on then
     for key in pairs(mine) do release(self, conn, mine, key, e.time) end
   elseif e.type == "key" and e.action == "down" and not mine[e.key] then
+    -- Each key that is down has a task, and the viewer chooses the names.
+    local n = 0
+    for _ in pairs(mine) do n = n + 1 end
+    if n >= 16 then return end
     local h = {t0 = e.time, given = 1}
     mine[e.key] = h
     self.step(conn, e.key)

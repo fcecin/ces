@@ -326,6 +326,16 @@ local function checks()
   keys:feed(c3, ev('down', 'h', 0))
   keys:feed(c3, ev('up', 'h', 4294967295))
   eq(#steps, 201, 'a clock that jumps gives one step and at most 10 s of them')
+
+  advance(1000)
+  for i = 1, 1000 do keys:feed(c3, ev('down', 'k' .. i, 60000)) end
+  eq(#sleepers, 16, 'a viewer has at most 16 keys down')
+  keys:feed(c3, ev('up', 'k1', 60010))
+  keys:feed(c3, ev('down', 'again', 60020))
+  eq(#sleepers, 17, 'a key up makes room for another key')
+  keys:forget(c3)
+  advance(1000)
+  eq(#sleepers, 0, 'forget stops them all')
   ces = real
 
   -- The sandbox has no collectgarbage, so many screens make the collector run.
