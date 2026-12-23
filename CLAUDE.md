@@ -376,7 +376,7 @@ Sink: when a server hosts the `dest` pubkey it uniquely hosts (a running compute
 
 Producer: `CesClient::gossip(msg, budget, dest)` and `cesh gossip <msg> <budget> [dest]` (no dest = broadcast). `handleGossip` is sender-agnostic, so a client-originated gossip collects from the client's account on its home server.
 
-Consumer (L2 Lua): L1 never interprets the message. On a gossip (received or self-originated) the server calls `deliverGossipLocal`, hops onto `rpcTaskIO_`, and fans a `TAG_GOSSIP_IN` frame to every local compute instance. The child calls the program's global `on_gossip(msg, {author, sender, msgid, dest})` as a coroutine if defined. Outbound from a program: `ces.gossip.send(msg, budget [, dest])` (msg <= 1024 B). The program's source `file_balance` is debited the full budget up front, then refunded `budget - fanned`. Tests: `test_gossip.cpp` (economics and conservation), `test_luarpc.cpp` (real-Lua delivery and sink credit).
+Consumer (L2 Lua): L1 never interprets the message. On a gossip (received or self-originated) the server calls `deliverGossipLocal`, hops onto `rpcTaskIO_`, and fans a `TAG_GOSSIP_IN` frame to every local compute instance. The child calls the program's global `on_gossip(msg, {author, sender, msgid, dest})` as a coroutine if defined. Outbound from a program: `ces.gossip.send(msg, budget [, dest])` (msg <= 1024 B). The program's source `file_balance` is debited the full budget up front. The fee of a transfer comes out of it, as for a client, and what did not fan out comes back (`budget - fee - fanned`). A budget of 0 sends nothing. A program in `/s/` pays nothing. Tests: `test_gossip.cpp` (economics and conservation), `test_luarpc.cpp` (real-Lua delivery and sink credit).
 
 ## SYS_RPC
 

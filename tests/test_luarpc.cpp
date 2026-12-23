@@ -517,6 +517,36 @@ BOOST_FIXTURE_TEST_CASE(GossipSendFromProgram, LuaRpcFixture) {
   BOOST_CHECK_EQUAL(bal, 8);
 }
 
+// A gossip of a program costs the fee of a transfer, as the one of a client does. A
+// budget of 0 sends nothing.
+BOOST_FIXTURE_TEST_CASE(AGossipOfAProgramPaysTheFee, LuaRpcFixture) {
+  const std::string path = "/h/" + ownerKey.getPublicKeyHexStr() + "/crier.bin";
+  const auto pk = deploy(path,
+    "local seen = {}\n"
+    "function on_gossip(msg) seen[#seen + 1] = msg end\n"
+    "function on_l2call(m)\n"
+    "  if m == 'go' then\n"
+    "    ces.gossip.send('free', 0)\n"
+    "    ces.gossip.send('paid', 1000000)\n"
+    "  end\n"
+    "  return table.concat(seen, ',')\n"
+    "end\n"
+    "ces.run()\n");
+  const uint64_t pid = launch(path);
+  const int64_t before = balanceOf(pk);
+  callText(pid, "go");
+  // The server handles the two sends in order, so "free" would come first.
+  std::string seen;
+  BOOST_REQUIRE(waitUntil([&] {
+    seen = callText(pid, "");
+    return seen.find("paid") != std::string::npos;
+  }));
+  BOOST_CHECK_EQUAL(seen, "paid");
+  const int64_t cost = before - balanceOf(pk);
+  BOOST_CHECK_GE(cost, static_cast<int64_t>(server->_config().feeTx));
+  BOOST_CHECK_LT(cost, 1'000'000);
+}
+
 // Metadata integrity: on_gossip transfers ONLY when meta.author equals this
 // server's key (a server-originated gossip), the payload matches, and msgid/dest
 // are 32-byte strings. A pass means the {author,sender,msgid,dest} table arrived

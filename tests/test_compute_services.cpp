@@ -1577,7 +1577,7 @@ ces.run()
     return cc.callByName("crier@alice", 0, {}, rep) == CES_OK && !rep.empty();
   }));
   BOOST_CHECK_EQUAL(strOf(rep), "small");
-  BOOST_CHECK_EQUAL(walletNow(), start);
+  BOOST_CHECK_EQUAL(walletNow(), start - 10'000);   // the fee is more than this budget
   cc.disconnect();
 }
 

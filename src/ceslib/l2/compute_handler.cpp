@@ -1671,19 +1671,25 @@ void handleChildFrame(std::shared_ptr<Instance> inst) {
     if (server) {
       // Charge the program's source file_balance the full budget up front so a
       // non-/s/ program can't flood on the OPERATOR's PoW reserves without
-      // bound. The debit no-ops on /s/ (operator extensions stay free). With
-      // too little balance nothing is debited, and we skip the originate.
-      if (budget > 0 && !fhPurchase(inst->owner->server_, inst->sourceName, budget))
+      // bound. With too little balance nothing is debited, and we skip the
+      // originate. Its fee is the one of a client (CesServer::handleGossip),
+      // out of the budget, so a budget of 0 sends nothing. A program in /s/
+      // pays nothing, and a sink here gets nothing from it.
+      const bool metered = !isServerZone(inst->sourceName);
+      if (metered &&
+          (budget == 0 || !fhPurchase(server, inst->sourceName, budget)))
         return;
       ces::Bytes m(body.data() + kMsgOff, body.data() + kMsgOff + mlen);
-      // A program in /s/ paid nothing, so a sink here gets nothing from it.
-      const uint64_t paid = isServerZone(inst->sourceName) ? 0 : budget;
-      uint64_t fanned = server->originateGossip(m, budget, dest, paid);
-      // Refund the reserve-backpressure surplus (what couldn't fan out) to the
-      // program's file_balance -- charge only what actually propagated. No-ops
-      // on /s/ (decorative there).
-      if (fanned < budget)
-        fhCreditBalance(inst->owner->server_, inst->sourceName, budget - fanned);
+      const uint64_t fee = metered
+        ? std::min(budget, server->discountFee(FeeKind::Tx, server->_config().feeTx))
+        : 0;
+      const uint64_t rest = budget - fee;
+      const uint64_t used =
+        fee + server->originateGossip(m, rest, dest, metered ? rest : 0);
+      // Refund what could not fan out: the program pays the fee and what
+      // propagated.
+      if (metered && used < budget)
+        fhCreditBalance(server, inst->sourceName, budget - used);
     }
     return;
   }

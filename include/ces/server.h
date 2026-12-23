@@ -1346,7 +1346,7 @@ public:
   // Returns the amount actually used; the caller may refund budget minus that
   // (a program refunds it to its file_balance). When this server hosts `dest`,
   // the gossip ends here: `dest` gets `paid` (what the caller took for the budget,
-  // 0 for a program in /s/) less the fee, and all of the budget is used.
+  // 0 for a program in /s/), and all of the budget is used.
   uint64_t originateGossip(const ces::Bytes& msg, uint64_t budget,
                            const Hash& dest, uint64_t paid = 0);
   // Count of gossips received and processed (non-sink).

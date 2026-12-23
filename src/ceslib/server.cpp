@@ -7320,11 +7320,9 @@ uint64_t CesServer::originateGossip(const ces::Bytes& msg, uint64_t budget,
     const bool sunk = logicSync([&]() {
       auto sit = localSinkKeys_.find(Account::getMapKey(dest));
       if (sit == localSinkKeys_.end() || sit->second.first != dest) return false;
-      const uint64_t skim = std::min<uint64_t>(
-        paid, static_cast<uint64_t>(discountedFlatFee(-1, cfg_.feeTx, FeeKind::Tx)));
-      if (paid > skim && dest != authorId)   // for this server itself it burns
+      if (paid > 0 && dest != authorId)   // for this server itself it burns
         _brrInner(dest, static_cast<int64_t>(
-          std::min<uint64_t>(paid - skim, static_cast<uint64_t>(BALANCE_MAX))));
+          std::min<uint64_t>(paid, static_cast<uint64_t>(BALANCE_MAX))));
       gossipSinkCount_.fetch_add(1, std::memory_order_relaxed);
       return true;
     });
