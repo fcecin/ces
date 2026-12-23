@@ -1189,6 +1189,25 @@ BOOST_AUTO_TEST_CASE(ManyInfoLinesDoNotStopTheChain) {
   BOOST_TEST(took < std::chrono::seconds(3));
 }
 
+// A put on a taken name is rejected. When the name is free, the same put works, and the chain says so.
+BOOST_AUTO_TEST_CASE(TheSamePutWorksWhenTheNameIsFree) {
+  HyleFixture f;
+  BOOST_REQUIRE(f.faucet(10000));
+  ces::KeyPair otherCes;
+  const hyle::KeyPair other = hyleKeyOf(otherCes);
+  BOOST_REQUIRE(f.mintTo(other.pub, 10000));
+  BOOST_REQUIRE(f.submitApplied(encEntry(hyle::services::make_entry_put(
+      f.user, sv("site"), f.seqOf(f.user.pub), 0, sv("a"), sv(kChain)))));
+
+  const std::string put = encEntry(hyle::services::make_entry_put(
+      other, sv("site"), f.seqOf(other.pub), 0, sv("b"), sv(kChain)));
+  BOOST_TEST(!f.submitApplied(put));
+  BOOST_REQUIRE(f.submitApplied(encEntry(hyle::services::make_entry_del(
+      f.user, sv("site"), f.seqOf(f.user.pub), sv(kChain)))));
+  BOOST_TEST(f.submitApplied(put));
+  BOOST_TEST(HyleFixture::field(f.cmd("entry site"), "owner") == hexOf(other.pub));
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 #endif  // CES_HYLE
