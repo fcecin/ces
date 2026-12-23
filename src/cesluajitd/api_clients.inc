@@ -881,27 +881,48 @@ int lua_ces_load_fetch(lua_State* L) {
   return 1;
 }
 
+// For ces.load: the task that calls, as a value that Lua can compare, and true when
+// it can wait.
+int lua_ces_load_task(lua_State* L) {
+  lua_pushlightuserdata(L, L);
+  lua_pushboolean(L, io_yieldable(L));
+  return 2;
+}
+
 // ces.load(path) runs a loadable once and returns its value, or true for nil.
 static const char kLoadLua[] =
-  "local fetch, done, loading = ...\n"
-  "local error, pcall, type = error, pcall, type\n"
+  "local fetch, done, loading, task, chan = ...\n"
+  "local error, pcall, type, tostring = error, pcall, type, tostring\n"
+  "local by = {}\n"   // path -> the task that loads it, and a channel that closes at the end
   "return function(path)\n"
   "  if type(path) ~= 'string' then error('ces.load: the path is not a string', 2) end\n"
-  "  local v = done[path]\n"
-  "  if v == loading then\n"
-  "    error('ces.load: ' .. path .. ' is loading', 2)\n"
+  "  local v, me, waits = done[path], task()\n"
+  // Another task loads the file now, so wait for its value. The limit is there because
+  // two files that load each other in two tasks never end.
+  "  while v == loading and waits and by[path].task ~= me do\n"
+  "    local l = by[path]\n"
+  "    l.ended = l.ended or chan()\n"
+  "    local _, why = l.ended:recv(10000)\n"
+  "    if why == 'timeout' then break end\n"
+  "    v = done[path]\n"
   "  end\n"
+  "  if v == loading then error('ces.load: ' .. path .. ' is loading', 2) end\n"
   "  if v ~= nil then return v end\n"
-  "  done[path] = loading\n"
+  "  local l = {task = me}\n"
+  "  done[path], by[path] = loading, l\n"
+  "  local function finish(value)\n"
+  "    done[path], by[path] = value, nil\n"
+  "    if l.ended then l.ended:close() end\n"
+  "  end\n"
   "  local got, fn, err = pcall(fetch, path)\n"
   "  if not (got and fn) then\n"
-  "    done[path] = nil\n"
+  "    finish(nil)\n"
   "    error('ces.load: ' .. tostring(got and err or fn), 2)\n"
   "  end\n"
   "  local ok, r = pcall(fn)\n"
-  "  if not ok then done[path] = nil; error(r, 0) end\n"
+  "  if not ok then finish(nil); error(r, 0) end\n"
   "  if r == nil then r = true end\n"
-  "  done[path] = r\n"
+  "  finish(r)\n"
   "  return r\n"
   "end\n";
 
@@ -914,7 +935,9 @@ void install_ces_api(lua_State* L) {
     lua_pushcfunction(L, guarded<lua_ces_load_fetch>);
     lua_newtable(L);                             // done: path -> what it returned
     lua_newtable(L);                             // the mark of a load in progress
-    lua_call(L, 3, 1);
+    lua_pushcfunction(L, lua_ces_load_task);
+    lua_pushcfunction(L, guarded<lua_chan_new>);
+    lua_call(L, 5, 1);
     lua_setfield(L, -2, "load");
   }
   lua_pushcfunction(L, guarded<lua_ces_now>);           lua_setfield(L, -2, "now");

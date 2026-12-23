@@ -3,6 +3,8 @@
 #define BOOST_TEST_DYN_LINK
 #include "test_loadable_common.h"
 
+#include <ces/l2/compute_handler.h>
+#include <ces/l2/file_handler.h>
 #include <ces/l2/loadable.h>
 
 #include <algorithm>
@@ -128,6 +130,65 @@ ces.run()
   has(out, "info table\n");
   has(out, "end\n");
   kill(pid);
+}
+
+// Tasks that load the same file at the same time all get its one value, on both tiers.
+// A file that loads itself is still an error.
+BOOST_AUTO_TEST_CASE(TasksThatLoadAFileAtOnceAllGetIt) {
+  // It waits at its top, so all tasks come while it loads.
+  deploy("t/slow.lua", "runs = (runs or 0) + 1\nreturn {n = runs, salt = ces.random_bytes(8)}\n");
+  deploy("t/self.lua", "local m = ces.load('t/self.lua')\nreturn m\n");
+  const std::string src = R"LUA(
+function on_l2call(memo)
+  if memo == 'self' then
+    local _, e = pcall(ces.load, 't/self.lua')
+    return e
+  end
+  local results = ces.chan()
+  for _ = 1, 5 do
+    ces.spawn(function() results:send({pcall(ces.load, 't/slow.lua')}) end)
+  end
+  local first, same = nil, 0
+  for _ = 1, 5 do
+    local r = results:recv(60000)
+    if not (r and r[1]) then return 'no value: ' .. tostring(r and r[2]) end
+    first = first or r[2]
+    if r[2] == first then same = same + 1 end
+  end
+  return same .. ' tasks, run ' .. first.n
+end
+ces.run()
+)LUA";
+  const std::string home = "/h/" + ownerKey.getPublicKeyHexStr() + "/";
+  auto fc = fileClient(ownerKey);
+  uint64_t bal = 0, cost = 0;
+  CES_REQUIRE_OK(fc->create(home + "loads.lua", src.size(), 0, 5'000'000, bal, cost));
+  CES_REQUIRE_OK(fc->write(home + "loads.lua", 0, ces::Bytes(src.begin(), src.end()), bal));
+
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("localhost", rpcPort, ownerKey));
+  for (const ServiceTier tier : {ServiceTier::Micro, ServiceTier::Dedicated}) {
+    const bool micro = tier == ServiceTier::Micro;
+    BOOST_TEST_CONTEXT("tier " << int(tier)) {
+      CesComputeClient::ServiceCreateParams p;
+      p.path = home + (micro ? "micro" : "dedicated");
+      p.codePath = home + "loads.lua";
+      p.initialDeposit = 1'000'000'000;
+      p.tier = static_cast<uint8_t>(tier);
+      p.autoStart = true;
+      CesComputeClient::ServiceCreateResult r;
+      CES_REQUIRE_OK(cc.serviceCreate(p, r));
+      BOOST_REQUIRE_EQUAL(server->computeHandler()->testInstanceOnWorker(r.pid), micro);
+      auto ask = [&](const std::string& memo) {
+        ces::Bytes rep;
+        CES_CHECK_OK(cc.callByName(p.path, 0, ces::Bytes(memo.begin(), memo.end()), rep));
+        return std::string(rep.begin(), rep.end());
+      };
+      BOOST_CHECK_EQUAL(ask("load"), "5 tasks, run 1");
+      has(ask("self"), "t/self.lua:1: ces.load: t/self.lua is loading");
+    }
+  }
+  cc.disconnect();
 }
 
 BOOST_AUTO_TEST_CASE(AnErrorOfALoadIsAnErrorOfTheProgram) {
