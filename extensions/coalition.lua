@@ -356,6 +356,11 @@ end
 local function relay(payload, from)
   for k in pairs(peer_set) do if k ~= me and k ~= from then send_payload(k, payload) end end
 end
+-- My clique, my attempt or my coalition. An origin can sign votes for any number of other
+-- rosters, so those are not relayed.
+local function known_roster(fp)
+  return fp == obs.fp or (att ~= nil and fp == att.fp) or (coal ~= nil and fp == coal.fp)
+end
 
 -- Withholding record. Called once per resolved attempt (commit or abort) that reached the
 -- confirm round: for each member that vouched our fingerprint (so it owed a confirm), count
@@ -651,7 +656,9 @@ local function on_msg(from, payload)
     if not peer_set[origin] then return end   -- not a peer of mine -> not in any clique I form
     -- Relay once (the flood dies on the seen-set), so a vote that reaches any honest
     -- member reaches all: selective withholding collapses into all-or-nothing.
-    if note_seen(string.char(MSG_VOUCH) .. origin .. fp) then relay(payload, from) end
+    if known_roster(fp) and note_seen(string.char(MSG_VOUCH) .. origin .. fp) then
+      relay(payload, from)
+    end
     -- Observe this vote for my canonical clique even if I am outside it (relayed silence
     -- is absolute), so I can drop a withholder on my own first-hand record.
     if fp == obs.fp then obs.vouched[origin] = true end
@@ -662,6 +669,7 @@ local function on_msg(from, payload)
     -- Idle: a VOUCH for a fingerprint this member also derives starts its attempt.
     if state == "idle" then
       local fresh = fresh_heard(now_ms())
+      if not local_admit(origin, fresh) then return end   -- it is in no roster of mine
       local peers = ces.peers() or {}
       local mypubs = {}; for _, p in ipairs(peers) do if p.pubkey then mypubs[#mypubs + 1] = p.pubkey end end
       if me then view[me] = mypubs end
@@ -697,7 +705,9 @@ local function on_msg(from, payload)
     if origin == me then return end
     if not ces.serverVerify(origin, confirm_scope(fp, vh, ph), sig) then return end
     if not peer_set[origin] then return end
-    if note_seen(string.char(MSG_CONFIRM) .. origin .. fp .. vh) then relay(payload, from) end
+    if known_roster(fp) and note_seen(string.char(MSG_CONFIRM) .. origin .. fp .. vh) then
+      relay(payload, from)
+    end
     -- Observe this confirm for my canonical clique even if I am outside it, so I learn who
     -- confirmed and (by the absolute silence) who withheld.
     if fp == obs.fp then obs.confirmed[origin] = true end
@@ -709,6 +719,7 @@ local function on_msg(from, payload)
     local prev = eqv[ek]
     if prev ~= nil and prev ~= vh then
       if ces.ban_peer then ces.ban_peer(origin) end
+      peer_set[origin] = nil   -- the two votes are the proof, and its other votes are noise
       -- the proof destroys whatever the now-proven-Byzantine member is part of: a formed
       -- coalition is retracted (provisional commit, time-dilated consumer), an in-flight
       -- attempt is faulted. Either way the offender is banned and the honest set reforms.

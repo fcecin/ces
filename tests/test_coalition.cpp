@@ -202,4 +202,39 @@ BOOST_FIXTURE_TEST_CASE(AServerWithTheRightSettingsIsIn, OneDiffers) {
   BOOST_TEST(allPeers());
 }
 
+// A vote for a group that a server does not know goes no further. Its origin can sign any
+// number of them. Nodes 1 and 2 are peers of node 0 and run no coalition.
+BOOST_AUTO_TEST_CASE(AVoteForAnUnknownGroupIsNotRelayed) {
+  const std::string bin = ces::e2e::findBinary("cesluajitd");
+  std::vector<std::unique_ptr<ExtNode>> nodes;
+  for (int i = 0; i < 3; i++) {
+    nodes.push_back(std::make_unique<ExtNode>());
+    startExtNode(*nodes.back(), i, bin, i == 0 ? "coalition" : "", kThreeMembers);
+  }
+  meshPeers(nodes);
+  BOOST_REQUIRE(waitTicks(*nodes[0], 2));   // node 0 knows its peers
+  // No tick from here on. The answer to ticksOf comes after the new setting.
+  BOOST_REQUIRE(extensionConfigSet(nodes[0]->server.get(), "coalition",
+                                   std::string(kThreeMembers) + "tick_ms = 3600000\n"));
+  ticksOf(*nodes[0]);
+  const PeerHandler* mesh = nodes[0]->server->peerHandler();
+  const uint64_t before = mesh->_testSentMessages();
+
+  std::vector<ces::Bytes> votes;
+  const std::string x(32, 'x'), y(32, 'y');
+  for (int i = 0; i < 50; i++)
+    votes.push_back(voteOf(*nodes[1], 1, std::string(32, static_cast<char>('A' + i)) + y));
+  // Two confirms that contradict each other get node 1 banned, so then node 0 has read all
+  // votes before them.
+  votes.push_back(voteOf(*nodes[1], 2, x + x + x));
+  votes.push_back(voteOf(*nodes[1], 2, x + y + x));
+  runSync(nodes[1]->server->_rpcTaskIOExecutor(), [&] {
+    for (const ces::Bytes& v : votes)
+      nodes[1]->server->peerHandler()->sendMessage(nodes[0]->pub, "coalition", v.data(), v.size());
+  });
+  BOOST_REQUIRE(waitUntil([&] { return !nodes[0]->server->_isPeerByKey(nodes[1]->pub); }));
+  BOOST_TEST(mesh->_testSentMessages() - before < 10u);
+  for (auto& n : nodes) stopExt(*n);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
