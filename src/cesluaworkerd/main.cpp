@@ -1697,7 +1697,7 @@ int lua_ces_gossip_send(lua_State* L) {
   if (mlen > 1024) return luaL_error(L, "ces.gossip.send: msg exceeds 1024 bytes");
   lua_Number budget = luaL_checknumber(L, 2);
   if (budget < 0) budget = 0;
-  if (budget > 9.2233720368547e18)
+  if (!(budget <= 9.2233720368547e18))
     return luaL_error(L, "ces.gossip.send: budget out of range");
   uint8_t zero[32]{};
   const uint8_t* dest = zero;
@@ -1768,7 +1768,7 @@ int lua_ces_transfer(lua_State* L) {
     return 2;
   }
   lua_Number amt_n = luaL_checknumber(L, 2);
-  if (amt_n < 0 || amt_n > 9.2233720368547e18) {
+  if (!(amt_n >= 0 && amt_n <= 9.2233720368547e18)) {   // NaN too
     lua_pushnil(L);
     lua_pushstring(L, "amount out of range");
     return 2;
@@ -1795,7 +1795,7 @@ int lua_ces_cross_transfer(lua_State* L) {
     return 2;
   }
   lua_Number amt_n = luaL_checknumber(L, 2);
-  if (amt_n < 0 || amt_n > 9.2233720368547e18) {
+  if (!(amt_n >= 0 && amt_n <= 9.2233720368547e18)) {   // NaN too
     lua_pushnil(L);
     lua_pushstring(L, "amount out of range");
     return 2;
@@ -2352,8 +2352,8 @@ int lua_ces_store_put(lua_State* L) {
   const char* key = luaL_checklstring(L, 2, &klen);
   const char* val = luaL_checklstring(L, 3, &vlen);
   lua_Number dep_n = luaL_optnumber(L, 4, 0);
-  if (klen == 0 || klen > 256 || vlen == 0 || vlen > (1024 * 1024) || dep_n < 0 ||
-      dep_n > 9.2233720368547e18) {
+  if (klen == 0 || klen > 256 || vlen == 0 || vlen > (1024 * 1024) ||
+      !(dep_n >= 0 && dep_n <= 9.2233720368547e18)) {
     lua_pushnil(L); lua_pushstring(L, "bad args"); return 2;
   }
   std::vector<uint8_t> args;

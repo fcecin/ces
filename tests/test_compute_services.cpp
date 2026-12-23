@@ -1314,6 +1314,44 @@ ces.run()
   cc.disconnect();
 }
 
+// An amount that is no number, as 0/0 gives, is refused on both tiers. As a 0, the call
+// takes its fee and moves nothing.
+BOOST_AUTO_TEST_CASE(AnAmountThatIsNoNumberIsRefused) {
+  uploadFile(alice, "/p/nan.lua", R"lua(
+function on_l2call()
+  local nan, key, taken = 0/0, ("k"):rep(32), {}
+  local function refused(what, _, err)
+    if err ~= "amount out of range" and err ~= "bad args" then
+      taken[#taken + 1] = what .. " " .. tostring(err)
+    end
+  end
+  refused("transfer", ces.transfer(key, nan))
+  refused("cross", ces.cross_transfer(key, nan, "peer.example.org:53830"))
+  refused("put", ces.kv:put("a", "1", nan))
+  if pcall(ces.gossip.send, "hi", nan) then taken[#taken + 1] = "gossip" end
+  return #taken == 0 and "refused" or table.concat(taken, ", ")
+end
+ces.run()
+)lua");
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", rpcPort, alice));
+  for (const ServiceTier tier : {ServiceTier::Micro, ServiceTier::Dedicated}) {
+    BOOST_TEST_CONTEXT("tier " << int(tier)) {
+      CesComputeClient::ServiceCreateParams p;
+      p.path = "nan" + std::to_string(int(tier)) + "@alice";
+      p.codePath = "/p/nan.lua";
+      p.initialDeposit = 20'000'000;
+      p.tier = static_cast<uint8_t>(tier);
+      CesComputeClient::ServiceCreateResult cr;
+      CES_REQUIRE_OK(cc.serviceCreate(p, cr));
+      ces::Bytes rep;
+      CES_REQUIRE_OK(cc.callByName(p.path, 0, {}, rep));
+      BOOST_CHECK_EQUAL(strOf(rep), "refused");
+    }
+  }
+  cc.disconnect();
+}
+
 // kv:stat and kv:deposit on both runtimes. A deposit makes the key live longer,
 // takes only its amount, and leaves the value.
 BOOST_AUTO_TEST_CASE(KvStatAndDepositKeepAKeyAlive) {

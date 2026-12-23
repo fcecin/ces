@@ -53,8 +53,8 @@ int lua_ces_store_put(lua_State* L) {
   const char* key = luaL_checklstring(L, 2, &klen);
   const char* val = luaL_checklstring(L, 3, &vlen);
   lua_Number dep_n = luaL_optnumber(L, 4, 0);
-  if (klen == 0 || klen > 256 || vlen == 0 || vlen > (1024 * 1024) || dep_n < 0 ||
-      dep_n > 9.2233720368547e18) {
+  if (klen == 0 || klen > 256 || vlen == 0 || vlen > (1024 * 1024) ||
+      !(dep_n >= 0 && dep_n <= 9.2233720368547e18)) {
     lua_pushnil(L); lua_pushstring(L, "bad args"); return 2;
   }
   std::vector<uint8_t> args;

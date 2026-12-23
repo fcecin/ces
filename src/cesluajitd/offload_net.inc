@@ -317,7 +317,7 @@ int lua_ces_peer_info(lua_State* L) {
   size_t addr_len = 0;
   const char* addr = luaL_checklstring(L, 1, &addr_len);
   lua_Number idx_n = luaL_checknumber(L, 2);
-  if (idx_n < 0 || idx_n > 65535) {
+  if (!(idx_n >= 0 && idx_n <= 65535)) {
     lua_pushnil(L);
     lua_pushstring(L, "index must be 0..65535");
     return 2;
@@ -383,7 +383,7 @@ int lua_ces_remote_transfer(lua_State* L) {
     return 2;
   }
   lua_Number amt_n = luaL_checknumber(L, 3);
-  if (amt_n < 0 || amt_n > 9.2233720368547e18) {
+  if (!(amt_n >= 0 && amt_n <= 9.2233720368547e18)) {   // NaN too
     lua_pushnil(L);
     lua_pushstring(L, "amount out of range");
     return 2;
@@ -438,7 +438,7 @@ int lua_ces_remote_cross_transfer(lua_State* L) {
     return 2;
   }
   lua_Number amt_n = luaL_checknumber(L, 3);
-  if (amt_n < 0 || amt_n > 9.2233720368547e18) {
+  if (!(amt_n >= 0 && amt_n <= 9.2233720368547e18)) {   // NaN too
     lua_pushnil(L);
     lua_pushstring(L, "amount out of range");
     return 2;
@@ -490,7 +490,7 @@ int lua_ces_cross_transfer(lua_State* L) {
     return 2;
   }
   lua_Number amt_n = luaL_checknumber(L, 2);
-  if (amt_n < 0 || amt_n > 9.2233720368547e18) {
+  if (!(amt_n >= 0 && amt_n <= 9.2233720368547e18)) {   // NaN too
     lua_pushnil(L);
     lua_pushstring(L, "amount out of range");
     return 2;
@@ -540,7 +540,7 @@ int lua_ces_request_funds(lua_State* L) {
     return 2;
   }
   lua_Number amt_n = luaL_checknumber(L, 2);
-  if (amt_n < 0 || amt_n > 9.2233720368547e18) {
+  if (!(amt_n >= 0 && amt_n <= 9.2233720368547e18)) {   // NaN too
     lua_pushnil(L);
     lua_pushstring(L, "amount out of range");
     return 2;
@@ -953,7 +953,7 @@ int lua_ces_server_sign(lua_State* L) {
 // just keep peers fresh.
 int lua_ces_set_peer_target(lua_State* L) {
   lua_Number n = luaL_checknumber(L, 1);
-  if (n < 0 || n > 9.2233720368547e18) {
+  if (!(n >= 0 && n <= 9.2233720368547e18)) {
     lua_pushnil(L); lua_pushstring(L, "target out of range"); return 2;
   }
   std::vector<uint8_t> args;
