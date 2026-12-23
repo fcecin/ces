@@ -923,6 +923,8 @@ BOOST_AUTO_TEST_CASE(AuditHardeningRegressions) {
   const std::string v2 = "function on_l2call(m) return 'v2:' .. m end\nces.run()\n";
   rpc->ok("file_put", p({{"path", "u1.lua"}, {"data", v1}, {"deposit", 5000000}}));
   rpc->ok("file_put", p({{"path", "u2.lua"}, {"data", v2}, {"deposit", 5000000}}));
+  // The check of each second would end the program with no credits before the update.
+  server->computeHandler()->testSetIdleCheckEvery(std::chrono::hours(1));
   json::object ucre = rpc->ok("service_create",
                               p({{"path", "upd@owner"}, {"code_path", home() + "u1.lua"},
                                  {"deposit", 20000000}, {"start", true}}));

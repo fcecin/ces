@@ -894,6 +894,8 @@ BOOST_AUTO_TEST_CASE(CallVerb_PayeeAtTheBalanceCap_RefundsAndErrors) {
 BOOST_AUTO_TEST_CASE(CallVerb_PayeeIsAPaymentAccount_TakesItsAmountOrNothing) {
   const std::string path = "/h/" + myHex() + "/payment.lua";
   const auto progPk = deploy(path, "function on_l2call() return 'ok' end\nces.run()\n");
+  // The program has no credits below, and the check of each second would end it.
+  server->computeHandler()->testSetIdleCheckEvery(std::chrono::hours(1));
   const uint64_t pid = launch(path);
   minx::Hash pk;
   std::memcpy(pk.data(), progPk.data(), pk.size());

@@ -484,6 +484,8 @@ BOOST_FIXTURE_TEST_CASE(HostThink_AServiceKeepsItsReserve, ThinkLuaFixture) {
          "  return r or ('error ' .. rc)\n"
          "end\n"
          "ces.run()\n");
+  // The check of each second would end the program with a wallet this small.
+  server->computeHandler()->testSetIdleCheckEvery(std::chrono::hours(1));
   CesComputeClient cc;
   cc.setServerPubkey(server->_serverKeyPair().getPublicKeyAsHash());
   CES_REQUIRE_OK(cc.connect("localhost", rpcPort, ownerKey));

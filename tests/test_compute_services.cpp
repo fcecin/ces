@@ -108,6 +108,9 @@ struct ServiceFixture {
     BOOST_REQUIRE_GT(serverPort, 0);
     rpcPort = server->_rpcBoundPort();
     BOOST_REQUIRE_GT(rpcPort, 0);
+    // The check of each second ends a program that cannot pay. The cases that take
+    // its credits away run that check themselves.
+    server->computeHandler()->testSetIdleCheckEvery(std::chrono::hours(1));
 
     server->_brr(alice.getPublicKeyAsHash(),   50'000'000'000);
     server->_brr(bob.getPublicKeyAsHash(),     50'000'000'000);
@@ -1209,7 +1212,7 @@ ces.run()
 
       // A deposit, put, file_create, or file_deposit never takes the reserve
       // for the shell rent. No other debit runs here: the supervisor bills
-      // after its tick only.
+      // after its tick only, and the check of each second is off.
       const std::string ftarget = "svcres" + name;
       const uint64_t fq = static_cast<uint64_t>(server->_config().feeQuery);
       lowerWallet(cr.programPubkey, reserve() + fq + 200);

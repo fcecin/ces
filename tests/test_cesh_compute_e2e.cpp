@@ -246,6 +246,8 @@ BOOST_AUTO_TEST_CASE(AFailedStartTellsHowTheServiceIs) {
   const std::string echo = "function on_l2call(m) return m end\nces.run()\n";
   uploadScript(home + "v1.lua", echo);
   uploadScript(home + "v2.lua", echo);
+  // The check of each second would end the shop with no credits before the upgrade.
+  server->computeHandler()->testSetIdleCheckEvery(std::chrono::hours(1));
 
   RunResult poor = ceshCompute("service create " + home + "poor --code " + home +
                                "v1.lua --deposit 1000 --start");
