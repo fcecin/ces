@@ -2995,6 +2995,31 @@ BOOST_AUTO_TEST_CASE(ARemovedPeerStaysRefused) {
   bfs::remove_all(dir, ec);
 }
 
+// An extension makes a verified peer outbound, and does not move it. What it knows comes
+// from an answer that nobody signed. The operator can move it.
+BOOST_AUTO_TEST_CASE(AnExtensionMovesNoVerifiedPeer) {
+  bfs::path dir = makeUniqueTempDir("ces_peer_extmove");
+  minx::Hash priv; priv.fill(0xDF);
+  auto srv = std::make_unique<CesServer>(makePeeringConfig(dir, priv));
+  minx::Hash key; key.fill(0x75);
+  srv->_testAddPeerWithRpc(key, "w.example:5000",
+                           boost::asio::ip::make_address("10.0.0.7"), 0,
+                           /*outbound=*/false);
+  BOOST_REQUIRE(srv->_setPeerVerifiedForTest(key, true));
+  const auto entry = [&] { return srv->_peerSnapshot().at(0); };
+
+  BOOST_CHECK(srv->_addOutboundPeer(key, "evil.example:5000", /*pinned=*/false));
+  BOOST_CHECK_EQUAL(entry().declaredAddress, "w.example:5000");
+  BOOST_CHECK(entry().verified);
+  BOOST_CHECK(entry().outbound);
+
+  BOOST_CHECK(srv->_addOutboundPeer(key, "new.example:5000"));
+  BOOST_CHECK_EQUAL(entry().declaredAddress, "new.example:5000");
+  srv.reset();
+  boost::system::error_code ec;
+  bfs::remove_all(dir, ec);
+}
+
 // The reserve pays the amount and what the peer takes for it. Else the sender pays, and
 // the peer refuses.
 BOOST_AUTO_TEST_CASE(TheReserveAlsoPaysTheFeesOfThePeer) {

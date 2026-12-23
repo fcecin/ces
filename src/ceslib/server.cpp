@@ -8012,7 +8012,15 @@ std::vector<CesServer::PeerInfo> CesServer::_peerSnapshot() {
 
 bool CesServer::_addOutboundPeer(const minx::Hash& ckey,
                                  const std::string& address, bool pinned) {
-  upsertPeer(ckey, address, 0, false);  // locks peerTableMutex_ internally
+  // An extension has the key and the address from an answer that nobody signed. It does
+  // not move a peer that proved its key and still answers.
+  bool proven = false;
+  if (!pinned) {
+    std::lock_guard lock(peerTableMutex_);
+    for (const auto& p : peerTable_)
+      if (p.ckey == ckey) proven = p.verified && p.reachable;
+  }
+  if (!proven) upsertPeer(ckey, address, 0, false);  // locks peerTableMutex_ internally
   bool added = false;
   {
     std::lock_guard lock(peerTableMutex_);
