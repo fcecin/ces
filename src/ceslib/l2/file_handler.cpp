@@ -2664,6 +2664,8 @@ DepositOutcome depositCore(CesServer* server, const std::string& name,
   // page has no account. Credits here would pay for nothing.
   if (!hasProgramAccount(sc.type) || !sidecarHasProgramAccount(sc))
     return { CES_ERROR_BAD_INPUT, 0 };
+  // The next touch ends this file and gives its credits to the last holder of the name.
+  if (zoneWentToAnother(server, sc)) return { CES_ERROR_FILE_NOT_FOUND, 0 };
 
   const uint64_t now = getMicrosSinceEpoch();
   const uint64_t indexNow = server->fileHandler()->rentIndex();

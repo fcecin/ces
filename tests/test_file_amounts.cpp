@@ -654,6 +654,23 @@ BOOST_AUTO_TEST_CASE(ANameTakesItsZoneAlong) {
   CES_CHECK_OK(theirs.create("/f/park/index.html", 1, 0, 1'000'000, a, b));
 }
 
+// A file whose name went to another key ends at its next touch, and its credits go to
+// the last holder. So it takes no deposit.
+BOOST_AUTO_TEST_CASE(AFileOfALostNameTakesNoDeposit) {
+  const minx::Hash first = owner.getPublicKeyAsHash(), second = other.getPublicKeyAsHash();
+  const std::string page = "/f/cafe/index.html";
+  BOOST_REQUIRE(server->_registerKeyName(first, "cafe"));
+  make(page);
+  BOOST_REQUIRE(server->_registerKeyName(first, "moved on"));
+  uint64_t bal = 0;
+  CES_CHECK_OK(theirs.deposit(page, 1000, bal));   // nobody has the name
+
+  BOOST_REQUIRE(server->_registerKeyName(second, "cafe"));
+  const int64_t before = server->_l2ProgramAccountBalanceSync(second);
+  BOOST_CHECK_EQUAL(theirs.deposit(page, 500'000'000, bal), CES_ERROR_FILE_NOT_FOUND);
+  BOOST_CHECK_GT(server->_l2ProgramAccountBalanceSync(second), before - 100'000'000);
+}
+
 // A name has one zone, at its form with underscores. The server makes no new file at
 // another form, on the wire and for a program. A file that an older one made there stays.
 BOOST_AUTO_TEST_CASE(ANameHasOneZone) {
