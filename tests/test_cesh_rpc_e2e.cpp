@@ -263,7 +263,6 @@ struct RpcFixture {
     server = std::make_unique<CesServer>(cfg);
     port = server->start(at);
     BOOST_REQUIRE_GT(port, 0);
-    wait_net();
   }
 
   // The params that select the session, and `more`.

@@ -817,26 +817,21 @@ BOOST_FIXTURE_TEST_CASE(RehashKeepsAnAppendThatCameDuringIt, CesFixture) {
   std::vector<minx::Hash> keys;
   CES_REQUIRE_OK(ramfileScan(*client, key, keys));
 
-  // A second command of the same person.
-  CesClient other(testServerEp(serverPort), /*useDataset=*/false);
-  BOOST_REQUIRE(other.start(0));
-  other.setKey(clientKey);
-  BOOST_REQUIRE(other.connect());
-
-  std::atomic<bool> rehashed{false};
-  std::thread rehash([&] {
-    ramfileRehash(*client, key);
-    rehashed = true;
-  });
-  wait_net();  // the rehash has read the head
+  // The append comes after the rehash read the head, and before it takes the first chunk.
   const uint8_t more[5] = {1, 2, 3, 4, 5};
-  uint8_t rc = ramfileResize(other, keys, data.size() + sizeof(more), 1);
-  if (rc == CES_OK) rc = ramfileWrite(other, keys, data.size(), more, sizeof(more));
-  const bool during = !rehashed;
-  rehash.join();
-  other.stop();
+  uint8_t rc = CES_ERROR_INTERNAL;
+  SteppedClient rehasher(testServerEp(serverPort), /*useDataset=*/false);
+  BOOST_REQUIRE(rehasher.start(0));
+  rehasher.setKey(clientKey);
+  BOOST_REQUIRE(rehasher.connect());
+  rehasher.step = [&] {
+    rc = ramfileResize(*client, keys, data.size() + sizeof(more), 1);
+    if (rc == CES_OK) rc = ramfileWrite(*client, keys, data.size(), more, sizeof(more));
+  };
+  rehasher.stepAt = 2;
+  ramfileRehash(rehasher, key);
+  rehasher.stop();
   CES_REQUIRE_OK(rc);
-  BOOST_REQUIRE_MESSAGE(during, "the rehash ended before the append");
 
   ces::Bytes got;
   CES_REQUIRE_OK(ramfileGet(*client, key, got));

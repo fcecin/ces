@@ -171,7 +171,6 @@ BOOST_AUTO_TEST_CASE(PeerSendListenRoundTrip) {
   a.start(childBin, 0x21);
   b.start(childBin, 0x22);
   BOOST_REQUIRE(a.rpcPort > 0 && b.rpcPort > 0);
-  wait_net();
 
   // Mutual peer entries with pre-resolved plex endpoints, then link over
   // /ces/peer/1 (dial v6 loopback; rpc binds dual-stack). reconcileNow drives

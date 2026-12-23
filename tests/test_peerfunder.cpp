@@ -27,7 +27,6 @@ BOOST_AUTO_TEST_CASE(FundsReachablePeer) {
 
   ExtNode a;
   startExtNode(a, 0, childBin, "peerfunder", conf);
-  wait_net();
 
   // A reachable peer to fund. peerfunder only does local ledger transfers, so
   // the peer need not be a live server -- a reachable table entry is enough.

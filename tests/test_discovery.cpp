@@ -40,7 +40,6 @@ BOOST_AUTO_TEST_CASE(PromotesSeedIntoPeerTable) {
   // instance needs a leased UDP port range -- without it ces.ping is disabled.
   ExtNode a;
   startExtNode(a, 0, childBin, "discovery", conf, /*computePorts=*/16);
-  wait_net();
 
   // discovery should ping B, learn its pubkey, and promote it into A's table.
   bool found = false;
@@ -89,7 +88,6 @@ BOOST_AUTO_TEST_CASE(AnnounceReachesPeerOverGossipHub) {
     "\nmaint_ms = 700\nprobe_ms = 1000\nactive_target = 20\nsave_ms = 600000\n";
   ExtNode c;
   startExtNode(c, 2, childBin, "discovery", cConf, /*computePorts=*/16);
-  wait_net();
 
   // Print money to fund the gossip path A -> hub -> C (no mining).
   fundGossipCorridor(a, hub, 10'000'000'000ll);   // hub collects A's announce

@@ -150,7 +150,7 @@ struct ComputeRemoteFixture {
     minx::SockAddr clientLoop(boost::asio::ip::make_address("::1"), clientPort);
     HashPrefix clientPfx = Account::getMapKey(clientKey.getPublicKeyAsHash());
     serverA->_primePresence(clientPfx, clientLoop);
-    wait_net();
+    serverA->_drainLogic();
   }
 
   ~ComputeRemoteFixture() {
@@ -462,7 +462,7 @@ BOOST_AUTO_TEST_CASE(RemoteTransferCreatesDest) {
 
   // Y is NOT created on B; the open transfer must create it.
   KeyPair y;
-  wait_net();
+  serverB->_drainLogic();
 
   ces::Bytes c; c.push_back(2);
   auto ypk = y.getPublicKeyAsHash();

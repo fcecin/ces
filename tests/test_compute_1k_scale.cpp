@@ -87,7 +87,7 @@ struct ScaleServer {
     server->_brr(alice.getPublicKeyAsHash(),   500'000'000'000);
     server->_brr(visitor.getPublicKeyAsHash(), 500'000'000'000);
     BOOST_REQUIRE(server->_registerKeyName(alice.getPublicKeyAsHash(), "alice"));
-    wait_net();
+    server->_drainLogic();
   }
 
   ~ScaleServer() {

@@ -518,8 +518,6 @@ BOOST_AUTO_TEST_CASE(TransferBasic) {
   assertContains(r.out, "Success");
   assertContains(r.out, "Rem. Bal");
 
-  wait_net();
-
   auto r2 = run(cmd("query " + dest.pubHex));
   BOOST_CHECK_EQUAL(r2.exitCode, 0);
   assertContains(r2.out, "1000");
@@ -539,8 +537,6 @@ BOOST_AUTO_TEST_CASE(TransferViaWalletIndex) {
   auto r = run(cmdW(bothWallet, "transfer --open @1 5000"));
   BOOST_CHECK_EQUAL(r.exitCode, 0);
   assertContains(r.out, "Success");
-
-  wait_net();
 
   auto r2 = run(cmd("query " + dest.pubHex));
   BOOST_CHECK_EQUAL(r2.exitCode, 0);
@@ -570,7 +566,6 @@ BOOST_AUTO_TEST_CASE(TransferMultipleSequential) {
     auto r = run(cmd("transfer --open " + dest.pubHex + " 100"));
     BOOST_CHECK_EQUAL(r.exitCode, 0);
     assertContains(r.out, "Success");
-    wait_net();
   }
 
   auto r2 = run(cmd("query " + dest.pubHex));
@@ -593,8 +588,6 @@ BOOST_AUTO_TEST_CASE(TransferWithPayment) {
   auto r = run(cmd("payment " + dest.pubHex + " 50000 --days 5"));
   BOOST_CHECK_EQUAL(r.exitCode, 0);
   assertContains(r.out, "Success");
-
-  wait_net();
 
   auto r2 = run(cmd("query " + dest.pubHex));
   BOOST_CHECK_EQUAL(r2.exitCode, 0);
@@ -641,8 +634,6 @@ BOOST_AUTO_TEST_CASE(AssetCreateAndQuery) {
   assertContains(r.out, "Asset Created");
   assertContains(r.out, "Success");
 
-  wait_net();
-
   auto r2 = run(cmd("asset query myasset"));
   BOOST_CHECK_EQUAL(r2.exitCode, 0);
   assertContains(r2.out, "Asset (Unsigned)");
@@ -662,7 +653,6 @@ BOOST_AUTO_TEST_CASE(AssetQueryNonexistent) {
 BOOST_AUTO_TEST_CASE(AssetCreateDuplicate) {
   auto r1 = run(cmd("asset create dupasset --content first --days 5"));
   BOOST_CHECK_EQUAL(r1.exitCode, 0);
-  wait_net();
 
   // Creating same asset again should fail
   auto r2 = run(cmd("asset create dupasset --content second --days 5"));
@@ -674,14 +664,11 @@ BOOST_AUTO_TEST_CASE(AssetUpdate) {
   // Create, then full update with new content and price
   auto r1 = run(cmd("asset create updasset --content original --days 10"));
   BOOST_CHECK_EQUAL(r1.exitCode, 0);
-  wait_net();
 
   auto r2 = run(cmd("asset update updasset --content updated --price 2"));
   BOOST_CHECK_EQUAL(r2.exitCode, 0);
   assertContains(r2.out, "Asset Updated");
   assertContains(r2.out, "Success");
-
-  wait_net();
 
   // Verify content changed — price displayed in whole credits
   auto r3 = run(cmd("asset query updasset"));
@@ -693,7 +680,6 @@ BOOST_AUTO_TEST_CASE(AssetUpdate) {
 BOOST_AUTO_TEST_CASE(AssetMeta) {
   auto r1 = run(cmd("asset create metaasset --content stuff --days 10"));
   BOOST_CHECK_EQUAL(r1.exitCode, 0);
-  wait_net();
 
   // Update only metadata (price), no content change
   // Price is now in whole credits: 1 = minimum non-zero price
@@ -701,8 +687,6 @@ BOOST_AUTO_TEST_CASE(AssetMeta) {
   BOOST_CHECK_EQUAL(r2.exitCode, 0);
   assertContains(r2.out, "Asset Meta Updated");
   assertContains(r2.out, "Success");
-
-  wait_net();
 
   auto r3 = run(cmd("asset query metaasset"));
   BOOST_CHECK_EQUAL(r3.exitCode, 0);
@@ -714,14 +698,11 @@ BOOST_AUTO_TEST_CASE(AssetMeta) {
 BOOST_AUTO_TEST_CASE(AssetFast) {
   auto r1 = run(cmd("asset create fastasset --content before --days 10"));
   BOOST_CHECK_EQUAL(r1.exitCode, 0);
-  wait_net();
 
   auto r2 = run(cmd("asset fast fastasset --content after"));
   BOOST_CHECK_EQUAL(r2.exitCode, 0);
   assertContains(r2.out, "Asset Fast-Updated");
   assertContains(r2.out, "Success");
-
-  wait_net();
 
   auto r3 = run(cmd("asset query fastasset"));
   BOOST_CHECK_EQUAL(r3.exitCode, 0);
@@ -731,7 +712,6 @@ BOOST_AUTO_TEST_CASE(AssetFast) {
 BOOST_AUTO_TEST_CASE(AssetFund) {
   auto r1 = run(cmd("asset create fundasset --content data --days 5"));
   BOOST_CHECK_EQUAL(r1.exitCode, 0);
-  wait_net();
 
   auto r2 = run(cmd("asset fund fundasset --days 10"));
   BOOST_CHECK_EQUAL(r2.exitCode, 0);
@@ -746,14 +726,11 @@ BOOST_AUTO_TEST_CASE(AssetGive) {
 
   auto r1 = run(cmd("asset create giveasset --content gift --days 10"));
   BOOST_CHECK_EQUAL(r1.exitCode, 0);
-  wait_net();
 
   auto r2 = run(cmd("asset give giveasset --target " + receiver.pubHex));
   BOOST_CHECK_EQUAL(r2.exitCode, 0);
   assertContains(r2.out, "Asset Given");
   assertContains(r2.out, "Success");
-
-  wait_net();
 
   auto r3 = run(cmd("asset query giveasset"));
   BOOST_CHECK_EQUAL(r3.exitCode, 0);
@@ -765,11 +742,9 @@ BOOST_AUTO_TEST_CASE(AssetBuy) {
 
   auto r1 = run(cmd("asset create buyable --content forsale --days 10"));
   BOOST_CHECK_EQUAL(r1.exitCode, 0);
-  wait_net();
 
   auto r2 = run(cmd("asset meta buyable --price 1"));
   BOOST_CHECK_EQUAL(r2.exitCode, 0);
-  wait_net();
 
   auto r3 =
     run(cmdW(buyer.walletHex, "asset buy buyable --amount 1"));
@@ -781,7 +756,6 @@ BOOST_AUTO_TEST_CASE(AssetBuy) {
 BOOST_AUTO_TEST_CASE(AssetPriceTooHigh) {
   auto r = run(cmd("asset create cheapasset --content x --days 5"));
   BOOST_CHECK_EQUAL(r.exitCode, 0);
-  wait_net();
 
   // Price above UINT32_MAX should fail
   auto r2 = run(cmd("asset meta cheapasset --price 5000000000"));
@@ -792,7 +766,6 @@ BOOST_AUTO_TEST_CASE(AssetPriceTooHigh) {
 BOOST_AUTO_TEST_CASE(AssetPriceZeroIsValid) {
   auto r = run(cmd("asset create freeasset --content free --days 5"));
   BOOST_CHECK_EQUAL(r.exitCode, 0);
-  wait_net();
 
   // Price 0 means "not for sale" — should be valid
   auto r2 = run(cmd("asset meta freeasset --price 0"));
@@ -805,7 +778,6 @@ BOOST_AUTO_TEST_CASE(AssetUpdateByNonOwner) {
 
   auto r1 = run(cmd("asset create notown --content secret --days 10"));
   BOOST_CHECK_EQUAL(r1.exitCode, 0);
-  wait_net();
 
   auto r2 =
     run(cmdW(intruder.walletHex, "asset update notown --content hacked"));
@@ -823,7 +795,6 @@ BOOST_AUTO_TEST_CASE(AssetRunNopProgram) {
   // Create an asset with a NOP+TERM program (hex: 00 01)
   auto r = run(cmd("asset create runtest1 --hexcontent 0001 --days 10"));
   BOOST_CHECK_EQUAL(r.exitCode, 0);
-  wait_net();
 
   auto r2 = run(cmd("asset run runtest1 --budget 10000000"));
   BOOST_CHECK_EQUAL(r2.exitCode, 0);
@@ -842,7 +813,6 @@ BOOST_AUTO_TEST_CASE(AutoexecInstall) {
   // Create a simple TERM program
   auto r = run(cmd("asset create autoexec_prog --hexcontent 01 --days 30"));
   BOOST_CHECK_EQUAL(r.exitCode, 0);
-  wait_net();
 
   // Install autoexec
   auto r2 = run(cmd("autoexec install autoexec_prog --budget 10000000"));
@@ -863,7 +833,6 @@ BOOST_AUTO_TEST_CASE(FilePutGetWithData) {
   auto r = run(cmd("ramfile put testfile1 --in HelloWorld --days 10"));
   BOOST_CHECK_EQUAL(r.exitCode, 0);
   assertContains(r.out, "File Uploaded");
-  wait_net();
 
   auto r2 = run(cmd("ramfile get testfile1 /tmp/ces_e2e_testfile1.bin"));
   BOOST_CHECK_EQUAL(r2.exitCode, 0);
@@ -879,7 +848,6 @@ BOOST_AUTO_TEST_CASE(FilePutGetWithData) {
 BOOST_AUTO_TEST_CASE(FilePutWithHexdata) {
   auto r = run(cmd("ramfile put testfile2 --in hex:48454c4c4f --days 10"));
   BOOST_CHECK_EQUAL(r.exitCode, 0);
-  wait_net();
 
   auto r2 = run(cmd("ramfile get testfile2 /tmp/ces_e2e_testfile2.bin"));
   BOOST_CHECK_EQUAL(r2.exitCode, 0);
@@ -894,7 +862,6 @@ BOOST_AUTO_TEST_CASE(FilePutWithHexdata) {
 BOOST_AUTO_TEST_CASE(FilePutComposed) {
   auto r = run(cmd("ramfile put testfile3 --in AB --in hex:4344 --in EF --days 10"));
   BOOST_CHECK_EQUAL(r.exitCode, 0);
-  wait_net();
 
   auto r2 = run(cmd("ramfile get testfile3 /tmp/ces_e2e_testfile3.bin"));
   BOOST_CHECK_EQUAL(r2.exitCode, 0);
@@ -916,7 +883,6 @@ BOOST_AUTO_TEST_CASE(FilePutEmptyIsTouch) {
 BOOST_AUTO_TEST_CASE(FileInfo) {
   auto r = run(cmd("ramfile put testfile5 --in infotest --days 10 --meta text/plain"));
   BOOST_CHECK_EQUAL(r.exitCode, 0);
-  wait_net();
 
   auto r2 = run(cmd("ramfile info testfile5"));
   BOOST_CHECK_EQUAL(r2.exitCode, 0);
@@ -929,7 +895,6 @@ BOOST_AUTO_TEST_CASE(FileInfo) {
 BOOST_AUTO_TEST_CASE(FileScanAndFund) {
   auto r = run(cmd("ramfile put testfile6 --in scanme --days 5"));
   BOOST_CHECK_EQUAL(r.exitCode, 0);
-  wait_net();
 
   auto r2 = run(cmd("ramfile scan testfile6"));
   BOOST_CHECK_EQUAL(r2.exitCode, 0);
@@ -954,7 +919,6 @@ BOOST_AUTO_TEST_CASE(FileGetNonexistent) {
 BOOST_AUTO_TEST_CASE(FilePutWithTextPrefix) {
   auto r = run(cmd("ramfile put testfile8 --in text:hex:notactuallyhex --days 10"));
   BOOST_CHECK_EQUAL(r.exitCode, 0);
-  wait_net();
 
   auto r2 = run(cmd("ramfile get testfile8 /tmp/ces_e2e_testfile8.bin"));
   BOOST_CHECK_EQUAL(r2.exitCode, 0);
@@ -974,7 +938,6 @@ BOOST_AUTO_TEST_CASE(FilePutFromFile) {
   }
   auto r = run(cmd("ramfile put testfile9 --in file:/tmp/ces_e2e_srcfile.txt --days 10"));
   BOOST_CHECK_EQUAL(r.exitCode, 0);
-  wait_net();
 
   auto r2 = run(cmd("ramfile get testfile9 /tmp/ces_e2e_testfile9.bin"));
   BOOST_CHECK_EQUAL(r2.exitCode, 0);
@@ -1042,7 +1005,6 @@ BOOST_AUTO_TEST_CASE(TransferUpdatesLastXfer) {
 
   auto r1 = run(cmdW(sender.walletHex, "transfer --open " + dest.pubHex + " 7777"));
   BOOST_CHECK_EQUAL(r1.exitCode, 0);
-  wait_net();
 
   auto r2 = run(cmd("query " + sender.pubHex));
   BOOST_CHECK_EQUAL(r2.exitCode, 0);
@@ -1055,15 +1017,12 @@ BOOST_AUTO_TEST_CASE(SequentialOperationsMixedTypes) {
   // Transfer, query, server-info — tests nonce tracking across different ops
   auto r1 = run(cmd("transfer --open " + dest.pubHex + " 500"));
   BOOST_CHECK_EQUAL(r1.exitCode, 0);
-  wait_net();
 
   auto r2 = run(cmd("squery " + fundedPubHex()));
   BOOST_CHECK_EQUAL(r2.exitCode, 0);
-  wait_net();
 
   auto r3 = run(cmd("server-info"));
   BOOST_CHECK_EQUAL(r3.exitCode, 0);
-  wait_net();
 
   auto r4 = run(cmd("transfer " + dest.pubHex + " 500")); // dest exists now
   BOOST_CHECK_EQUAL(r4.exitCode, 0);
@@ -1076,7 +1035,6 @@ BOOST_AUTO_TEST_CASE(AssetWithHexContent) {
   auto r1 =
     run(cmd("asset create hexasset --hexcontent " + hexContent + " --days 5"));
   BOOST_CHECK_EQUAL(r1.exitCode, 0);
-  wait_net();
 
   auto r2 = run(cmd("asset query hexasset"));
   BOOST_CHECK_EQUAL(r2.exitCode, 0);
@@ -1090,14 +1048,11 @@ BOOST_AUTO_TEST_CASE(AssetUpdateTransferOwnership) {
   auto r1 =
     run(cmd("asset create xferasset --content owned --days 10"));
   BOOST_CHECK_EQUAL(r1.exitCode, 0);
-  wait_net();
 
   auto r2 = run(
     cmd("asset update xferasset --content owned --target " + newOwner.pubHex));
   BOOST_CHECK_EQUAL(r2.exitCode, 0);
   assertContains(r2.out, "Success");
-
-  wait_net();
 
   auto r3 = run(
     cmdW(newOwner.walletHex, "asset fast xferasset --content newowner"));
@@ -1114,30 +1069,24 @@ BOOST_AUTO_TEST_CASE(ThreePartyAssetScenario) {
   auto r1 =
     run(cmd("asset create traded --content item --days 10"));
   BOOST_CHECK_EQUAL(r1.exitCode, 0);
-  wait_net();
 
   auto r2 = run(cmd("asset meta traded --price 1"));
   BOOST_CHECK_EQUAL(r2.exitCode, 0);
-  wait_net();
 
   // B buys it
   auto r3 =
     run(cmdW(B.walletHex, "asset buy traded --amount 1"));
   BOOST_CHECK_EQUAL(r3.exitCode, 0);
-  wait_net();
 
   // B gives it to C
   auto r4 = run(
     cmdW(B.walletHex, "asset give traded --target " + C.pubHex));
   BOOST_CHECK_EQUAL(r4.exitCode, 0);
-  wait_net();
 
   // C can now update it
   auto r5 =
     run(cmdW(C.walletHex, "asset fast traded --content cowned"));
   BOOST_CHECK_EQUAL(r5.exitCode, 0);
-
-  wait_net();
 
   // Verify content
   auto r6 = run(cmd("asset query traded"));
@@ -1373,7 +1322,6 @@ BOOST_AUTO_TEST_CASE(AProgramOfAnotherAccountTakesNothingByDefault) {
   const std::string create = " --hexcontent " + code + " --days 10";
   BOOST_REQUIRE_EQUAL(run(cmdW(thief.walletHex, "asset create fortune" + create)).exitCode, 0);
   BOOST_REQUIRE_EQUAL(run(cmd("asset create mine" + create)).exitCode, 0);
-  wait_net();
 
   auto r = run(cmd("asset run fortune --budget 10000000"));
   BOOST_CHECK_EQUAL(r.exitCode, 1);
@@ -1405,7 +1353,6 @@ BOOST_AUTO_TEST_CASE(ServerFlagBeatsTheProxyOfTheEnvironment) {
 // looks like a count.
 BOOST_AUTO_TEST_CASE(ARunWithNoLimitDoesNotSayThatItSpentNothing) {
   BOOST_REQUIRE_EQUAL(run(cmd("asset create nolimit --hexcontent 0001 --days 10")).exitCode, 0);
-  wait_net();
   auto open = run(cmd("asset run nolimit --budget 10000000"));
   BOOST_CHECK_EQUAL(open.exitCode, 0);
   assertContains(open.out, "not counted");
@@ -1436,7 +1383,6 @@ BOOST_AUTO_TEST_CASE(ServerKeyPinsTheMainPort) {
 BOOST_AUTO_TEST_CASE(AutoexecDisableCommandIsDurable) {
   auto r = run(cmd("asset create autoexec_off --hexcontent 01 --days 30"));
   BOOST_REQUIRE_EQUAL(r.exitCode, 0);
-  wait_net();
   auto r2 = run(cmd("autoexec install autoexec_off --budget 10000000"));
   BOOST_REQUIRE_EQUAL(r2.exitCode, 0);
 
@@ -1445,7 +1391,6 @@ BOOST_AUTO_TEST_CASE(AutoexecDisableCommandIsDurable) {
   BOOST_REQUIRE(at != std::string::npos);
   const auto from = at + mark.size();
   const std::string off = r2.out.substr(from, r2.out.find('\n', from) - from);
-  wait_net();
   auto r3 = run(cmd(off));
   BOOST_CHECK_EQUAL(r3.exitCode, 0);
   assertContains(r3.out, "Asset Updated");
@@ -1470,7 +1415,6 @@ BOOST_AUTO_TEST_CASE(QuietPaidCommandsPrintTheirData) {
   assertContains(account.out, "\"balance\":");
 
   BOOST_REQUIRE_EQUAL(run(cmd("asset create quietasset --hexcontent 0001 --days 10")).exitCode, 0);
-  wait_net();
   auto asset = run(cmd("-q asset squery quietasset"));
   BOOST_CHECK_EQUAL(asset.exitCode, 0);
   assertContains(asset.out, "\"contentHex\":\"0001");

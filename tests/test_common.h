@@ -30,10 +30,6 @@
 using namespace ces;
 namespace fs = boost::filesystem;
 
-inline void wait_net() {
-  std::this_thread::sleep_for(std::chrono::milliseconds(100));
-}
-
 // CES return codes are uint8_t. BOOST_CHECK_EQUAL(rc, CES_OK) prints
 // them as opaque integers that don't explain what went wrong; casting to
 // int at every site is boilerplate. These macros are the standard way to
@@ -130,6 +126,19 @@ struct FullDisk {
   ~FullDisk() {
     ::setrlimit(RLIMIT_FSIZE, &old);
     std::signal(SIGXFSZ, SIG_DFL);
+  }
+};
+
+// A client that calls `step` before it takes its answer number `stepAt`. So a test can
+// do a thing between two requests of a longer operation.
+struct SteppedClient : CesClient {
+  using CesClient::CesClient;
+  std::function<void()> step;
+  std::atomic<int> stepAt{0};
+  void incomingMessage(const minx::SockAddr& addr,
+                       const minx::MinxMessage& msg) override {
+    if (stepAt > 0 && --stepAt == 0) step();
+    CesClient::incomingMessage(addr, msg);
   }
 };
 

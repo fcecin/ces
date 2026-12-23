@@ -2322,9 +2322,6 @@ BOOST_FIXTURE_TEST_CASE(ScheduledRunAsset, CesFixture) {
   rc = client->createAsset(schedulerAsset, schedPgm, 30);
   BOOST_REQUIRE_EQUAL(rc, CES_OK);
 
-  // Small delay to ensure different nonceless timestamp
-  wait_net();
-
   // Run the scheduler — it schedules the counter to run on next cron tick
   ces::Bytes schedInput(counterAsset.begin(), counterAsset.end());
   rc = client->runAsset(schedulerAsset, 1'000'000'000, schedInput,

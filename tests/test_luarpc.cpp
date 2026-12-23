@@ -102,7 +102,7 @@ struct LuaRpcFixture {
     client->start(0);
     client->setKey(ownerKey);
     client->connect();
-    wait_net();
+    server->_drainLogic();
   }
 
   ~LuaRpcFixture() {

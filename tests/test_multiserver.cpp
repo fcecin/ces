@@ -147,9 +147,9 @@ BOOST_AUTO_TEST_CASE(TwentyServerNetworkFuzz) {
     // Fund the owner so signed verbs never starve, then a generously funded
     // compute source file under /h.
     n.server->_brr(n.owner.getPublicKeyAsHash(), 100'000'000'000ll);
+    n.server->_drainLogic();
     n.sourcePath = "/h/" + n.owner.getPublicKeyHexStr() + "/prog.bin";
   }
-  wait_net();
 
   // -----------------------------------------------------------------------
   // Structural anti-singleton: every server owns its OWN handler objects.

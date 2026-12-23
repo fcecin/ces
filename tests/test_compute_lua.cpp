@@ -152,7 +152,7 @@ struct LuaComputeFixture {
     HashPrefix clientPfx = Account::getMapKey(clientKey.getPublicKeyAsHash());
     server->_primePresence(clientPfx, clientLoop);
 
-    wait_net();
+    server->_drainLogic();
   }
 
   ~LuaComputeFixture() {

@@ -172,6 +172,14 @@ struct PeerServerFixture {
   }
 };
 
+// Read until the server closes the channel.
+bool closedByServer(CesPlexClient& c) {
+  const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+  c.setDeadline(limit);
+  ces::Bytes none;
+  return !c.readExact(none, 1) && std::chrono::steady_clock::now() < limit;
+}
+
 } // namespace
 
 BOOST_FIXTURE_TEST_SUITE(PeerLinkServer, PeerServerFixture)
@@ -186,7 +194,7 @@ BOOST_AUTO_TEST_CASE(GateRejectsNonPeer) {
   c.setServerPubkey(server->_serverKeyPair().getPublicKeyAsHash());
   uint8_t rc = c.connect("localhost", rpcPort, ces::CES_PEER_PROTO, stranger);
   CES_CHECK_OK(rc);  // bind accepted; refusal is in the handler
-  wait_net();        // let serve() run + close
+  BOOST_CHECK(closedByServer(c));
   // No link is established for a non-peer.
   BOOST_CHECK(server->peerHandler() &&
               !server->peerHandler()->isLinked(strangerHash));
@@ -205,7 +213,7 @@ BOOST_AUTO_TEST_CASE(GateRejectsInboundOnlyEntry) {
   c.setServerPubkey(server->_serverKeyPair().getPublicKeyAsHash());
   uint8_t rc = c.connect("localhost", rpcPort, ces::CES_PEER_PROTO, minerKey);
   CES_CHECK_OK(rc);
-  wait_net();
+  BOOST_CHECK(closedByServer(c));
   BOOST_CHECK(server->peerHandler() &&
               !server->peerHandler()->isLinked(minerHash));
   c.disconnect();

@@ -95,7 +95,7 @@ struct ComputeE2EFixture {
 
     ownerPath = "/h/" + ownerKey.getPublicKeyHexStr() + "/prog.bin";
 
-    wait_net();
+    server->_drainLogic();
   }
 
   ~ComputeE2EFixture() {

@@ -211,7 +211,6 @@ BOOST_AUTO_TEST_CASE(ClosesOneClique) {
   const int N = 4;
   std::vector<Node> nodes(N);
   for (int i = 0; i < N; ++i) startNode(nodes[i], i, childBin, extSrc, confFor(4));
-  wait_net();
   linkSeed(nodes, {{0, 1}, {0, 2}, {0, 3}});
 
   std::vector<int> all = {0, 1, 2, 3};
@@ -237,7 +236,6 @@ BOOST_AUTO_TEST_CASE(MultipleClusters) {
   const int N = 8;
   std::vector<Node> nodes(N);
   for (int i = 0; i < N; ++i) startNode(nodes[i], i, childBin, extSrc, confFor(4));
-  wait_net();
   linkSeed(nodes, {{0, 1}, {0, 2}, {0, 3}, {4, 5}, {4, 6}, {4, 7}});
 
   std::vector<int> a = {0, 1, 2, 3}, b = {4, 5, 6, 7};
@@ -262,7 +260,6 @@ BOOST_AUTO_TEST_CASE(VaryingClusterSize) {
   const int N = 5;
   std::vector<Node> nodes(N);
   for (int i = 0; i < N; ++i) startNode(nodes[i], i, childBin, extSrc, confFor(5));
-  wait_net();
   linkSeed(nodes, {{0, 1}, {0, 2}, {0, 3}, {0, 4}});
 
   std::vector<int> all = {0, 1, 2, 3, 4};
@@ -282,7 +279,6 @@ BOOST_AUTO_TEST_CASE(SparseIdles) {
   const int N = 2;
   std::vector<Node> nodes(N);
   for (int i = 0; i < N; ++i) startNode(nodes[i], i, childBin, extSrc, confFor(4));
-  wait_net();
   linkSeed(nodes, {{0, 1}});
 
   // Give the clusterer ample ticks to (mis)behave, then assert no growth.
@@ -310,7 +306,6 @@ BOOST_AUTO_TEST_CASE(NonSpeakerNotRecruited) {
   std::vector<Node> nodes(N);
   for (int i = 0; i < 4; ++i) startNode(nodes[i], i, childBin, extSrc, confFor(4));
   startNode(nodes[4], 4, childBin, extSrc, confFor(4), /*clusterer=*/false);
-  wait_net();
   // Star around 0 for the clusterers, plus 0-4 (node 4 is a peer of the hub).
   linkSeed(nodes, {{0, 1}, {0, 2}, {0, 3}, {0, 4}});
 
@@ -344,7 +339,6 @@ BOOST_AUTO_TEST_CASE(ReclaimsOwnDud) {
   const int N = 3;   // 0=A, 1=B, 2=C
   std::vector<Node> nodes(N);
   for (int i = 0; i < N; ++i) startNode(nodes[i], i, childBin, extSrc, conf);
-  wait_net();
   linkSeed(nodes, {{0, 1}, {1, 2}});   // path A--B--C; A and C are NOT linked
 
   // A must first ADD C (learned + vouched via B), then RECLAIM it once the dud
@@ -378,7 +372,6 @@ BOOST_AUTO_TEST_CASE(AnInboundServerCanJoin) {
 
   std::vector<Node> nodes(3);
   for (int i = 0; i < 3; ++i) startNode(nodes[i], i, childBin, extSrc, confFor(3));
-  wait_net();
   nodes[0].server->_upsertPeerForTest(
     nodes[2].pub, "[::1]:" + std::to_string(nodes[2].mainPort), 100);
   auto added = [&] {
@@ -407,7 +400,6 @@ BOOST_AUTO_TEST_CASE(ABannedPeerDoesNotBlockTheNext) {
 
   std::vector<Node> nodes(4);
   for (int i = 0; i < 4; ++i) startNode(nodes[i], i, childBin, extSrc, confFor(4));
-  wait_net();
   const int banned = nodes[2].pub < nodes[3].pub ? 2 : 3;
   const int other = 5 - banned;
   nodes[1].server->_testAddPeerWithRpc(nodes[banned].pub, "127.0.0.1:1", kV6Lo, 1);
@@ -435,7 +427,6 @@ BOOST_AUTO_TEST_CASE(ASilentMemberIsReplaced) {
 
   std::vector<Node> nodes(4);
   for (int i = 0; i < 4; ++i) startNode(nodes[i], i, childBin, extSrc, conf);
-  wait_net();
   linkSeed(nodes, {{0, 1}, {1, 2}, {0, 2}});               // a closed group of three
   std::this_thread::sleep_for(std::chrono::seconds(2));
   linkSeed(nodes, {{1, 3}});                               // node 1 names node 3 to node 0

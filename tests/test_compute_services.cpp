@@ -116,7 +116,7 @@ struct ServiceFixture {
     BOOST_REQUIRE(server->_registerKeyName(alice.getPublicKeyAsHash(), "alice"));
     BOOST_REQUIRE(server->_registerKeyName(bob.getPublicKeyAsHash(), "bob"));
 
-    wait_net();
+    server->_drainLogic();
   }
 
   ~ServiceFixture() {

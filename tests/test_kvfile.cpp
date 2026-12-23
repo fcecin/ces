@@ -115,7 +115,6 @@ struct KvFixture {
     BOOST_REQUIRE_MESSAGE(port > 0, "server port bind failed");
     rpcPort = server->_rpcBoundPort();
     BOOST_REQUIRE_MESSAGE(rpcPort > 0, "rpc port bind failed");
-    wait_net();
   }
 
   // Stop and rebuild the server on the SAME store dir. FileHandler::stop()

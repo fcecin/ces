@@ -145,7 +145,6 @@ struct StoreFixture {
     BOOST_REQUIRE_MESSAGE(clientPort > 0, "test client minx socket failed");
 
     primeClient();
-    wait_net();
   }
 
   void startServer(const CesConfig& cfg) {

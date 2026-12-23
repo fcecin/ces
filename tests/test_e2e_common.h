@@ -172,7 +172,7 @@ struct E2EServerFixture {
 
     secondWalletHex = "00" + secondKey.getPrivateKeyHexStr();
 
-    wait_net();
+    server->_drainLogic();
   }
 
   ~E2EServerFixture() {

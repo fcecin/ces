@@ -60,7 +60,7 @@ struct BuiltinInfoFixture {
     client->start(0);
     client->setKey(clientKey);
     client->connect();
-    wait_net();
+    server->_drainLogic();
   }
 
   ~BuiltinInfoFixture() {

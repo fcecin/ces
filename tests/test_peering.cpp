@@ -380,8 +380,6 @@ BOOST_AUTO_TEST_CASE(CrossServerTransfer) {
     client.stop();
   }
 
-  wait_net();
-
   // Verify: Alice's balance on A decreased
   {
     auto mapKey = Account::getMapKey(alice.getPublicKeyAsHash());
@@ -609,8 +607,6 @@ BOOST_AUTO_TEST_CASE(CrossServerPaymentSettlement) {
     client.stop();
   }
 
-  wait_net();
-
   // Verify: Alice's payment account on B has negative balance
   {
     auto mapKey = Account::getMapKey(alice.getPublicKeyAsHash());
@@ -644,8 +640,6 @@ BOOST_AUTO_TEST_CASE(CrossServerPaymentSettlement) {
     client.disconnect();
     client.stop();
   }
-
-  wait_net();
 
   // Wait for async cross-server settlement to land (polls; normally < 1s).
   waitForBalance(serverB, Account::getMapKey(alice.getPublicKeyAsHash()), 7000);
@@ -919,7 +913,6 @@ BOOST_AUTO_TEST_CASE(DedupTimeRejection) {
     client.stop();
   }
 
-  wait_net();
   // Wait for async cross-server settlement to land (polls; normally < 1s).
   waitForBalance(serverB, Account::getMapKey(alice.getPublicKeyAsHash()), 1000);
 
@@ -1094,8 +1087,6 @@ BOOST_AUTO_TEST_CASE(VmCrossTransfer) {
     client.disconnect();
     client.stop();
   }
-
-  wait_net();
 
   // --- Synchronous assertions on server A ---
   //
