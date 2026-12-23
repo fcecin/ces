@@ -1243,3 +1243,36 @@ test('a POST ends the cached copies of its address, also the ones for other Acce
     cleanup();
   }
 });
+
+test('a page from the cache says its age', async () => {
+  const { cfg, cleanup } = makeTempConfig();
+  let fakeNow = 1_000_000;
+  const fakeRpc = {
+    async serviceResolve() {
+      return { exists: true, isService: true, state: 'online', acceptsConn: true, canWake: true, path: '/p/n' };
+    },
+    async luaHttp() {
+      return {
+        response_b64: httpResp('HTTP/1.1 200 OK', {
+          'Cache-Control': 'public, max-age=3600', ETag: '"v1"', 'Content-Length': '2',
+        }, 'ok'),
+      };
+    },
+    async close() {},
+  };
+  const resolver = new NodeResolver({ node: cfg.node, rpc: fakeRpc, now: () => fakeNow });
+  const serviceProxy = new ServiceProxy({ config: cfg, resolver, rpc: fakeRpc, now: () => fakeNow });
+  const gw = createGateway(cfg, { rpc: fakeRpc, resolver, serviceProxy, log: () => {} });
+  const { port } = await gw.listen();
+  try {
+    assert.equal((await rawHttpRequest(port, { path: '/service/n/' })).headers.age, undefined);
+    fakeNow += 3_000_000;
+    assert.equal((await rawHttpRequest(port, { path: '/service/n/' })).headers.age, '3000');
+    const same = await rawHttpRequest(port, { path: '/service/n/', headers: { 'If-None-Match': '"v1"' } });
+    assert.equal(same.status, 304);
+    assert.equal(same.headers.age, '3000');
+  } finally {
+    await gw.close();
+    cleanup();
+  }
+});

@@ -899,6 +899,15 @@ export class ServiceProxy {
     this.changedAt.set(address, ++this.changes);
   }
 
+  // RFC 9111, section 5.1: a copy says how old it is, so that a browser does not keep it
+  // for its full time once more.
+  _withAge(hit) {
+    const { parsed } = hit;
+    const before = /^\d+$/.test(parsed.headers.age || '') ? parseInt(parsed.headers.age, 10) : 0;
+    const age = before + Math.max(0, Math.floor((this.now() - hit.storedAt) / 1000));
+    return { ...parsed, headers: { ...parsed.headers, age: String(age) } };
+  }
+
   _emitParsedResponse(req, res, parsed) {
     const method = (req.method || 'GET').toUpperCase();
     if ((method === 'GET' || method === 'HEAD') && parsed.status === 200 && parsed.headers.etag) {
@@ -910,6 +919,7 @@ export class ServiceProxy {
           'x-frame-options': 'SAMEORIGIN',
         };
         if (parsed.headers['cache-control']) h304['cache-control'] = parsed.headers['cache-control'];
+        if (parsed.headers.age) h304.age = parsed.headers.age;
         if (parsed.headers['last-modified']) h304['last-modified'] = parsed.headers['last-modified'];
         res.writeHead(304, h304);
         return res.end();
@@ -1146,7 +1156,7 @@ export class ServiceProxy {
       const hit = this.memCache.get(lookupKey) || (lookupKey !== baseCacheKey ? this.memCache.get(baseCacheKey) : null);
       notShared = Boolean(hit && hit.notShared);
       if (hit && !notShared && (!hit.varyAccept || hit.accept === reqAccept)) {
-        return this._emitParsedResponse(req, res, hit.parsed);
+        return this._emitParsedResponse(req, res, this._withAge(hit));
       }
     }
 
@@ -1254,6 +1264,7 @@ export class ServiceProxy {
               parsed,
               varyAccept,
               accept: reqAccept,
+              storedAt: this.now(),
               // All that this keeps in memory: the key and the Accept header can be 16 KB.
               size: parsed.body.length + parsed.headerBytes + storeKey.length + reqAccept.length + 1024,
               expiresAt: this.now() + ttlMs,
