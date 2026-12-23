@@ -16,6 +16,9 @@ pays the write fee.
 - A file has a size of 1 byte or more, and it has its own balance, which
   pays its rent and the writes to it (see [Rent](../files/rent.md)).
 - One call reads or writes at most 1 MB (1048576 bytes).
+- A read or a write must end inside the file, else it fails with
+  `BAD_INPUT`. `ces.file_stat(path).size` is the size. To make a file longer,
+  use `ces.file_append` or `ces.file_resize`.
 
 | Call | Returns |
 | --- | --- |

@@ -13,7 +13,7 @@ order: 12
 | `ces.server_info()` | A table of this server's facts: `server_name` and `web_gateway` (`""` when the operator did not set them), `rpc_port`, `version`, the fees (`fee_tx`, ...), `file_rent_bp` (the part of `fee_file_rent` that storage costs now, in 1/10000), `min_difficulty` and its counts |
 | `ces.peers()` | An array of this server's peers: `pubkey`, `address`, `reachable`, `verified`, `outbound`, `inbound` |
 | `ces.ping(addr)` | `{pubkey, rpc_port, min_difficulty}` of the server at `host:port`, or `nil, error`. Free |
-| `ces.peer_info(addr, i)` | Entry `i` of the peer table of the server at `addr`: `{count, found, pubkey, address}` |
+| `ces.peer_info(addr, i)` | Entry `i` of the peer table of the server at `addr`: `{count, found, pubkey, address}`. The first entry is 0, and the last one is `count - 1` |
 | `ces.rpc_port()` | This program's own rpc port, where other programs dial it (see [Connections](connections.md)) |
 
 In a [service](services.md), `ces.ping` and `ces.peer_info` need the tier

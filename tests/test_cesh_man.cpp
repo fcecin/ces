@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <array>
+#include <sstream>
 #include <thread>
 
 using namespace ces::man;
@@ -401,6 +402,23 @@ BOOST_AUTO_TEST_CASE(TheKeysPageSaysHowToSeeThePublicKey) {
   const Page* keys = Manual::builtin().find("basics/keys");
   BOOST_REQUIRE(keys);
   BOOST_CHECK(contains(keys->body, "cesh keys list -p"));
+}
+
+// Each error that the Lua page explains is in the page about all errors too.
+BOOST_AUTO_TEST_CASE(TheErrorPagesKnowTheSameCodes) {
+  const Page* lua = Manual::builtin().find("lua/errors");
+  const Page* all = Manual::builtin().find("basics/errors");
+  BOOST_REQUIRE(lua && all);
+  BOOST_CHECK(contains(lua->body, "\n| `BAD_INPUT` |"));
+  size_t rows = 0;
+  std::istringstream in(lua->body);
+  for (std::string line; std::getline(in, line);) {
+    if (line.rfind("| `", 0) != 0) continue;
+    const std::string name = line.substr(3, line.find('`', 3) - 3);
+    BOOST_CHECK_MESSAGE(contains(all->body, "`CES_ERROR_" + name + "`"), "no " << name);
+    ++rows;
+  }
+  BOOST_CHECK_GT(rows, 5u);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

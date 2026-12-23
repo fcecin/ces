@@ -55,7 +55,7 @@ is no proof.
   builtin also shows the network rates. For example, `cesh builtin-info file`
   shows the file fees, and `cesh builtin-info compute` shows the instance
   fees and `computePayoutFactor`.
-- `cesh peer-info <id> <server>`: free. One slot of the server's peer table.
+- `cesh peer-info <id> <server>`: free. One slot of the server's peer table. The first `<id>` is 0.
 
 ## When a server does not answer
 

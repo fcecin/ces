@@ -68,7 +68,7 @@ waits for the other requests too.
 | `close_sessions` | no | none | `closed` |
 | `shutdown` | no | none | empty |
 | `ping` | no | none | as `cesh -q ping`, and `rtt_ms` |
-| `peer_info` | no | `index` | `count`, `found`, `pubkey`, `address` |
+| `peer_info` | no | `index` (the first is 0) | `count`, `found`, `pubkey`, `address` |
 | `balance` | no | `key` (the default is the signer) | as `cesh -q query`, and `exists` |
 | `keyname_resolve` | no | `name` | `name`, `found`, `key` |
 | `alias_get` | no | `id`, or `key` (the default is the signer) | `aliasId`, `found`, `op`, `data_b64`, and `text` for a text alias |

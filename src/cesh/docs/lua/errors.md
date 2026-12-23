@@ -24,7 +24,7 @@ end
 
 - A bad argument, such as a key that is not 32 bytes, gives `nil` and a
   text in place of a code.
-- [Errors](../basics/errors.md) says what each `CES_ERROR_*` code means.
+- [Errors](../basics/errors.md) says what the common `CES_ERROR_*` codes mean.
   In Lua the names drop `CES_ERROR_`: `ces.err.NOT_OWNER` is
   `CES_ERROR_NOT_OWNER`.
 - To show a name from a code:
@@ -42,6 +42,7 @@ These come up most:
 | `FILE_NOT_FOUND` | No file at that path |
 | `FILE_EXISTS` | A file is already at that path |
 | `BAD_NAME` | The path is in no zone, it is a bare name, or the name in `/f/<name>/` has a space |
+| `BAD_INPUT` | The server does not take a value of the call, such as a read past the end of the file, or a size of 0 |
 | `NOT_OWNER` | The key cannot do that to this file or zone |
 | `INSUFFICIENT_BALANCE` | Too few credits in the account that pays |
 | `UNKNOWN_PEER` | This server has no peer at that address, or the peer does not answer now |
