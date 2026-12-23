@@ -90,9 +90,9 @@ constexpr int kMineReconnectMs      = 3000;
 // server's per-IP PoW rate limiter).
 constexpr int kMineRoundDelayMs     = 1000;
 
-// How long `stopAllWorkers()` waits for a worker thread to finish before
-// considering it lost and returning.
-constexpr int kWorkerJoinTimeoutMs  = 10000;
+// How long the end of the program waits for its threads. Most end in half a second. The
+// lookup of a name can take 20 seconds, and until then nobody can start cesqt again.
+constexpr int kWorkerJoinTimeoutMs  = 1000;
 
 // Delay before `autoMineOnce()` fires on fresh-wallet startup (lets the
 // rest of the UI settle first).
