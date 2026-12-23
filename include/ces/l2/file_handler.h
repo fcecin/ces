@@ -477,10 +477,11 @@ public:
   bool adminReadFile(const std::string& name, uint64_t maxBytes,
                      ces::Bytes& outData, uint64_t& outTotalSize,
                      std::string& outSha256Hex, uint8_t& outFileType);
-  // The lines of a public store that adminReadFile joins to one text. False for a file
-  // that is no store.
-  bool adminReadStore(const std::string& name, uint64_t maxBytes,
-                      std::vector<StoreEntry>& out);
+  // The lines of a public store in the order of their keys, from the key `from` on: 1 MiB
+  // of them, and always one full line. `next` gets the key after them, or nothing at the
+  // end of the store. False for a file that is no store.
+  bool adminReadStore(const std::string& name, const ces::Bytes& from,
+                      std::vector<StoreEntry>& out, ces::Bytes& next);
   // Erases a key of a public store that still begins with `entry.text`. A hidden store
   // and one that the operator released keep all keys.
   bool adminEraseEntry(const std::string& name, const StoreEntry& entry);

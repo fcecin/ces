@@ -88,8 +88,8 @@ class AgentBackend {
   }
   // FileHandler::adminReadStore and FileHandler::adminEraseEntry. The default is for a
   // backend that knows no entries. Then a bad store goes as a whole.
-  virtual bool storeRead(const std::string& /*name*/, uint64_t /*maxBytes*/,
-                         std::vector<StoreEntry>& /*out*/) {
+  virtual bool storeRead(const std::string& /*name*/, const ces::Bytes& /*from*/,
+                         std::vector<StoreEntry>& /*out*/, ces::Bytes& /*next*/) {
     return false;
   }
   virtual bool storeErase(const std::string& /*name*/,
@@ -260,20 +260,30 @@ class ContentMonitor {
 
   // An entry of a store that is bad alone.
   struct BadEntry {
-    size_t at = 0;
-    uint32_t score = 0;
-    std::string category = "clean";
-    std::string reason = "no policy violations detected";
+    StoreEntry entry;
+    CachedVerdict verdict;
+  };
+  // Entries of a store for one question to the model. A page of the store has the hash
+  // of its text, and its verdict stays in the cache. A part of a page has no hash.
+  struct StorePage {
+    std::vector<StoreEntry> entries;
+    std::string text;
+    std::string sha;
   };
   std::vector<BadEntry> entriesThatRulesFlag(
       const ScanCtx& ctx, const std::vector<StoreEntry>& entries) const;
-  // Asks the model about a store, page by page. A bad page is cut in two until one entry
-  // is bad alone, and a refused one until one entry is refused alone. A store that is bad
-  // with no such entry goes as a whole.
-  void scanEntries(const ScanCtx& ctx, const std::vector<StoreEntry>& entries,
-                   ScanRecord& rec);
-  void eraseEntries(const ScanCtx& ctx, const std::vector<StoreEntry>& entries,
-                    const std::vector<BadEntry>& bad, ScanRecord& rec);
+  // Checks a store. The rules see all of it in each check. The model sees the pages that
+  // have no verdict, up to maxScanBytes in one check. The store stays in the bag until
+  // each page has one. False when the backend knows no entries.
+  bool scanStore(ScanCtx& ctx, ScanRecord& rec);
+  // Asks the model about pages. A bad page is cut in two until one entry is bad alone,
+  // and a refused one until one entry is refused alone. A store that is bad with no such
+  // entry goes as a whole. `worst` is the verdict of the pages that it saw before.
+  void scanPages(const ScanCtx& ctx, std::vector<StorePage> pages,
+                 CachedVerdict worst, ScanRecord& rec);
+  void keepPageVerdict(const std::string& sha, const CachedVerdict& v);
+  void eraseEntries(const ScanCtx& ctx, const std::vector<BadEntry>& bad,
+                    ScanRecord& rec);
 
   bool classifyTextPages(const std::string& labelPath,
                          const std::string& fileKind, const std::string& text,
@@ -383,6 +393,7 @@ class ContentMonitor {
   uint64_t scanTokens_ = 0;
   bool unclear_ = false;       // no verdict: an unreadable file, or a reply without one
   std::string refused_;        // why the API refused a part, "" = it read all
+  std::vector<std::string> pageShas_;   // the pages that got a verdict
   bool seesPictures_ = false;  // the model gave a verdict about a picture
   bool modelAllowed_ = true;   // false: the path or the budget rests
   bool scanAsked_ = false;     // by "Scan now"

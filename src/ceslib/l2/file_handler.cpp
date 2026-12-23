@@ -5892,7 +5892,7 @@ AdminFileInfo sidecarToAdminInfo(const Sidecar& s) {
   return info;
 }
 
-// How much of a store the moderator and an audit read.
+// How much of a store an audit reads, and the moderator in one call.
 constexpr uint64_t kStoreTextCap = 1024ull * 1024;
 
 std::string storeLine(const logkv::Bytes& key, const KvCell& c) {
@@ -5901,26 +5901,19 @@ std::string storeLine(const logkv::Bytes& key, const KvCell& c) {
   return line;
 }
 
-// The line of each key, up to `cap` bytes in total. The last line can be cut.
-std::vector<StoreEntry> storeLines(KvStore* st, uint64_t cap) {
-  std::vector<StoreEntry> out;
-  uint64_t left = std::min(cap, kStoreTextCap);
+// The first lines of a store, up to `cap` bytes. The last line can be cut.
+ces::Bytes storeText(KvStore* st, uint64_t cap, std::string* outSha256Hex) {
+  cap = std::min(cap, kStoreTextCap);
+  ces::Bytes text;
   for (const auto& [key, cell] : st->getObjects()) {
-    if (left == 0) break;
+    if (text.size() >= cap) break;
     KvCell c{};
     if (!kvCellParse(cell, c)) continue;
-    std::string line = storeLine(key, c);
-    if (line.size() > left) line.resize(static_cast<size_t>(left));
-    left -= line.size();
-    out.push_back({fromLogkvBytes(key), std::move(line)});
+    const std::string line = storeLine(key, c);
+    const size_t take = std::min<size_t>(line.size(), cap - text.size());
+    text.insert(text.end(), line.begin(),
+                line.begin() + static_cast<ptrdiff_t>(take));
   }
-  return out;
-}
-
-ces::Bytes storeText(KvStore* st, uint64_t cap, std::string* outSha256Hex) {
-  ces::Bytes text;
-  for (const StoreEntry& e : storeLines(st, cap))
-    text.insert(text.end(), e.text.begin(), e.text.end());
   if (outSha256Hex) {
     uint8_t digest[32];
     CryptoPP::SHA256().CalculateDigest(digest, text.data(), text.size());
@@ -6074,9 +6067,10 @@ bool FileHandler::adminReadFile(const std::string& name, uint64_t maxBytes,
   return true;
 }
 
-bool FileHandler::adminReadStore(const std::string& name, uint64_t maxBytes,
-                                 std::vector<StoreEntry>& out) {
+bool FileHandler::adminReadStore(const std::string& name, const ces::Bytes& from,
+                                 std::vector<StoreEntry>& out, ces::Bytes& next) {
   out.clear();
+  next.clear();
   if (!server_ || !kv_ || !isValidPublicAuditPath(name)) return false;
   const std::string& dir = server_->_config().cesFileStoreDir;
   Sidecar sc{};
@@ -6086,7 +6080,19 @@ bool FileHandler::adminReadStore(const std::string& name, uint64_t maxBytes,
   std::lock_guard<std::mutex> kvLk(kv_->mutex);
   KvStore* st = kvStoreOpenLocked(server_, dir, name);
   if (!st) return false;
-  out = storeLines(st, maxBytes);
+  const auto& cells = st->getObjects();
+  uint64_t bytes = 0;
+  for (auto it = cells.lower_bound(toLogkvBytes(from)); it != cells.end(); ++it) {
+    KvCell c{};
+    if (!kvCellParse(it->second, c)) continue;
+    std::string line = storeLine(it->first, c);
+    bytes += line.size();
+    if (!out.empty() && bytes > kStoreTextCap) {
+      next = fromLogkvBytes(it->first);
+      break;
+    }
+    out.push_back({fromLogkvBytes(it->first), std::move(line)});
+  }
   return true;
 }
 

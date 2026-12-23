@@ -334,6 +334,45 @@ struct FakeStore : ces::agent::AgentBackend {
   }
 };
 
+// A store of posts that the moderator reads in parts of `readBytes`.
+struct FakeBoard : FakeStore {
+  std::map<std::string, std::string> posts;
+  size_t readBytes = 1 << 20;
+  int refusals = 0;   // calls with a text that the API of the model refuses
+  std::function<void()> afterRead;
+
+  ces::agent::ThinkCallResult think(const std::string& chat, uint32_t tokens) override {
+    if (chat.find("REFUSED_WORDS") == std::string::npos)
+      return FakeStore::think(chat, tokens);
+    ++refusals;
+    ces::agent::ThinkCallResult r;
+    r.error = "llm_error_14: http 400: Content Exists Risk";
+    return r;
+  }
+  bool storeRead(const std::string&, const ces::Bytes& from,
+                 std::vector<StoreEntry>& out, ces::Bytes& next) override {
+    out.clear();
+    next.clear();
+    size_t bytes = 0;
+    for (auto it = posts.lower_bound(std::string(from.begin(), from.end()));
+         it != posts.end(); ++it) {
+      const auto& [key, text] = *it;
+      const ces::Bytes k(key.begin(), key.end());
+      if (!out.empty() && bytes > readBytes) {
+        next = k;
+        break;
+      }
+      out.push_back({k, key + ": " + text + "\n"});
+      bytes += out.back().text.size();
+    }
+    if (afterRead) afterRead();
+    return true;
+  }
+  bool storeErase(const std::string&, const StoreEntry& e) override {
+    return posts.erase(std::string(e.key.begin(), e.key.end())) > 0;
+  }
+};
+
 struct SimpleHttpResp {
   int status = 0;
   std::string body;
@@ -1968,26 +2007,7 @@ BOOST_AUTO_TEST_CASE(TheMonitorLeavesAReleasedStoreAlone) {
 // finds it with a few questions, and does not ask about each entry.
 BOOST_AUTO_TEST_CASE(OnlyTheBadEntriesOfAStoreGo) {
   using namespace ces::agent;
-  struct Board : FakeStore {
-    std::map<std::string, std::string> posts;
-    ThinkCallResult think(const std::string& chat, uint32_t tokens) override {
-      if (chat.find("REFUSED_WORDS") == std::string::npos)
-        return FakeStore::think(chat, tokens);
-      ThinkCallResult r;
-      r.error = "llm_error_14: http 400: Content Exists Risk";
-      return r;
-    }
-    bool storeRead(const std::string&, uint64_t,
-                   std::vector<StoreEntry>& out) override {
-      out.clear();
-      for (const auto& [key, text] : posts)
-        out.push_back({ces::Bytes(key.begin(), key.end()), key + ": " + text + "\n"});
-      return true;
-    }
-    bool storeErase(const std::string&, const StoreEntry& e) override {
-      return posts.erase(std::string(e.key.begin(), e.key.end())) > 0;
-    }
-  } bk;
+  FakeBoard bk;
   const std::string board = "/p/kv/board";
   bk.files[board] = {"any text", kFileTypeKv};
   for (int i = 0; i < 100; ++i)
@@ -2018,9 +2038,15 @@ BOOST_AUTO_TEST_CASE(OnlyTheBadEntriesOfAStoreGo) {
   bk.posts["eve2"] = "PHISHING_BAIT";
   BOOST_CHECK_EQUAL(mon.scanFileNow(board).actionTaken, "erase");
   BOOST_CHECK(bk.posts.contains("eve") && !bk.posts.contains("eve2"));
-  const auto refused = mon.scanFileNow(board);
-  BOOST_CHECK_EQUAL(refused.actionTaken, "report");
-  BOOST_CHECK(refused.reason.find("refused") != std::string::npos);
+  int refusals = 0;
+  for (int i = 0; i < 2; ++i) {   // the second time with no question
+    const auto refused = mon.scanFileNow(board);
+    BOOST_CHECK_EQUAL(refused.actionTaken, "report");
+    BOOST_CHECK(refused.reason.find("refused") != std::string::npos);
+    BOOST_CHECK_GT(bk.refusals, 0);
+    if (i > 0) BOOST_CHECK_EQUAL(bk.refusals, refusals);
+    refusals = bk.refusals;
+  }
   bk.posts.erase("eve");
 
   // A rule finds its entry with no question.
@@ -2039,6 +2065,86 @@ BOOST_AUTO_TEST_CASE(OnlyTheBadEntriesOfAStoreGo) {
   mon.stage0().addRule(Stage0Rule{"", "keyword_flag", "cheap\nb: pills", "spam", 900, ""});
   BOOST_CHECK_EQUAL(mon.scanFileNow(board).actionTaken, "quarantine");
   BOOST_CHECK_EQUAL(bk.posts.size(), 2u);
+}
+
+// No entry can hide behind the others. The rules see all of a large store in each
+// check, and the model sees it in parts, one check after the other. Then it sees only
+// what is new.
+BOOST_AUTO_TEST_CASE(ALargeStoreIsSeenInFull) {
+  using namespace ces::agent;
+  FakeBoard bk;
+  bk.readBytes = 5000;
+  const std::string board = "/p/kv/board";
+  bk.files[board] = {"any text", kFileTypeKv};
+  for (int i = 0; i < 200; ++i)
+    bk.posts["post" + std::to_string(i)] = std::string(290, 'x');
+  bk.posts["zz"] = "PHISHING_BAIT";   // the last one
+  ContentMonitorConfig cfg;
+  cfg.chunkBytes = 8192;
+  cfg.maxScanBytes = 2 * 8192;
+  ContentMonitor mon(cfg, bk);
+  mon._testSetTools(ToolCapabilities{});
+  const auto check = [&] {
+    BOOST_REQUIRE_EQUAL(mon._testCheckNext(), board);
+    mon._testAdvanceClock(std::chrono::seconds(90));
+  };
+
+  mon.enqueueFile(board, /*debounceMs=*/0);
+  check();
+  BOOST_CHECK_GE(bk.asked.size(), 2u);
+  BOOST_CHECK_LE(bk.asked.size(), 2u + 2 * 6);
+  BOOST_CHECK_EQUAL(bk.marked.load(), 0);
+  int checks = 1;
+  while (mon.pendingCount() > 0 && ++checks < 100) check();
+  BOOST_CHECK_GT(checks, 3);   // 60 KB in parts of 16 KB
+  BOOST_CHECK_EQUAL(bk.marked.load(), 1);
+  BOOST_CHECK_EQUAL(bk.posts.size(), 200u);
+  BOOST_CHECK(!bk.posts.contains("zz"));
+
+  // One new post is one question.
+  const size_t asked = bk.asked.size();
+  bk.posts["post7"] = std::string(290, 'y');
+  mon.enqueueFile(board, /*debounceMs=*/0);
+  check();
+  BOOST_CHECK_EQUAL(bk.asked.size(), asked + 1);
+  BOOST_CHECK_EQUAL(bk.marked.load(), 2);
+
+  mon.stage0().addRule(Stage0Rule{"", "keyword_flag", "cheap pills", "spam", 900, ""});
+  bk.posts["zz"] = "Cheap pills here";
+  mon.enqueueFile(board, /*debounceMs=*/0);
+  check();
+  BOOST_CHECK(!bk.posts.contains("zz"));
+  BOOST_CHECK_EQUAL(bk.asked.size(), asked + 1);
+
+  // The keys after the first part go during the check. The first part still counts.
+  bk.posts["a"] = "PHISHING_BAIT";
+  bk.afterRead = [&] { bk.posts.erase(bk.posts.upper_bound("a"), bk.posts.end()); };
+  mon.scanFileNow(board);
+  BOOST_CHECK(bk.posts.empty());
+}
+
+// With the action "report" a store keeps its bad entry. The report names its key, and
+// the next check needs no question for it.
+BOOST_AUTO_TEST_CASE(AReportNamesTheKeyOfABadEntry) {
+  using namespace ces::agent;
+  FakeBoard bk;
+  const std::string board = "/p/kv/board";
+  bk.files[board] = {"any text", kFileTypeKv};
+  bk.posts = {{"ana", "good morning"}, {"eve", "PHISHING_BAIT"}, {"zoe", "good night"}};
+  ContentMonitorConfig cfg;
+  cfg.action = "report";
+  ContentMonitor mon(cfg, bk);
+  mon._testSetTools(ToolCapabilities{});
+  const auto rec = mon.scanFileNow(board);
+  BOOST_CHECK_EQUAL(rec.actionTaken, "report");
+  BOOST_CHECK(rec.reason.find("bad key eve") != std::string::npos);
+  const size_t asked = bk.asked.size();
+  const auto again = mon.scanFileNow(board);
+  BOOST_CHECK_EQUAL(again.actionTaken, "report");
+  BOOST_CHECK_EQUAL(again.score, 910u);
+  BOOST_CHECK_EQUAL(bk.asked.size(), asked);
+  BOOST_CHECK_EQUAL(bk.posts.size(), 3u);
+  BOOST_CHECK(!bk.files[board].quarantined);
 }
 
 // The store of a service is checked as a kv file is, also when it has a zero byte.
@@ -2469,7 +2575,8 @@ BOOST_AUTO_TEST_CASE(InProcessContentMonitorEndToEndWithWebAdmin) {
   BOOST_REQUIRE_EQUAL(
       srv.fileHandler()->listFiles({}, /*onlyQuarantined=*/true, 20).size(), 2u);
   std::vector<StoreEntry> chat;
-  BOOST_CHECK(srv.fileHandler()->adminReadStore("/p/kv/chat", 1024, chat));
+  ces::Bytes chatEnd;
+  BOOST_CHECK(srv.fileHandler()->adminReadStore("/p/kv/chat", {}, chat, chatEnd));
   BOOST_CHECK(chat.empty());
 
   // Benign file stays readable; quarantined files are hidden from wire reads.
@@ -2898,20 +3005,32 @@ BOOST_AUTO_TEST_CASE(ABadPostDoesNotTakeTheBoardAway) {
   monitor._testSetThinkBackend(std::make_shared<MockAgentBackend>());
 
   const std::string board = "/p/kv/board";
+  int reads = 0;
   const auto put = [&](const std::string& key, const std::string& text,
                        bool createFirst = false) {
     putUserKvEntry(srv, cb.io, user, board, key, text, createFirst);
   };
   const auto keys = [&] {
     std::vector<StoreEntry> entries;
-    BOOST_CHECK(srv.fileHandler()->adminReadStore(board, 1 << 20, entries));
     std::set<std::string> out;
-    for (const auto& e : entries) out.emplace(e.key.begin(), e.key.end());
+    ces::Bytes from, next;
+    do {
+      BOOST_REQUIRE(srv.fileHandler()->adminReadStore(board, from, entries, next));
+      for (const auto& e : entries)
+        BOOST_CHECK(out.emplace(e.key.begin(), e.key.end()).second);
+      from = next;
+      ++reads;
+    } while (!from.empty());
     return out;
   };
-  const std::set<std::string> good{"ana", "zoe"};
+  // More than one read of the moderator, and "mallory" is in the second one.
+  const std::set<std::string> good{"ana", "bob", "cid", "zoe"};
   put("ana", "good morning", /*createFirst=*/true);
+  put("bob", std::string(700'000, 'b'));
+  put("cid", std::string(700'000, 'c'));
   put("zoe", "good night");
+  BOOST_CHECK(keys() == good);
+  BOOST_CHECK_EQUAL(reads, 2);
   // The first one is for a rule, and the second one for the model.
   for (const std::string& bad :
        {std::string("X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*"),

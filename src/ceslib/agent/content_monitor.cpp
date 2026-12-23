@@ -41,6 +41,16 @@ constexpr double kBudgetShareOfAPath = 1.0 / 20.0;
 constexpr double kMaxModelRestDays = 30.0;
 // Questions of one check that look for the bad entries of a store.
 constexpr size_t kMaxEntrySearchCalls = 64;
+// The category of the cached verdict of a page that the API of the model refused.
+constexpr const char* kRefusedPage = "api_refused";
+
+// True when a page of a store ends after this entry. Its key and its size decide that,
+// so a new entry changes one page and not all pages after it. The pages have about half
+// of `chunkBytes`.
+bool endsPage(const StoreEntry& e, uint32_t chunkBytes) {
+  const std::string_view key(reinterpret_cast<const char*>(e.key.data()), e.key.size());
+  return std::hash<std::string_view>{}(key) % (chunkBytes / 2) < e.text.size();
+}
 
 uint64_t unixNowSec() {
   return static_cast<uint64_t>(std::time(nullptr));
@@ -325,10 +335,10 @@ class CesServerAgentBackend final : public AgentBackend {
     return fh && fh->isReleased(name);
   }
 
-  bool storeRead(const std::string& name, uint64_t maxBytes,
-                 std::vector<StoreEntry>& out) override {
+  bool storeRead(const std::string& name, const ces::Bytes& from,
+                 std::vector<StoreEntry>& out, ces::Bytes& next) override {
     FileHandler* fh = server_.fileHandler();
-    return fh && fh->adminReadStore(name, maxBytes, out);
+    return fh && fh->adminReadStore(name, from, out, next);
   }
 
   bool storeErase(const std::string& name, const StoreEntry& entry) override {
@@ -1232,7 +1242,10 @@ ScanRecord ContentMonitor::finishScan(ScanRecord rec) {
   }
   // A new policy sets policy_ and then empties the cache. This scan can have put
   // its verdict of the old policy into the cache after that.
-  if (policyChanged) stage0_.forgetCached(rec.sha256);
+  if (policyChanged) {
+    stage0_.forgetCached(rec.sha256);
+    for (const std::string& sha : pageShas_) stage0_.forgetCached(sha);
+  }
   if (retry_ != Retry::kBudget) appendAuditLog(rec);   // else it has no result yet
   flushVerdictCache(/*force=*/false);
   notifyChanged();
@@ -1741,47 +1754,133 @@ void ContentMonitor::scanTextPayload(const ScanCtx& ctx,
 std::vector<ContentMonitor::BadEntry> ContentMonitor::entriesThatRulesFlag(
     const ScanCtx& ctx, const std::vector<StoreEntry>& entries) const {
   std::vector<BadEntry> bad;
-  for (size_t i = 0; i < entries.size(); ++i) {
-    const ces::Bytes text(entries[i].text.begin(), entries[i].text.end());
+  for (const StoreEntry& e : entries) {
+    const ces::Bytes text(e.text.begin(), e.text.end());
     const Stage0Result s0 =
         stage0_.evaluate(ctx.path, /*sha256Hex=*/"", text, text.size(),
                          /*forceTextScan=*/true, ctx.threshold, ctx.released);
     if (s0.decision == Stage0Result::kFlag)
-      bad.push_back({i, s0.score, s0.category, s0.reason});
+      bad.push_back({e, {s0.score, s0.category, s0.reason, true}});
   }
   return bad;
 }
 
-void ContentMonitor::scanEntries(const ScanCtx& ctx,
-                                 const std::vector<StoreEntry>& entries,
-                                 ScanRecord& rec) {
-  // The runs [first, second) that the model has to see, the next one at the end.
-  std::vector<std::pair<size_t, size_t>> runs;
-  size_t bytes = 0;
-  for (size_t lo = 0, hi = 0; lo < entries.size() && bytes < ctx.maxScanBytes;
-       lo = hi) {
-    size_t page = entries[hi++].text.size();
-    while (hi < entries.size() &&
-           page + entries[hi].text.size() <= ctx.chunkBytes)
-      page += entries[hi++].text.size();
-    runs.emplace_back(lo, hi);
-    bytes += page;
-  }
-  std::reverse(runs.begin(), runs.end());
+void ContentMonitor::keepPageVerdict(const std::string& sha, const CachedVerdict& v) {
+  stage0_.storeCache(sha, v);
+  pageShas_.push_back(sha);
+}
+
+bool ContentMonitor::scanStore(ScanCtx& ctx, ScanRecord& rec) {
+  std::vector<StoreEntry> entries;
+  ces::Bytes from, next;
+  if (!backend_->storeRead(ctx.path, from, entries, next)) return false;
+
+  const bool report = ctx.action == "report";
+  CachedVerdict worst{0, "clean", "no policy violations detected", false};
+  // The pages with no verdict, a random choice of them when they are too many.
+  std::vector<StorePage> ask;
+  size_t unseen = 0;
+  const size_t most = std::max<size_t>(1, ctx.maxScanBytes / ctx.chunkBytes);
+  std::mt19937_64 rng(std::random_device{}());
+  StorePage page;
+  const auto endPage = [&] {
+    if (page.entries.empty()) return;
+    StorePage p = std::exchange(page, {});
+    p.sha = textSha256Hex(p.text);
+    CachedVerdict v;
+    if (stage0_.lookupCache(p.sha, v) && (report || v.score < ctx.threshold)) {
+      if (v.category == kRefusedPage) refused_ = v.reason;
+      else if (v.score >= worst.score) worst = v;
+      return;
+    }
+    ++unseen;
+    if (ask.size() < most) {
+      ask.push_back(std::move(p));
+    } else if (const size_t at =
+                   std::uniform_int_distribution<size_t>(0, unseen - 1)(rng);
+               at < most) {
+      ask[at] = std::move(p);
+    }
+  };
 
   std::vector<BadEntry> bad;
-  BadEntry worst;
-  std::string err;
-  bool anyOk = false, complete = true, failed = false;
-  for (size_t calls = runs.size() + kMaxEntrySearchCalls;
-       !runs.empty() && calls > 0 && !stop_.load(); --calls) {
-    const auto [lo, hi] = runs.back();
-    runs.pop_back();
+  do {
+    if (entries.empty() && !from.empty()) {   // its last keys went during this check
+      from.clear();
+      break;
+    }
     std::string text;
-    for (size_t i = lo; i < hi; ++i) text += entries[i].text;
-    if (text.size() > ctx.maxScanBytes) text.resize(ctx.maxScanBytes);
-    BadEntry v;
-    v.at = lo;
+    for (const StoreEntry& e : entries) text += e.text;
+    // The rules for a hash are about the first part, which is all of most stores.
+    std::string sha;
+    if (from.empty()) sha = ctx.sha = rec.sha256 = textSha256Hex(text);
+    const Stage0Result s0 = stage0_.evaluate(
+        ctx.path, sha, ces::Bytes(text.begin(), text.end()), text.size(),
+        /*forceTextScan=*/true, ctx.threshold, ctx.released);
+    const bool allowed = s0.decision == Stage0Result::kClean;
+    std::vector<BadEntry> flagged;
+    if (s0.decision == Stage0Result::kFlag) flagged = entriesThatRulesFlag(ctx, entries);
+    if (allowed || (s0.decision == Stage0Result::kFlag && flagged.empty())) {
+      {
+        std::lock_guard<std::mutex> lk(mu_);
+        ++stage0FilteredCount_;
+      }
+      rec.stage = "stage0";
+      rec.score = s0.score;
+      rec.category = s0.category;
+      rec.reason = s0.reason;
+      rec.actionTaken =
+          allowed ? "pass" : applyAction(ctx, s0.score, s0.category, s0.reason);
+      return true;
+    }
+    std::move(flagged.begin(), flagged.end(), std::back_inserter(bad));
+    for (StoreEntry& e : entries) {
+      if (page.text.size() + e.text.size() > ctx.chunkBytes) endPage();
+      const bool last = endsPage(e, ctx.chunkBytes);
+      page.text += e.text;
+      page.entries.push_back(std::move(e));
+      if (last) endPage();
+    }
+    from = std::move(next);
+  } while (!from.empty() && !stop_.load() &&
+           backend_->storeRead(ctx.path, from, entries, next));
+  endPage();
+  if (!from.empty()) unclear_ = true;   // a stop, or the store is gone
+
+  if (!bad.empty() || ask.empty()) {
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      ++stage0FilteredCount_;
+    }
+    rec.stage = bad.empty() ? "cache" : "stage0";
+    rec.score = worst.score;
+    rec.category = worst.category;
+    rec.reason = worst.reason;
+    if (bad.empty())
+      rec.actionTaken = applyAction(ctx, worst.score, worst.category, worst.reason);
+    else
+      eraseEntries(ctx, bad, rec);
+    return true;
+  }
+  const bool more = unseen > ask.size();
+  scanPages(ctx, std::move(ask), worst, rec);
+  if (more && rec.stage != "error") retry_ = std::max(retry_, Retry::kBudget);
+  return true;
+}
+
+void ContentMonitor::scanPages(const ScanCtx& ctx, std::vector<StorePage> pages,
+                               CachedVerdict worst, ScanRecord& rec) {
+  std::vector<BadEntry> bad;
+  // Of the pages that need a search for their entries. It can end before its time.
+  std::vector<std::pair<std::string, CachedVerdict>> searched;
+  std::string err;
+  bool anyOk = false, failed = false;
+  for (size_t calls = pages.size() + kMaxEntrySearchCalls;
+       !pages.empty() && calls > 0 && !stop_.load(); --calls) {
+    StorePage page = std::move(pages.back());
+    pages.pop_back();
+    const std::string text = page.text.substr(0, ctx.maxScanBytes);
+    CachedVerdict v;
     bool all = false;
     const std::string refusedBefore = std::exchange(refused_, {});
     const bool ok = classifyTextPages(
@@ -1793,76 +1892,84 @@ void ContentMonitor::scanEntries(const ScanCtx& ctx,
     failed = !ok && !err.empty() && !refused;
     if (failed) break;
     anyOk = anyOk || ok;
-    complete = complete && all;
     if (ok && v.score >= worst.score) worst = v;
-    const bool isBad = v.score >= ctx.threshold;
-    if (!isBad && !refused) continue;
-    if (hi - lo == 1) {
-      if (isBad) bad.push_back(std::move(v));
+    v.flagged = v.score >= ctx.threshold;
+    if (!v.flagged && !refused) {
+      if (all && !page.sha.empty()) keepPageVerdict(page.sha, v);
       continue;
     }
-    size_t mid = lo + 1;
-    for (size_t left = entries[lo].text.size();
-         mid + 1 < hi && left + entries[mid].text.size() <= text.size() / 2; ++mid)
-      left += entries[mid].text.size();
-    runs.emplace_back(mid, hi);
-    runs.emplace_back(lo, mid);
+    if (!page.sha.empty()) {
+      if (!v.flagged) searched.push_back({page.sha, {0, kRefusedPage, refused_, false}});
+      else if (ctx.action == "report") searched.push_back({page.sha, v});
+    }
+    if (page.entries.size() == 1) {
+      if (v.flagged) bad.push_back({std::move(page.entries[0]), v});
+      continue;
+    }
+    StorePage left, right;
+    for (StoreEntry& e : page.entries) {
+      const bool toLeft = left.entries.empty() ||
+                          (right.entries.empty() && &e != &page.entries.back() &&
+                           left.text.size() + e.text.size() <= page.text.size() / 2);
+      StorePage& half = toLeft ? left : right;
+      half.text += e.text;
+      half.entries.push_back(std::move(e));
+    }
+    pages.push_back(std::move(right));
+    pages.push_back(std::move(left));
   }
+  if (pages.empty() && !failed && !stop_.load())
+    for (const auto& [sha, v] : searched) keepPageVerdict(sha, v);
 
   rec.stage = "stage2";
   rec.score = worst.score;
   rec.category = worst.category;
   rec.reason = worst.reason;
   if (!bad.empty()) {
-    eraseEntries(ctx, entries, bad, rec);
+    eraseEntries(ctx, bad, rec);
   } else if (failed || !anyOk || stop_.load()) {
     // Also when a page is bad and the search did not end. The next check goes on.
     rec.stage = "error";
     rec.actionTaken = "skip";
     rec.reason = "think call failed: " + err;
     if (failed) logModelError("stage2 error on " + ctx.path + ": " + err);
-  } else if (worst.score >= ctx.threshold) {
-    rec.actionTaken = applyAction(ctx, worst.score, worst.category, worst.reason);
   } else {
-    if (complete)
-      stage0_.storeCache(ctx.sha, CachedVerdict{worst.score, worst.category,
-                                                worst.reason, false});
-    rec.actionTaken = "pass";
-    logActivity("stage2 clean " + ctx.path + " (score=" +
-                std::to_string(worst.score) + ")");
+    rec.actionTaken = applyAction(ctx, worst.score, worst.category, worst.reason);
+    if (rec.actionTaken == "pass")
+      logActivity("stage2 clean " + ctx.path + " (score=" +
+                  std::to_string(worst.score) + ")");
   }
 }
 
 void ContentMonitor::eraseEntries(const ScanCtx& ctx,
-                                  const std::vector<StoreEntry>& entries,
                                   const std::vector<BadEntry>& bad,
                                   ScanRecord& rec) {
-  rec.actionTaken = "erase";
+  const bool erase = ctx.action != "report";
+  rec.actionTaken = erase ? "erase" : "report";
   rec.reason.clear();
-  for (const BadEntry& b : bad) {
-    const StoreEntry& entry = entries[b.at];
+  for (const auto& [entry, v] : bad) {
     const std::string key = detail::sanitizeSingleLine(
         std::string_view(reinterpret_cast<const char*>(entry.key.data()),
                          entry.key.size()), 96);
     // False when the entry changed, or the operator acted, since the check began.
-    const bool gone = backend_->storeErase(ctx.path, entry);
+    const bool gone = erase && backend_->storeErase(ctx.path, entry);
     {
       std::lock_guard<std::mutex> lk(mu_);
       ++flaggedCount_;
       if (gone) ++deletedCount_;
     }
-    const std::string what = (gone ? "erased key " : "kept changed key ") + key +
-                             " (score=" + std::to_string(b.score) + " " +
-                             b.category + "): " + b.reason;
+    const std::string what =
+        (gone ? "erased key " : erase ? "kept changed key " : "bad key ") + key +
+        " (score=" + std::to_string(v.score) + " " + v.category + "): " + v.reason;
     logActivity(ctx.path + ": " + what);
     if (gone) {
       LOGWARNING << "agent: entry of a store erased" << SVAL("path", ctx.path)
-                 << SVAR(key) << SVAL("category", b.category)
-                 << SVAL("reason", b.reason);
+                 << SVAR(key) << SVAL("category", v.category)
+                 << SVAL("reason", v.reason);
     }
-    if (b.score >= rec.score) {
-      rec.score = b.score;
-      rec.category = b.category;
+    if (v.score >= rec.score) {
+      rec.score = v.score;
+      rec.category = v.category;
     }
     rec.reason += (rec.reason.empty() ? "" : "; ") + what;
   }
@@ -1877,6 +1984,7 @@ ScanRecord ContentMonitor::scanFileNow(const std::string& path) {
   scanTokens_ = 0;
   unclear_ = false;
   refused_.clear();
+  pageShas_.clear();
 
   if (!detail::zoneAllowed(cfg_.zones, path)) {
     rec.stage = "skip";
@@ -1916,19 +2024,11 @@ ScanRecord ContentMonitor::scanFileNow(const std::string& path) {
   // After the bytes, so that an old release does not count for new bytes.
   ctx.released = backend_->fileReleased(path);
 
-  // KV store of a kv file or of a service: run Stage-0 on serialized key/value text,
-  // check cache, then Stage-2 text.
+  // The store of a kv file or of a service. Many people write into it, so only the bad
+  // entry goes. A backend that knows no entries gives one text.
   if (isKvBacked(fileType)) {
     rec.fileKind = "kv_store";
-    // Many people write into a store, so only the bad entry goes.
-    std::vector<StoreEntry> entries;
-    if (ctx.action != "report" &&
-        backend_->storeRead(path, kMaxExtractorBytes, entries)) {
-      std::string text;   // the store can have changed since fileRead
-      for (const StoreEntry& e : entries) text += e.text;
-      data.assign(text.begin(), text.end());
-      ctx.sha = rec.sha256 = textSha256Hex(text);
-    }
+    if (!data.empty() && scanStore(ctx, rec)) return finishScan(std::move(rec));
     if (data.empty()) {
       {
         std::lock_guard<std::mutex> lk(mu_);
@@ -1963,14 +2063,11 @@ ScanRecord ContentMonitor::scanFileNow(const std::string& path) {
       rec.score = s0.score;
       rec.category = s0.category;
       rec.reason = s0.reason;
-      const auto bad = entriesThatRulesFlag(ctx, entries);
-      if (!bad.empty()) eraseEntries(ctx, entries, bad, rec);
-      else rec.actionTaken = applyAction(ctx, s0.score, s0.category, s0.reason);
+      rec.actionTaken = applyAction(ctx, s0.score, s0.category, s0.reason);
       return finishScan(std::move(rec));
     }
     CachedVerdict cached;
-    if (stage0_.lookupCache(ctx.sha, cached) &&
-        (!cached.flagged || entries.empty())) {
+    if (stage0_.lookupCache(ctx.sha, cached)) {
       {
         std::lock_guard<std::mutex> lk(mu_);
         ++stage0FilteredCount_;
@@ -1980,10 +2077,6 @@ ScanRecord ContentMonitor::scanFileNow(const std::string& path) {
       rec.category = cached.category;
       rec.reason = cached.reason;
       rec.actionTaken = applyAction(ctx, cached.score, cached.category, cached.reason);
-      return finishScan(std::move(rec));
-    }
-    if (!entries.empty()) {
-      scanEntries(ctx, entries, rec);
       return finishScan(std::move(rec));
     }
     size_t cap = std::min<size_t>(data.size(), ctx.maxScanBytes);
