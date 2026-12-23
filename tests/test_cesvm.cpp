@@ -2626,6 +2626,52 @@ BOOST_FIXTURE_TEST_CASE(AutoexecLeavesNewBootProgramsForTheNextStart, CesFixture
   BOOST_CHECK_EQUAL(server->_balanceOf(dk), 1001);
 }
 
+// The signer turns a boot program off. Another account that kept the packet cannot
+// turn it on again: a copy in the name of the signer, or one that is given to the
+// signer, does not run.
+BOOST_FIXTURE_TEST_CASE(AutoexecThatIsOffStaysOff, CesFixture) {
+  minx::Hash counter;
+  counter.fill(0);
+  counter[0] = 0xF0; counter[1] = 0xC9;
+  VmProgram p;
+  Region key = p.allocHash();
+  Region buf = p.allocContent();
+  p.copySelfKeyTo(key);
+  p.readAndUpdateAsset(key, buf, [buf](VmProgram& b) {
+    b.ldbFromCell(buf, 209);
+    b.inc(Imm(CESVM_CELL_R));
+    b.stbInCell(buf, 209, Ref(CESVM_CELL_R));
+  });
+  p.term();
+  CES_REQUIRE_OK(client->createAsset(counter, p.buildBootBlock(), 30));
+  const auto start = [&] {
+    server->_runAutoexecSync();
+    server->_drainLogic();
+    return int(server->_adminQueryAsset(counter).content[209]);
+  };
+
+  auto content = buildAutoexecContent(counter, 1'000'000'000, {}, clientKey,
+                                      client->getServerId());
+  BOOST_REQUIRE(content);
+  const minx::Hash mine = buildAutoexecKey(getMyId());
+  CES_REQUIRE_OK(client->createAsset(mine, *content, 30));
+  BOOST_REQUIRE_EQUAL(start(), 1);
+  CES_REQUIRE_OK(client->updateAsset(mine, getMyId(), AssetData{}, 0));
+
+  KeyPair other;
+  const minx::Hash them = other.getPublicKeyAsHash();
+  server->_brr(them, 10'000'000'000);
+  server->_drainLogic();
+  CES_REQUIRE_OK(server->createAsset(them, getMyId(), buildAutoexecKey(getMyId()),
+                                     *content, 30, 0));
+  BOOST_CHECK_EQUAL(start(), 1);
+
+  const minx::Hash gift = buildAutoexecKey(getMyId());
+  CES_REQUIRE_OK(server->createAsset(them, Account::getMapKey(them), gift, *content, 30, 0));
+  CES_REQUIRE_OK(server->giveAsset(them, gift, getMyId(), 0));
+  BOOST_CHECK_EQUAL(start(), 1);
+}
+
 BOOST_AUTO_TEST_CASE(AutoexecContentInputCap) {
   // The whole signed run-request lives in one 210-byte asset cell, so input
   // that overflows it must be rejected, not silently truncated.

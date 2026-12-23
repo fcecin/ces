@@ -9936,11 +9936,12 @@ void CesServer::runAutoexec() {
         continue;
       }
 
-      // The packet is public, so anyone can put a copy in an asset. Run it only
-      // from an asset of its signer, one time, and only if it was signed for
-      // autoexec (a run on the wire carries the next nonce of its account).
-      if (req.reqNonce != CES_NONCELESS || isAssetOwned(asset.getBalance()) ||
-          asset.getOwnerId() != Account::getMapKey(req.originId) ||
+      // The packet is public, so anyone can put a copy in an asset, also in one
+      // that is a gift to its signer. Run it only from an asset that its signer
+      // wrote, one time, and only if it was signed for autoexec (a run on the
+      // wire carries the next nonce of its account).
+      if (req.reqNonce != CES_NONCELESS ||
+          asset.principal() != Account::getMapKey(req.originId) ||
           !ran.insert(req.sig).second) {
         LOGTRACE << "autoexec: not installed by its signer, deleting";
         toDelete.push_back(key);
