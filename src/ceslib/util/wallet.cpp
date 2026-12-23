@@ -201,6 +201,9 @@ std::string Wallet::resolveKey(const std::string& input) const {
 KeyPair Wallet::resolveActor(const std::string& actorArg) const {
   if (!actorArg.empty()) {
     std::string target = resolveKey(actorArg);
+    // Hex can come in capital letters. getPublicKeyHexStr() has small ones.
+    std::transform(target.begin(), target.end(), target.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     for (auto& k : keys_) {
       KeyPair kp = loadKey(k);
       if (kp.getPublicKeyHexStr() == target)

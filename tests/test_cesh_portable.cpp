@@ -376,6 +376,15 @@ static std::string inCapitals(std::string s) {
   return s;
 }
 
+// Some programs write a public key in capital letters.
+BOOST_AUTO_TEST_CASE(Wallet_ActorInCapitalLetters) {
+  ces::Wallet w;
+  w.generate(2);
+  const std::string second = w.keyPair(1).getPublicKeyHexStr();
+  BOOST_CHECK_EQUAL(w.resolveActor(inCapitals(second)).getPublicKeyHexStr(), second);
+  BOOST_CHECK_THROW(w.resolveActor(ces::KeyPair().getPublicKeyHexStr()), std::runtime_error);
+}
+
 // One key has more than one text. An import finds each of them.
 BOOST_AUTO_TEST_CASE(Wallet_OneKeyHasMoreTexts) {
   const ces::KeyPair ed;
