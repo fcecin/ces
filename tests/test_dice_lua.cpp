@@ -353,6 +353,26 @@ BOOST_AUTO_TEST_CASE(ABetThatTheHouseCannotPayGoesBack) {
   peer.closeStream();
 }
 
+// Also from a house that has nothing but the bet. The fee of that transfer comes out of it.
+BOOST_AUTO_TEST_CASE(AnEmptyHouseSendsABetBackLessTheFee) {
+  ServerOps ops(*server);
+  PlexLuaPeer peer;
+  PlexLineReader rd(peer);
+  const minx::Hash house = diceSetup(*this, peer);
+  const minx::Hash userPub = userKey.getPublicKeyAsHash();
+  BOOST_REQUIRE(server->_l2DebitProgramAccountSync(house, ops.balance(house) - 1).ok);
+
+  const int64_t before = ops.balance(userPub);
+  CES_REQUIRE_OK(ops.deposit(userPub, house, 1'000'000));
+  setClock(clockMs() + 1000);   // a sleep of dice costs the house a transfer here
+  const std::string result = playOnce(peer, rd);
+  BOOST_CHECK_MESSAGE(result.find("went back") != std::string::npos, result);
+  BOOST_CHECK_EQUAL(before - ops.balance(userPub),
+                    2 * static_cast<int64_t>(server->_config().feeTx));
+  BOOST_CHECK_EQUAL(ops.balance(house), 1);
+  peer.closeStream();
+}
+
 // A player who bets again as soon as the result is there loses no bet. The ledger
 // dates a transfer in whole seconds, so two deposits can have the same time. The clock
 // moves only when dice waits, so bets that it plays at once are all in one second.

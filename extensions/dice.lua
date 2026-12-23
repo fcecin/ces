@@ -226,7 +226,8 @@ local function handle_play(conn)
     return
   end
   local info = ces.server_info and ces.server_info()
-  local solvent = house.balance >= payout + (info and info.fee_tx or 0)
+  local fee = info and info.fee_tx or 0
+  local solvent = house.balance >= payout + fee
 
   -- Consume FIRST so a quick double-tap can't double-spend the same transfer.
   -- Fail-closed: if the replay cache is full, refuse rather than play a bet we
@@ -239,10 +240,14 @@ local function handle_play(conn)
   -- A refused bet goes back. The house has it, and only the last transfer of a
   -- player can be played, so the player would lose it with the next one.
   if not solvent then
-    local back, berr = ces.transfer(conn.pubkey, n)
+    -- A house with nothing but the bet takes the fee of this transfer from it, and
+    -- keeps 1, so that its account stays.
+    local amount = math.min(n, house.balance - fee - 1)
+    local back, berr = false, "it is not more than the fee"
+    if amount > 0 then back, berr = ces.transfer(conn.pubkey, amount) end
     if back then
       send_line(conn, "house can't cover a " .. payout .. " payout right now, so your " ..
-                      n .. " went back to your account. bet less.")
+                      amount .. " went back to your account. bet less.")
     else
       send_line(conn, "house can't cover a " .. payout .. " payout right now, and your " ..
                       n .. " did not go back: " .. tostring(berr))
