@@ -285,7 +285,6 @@ BOOST_AUTO_TEST_CASE(AnAnswerToAnotherKeyIsNoAnswer) {
   BOOST_REQUIRE(c.start(0));
   c.setKey(KeyPair());
   c.setTries(1);
-  c.setRetryIntervalMs(300);
   BOOST_REQUIRE(c.connect());
 
   const Hash to = KeyPair().getPublicKeyAsHash();
@@ -303,8 +302,10 @@ BOOST_AUTO_TEST_CASE(AnAnswerToAnotherKeyIsNoAnswer) {
   for (const auto& [name, op] : ops) {
     BOOST_TEST_CONTEXT(name) {
       server.stranger = false;
+      c.setRetryIntervalMs(3000);
       CES_CHECK_OK(op());
       server.stranger = true;
+      c.setRetryIntervalMs(50);
       CES_CHECK_RC_EQ(op(), CES_ERROR_TIMEOUT);
     }
   }

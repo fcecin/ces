@@ -268,17 +268,28 @@ BOOST_AUTO_TEST_CASE(APromisedBodyTakesNoMemory) {
       f >> pages >> resident;
       return resident * static_cast<size_t>(sysconf(_SC_PAGESIZE));
     };
+    auto received = [&] {
+      uint64_t n = 0;
+      for (const auto& c : server._channelMeter()->snapshot()) n += c.metrics.bytesReceived;
+      return n;
+    };
+    const uint64_t bound = received();
     const size_t before = rss();
-    // Sends the head only, and waits 3 s for an answer that cannot come.
+    // Sends the head only, so no answer can come.
     std::thread waiting([&] {
-      ces::Bytes out;
-      plex.channel()->driveStreamVerb(kVerbThink, env, {}, nullptr, std::chrono::seconds(3),
-                                      std::chrono::seconds(3), 0, out);
+      ces::Bytes outPre, outBody;
+      plex.channel()->driveVerb(kVerbThink, env, 0, nullptr, {}, {}, outPre, outBody,
+                                /*untilClosed=*/true);
     });
-    const bool grew = waitUntil([&] { return rss() > before + (64u << 20); },
-                                std::chrono::seconds(2));
+    BOOST_CHECK(waitUntil([&] { return received() >= bound + env.size(); }));
+    // The server answers another client after it took the head.
+    CesPlexClient other;
+    CES_CHECK_OK(other.connect("localhost", server._rpcBoundPort(), "/ces/think/1", KeyPair()));
+    BOOST_CHECK_MESSAGE(rss() < before + (64u << 20),
+                        "the server took the memory of a body that did not come");
+    plex.channel()->cancel();
     waiting.join();
-    BOOST_CHECK_MESSAGE(!grew, "the server took the memory of a body that did not come");
+    other.disconnect();
     plex.disconnect();
     server.stop();
   }
@@ -310,12 +321,12 @@ BOOST_AUTO_TEST_CASE(ALongBodyOnASlowLinkArrives) {
     CesPlexClient link;
     CES_REQUIRE_OK(link.connect("localhost", server._rpcBoundPort(),
                                 "/ces/file/1", owner));
-    link.channel()->_testSetVerbTimeout(std::chrono::milliseconds(500));
+    link.channel()->_testSetVerbTimeout(std::chrono::milliseconds(250));
     CesFileClient fc;
     fc.attach(*link.channel());
 
     const std::string path = "/h/" + owner.getPublicKeyHexStr() + "/slow.bin";
-    const ces::Bytes data(1'000'000, 0x61);
+    const ces::Bytes data(320'000, 0x61);   // 0.6 s for each direction
     uint64_t fb = 0, cost = 0;
     CES_REQUIRE_OK(fc.create(path, data.size(), 0, 1'000'000'000, fb, cost));
     CES_REQUIRE_OK(fc.write(path, 0, data, fb));

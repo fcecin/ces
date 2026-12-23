@@ -552,9 +552,11 @@ BOOST_AUTO_TEST_CASE(GetKeepsLinksPipesAndModes) {
   BOOST_CHECK(fs::status(target).permissions() == ownerOnly);
 
   auto r = runShell("cd " + tempDir.string() + " && mkfifo pipe && (timeout 20 cat pipe > got &) && " +
-                    cmd("file get /p/src.bin pipe") + " && sleep 1 && test -p pipe");
+                    cmd("file get /p/src.bin pipe") + " && test -p pipe");
   BOOST_CHECK_MESSAGE(r.exitCode == 0, r.out);
-  BOOST_CHECK_EQUAL(readFileStr((tempDir / "got").string()), "new content");
+  BOOST_CHECK(ces::waitUntil([&] {
+    return readFileStr((tempDir / "got").string()) == "new content";
+  }));
 }
 
 // A put does not load the file into memory: with 2 GB of address space, a file
