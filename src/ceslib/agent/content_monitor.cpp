@@ -669,9 +669,9 @@ size_t ContentMonitor::enqueueBacklog() {
       }
     }
   }
+  queueCv_.notify_one();   // also for a file that was in the bag, and is ready now
   if (added > 0) {
     logActivity("queued backlog scan (" + std::to_string(added) + " files)");
-    queueCv_.notify_one();
     notifyChanged();
   }
   return added;
