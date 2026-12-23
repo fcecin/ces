@@ -46,7 +46,7 @@ struct AuditLimits {
 };
 
 struct AuditCapabilities {
-  bool stage0 = true;
+  bool stage0 = false;  // there are rules to compare an artifact with
   bool llm = false;
   bool vision = false;
 };

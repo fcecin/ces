@@ -8,10 +8,10 @@
 //             reconstructed artifact for Stage-0 and optional Stage-2 LLM
 //             self-preservation review.
 //
-// Zero hard dependency on builtin:think or CES_AGENT: Stage-0 works LLM-free on
-// every server build. Optional LLM capability turns on automatically when
-// enabled in AuditConfig and backed by CES_AGENT ContentMonitor, mounted
-// builtin:think (CES_THINK build), or an injected test hook.
+// It has no rules and no model of its own. The Stage-0 rules and a model come from
+// the CES_AGENT ContentMonitor. A model can also come from a mounted builtin:think
+// (CES_THINK build). With neither, both verbs answer CES_ERROR_DISABLED and cost
+// nothing (canCheck).
 
 #pragma once
 
@@ -96,6 +96,9 @@ class AuditHandler : public CesPlexHandler {
   // Capability introspection derived from compile flags, mounted builtins,
   // and AuditConfig fat-struct settings.
   AuditCapabilities capabilities() const;
+  // True when the server has Stage-0 rules or a model to check a file with. The
+  // agent of the config attaches after the start, so each request asks again.
+  bool canCheck() const;
   AuditRates rates() const;
   AuditLimits limits() const;
   std::string buildCapsJson(const minx::Hash& caller) const;

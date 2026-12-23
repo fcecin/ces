@@ -539,11 +539,10 @@ channel_idle_secs = )" << DEFAULT_RPC_RUDP_CHANNEL_IDLE_SECS << R"(
 )"
 #endif
        << R"(
-# Peer servers
-#
 # Paid opaque-handle Lua decryption audit (mount "/ces/audit/1" = "builtin:audit").
-# Works LLM-free (Stage-0 only); optional LLM activates when enabled and backed
-# by CES_AGENT ContentMonitor or mounted builtin:think (CES_THINK build).
+# It checks a file with the rules and the model of the [agent] moderator (in an
+# --agent build), or with the model of a mounted builtin:think (in a --think build).
+# With neither, the server refuses each audit, and the caller pays nothing.
 # [audit]
 # flat_fee = 1000000
 # byte_fee = 100
@@ -569,6 +568,8 @@ channel_idle_secs = )" << DEFAULT_RPC_RUDP_CHANNEL_IDLE_SECS << R"(
 # block_sha256_on_flag = true
 # policy = ""                     # your rules for the model (the server adds the
 #                                 # answer format); empty = the default rules
+#
+# Peer servers
 #
 # [[peers]]
 # key = "public_key_hex_of_peer_server"
@@ -1935,6 +1936,11 @@ int main(int argc, char* argv[]) {
                   "built without --agent (build with ./build.sh --agent)";
   }
 #endif
+  if (auto* audit = server->auditHandler(); audit && !audit->canCheck()) {
+    LOGWARNING << "audit: builtin:audit refuses each audit, because it has no "
+                  "rules and no model. It needs the [agent] moderator, or "
+                  "builtin:think with a model (see [audit] in ces --config)";
+  }
 
   if (optNoPowEngine) {
     LOGINFO << "ces will not create the PoW engine";

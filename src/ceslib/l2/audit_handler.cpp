@@ -737,10 +737,20 @@ void AuditHandler::reapLocked() {
 
 AuditCapabilities AuditHandler::capabilities() const {
   AuditCapabilities c;
-  c.stage0 = true;
-  c.llm = false;
-  c.vision = false;
   if (!server_) return c;
+  {
+    // An audit_flag_* rule is the hash of a file that an audit flagged. It finds
+    // only copies, so it does not count here.
+    std::lock_guard<std::mutex> lk(mu_);
+    c.stage0 = std::any_of(stage0Rules_.begin(), stage0Rules_.end(),
+                           [](const AuditStage0Rule& r) {
+                             return r.id.rfind("audit_flag_", 0) != 0;
+                           });
+  }
+#ifdef CES_AGENT
+  // The agent always has rules, builtin:eicar at least.
+  if (server_->contentMonitor()) c.stage0 = true;
+#endif
   const auto& acfg = server_->_config().audit;
   if (!acfg.enableLlm) return c;
 
@@ -768,6 +778,16 @@ AuditCapabilities AuditHandler::capabilities() const {
   }
 #endif
   return c;
+}
+
+bool AuditHandler::canCheck() const {
+#ifdef CES_AGENT
+  // The agent has the rules and the releases of the operator. It starts a
+  // moment after the rpc port opens.
+  if (server_->_config().agent.enabled && !server_->contentMonitor()) return false;
+#endif
+  const AuditCapabilities c = capabilities();
+  return c.stage0 || c.llm;
 }
 
 AuditRates AuditHandler::rates() const {
@@ -2219,7 +2239,7 @@ void AuditHandler::serve(std::shared_ptr<minx::RudpStream> stream,
   proto.dispatch = [self](std::shared_ptr<CesPlexRequest> req, ces::Bytes pre) {
     minx::Hash signer = req->bound.boundPubkey.getHash();
     if (req->verb == kVerbAuditCaps) {
-      if (self->stopped_.load()) {
+      if (self->stopped_.load() || !self->canCheck()) {
         req->error(CES_ERROR_DISABLED);
         return;
       }
@@ -2263,7 +2283,7 @@ void AuditHandler::serve(std::shared_ptr<minx::RudpStream> stream,
     req->readBody(scriptLen,
         [self, req, reply, signer, scriptHash](
             std::shared_ptr<ces::Bytes> scriptBytes) {
-          if (self->stopped_.load()) {
+          if (self->stopped_.load() || !self->canCheck()) {
             reply->finish(CES_ERROR_DISABLED);
             return;
           }
@@ -2273,16 +2293,6 @@ void AuditHandler::serve(std::shared_ptr<minx::RudpStream> stream,
             reply->finish(CES_ERROR_BAD_INPUT);
             return;
           }
-
-#ifdef CES_AGENT
-          // The agent has the rules and the releases of the operator. It starts a
-          // moment after the rpc port opens.
-          if (self->server_->_config().agent.enabled &&
-              !self->server_->contentMonitor()) {
-            reply->finish(CES_ERROR_DISABLED);
-            return;
-          }
-#endif
 
           // Reserve concurrency slot and verify not stopped BEFORE charging
           // feeQuery so rejected queue-full / shutdown callers burn nothing.

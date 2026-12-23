@@ -2534,4 +2534,29 @@ BOOST_AUTO_TEST_CASE(ANegativeUnsignedSettingKeepsItsDefault) {
   fs::remove_all(dir, ec);
 }
 
+// builtin:audit with no moderator and no model refuses each audit. ces says so when
+// it starts, and not when the moderator is there.
+BOOST_AUTO_TEST_CASE(AnAuditWithNothingToCheckWithIsInTheLog) {
+  const fs::path dir = makeUniqueTempDir("ces_audit_log");
+  const auto logOf = [&](const std::string& tables) {
+    { std::ofstream((dir / "c.toml").string())
+        << "data_dir = \"" << (dir / "data").string() << "\"\n"
+        << "port = 0\nrpc_port = " << findFreeUdpPortRange(1)
+        << "\nno_pow_engine = true\n"
+        << "[cesplex_mounts]\n\"/ces/audit/1\" = \"builtin:audit\"\n" << tables; }
+    CesProcess server("--config " + (dir / "c.toml").string() + " -l info",
+                      (dir / "ces.log").string());
+    BOOST_CHECK_MESSAGE(server.serves(), server.output());
+    BOOST_CHECK(server.stop());
+    return server.output();
+  };
+  const std::string refuses = "builtin:audit refuses each audit";
+  assertContains(logOf(""), refuses);
+#ifdef CES_AGENT
+  assertNotContains(logOf("[agent]\nenabled = true\n"), refuses);
+#endif
+  boost::system::error_code ec;
+  fs::remove_all(dir, ec);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

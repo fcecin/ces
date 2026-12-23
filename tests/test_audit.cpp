@@ -291,7 +291,10 @@ struct AuditFixture {
   KeyPair bobKey;
   KeyPair hetznerKey;
 
-  explicit AuditFixture(std::function<void(CesConfig&)> customize = nullptr) {
+  // The server refuses each audit when it has no rule and no model. `withRule`
+  // gives it a rule that matches no file.
+  explicit AuditFixture(std::function<void(CesConfig&)> customize = nullptr,
+                        bool withRule = true) {
     blog::init();
     blog::set_level(blog::fatal);
     dir = makeUniqueTempDir("audith");
@@ -322,6 +325,13 @@ struct AuditFixture {
     server->_brr(aliceKey.getPublicKeyAsHash(), 10'000'000'000ULL);
     server->_brr(bobKey.getPublicKeyAsHash(), 10'000'000'000ULL);
     server->_brr(hetznerKey.getPublicKeyAsHash(), 1'000'000'000ULL);
+    if (withRule) {
+      AuditStage0Rule rule;
+      rule.id = "fixture";
+      rule.kind = "mime_flag";
+      rule.pattern = "no such kind";
+      server->auditHandler()->addStage0Rule(rule);
+    }
   }
 
   ~AuditFixture() {
@@ -1222,7 +1232,8 @@ BOOST_AUTO_TEST_CASE(AnAuditNeedsTheAgentOfTheConfig) {
   uint8_t rc = CES_OK;
   fx.runViaWire(fx.bobKey, script, &rc);
   CES_CHECK_RC_EQ(rc, CES_ERROR_DISABLED);
-  BOOST_CHECK_EQUAL(balance(), before);
+  // Not the flat fee of 1000. The connection has its own price, some raw units.
+  BOOST_CHECK_GT(balance(), before - 1000);
 
   agent::ContentMonitor mon(*fx.server);
   fx.server->setContentMonitor(&mon);
@@ -5288,6 +5299,83 @@ BOOST_AUTO_TEST_CASE(ARefusedLongScriptGetsItsCode) {
   std::string caps;
   CES_CHECK_OK(ac.caps(caps));
   ac.disconnect();
+}
+
+// With no moderator, no model and no rule, the server has nothing to check a file
+// with. It sells no "clean" then.
+BOOST_AUTO_TEST_CASE(NoAuditWithNothingToCheckWith) {
+  constexpr int64_t kFee = 500'000;
+  AuditFixture fx(
+      [](CesConfig& cfg) { cfg.feeQuery = cfg.audit.flatFee = kFee; },
+      /*withRule=*/false);
+  fx.putFile(fx.aliceKey, "/p/virus.txt", "a KNOWN_VIRUS in a text");
+  const std::string script = "audit.submit(audit.read('/p/virus.txt'))";
+  const AuditCapabilities none = fx.server->auditHandler()->capabilities();
+  BOOST_CHECK(!none.stage0);
+  BOOST_CHECK(!none.llm);
+
+  const minx::Hash bob = fx.bobKey.getPublicKeyAsHash();
+  const int64_t before = fx.server->auditBalanceSync(bob);
+  CesAuditClient ac;
+  ac.setServerPubkey(fx.server->_serverKeyPair().getPublicKeyAsHash());
+  CES_REQUIRE_OK(ac.connect("localhost", fx.rpcPort, fx.bobKey));
+  std::string caps;
+  CES_CHECK_RC_EQ(ac.caps(caps), CES_ERROR_DISABLED);
+  AuditRunReply rep;
+  CES_CHECK_RC_EQ(ac.run(script, rep), CES_ERROR_DISABLED);
+  ac.disconnect();
+  // The connection has its own price, some raw units.
+  BOOST_CHECK_LT(before - fx.server->auditBalanceSync(bob), kFee);
+
+  // Each request looks again, so a rule that comes later counts.
+  AuditStage0Rule rule;
+  rule.id = "virus";
+  rule.kind = "keyword_flag";
+  rule.pattern = "KNOWN_VIRUS";
+  rule.category = "malware";
+  fx.server->auditHandler()->addStage0Rule(rule);
+  const auto found = fx.runViaWire(fx.bobKey, script);
+  BOOST_CHECK_EQUAL(found.verdict, "flagged");
+  BOOST_CHECK(fx.isQuarantined("/p/virus.txt"));
+}
+
+// A server with a model and no moderator. The mode "stage0" has no rules to compare a
+// file with, so it fails, as the mode "llm" does on a server with no model.
+BOOST_AUTO_TEST_CASE(TheModeStage0NeedsARule) {
+  AuditFixture fx(nullptr, /*withRule=*/false);
+  fx.server->auditHandler()->_testSetLlmFn(
+      [](const AuditLlmRequest& req) -> AuditLlmResult {
+        const std::string text(req.artifact.begin(), req.artifact.end());
+        AuditLlmResult r;
+        r.ok = true;
+        r.score = text.find("BAD") != std::string::npos ? 950 : 10;
+        return r;
+      });
+  fx.putFile(fx.aliceKey, "/p/note.txt", "a harmless text");
+  const auto stage0Fails = [&] {
+    json::object caps = json::parse(fx.capsViaWire(fx.bobKey)).as_object();
+    BOOST_CHECK_EQUAL(caps["caps"].as_object()["stage0"].as_bool(), false);
+    BOOST_CHECK_EQUAL(caps["caps"].as_object()["llm"].as_bool(), true);
+    const auto rep = fx.runViaWire(
+        fx.bobKey, "audit.submit(audit.read('/p/note.txt'), {mode = 'stage0'})");
+    BOOST_CHECK(!rep.ok);
+    BOOST_CHECK(!rep.submitted);
+    BOOST_CHECK_EQUAL(rep.charged, 0u);
+    BOOST_CHECK_EQUAL(rep.error, "stage0 capability not available on this box");
+  };
+  stage0Fails();
+
+  // The server keeps the hash of a file that the model flagged. It finds the copy,
+  // and it is no rule that finds another bad file.
+  const auto stageOf = [&](const std::string& path) {
+    return fx.runViaWire(fx.bobKey, "audit.submit(audit.read('" + path + "'))").stage;
+  };
+  fx.putFile(fx.aliceKey, "/p/bad.txt", "a BAD text");
+  fx.putFile(fx.aliceKey, "/p/copy.txt", "a BAD text");
+  BOOST_CHECK_EQUAL(stageOf("/p/note.txt"), "llm");
+  BOOST_CHECK_EQUAL(stageOf("/p/bad.txt"), "llm");
+  BOOST_CHECK_EQUAL(stageOf("/p/copy.txt"), "stage0");
+  stage0Fails();
 }
 
 BOOST_AUTO_TEST_SUITE_END()

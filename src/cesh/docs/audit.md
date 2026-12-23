@@ -6,8 +6,8 @@ order: 6
 
 A server that mounts `builtin:audit` on `/ces/audit/1` lets callers submit
 hermetic Lua unpacking scripts to reconstruct encrypted or obfuscated public
-files and run them through the server's Stage-0 filter and optional Stage-2
-self-preservation review.
+files and run them through the server's Stage-0 filter, its Stage-2
+self-preservation review, or both.
 
 ```
 cesh audit caps
@@ -23,6 +23,10 @@ cesh audit run --in 'text:...'
   action (`none`, `report`, `quarantine`, `delete`), stage, cache status,
   credits charged, and files acted on. An audit of more than one file gives a
   `report`, and the operator decides what to do with the files.
+
+Stage-0 is the rules of the moderator of the server, and Stage-2 is a model. A
+server that has neither answers `CES_ERROR_DISABLED`. It checked nothing and took
+no fee. Use another server.
 
 ## Opaque-handle DSL
 
@@ -42,7 +46,9 @@ only passes through host transforms:
 
 Portable scripts query `audit.caps()` before requesting `mode = "llm"`. Calling
 `mode = "llm"` on a server built or configured without an LLM backend raises a
-runtime error (`llm capability not available on this box`).
+runtime error (`llm capability not available on this box`). On a server that has
+only a model, `mode = "stage0"` raises
+`stage0 capability not available on this box`.
 
 The model reads text and, when `vision` is true, images. Any other content gives
 the verdict `clean` with the detail `stage0_uninspectable_binary`. Of a text over

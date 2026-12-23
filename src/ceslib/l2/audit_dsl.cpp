@@ -2249,6 +2249,8 @@ int l_submit(lua_State* L) {
                   "invalid submit mode (expected auto, stage0, or llm)";
             } else if (mode == "llm" && !ctx->caps.llm) {
               ctx->pendingErr = "llm capability not available on this box";
+            } else if (mode == "stage0" && !ctx->caps.stage0) {
+              ctx->pendingErr = "stage0 capability not available on this box";
             } else if (in.sources.empty()) {
               ctx->pendingErr = "handle has no source provenance";
             } else if (in.data.empty()) {

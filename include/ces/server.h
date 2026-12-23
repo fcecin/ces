@@ -680,9 +680,10 @@ struct CesConfig {
   AgentConfig agent;
 
   // --- Paid opaque-handle Lua decryption audit (builtin:audit, [audit]) ---
-  // Fat-struct config with all audit knobs. Works LLM-free (Stage-0 only);
-  // optional LLM capability activates when enabled and backed by CES_AGENT,
-  // mounted builtin:think (CES_THINK build), or a test hook.
+  // Fat-struct config with all audit knobs. An audit checks a file with the rules
+  // and the model of the CES_AGENT moderator, or with the model of a mounted
+  // builtin:think (CES_THINK build). With neither, the server refuses each audit
+  // (AuditHandler::canCheck).
   struct AuditConfig {
     uint64_t flatFee = 1'000'000;
     uint64_t byteFee = 100;
