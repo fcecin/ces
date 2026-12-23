@@ -45,7 +45,7 @@ CesThinkClient::~CesThinkClient() = default;
 uint8_t CesThinkClient::connect(const std::string& host, uint16_t rpcPort,
                                 const KeyPair& signerKey) {
   uint8_t rc = impl_->owned.connect(host, rpcPort, kThinkProto, signerKey);
-  if (rc == CES_OK) impl_->chan = impl_->owned.channel();
+  impl_->chan = rc == CES_OK ? impl_->owned.channel() : nullptr;
   return rc;
 }
 

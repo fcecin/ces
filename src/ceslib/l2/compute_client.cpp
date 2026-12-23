@@ -130,7 +130,7 @@ CesComputeClient::~CesComputeClient() = default;
 uint8_t CesComputeClient::connect(const std::string& host, uint16_t rpcPort,
                                   const KeyPair& signerKey) {
   uint8_t rc = impl_->owned.connect(host, rpcPort, kComputeProto, signerKey);
-  if (rc == CES_OK) impl_->chan = impl_->owned.channel();
+  impl_->chan = rc == CES_OK ? impl_->owned.channel() : nullptr;
   return rc;
 }
 

@@ -2856,6 +2856,40 @@ BOOST_AUTO_TEST_CASE(DisconnectFreesTheServerSlot) {
   BOOST_CHECK(serverRudpEmpties(*fx.server));
 }
 
+// A client connects again after a disconnect, and after a connect that failed.
+BOOST_AUTO_TEST_CASE(AClientConnectsAgain) {
+  CesPlexFixture fx({ {"/ces/file/1", "builtin:file"} });
+  const ces::KeyPair signer;
+  fx.server->_brr(signer.getPublicKeyAsHash(), 10'000'000'000);
+  fx.server->_drainLogic();
+  auto done = std::make_shared<std::promise<std::vector<int>>>();
+  auto fut = done->get_future();
+  std::thread([done, signer, port = fx.rpcPort,
+               serverPk = fx.server->_serverKeyPair().getPublicKeyAsHash()] {
+    std::vector<int> codes;
+    {
+      ces::CesFileClient fc;
+      fc.setServerPubkey(serverPk);
+      codes.push_back(fc.connect("localhost", port, signer));
+      fc.disconnect();
+      codes.push_back(fc.connect("localhost", port, signer));
+      if (codes.back() == CES_OK) {
+        ces::CesFileClient::StatInfo info;
+        codes.push_back(fc.stat("/p/none", info));
+        ces::CesPlexClient c;
+        codes.push_back(c.connect("localhost", port, "/ces/none/1", signer));
+        codes.push_back(c.connect("localhost", port, "/ces/file/1", signer));
+      }
+    }
+    done->set_value(codes);
+  }).detach();   // a client that hangs holds this thread for ever
+  BOOST_REQUIRE(fut.wait_for(ces::kTestWaitLimit) == std::future_status::ready);
+  const std::vector<int> got = fut.get();
+  const std::vector<int> want{CES_OK, CES_OK, CES_ERROR_FILE_NOT_FOUND,
+                              CES_ERROR_PROTO_REJECTED, CES_OK};
+  BOOST_CHECK_EQUAL_COLLECTIONS(got.begin(), got.end(), want.begin(), want.end());
+}
+
 // A port where no server listens gives UNREACHABLE.
 BOOST_AUTO_TEST_CASE(NoServerIsUnreachable) {
   uint16_t port = 0;

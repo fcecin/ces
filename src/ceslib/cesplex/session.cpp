@@ -1088,6 +1088,9 @@ public:
 
   uint8_t connect(const std::string& host, uint16_t rpcPort,
                   const std::string& protocol, const KeyPair& signerKey) {
+    stop();   // an earlier connect
+    netIO_.restart();
+    taskIO_.restart();
     boost::system::error_code ec;
     boost::asio::io_context ioc;
     boost::asio::ip::udp::resolver res(ioc);
