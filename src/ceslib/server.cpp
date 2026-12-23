@@ -1849,7 +1849,10 @@ uint16_t CesServer::start(uint16_t serverPort) {
       boost::asio::ip::address_v6::any(), cfg_.rpcPort,
       rpcNetIO_, rpcTaskIO_);
     if (rpcBoundPort_ == 0) {
-      LOGDEBUG << "rpc: failed to open socket on" << VAR(cfg_.rpcPort);
+      LOGERROR << "rpc: cannot open the rpc port. Does another program use it? "
+                  "This server has the ledger only, with no files, no programs "
+                  "and no peer links"
+               << VAL("rpc_port", cfg_.rpcPort);
       // Tear down in reverse construction order: CesPlex holds
       // references into rpcRudp_ and must go first; channelMeter_
       // also references rpcRudp_.

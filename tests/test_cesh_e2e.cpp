@@ -2084,6 +2084,31 @@ BOOST_AUTO_TEST_CASE(ALedgerInUseIsRefused) {
   fs::remove_all(tempDir, ec);
 }
 
+// Another program has the rpc port. The server goes on with the ledger only, and
+// its log has an error at the default level.
+BOOST_AUTO_TEST_CASE(ATakenRpcPortIsAnErrorInTheLog) {
+  const fs::path dir = makeUniqueTempDir("rpc_port_taken");
+  boost::asio::io_context io;
+  boost::asio::ip::udp::socket held(io, boost::asio::ip::udp::v6());
+  held.set_option(boost::asio::ip::v6_only(false));
+  held.bind({boost::asio::ip::address_v6::any(), 0});
+  { std::ofstream((dir / "c.toml").string())
+      << "data_dir = \"" << (dir / "data").string() << "\"\n"
+      << "server_key = \"" << std::string(64, 'c') << "\"\n"
+      << "port = 0\nrpc_port = " << held.local_endpoint().port()
+      << "\nno_pow_engine = true\nfile_store_max_bytes = 1048576\n"
+      << "[cesplex_mounts]\n\"/ces/file/1\" = \"builtin:file\"\n"
+      << "\"/ces/peer/1\" = \"builtin:peer\"\n"; }
+
+  CesProcess server("--config " + (dir / "c.toml").string() + " -l info",
+                    (dir / "ces.log").string());
+  BOOST_REQUIRE_MESSAGE(server.serves(), server.output());
+  assertContains(server.output(), "cannot open the rpc port");
+  BOOST_CHECK(server.stop());
+  boost::system::error_code ec;
+  fs::remove_all(dir, ec);
+}
+
 // A program in a loop reads nothing, so it does not see that its server crashed. It
 // ends with it.
 BOOST_AUTO_TEST_CASE(AProgramInALoopEndsWithAKilledServer) {
