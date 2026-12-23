@@ -4642,4 +4642,39 @@ BOOST_AUTO_TEST_CASE(AnErrorInAStringFunctionNamesTheLineOfTheProgram) {
   cc.disconnect();
 }
 
+// A listener and a connection can be objects with a metatable, on both tiers.
+BOOST_AUTO_TEST_CASE(ObjectsWithMetatablesWorkOnBothTiers) {
+  uploadFile(alice, "/p/room.lua", R"lua(
+local Room = {}
+Room.__index = Room
+function Room.on_data(conn, data)
+  local player = setmetatable({ name = "ana" }, { __index = conn })
+  local db = setmetatable({}, { __index = ces.kv })
+  db:put("last", data, 100000)
+  player:write(player.name .. " said " .. (db:get("last") or "nothing"))
+  player:close()
+end
+ces.conn.set_listener(setmetatable({}, Room))
+ces.run()
+)lua");
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", rpcPort, alice));
+  for (const ServiceTier tier : {ServiceTier::Micro, ServiceTier::Dedicated}) {
+    const std::string name = tier == ServiceTier::Micro ? "roomm" : "roomd";
+    CesComputeClient::ServiceCreateParams p;
+    p.path = name + "@alice";
+    p.codePath = "/p/room.lua";
+    p.initialDeposit = 20'000'000;
+    p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::Manual);
+    p.tier = static_cast<uint8_t>(tier);
+    p.autoStart = true;
+    CesComputeClient::ServiceCreateResult cr;
+    CES_REQUIRE_OK(cc.serviceCreate(p, cr));
+    std::string greeting, recv;
+    CES_REQUIRE_OK(attachByNameExchange(visitor, name + "@alice", "hi", greeting, recv));
+    BOOST_CHECK_EQUAL(recv, "ana said hi");
+  }
+  cc.disconnect();
+}
+
 BOOST_AUTO_TEST_SUITE_END()

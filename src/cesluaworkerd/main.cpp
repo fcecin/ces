@@ -720,7 +720,9 @@ std::string lua_err_str(lua_State* s) {
   return std::string(m, n);
 }
 
-// Raw table lookup that NEVER invokes __index metamethods.
+// Raw table lookup that NEVER invokes __index metamethods. For CES_MANIFEST. The
+// tables that a program gives to a call (a listener, a conn, a store) can be
+// objects with a metatable, so those use lua_getfield, as cesluajitd does.
 void rawget_field(lua_State* L, int idx, const char* key) {
   int absIdx = (idx > 0 || idx <= LUA_REGISTRYINDEX) ? idx : (lua_gettop(L) + idx + 1);
   lua_pushlstring(L, key, std::strlen(key));
@@ -2016,7 +2018,7 @@ int lua_ces_server_info(lua_State* L) {
 // ---------------------------------------------------------------------------
 
 uint32_t bucket_self_id(lua_State* L, int idx) {
-  rawget_field(L, idx, "id");
+  lua_getfield(L, idx, "id");
   uint32_t id = static_cast<uint32_t>(lua_tonumber(L, -1));
   lua_pop(L, 1);
   return id;
@@ -2317,7 +2319,7 @@ int lua_ces_file_resize(lua_State* L) {
 
 bool store_path_arg(lua_State* L, std::string& out) {
   if (lua_type(L, 1) != LUA_TTABLE) return false;
-  rawget_field(L, 1, "path");
+  lua_getfield(L, 1, "path");
   size_t n = 0;
   const char* p = (lua_type(L, -1) == LUA_TSTRING) ? lua_tolstring(L, -1, &n) : nullptr;
   if (!p || n == 0) { lua_pop(L, 1); return false; }
@@ -2790,11 +2792,11 @@ int lua_ces_conn_write(lua_State* L) {
   if (!lua_istable(L, 1)) {
     lua_pushnil(L); lua_pushstring(L, "expected conn table"); return 2;
   }
-  rawget_field(L, 1, "closed");
+  lua_getfield(L, 1, "closed");
   bool closed = lua_toboolean(L, -1) != 0;
   lua_pop(L, 1);
   if (closed) { lua_pushnil(L); lua_pushstring(L, "closed"); return 2; }
-  rawget_field(L, 1, "__sid");
+  lua_getfield(L, 1, "__sid");
   if (!lua_isnumber(L, -1)) {
     lua_pop(L, 1);
     lua_pushnil(L); lua_pushstring(L, "missing routing id"); return 2;
@@ -2828,11 +2830,11 @@ int lua_ces_conn_close(lua_State* L) {
   if (!lua_istable(L, 1)) {
     lua_pushnil(L); lua_pushstring(L, "expected conn table"); return 2;
   }
-  rawget_field(L, 1, "closed");
+  lua_getfield(L, 1, "closed");
   bool already = lua_toboolean(L, -1) != 0;
   lua_pop(L, 1);
   if (already) { lua_pushboolean(L, 1); return 1; }
-  rawget_field(L, 1, "__sid");
+  lua_getfield(L, 1, "__sid");
   uint64_t id = static_cast<uint64_t>(lua_tonumber(L, -1));
   lua_pop(L, 1);
   // This frame passes the TX cap, so it never goes out for a table that the
@@ -2871,7 +2873,7 @@ int lua_ces_conn_set_listener(lua_State* L) {
   }
   size_t helloLen = 0;
   const char* hello = nullptr;
-  rawget_field(L, 1, "hello");
+  lua_getfield(L, 1, "hello");
   if (lua_type(L, -1) == LUA_TSTRING) hello = lua_tolstring(L, -1, &helloLen);
   if (helloLen > 65535) helloLen = 65535;
   iso->worker->enqueue_frame(iso->inst_id, TAG_LISTEN_ON, 0,
@@ -2927,14 +2929,14 @@ int setup_handler_co(Isolate* iso, lua_State* mainL, lua_State* co, const Frame&
 
   if (f.tag == TAG_CONN_OPENED) {
     make_and_register_conn(iso, mainL, id, f.body.data() + 8);
-    rawget_field(mainL, -2, cbname);
+    lua_getfield(mainL, -2, cbname);
     if (!lua_isfunction(mainL, -1)) { lua_pop(mainL, 3); return -1; }
     lua_xmove(mainL, co, 1);
     lua_xmove(mainL, co, 1);
     lua_pop(mainL, 1);
     return 1;
   }
-  rawget_field(mainL, -1, cbname);
+  lua_getfield(mainL, -1, cbname);
   bool hasCb = lua_isfunction(mainL, -1);
   push_conn_table(mainL, id);
   if (lua_isnil(mainL, -1)) { lua_pop(mainL, 3); return -1; }
