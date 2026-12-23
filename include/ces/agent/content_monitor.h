@@ -305,6 +305,9 @@ class ContentMonitor {
   bool noteRefusal(const ThinkCallResult& tr);
   // One call of the model for the scan that runs now.
   ThinkCallResult askModel(const boost::json::object& req);
+  // The output limit of a model call. A model that reasons takes its thoughts
+  // from the same limit, before the answer.
+  uint32_t outputLimit(uint32_t answerTokens) const;
   // A file that waits for its turn is no news, so this logs only the other errors.
   void logModelError(const std::string& msg);
   ScanRecord finishScan(ScanRecord rec);

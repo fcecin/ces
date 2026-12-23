@@ -862,11 +862,18 @@ bool ContentMonitor::noteRefusal(const ThinkCallResult& tr) {
   return true;
 }
 
+uint32_t ContentMonitor::outputLimit(uint32_t answerTokens) const {
+  const bool thinks = cfg_.reasoning || (!cfg_.reasoningEffort.empty() &&
+                                         cfg_.reasoningEffort != "none");
+  return thinks ? std::max(answerTokens, DEFAULT_THINK_MAX_OUT_TOKENS)
+                : answerTokens;
+}
+
 ThinkCallResult ContentMonitor::askModel(const json::object& req) {
   ThinkCallResult tr;
   if (modelAllowed_) {
     // Data Plane invariant: ZERO tools, small bounded output.
-    tr = backend_->think(json::serialize(req), /*maxOut=*/256);
+    tr = backend_->think(json::serialize(req), outputLimit(256));
     scanTokens_ += tr.promptTokens + tr.outputTokens;
     std::lock_guard<std::mutex> lk(mu_);
     ++llmCallsCount_;
@@ -2318,7 +2325,7 @@ json::object ContentMonitor::handleChat(const std::string& userMessage) {
     req["messages"] = messages;
     req["tools"] = tools;
     req["tool_choice"] = "auto";
-    ThinkCallResult tr = backend_->think(json::serialize(req), /*maxOut=*/1024);
+    ThinkCallResult tr = backend_->think(json::serialize(req), outputLimit(1024));
     {
       std::lock_guard<std::mutex> lk(mu_);
       ++llmCallsCount_;

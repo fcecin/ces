@@ -2300,6 +2300,51 @@ BOOST_AUTO_TEST_CASE(AKvStoreIsNotAnExecutable) {
   BOOST_CHECK_EQUAL(flat.decision, Stage0Result::kFlag);
 }
 
+// A model that reasons takes its thoughts from the output limit.
+BOOST_AUTO_TEST_CASE(AModelThatReasonsHasRoomForItsVerdict) {
+  using namespace ces::agent;
+  struct Fake : AgentBackend {
+    uint32_t seen = 0;
+    const std::string body = "a harmless text";
+    ThinkCallResult think(const std::string&, uint32_t maxOut) override {
+      seen = maxOut;
+      ThinkCallResult r;
+      r.ok = true;
+      r.content = R"({"score":10,"category":"clean","reason":"ok"})";
+      return r;
+    }
+    bool hasBackend() const override { return true; }
+    std::string serverName() const override { return "unit.test"; }
+    std::string modelName() const override { return "mock"; }
+    std::string baseUrl() const override { return ""; }
+    bool fileList(const std::vector<std::string>&, bool,
+                  std::vector<AdminFileInfo>& out) override {
+      out.clear();
+      return true;
+    }
+    bool fileRead(const std::string&, uint64_t, ces::Bytes& out,
+                  uint64_t& total, std::string& sha, uint8_t& type) override {
+      out.assign(body.begin(), body.end());
+      total = body.size();
+      sha = "sha_reason";
+      type = 0;
+      return true;
+    }
+    bool fileQuarantine(const std::string&, const std::string&,
+                        const std::string&) override { return true; }
+    bool fileDelete(const std::string&) override { return true; }
+  };
+  for (const bool reasoning : {false, true}) {
+    Fake bk;
+    ContentMonitorConfig cfg;
+    cfg.reasoning = reasoning;
+    ContentMonitor mon(cfg, bk);
+    mon._testSetTools(ToolCapabilities{});
+    BOOST_CHECK_EQUAL(mon.scanFileNow("/p/a.txt").actionTaken, "pass");
+    BOOST_CHECK_EQUAL(bk.seen, reasoning ? 8192u : 256u);
+  }
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 #ifdef CES_AGENT
