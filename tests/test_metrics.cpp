@@ -120,14 +120,24 @@ BOOST_AUTO_TEST_CASE(L1cpuRecordsStrandBusyTime) {
 }
 
 BOOST_AUTO_TEST_CASE(StoreOccupancyReflectsConfiguredCap) {
-  // Account/asset bp is computed on the metrics tick from store sizes.
-  // After one tick they must be populated and within range.
+  // Account/asset bp is the size of the store in 1/10000 of its cap. The cap is
+  // 100000 here, so 10 entries are 1 bp.
+  for (uint8_t i = 1; i <= 50; ++i) {
+    minx::Hash key{};
+    key.fill(i);
+    server->_brr(key, 1'000'000);
+  }
+  minx::Hash first{};
+  std::fill_n(first.begin(), 24, uint8_t{0x42});
+  CES_REQUIRE_OK(client->createAssetRange(first, 50, /*days=*/1));
+
   server->runMetricsTickOnce();
-  // The store-size sample is hopped onto logicStrand_ from inside
-  // runMetricsTickOnce — give it a beat to land.
-  std::this_thread::sleep_for(std::chrono::milliseconds(100));
-  BOOST_CHECK_LE(server->getL1memacBp(), 10000);
-  BOOST_CHECK_LE(server->getL1memasBp(), 10000);
+  server->_drainLogic();   // the tick reads the stores on the ledger strand
+  const auto stats = server->_adminStats();
+  BOOST_CHECK_GE(stats.accounts, 50u);
+  BOOST_CHECK_GE(stats.assets, 50u);
+  BOOST_CHECK_EQUAL(server->getL1memacBp(), stats.accounts * 10000 / 100000);
+  BOOST_CHECK_EQUAL(server->getL1memasBp(), stats.assets * 10000 / 100000);
 }
 
 BOOST_AUTO_TEST_CASE(FeeMultiplierPinnedWhenDiscountDisabled) {
@@ -211,8 +221,7 @@ BOOST_AUTO_TEST_CASE(AccountRentMultIsSafeWhenMaxAccIsZero) {
   auto cfg = makeDiscountConfig(dir, /*maxAcc=*/0, /*maxAsset=*/100);
   ces::CesServer srv(cfg);
   srv.start(0);
-  srv.runMetricsTickOnce();
-  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  srv.runMetricsTickOnce();   // the multipliers are set when it returns
   BOOST_CHECK_GE(srv.getFeeMult(ces::FeeKind::AccountRent), 1);
   BOOST_CHECK_LE(srv.getFeeMult(ces::FeeKind::AccountRent), 10000);
   srv.stop();
@@ -224,8 +233,7 @@ BOOST_AUTO_TEST_CASE(AssetRentMultIsSafeWhenMaxAssetIsZero) {
   auto cfg = makeDiscountConfig(dir, /*maxAcc=*/100, /*maxAsset=*/0);
   ces::CesServer srv(cfg);
   srv.start(0);
-  srv.runMetricsTickOnce();
-  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  srv.runMetricsTickOnce();   // the multipliers are set when it returns
   BOOST_CHECK_GE(srv.getFeeMult(ces::FeeKind::AssetRent), 1);
   BOOST_CHECK_LE(srv.getFeeMult(ces::FeeKind::AssetRent), 10000);
   srv.stop();

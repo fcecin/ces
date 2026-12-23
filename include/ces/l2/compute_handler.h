@@ -372,6 +372,9 @@ public:
   void testSetWorkerStatsTimeout(std::chrono::microseconds t) {
     workerStatsTimeoutUs_ = static_cast<uint64_t>(t.count());
   }
+  // The pause between two looks of a program at its watched panel, in ms (0 = its own).
+  // The next watch frame carries it. Any thread.
+  void testSetPanelCheckMs(uint32_t ms) { panelCheckMs_.store(ms); }
 
   // Count of child instances that terminated by a signal (a crash, e.g. SIGSEGV
   // on a bad shutdown). Surfaced in the supervisor WARNING; lets a test assert
@@ -431,6 +434,7 @@ public:
   uint64_t watchdogFromUs_ = 0;
   uint64_t workerStatsTimeoutUs_ = 10'000'000;
   std::atomic<uint64_t> workerReports_{0};
+  std::atomic<uint32_t> panelCheckMs_{0};   // testSetPanelCheckMs
   uint32_t workerReportMs_ = 500;
   uint32_t slowStartMs_ = 5000;
   std::chrono::milliseconds idleCheckEvery_{1000};

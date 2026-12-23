@@ -85,11 +85,9 @@ struct LogLevelGuard {
 };
 
 bool pollLinked(CesServer* s, const minx::Hash& k, bool want) {
-  for (int i = 0; i < 150; ++i) {
-    if (s->peerHandler() && s->peerHandler()->isLinked(k) == want) return true;
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-  }
-  return s->peerHandler() && s->peerHandler()->isLinked(k) == want;
+  return waitUntil([&] {
+    return s->peerHandler() && s->peerHandler()->isLinked(k) == want;
+  });
 }
 
 } // namespace
@@ -136,6 +134,9 @@ BOOST_AUTO_TEST_CASE(TwentyServerNetworkFuzz) {
     cfg.computePortCount = 0;
     cfg.cesComputeChildBinary = childBin;
     cfg.cesComputeWorkDir = (n.dir / "cescompute").string();
+    // Each LAUNCH forks this process, and a fork copies its page tables. With the
+    // default, the receive rings of 20 servers are more than 1 GB.
+    cfg.recvBuffersSize = 1024;
 
     n.server = std::make_unique<CesServer>(cfg);
     uint16_t mainPort = n.server->start(0);
@@ -339,6 +340,7 @@ BOOST_AUTO_TEST_CASE(TwentyServerNetworkFuzz) {
       // LEDGER_VERIFY: the probe's balance on this node matches the oracle,
       // independent of the same identity's balance on every other node.
       const int p = pick(kNumProbes);
+      n.server->_drainLogic();   // _brr of an earlier round only posted its credit
       int64_t bal = 0; uint32_t nonce = 0; uint64_t lastAmt = 0; uint32_t lastTime = 0;
       HashPrefix dest{};
       n.server->unsignedQueryAccount(

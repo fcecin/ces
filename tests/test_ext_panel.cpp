@@ -65,7 +65,7 @@ ces.extension_admin{
 
 -- Spontaneous state: nothing pushes explicitly; the host's change-detect tick
 -- must notice the frame changing and push to watchers on its own.
-ces.every(300, function()
+ces.every(20, function()
   app.model.ticks = app.model.ticks + 1
 end)
 
@@ -127,14 +127,11 @@ void startPanelNode(ExtNode& n, int idx, const std::string& name,
 
 // Poll the panel render until the extension has registered (the request itself
 // is the registration barrier: it fails until TAG_EXT_REGISTER lands).
-bool waitPanel(CesServer* s, const std::string& name, std::string& frame,
-               int tries = 200) {
-  for (int i = 0; i < tries; i++) {
+bool waitPanel(CesServer* s, const std::string& name, std::string& frame) {
+  return waitUntil([&] {
     frame.clear();
-    if (extensionPanel(s, name, frame)) return true;
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-  }
-  return false;
+    return extensionPanel(s, name, frame);
+  });
 }
 
 // ---- minimal WebSocket client (RFC 6455) over a blocking boost socket ------
@@ -304,7 +301,7 @@ BOOST_AUTO_TEST_CASE(PanelRenderEventAndErrors) {
   waitUntil([&] {
     conf = extensionConfigGet(n.server.get(), "paneltest");
     return conf.find("pace = 777") != std::string::npos;
-  }, kTestWaitLimit, std::chrono::milliseconds(100));
+  });
   BOOST_TEST(conf.find("pace = 777") != std::string::npos);
 
   stopExt(n);
@@ -318,6 +315,9 @@ BOOST_AUTO_TEST_CASE(WebSocketPanelPush) {
   boost::asio::io_context webIO;
   auto guard = boost::asio::make_work_guard(webIO);
   ces::WebAdmin web(webIO, *n.server);
+  // Short pauses for the two ticks that this case waits for.
+  web._testSetStatusEvery(std::chrono::milliseconds(50));
+  n.server->computeHandler()->testSetPanelCheckMs(20);
   BOOST_REQUIRE(web.listen("127.0.0.1", 0));
   std::thread webThread([&] { webIO.run(); });
   uint16_t port = web.boundPort();
@@ -361,7 +361,7 @@ BOOST_AUTO_TEST_CASE(WebSocketPanelPush) {
   std::string after;
   BOOST_REQUIRE(wsWaitFor(sock, "\"label\":\"count\",\"value\":1", after));
 
-  // The 2s status heartbeat rides the same socket.
+  // The status heartbeat rides the same socket.
   std::string status;
   BOOST_REQUIRE(wsWaitFor(sock, "\"type\":\"status\"", status));
 
@@ -383,7 +383,7 @@ BOOST_AUTO_TEST_CASE(NoPanelIsCleanlyUnavailable) {
   const bool up = waitUntil([&] {
     kv.clear();
     return extensionStatus(n.server.get(), "nopanel", kv);
-  }, kTestWaitLimit, std::chrono::milliseconds(100));
+  });
   BOOST_REQUIRE_MESSAGE(up, "extension never registered");
 
   // ...then the panel lane reports unavailable (no toast, no frame).
@@ -411,24 +411,26 @@ BOOST_AUTO_TEST_CASE(ShippedExtensionPanelsRender) {
                           std::string(name) + ": panel never became available");
     BOOST_TEST_MESSAGE(std::string(name) + " frame: " + frame.substr(0, 120));
     BOOST_TEST(frame.find("\"type\":\"render\"") != std::string::npos);
+    stopExt(n);
   }
 }
 
 // A callback of ces.extension_admin gets "busy" from a client that a task
-// uses. The task waits in paid calls that take 3 s each.
+// uses. The task waits in a paid call that stays open until the case ends.
 BOOST_AUTO_TEST_CASE(ACallbackDoesNotShareAClientWithATask) {
   const std::string src = R"LUA(
     local cc
-    function on_l2call() ces.sleep(3000) return "late" end
+    function on_l2call() ces.chan():recv(600000) return "late" end
     ces.spawn(function()
       local addr = "127.0.0.1:" .. ces.server_info().rpc_port
       local c, mine
-      repeat                                  -- until the program key has credit
-        ces.sleep(50)
+      while true do                           -- until the program key has credit
         c = ces.compute_client(addr)
         mine = c and c:instances("/s/shared.lua")
-        if c and not mine then c:close() end
-      until mine and mine[1]
+        if mine and mine[1] then break end
+        if c then c:close() end
+        ces.sleep(5)
+      end
       cc = c
       while true do cc:call(mine[1].pid, 0, "x") ces.sleep(20) end
     end)
@@ -454,7 +456,7 @@ BOOST_AUTO_TEST_CASE(ACallbackDoesNotShareAClientWithATask) {
     if (!extensionStatus(n.server.get(), "shared", kv) || kv.empty()) return false;
     r = kv[0].second;
     return r == "nil:busy";
-  }, std::chrono::seconds(15), std::chrono::milliseconds(100));
+  });
   BOOST_CHECK_MESSAGE(busy, "status got " << r);
   stopExt(n);
 }
@@ -499,7 +501,7 @@ BOOST_AUTO_TEST_CASE(TheDiscoveryFormKeepsTheMiningOff) {
   BOOST_REQUIRE(waitUntil([&] {
     conf = extensionConfigGet(n.server.get(), "discovery");
     return conf.find("sample_k = 32") != std::string::npos;
-  }, kTestWaitLimit, std::chrono::milliseconds(100)));
+  }));
   BOOST_CHECK_MESSAGE(conf.find("min_peer_target = 0") != std::string::npos, conf);
   BOOST_CHECK_EQUAL(n.server->_peerTarget(), 0u);
   stopExt(n);

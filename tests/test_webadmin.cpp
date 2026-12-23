@@ -285,10 +285,12 @@ BOOST_AUTO_TEST_CASE(HelloUtf8CodepointSafe) {
 }
 
 BOOST_AUTO_TEST_CASE(LogTailCapturesActivity) {
-  // An action that logs at INFO ("hello banner set via admin" in server.cpp).
+  // The ring has the lines of the earlier cases too. Look at the new ones only.
+  const long long seen = jnum(httpReq(port, "GET", "/api/logs?since=0").body, "hi");
+  // An action that logs at INFO ("hello banner set via admin" in server.cpp). The sink is
+  // synchronous, so the line is in the ring before the answer goes out.
   httpReq(port, "POST", "/api/hello_save", form({{"text", "logtest banner"}}));
-  std::this_thread::sleep_for(std::chrono::milliseconds(60));
-  auto r = httpReq(port, "GET", "/api/logs?since=0");
+  auto r = httpReq(port, "GET", "/api/logs?since=" + std::to_string(seen));
   BOOST_CHECK_EQUAL(r.status, 200);
   BOOST_CHECK(has(r.body, "\"hi\":"));
   BOOST_CHECK(has(r.body, "\"lines\":"));
@@ -707,11 +709,24 @@ BOOST_AUTO_TEST_CASE(TheLogSaysHowASnapshotEnded) {
     if (!fs::exists(dir / name.str()))
       fs::create_directories(dir / name.str() / "busy");
   }
+  const long long seen = jnum(httpReq(port, "GET", "/api/logs?since=0").body, "hi");
   BOOST_CHECK(has(httpReq(port, "POST", "/api/snapshot", "").body, "Snapshot started"));
+  // The tables of all the lines with `what`. The processes can end in different ticks,
+  // and then there is more than one line.
+  const auto tables = [](const std::string& log, const std::string& what) {
+    const std::string field = " tables=";
+    long long sum = 0;
+    for (size_t at = log.find(what); at != std::string::npos; at = log.find(what, at + 1)) {
+      const size_t n = log.find(field, at);
+      if (n != std::string::npos) sum += std::atoll(log.c_str() + n + field.size());
+    }
+    return sum;
+  };
   BOOST_CHECK(waitUntil([&] {
-    const std::string log = httpReq(port, "GET", "/api/logs?since=0").body;
-    return has(log, "snapshot failed") && has(log, "tables=1 ") &&
-           has(log, "snapshot written") && has(log, "tables=3 ");
+    server->runMetricsTickOnce();   // a tick logs the snapshots that ended
+    const std::string log =
+      httpReq(port, "GET", "/api/logs?since=" + std::to_string(seen)).body;
+    return tables(log, "snapshot failed") == 1 && tables(log, "snapshot written") == 3;
   }));
 }
 

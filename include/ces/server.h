@@ -1212,6 +1212,11 @@ public:
   int _queryPoW(uint64_t time, const minx::Hash& solution) {
     return minx_->queryPoW(time, solution);
   }
+  // Test hook: put the PoW spend window where a boot at `epochSecs` puts it. Returns
+  // the first second that it covers.
+  uint64_t _testSpendWindowAt(uint64_t epochSecs) {
+    return minx_->updatePoWSpendCache(epochSecs);
+  }
 
   // Test hook: fire a scheduled (cron) VM run synchronously — build a
   // ScheduledRun, post it onto logicStrand_, and block until it completes.

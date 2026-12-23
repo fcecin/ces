@@ -226,6 +226,9 @@ bool dispatch_ext_frame(lua_State* L, Frame f) {
       g_ext_ui_last_hash = 0;
       g_ext_ui_next_check_us = 0;
     }
+    // Only a test sends the pause between two looks: [u32 ms] after the first byte.
+    if (f.body.size() >= 1 + sizeof(uint32_t))
+      g_ext_ui_check_us = uint64_t{get_u32(f.body.data() + 1)} * 1000;
     g_ext_ui_watch = on;
     return true;
   }
@@ -756,8 +759,8 @@ int lua_ces_run(lua_State* L) {
     if (!workPending && g_ext_ui_watch && g_ext_panel_ref != LUA_NOREF) {
       // The change-detect tick needs the loop to wake at its cadence even when
       // the program has no timers of its own (next_timer_timeout_ms may be -1).
-      constexpr int kUiMs = static_cast<int>(kExtUiCheckIntervalUs / 1000);
-      if (pollMs < 0 || pollMs > kUiMs) pollMs = kUiMs;
+      const int uiMs = static_cast<int>(g_ext_ui_check_us / 1000);
+      if (pollMs < 0 || pollMs > uiMs) pollMs = uiMs;
     }
     int pr = ::poll(pfds, nfds, pollMs);
     if (pr < 0) {

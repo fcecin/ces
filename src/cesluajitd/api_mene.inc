@@ -177,7 +177,7 @@ std::string mene_panel_render(lua_State* L, int panelRef) {
 bool     g_ext_ui_watch = false;
 uint64_t g_ext_ui_last_hash = 0;
 uint64_t g_ext_ui_next_check_us = 0;
-constexpr uint64_t kExtUiCheckIntervalUs = 500 * 1000;
+uint64_t g_ext_ui_check_us = 500 * 1000;       // a test can send another one
 constexpr size_t   kExtUiMaxFrame = 1 << 20;   // sanity cap on a pushed frame
 
 uint64_t mene_frame_hash(const char* p, size_t n) {
@@ -213,7 +213,7 @@ void mene_ui_tick(lua_State* L, int panelRef) {
   if (!g_ext_ui_watch || panelRef == LUA_NOREF) return;
   uint64_t now = timer_now_us();
   if (now < g_ext_ui_next_check_us) return;
-  g_ext_ui_next_check_us = now + kExtUiCheckIntervalUs;
+  g_ext_ui_next_check_us = now + g_ext_ui_check_us;
   std::string frame = mene_panel_render(L, panelRef);
   if (frame.empty() || frame.size() > kExtUiMaxFrame) return;
   uint64_t h = mene_frame_hash(frame.data(), frame.size());

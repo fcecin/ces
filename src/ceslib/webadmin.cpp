@@ -2235,7 +2235,7 @@ void WebAdmin::armStatusTimer() {
   std::lock_guard<std::mutex> lk(wsMu_);
   if (stopping_ || statusTimer_) return;
   statusTimer_ = std::make_unique<boost::asio::steady_timer>(io_);
-  statusTimer_->expires_after(std::chrono::seconds(1));
+  statusTimer_->expires_after(statusEvery_);
   statusTimer_->async_wait([this, wAlive](boost::system::error_code ec) {
     auto al = wAlive.lock();
     if (!al || !al->load(std::memory_order_acquire)) return;

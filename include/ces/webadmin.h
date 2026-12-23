@@ -27,6 +27,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -167,6 +168,9 @@ public:
   // listening.
   uint16_t boundPort() const { return boundPort_; }
 
+  // Test hook: the pause between two status pushes. Set it before a client connects.
+  void _testSetStatusEvery(std::chrono::milliseconds every) { statusEvery_ = every; }
+
   // ---- WebSocket push lane (sessions call these on the io thread) ----
   void wsRegister(const std::shared_ptr<WebAdminSession>& s);
   void wsUnregister(WebAdminSession* s);
@@ -209,6 +213,7 @@ private:
   std::map<WebAdminSession*, std::weak_ptr<WebAdminSession>> wsSessions_;
   std::map<std::string, int> wsWatch_;   // ext -> subscriber count
   std::unique_ptr<boost::asio::steady_timer> statusTimer_;
+  std::chrono::milliseconds statusEvery_{1000};
   bool stopping_ = false;
   std::atomic<bool> started_{false};
   std::shared_ptr<std::atomic<bool>> alive_ =

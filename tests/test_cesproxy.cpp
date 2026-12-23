@@ -10,10 +10,11 @@
 
 #include <ces/cesproxy.h>
 #include <ces/buffer.h>
-#include <ces/l2/ledger_txn.h>
 
 #include <boost/asio.hpp>
 #include <boost/endian/conversion.hpp>
+
+#include <poll.h>
 
 namespace asio = boost::asio;
 using tcp = asio::ip::tcp;
@@ -85,7 +86,16 @@ public:
     sock_.close(ec);
   }
 
-  bool isOpen() const { return sock_.is_open(); }
+  // True when the proxy closes this connection and sends nothing before that.
+  bool closedByProxy() {
+    pollfd p{sock_.native_handle(), POLLIN, 0};
+    const auto limit = std::chrono::milliseconds(kTestWaitLimit).count();
+    if (::poll(&p, 1, static_cast<int>(limit)) <= 0) return false;
+    uint8_t byte = 0;
+    boost::system::error_code ec;
+    sock_.read_some(asio::buffer(&byte, 1), ec);
+    return static_cast<bool>(ec);
+  }
 
 private:
   tcp::socket sock_;
@@ -164,16 +174,12 @@ struct ProxyFixture {
     proxyPort = proxy->port();
     BOOST_REQUIRE(proxyPort > 0);
 
-    // Wait for proxy to handshake with upstream
-    for (int i = 0; i < 50; ++i) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(100));
-      if (proxy->hasCachedInfo() && proxy->readyChannelCount() > 0)
-        break;
-    }
-    BOOST_REQUIRE_MESSAGE(proxy->hasCachedInfo(),
-                          "Proxy failed to get INFO from server");
-    BOOST_REQUIRE_MESSAGE(proxy->readyChannelCount() > 0,
-                          "Proxy has no ready channels");
+    // Wait for the ticket of each channel, so no handshake is on the way after this.
+    const bool ready = waitUntil([&] {
+      return proxy->readyChannelCount() == proxyCfg.numChannels &&
+             proxy->hasCachedInfo();
+    });
+    BOOST_REQUIRE_MESSAGE(ready, "Proxy failed to get its tickets from the server");
   }
 
   ~ProxyFixture() {
@@ -325,10 +331,9 @@ BOOST_AUTO_TEST_CASE(BadSignatureDropped) {
   ces::Bytes payload(cesBytes.begin(), cesBytes.end());
   client.sendMessage(0xFFFF, info.gpassword, payload);
 
-  // The proxy should drop this and close the connection
-  auto resp = client.recvMsg(2000);
-  // Either empty (timeout/closed) or connection was closed
-  BOOST_CHECK(resp.empty() || !client.isOpen());
+  // The proxy drops this and closes the connection. A proxy that forwards it does not:
+  // the server gives no answer to a bad signature.
+  BOOST_CHECK(client.closedByProxy());
 
   client.close();
 }
@@ -354,8 +359,7 @@ BOOST_AUTO_TEST_CASE(UnknownOpcodeDropped) {
 
   client.sendMessage(0x2222, info.gpassword, payload);
 
-  auto resp = client.recvMsg(2000);
-  BOOST_CHECK(resp.empty() || !client.isOpen());
+  BOOST_CHECK(client.closedByProxy());
 
   client.close();
 }
@@ -483,8 +487,7 @@ BOOST_AUTO_TEST_CASE(TruncatedMessageDropped) {
 
   client.sendMessage(0xB001, info.gpassword, payload);
 
-  auto resp = client.recvMsg(2000);
-  BOOST_CHECK(resp.empty() || !client.isOpen());
+  BOOST_CHECK(client.closedByProxy());
 
   client.close();
 }
@@ -506,8 +509,7 @@ BOOST_AUTO_TEST_CASE(EmptyPayloadDropped) {
   ces::Bytes emptyPayload;
   client.sendMessage(0xC001, info.gpassword, emptyPayload);
 
-  auto resp = client.recvMsg(2000);
-  BOOST_CHECK(resp.empty() || !client.isOpen());
+  BOOST_CHECK(client.closedByProxy());
 
   client.close();
 }
@@ -701,8 +703,24 @@ BOOST_AUTO_TEST_CASE(SignedGossipThroughProxy) {
   client.close();
 }
 
-// A slow server gets more than one copy of a request, does the first one and
-// refuses the others. The client must not call the payment refused.
+// A client that loses the next `lose` answers to its transfers on the way.
+struct LossyClient : CesClient {
+  using CesClient::CesClient;
+  std::atomic<int> lose{0};
+  void incomingMessage(const minx::SockAddr& addr,
+                       const minx::MinxMessage& msg) override {
+    if (lose > 0 && !msg.data.empty() &&
+        static_cast<uint8_t>(msg.data[0]) == ces::CES_TRANSFER_RESULT) {
+      --lose;
+      return;
+    }
+    CesClient::incomingMessage(addr, msg);
+  }
+};
+
+// The server does the first copy of a payment, and its answer comes too late for the
+// client. So the client sends a second copy, and the server refuses it. The client must
+// not call the payment refused.
 BOOST_AUTO_TEST_CASE(ALaterCopyDoesNotMakeAPaymentLookRefused) {
   const KeyPair shop;
   const minx::Hash to = shop.getPublicKeyAsHash();
@@ -710,37 +728,27 @@ BOOST_AUTO_TEST_CASE(ALaterCopyDoesNotMakeAPaymentLookRefused) {
   server->_drainLogic();
   const int64_t before = server->_l2ProgramAccountBalanceSync(to);
 
-  CesClient client(tcp::endpoint(asio::ip::make_address("127.0.0.1"), proxyPort),
-                   /*useDataset=*/false);
+  LossyClient client(tcp::endpoint(asio::ip::make_address("127.0.0.1"), proxyPort),
+                     /*useDataset=*/false);
   BOOST_REQUIRE(client.start(0));
   client.setKey(fundedKey);
-  client.setRetryIntervalMs(300);
+  client.setTries(500);   // a slow machine must not use them up
+  client.setRetryIntervalMs(20);
   BOOST_REQUIRE(client.connect());
 
-  // The client asks for its nonce first. When the server has answered that, stop
-  // the ledger for 700 ms, so that three copies of the request wait there.
-  auto whileSlow = [&](auto request) {
-    const uint64_t answers = server->getTxCount();
-    std::thread pause([&] {
-      while (server->getTxCount() == answers) std::this_thread::yield();
-      server->_l2Transact([](LedgerTxn&) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(700));
-      });
-    });
-    const uint8_t rc = request();
-    pause.join();
-    return rc;
-  };
-
   int64_t left = 0;
-  const uint8_t rc = whileSlow([&] { return client.transfer(to, 5000, left); });
+  client.lose = 1;
+  const uint8_t rc = client.transfer(to, 5000, left);
+  BOOST_CHECK_EQUAL(client.lose.load(), 0);
   BOOST_CHECK_MESSAGE(rc == CES_OK || rc == CES_ERROR_TIMEOUT, errorString(rc));
   server->_drainLogic();
   BOOST_CHECK_EQUAL(server->_l2ProgramAccountBalanceSync(to), before + 5000);
 
   // A real refusal keeps its code, also when later copies went out.
-  CES_CHECK_RC_EQ(whileSlow([&] { return client.transfer(to, 90'000'000'000, left); }),
+  client.lose = 1;
+  CES_CHECK_RC_EQ(client.transfer(to, 90'000'000'000, left),
                   CES_ERROR_INSUFFICIENT_BALANCE);
+  BOOST_CHECK_EQUAL(client.lose.load(), 0);
   client.stop();
 }
 

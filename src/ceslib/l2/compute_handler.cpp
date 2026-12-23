@@ -5775,8 +5775,9 @@ void ComputeHandler::extPanelWatch(uint64_t pid, bool on) {
   boost::asio::post(ex, [this, pid, on]() {
     auto it = instances_.find(pid);
     if (it == instances_.end() || !it->second->isExtension) return;
-    uint8_t b = on ? 1 : 0;
-    enqueueOutbound(it->second, makeFrame(kIpcTagExtUiWatch, 0, &b, 1));
+    ces::Bytes b{static_cast<uint8_t>(on ? 1 : 0)};
+    if (const uint32_t ms = panelCheckMs_.load()) ces::Buffer::put<uint32_t>(b, ms);
+    enqueueOutbound(it->second, makeFrame(kIpcTagExtUiWatch, 0, b.data(), b.size()));
   });
 }
 

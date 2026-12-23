@@ -137,19 +137,19 @@ BOOST_AUTO_TEST_CASE(TheSpendWindowMovesWithTheClock) {
   minx::Hash priv; priv.fill(0xD2);
   CesConfig cfg = makeTestConfig(
     dir, priv, std::numeric_limits<uint64_t>::max());
-  cfg.spendSlotSize = 2;
   auto server = std::make_unique<CesServer>(cfg);
   BOOST_REQUIRE(server->start(0) != 0);
 
   minx::Hash solution; solution.fill(0x5A);
-  const uint64_t t0 = minx::getSecsSinceEpoch();
-  BOOST_CHECK_EQUAL(server->_queryPoW(t0, solution), minx::MINX_SOLUTION_UNSPENT);
-  // After two slots and one second the window base is after t0. The verify
-  // thread moves it each 100 ms, so poll for it.
-  std::this_thread::sleep_for(std::chrono::seconds(2 * cfg.spendSlotSize + 1));
+  const uint64_t now = minx::getSecsSinceEpoch();
+  BOOST_CHECK_EQUAL(server->_queryPoW(now, solution), minx::MINX_SOLUTION_UNSPENT);
+  // Put the window where a boot two slots ago puts it. It covers the time of that boot,
+  // and only the verify thread moves it to the present.
+  const uint64_t boot = now - 2 * cfg.spendSlotSize;
+  BOOST_CHECK_LE(server->_testSpendWindowAt(boot), boot);
   BOOST_CHECK(waitUntil([&] {
-    return server->_queryPoW(t0, solution) == minx::MINX_SOLUTION_UNTIMELY;
-  }, std::chrono::seconds(30)));
+    return server->_queryPoW(boot, solution) == minx::MINX_SOLUTION_UNTIMELY;
+  }));
 
   server->stop();
   server.reset();
