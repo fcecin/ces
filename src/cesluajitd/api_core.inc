@@ -115,6 +115,11 @@ boost::asio::io_context* g_luarpc_io = nullptr;
 constexpr size_t kLuaRpcMaxQueuedBytes = 8 * 1024 * 1024;
 // What a queued write takes besides its bytes, about.
 constexpr size_t kLuaRpcWriteOverhead = 64;
+// While more than this of one conn waits for the program, the endpoint does not read it,
+// and RUDP makes the sender wait. The relay does the same (kMaxWaitingBytes).
+constexpr size_t kLuaRpcMaxWaiting = 64 * 1024;
+// What a piece counts besides its bytes, so that many small ones count too.
+constexpr size_t kLuaRpcPieceOverhead = 256;
 
 // The most that waits in all direct conns together, as anybody can open many: a
 // quarter of the memory that this program may use.
@@ -137,6 +142,8 @@ struct LuaRpcConn {
   bool closeAfterWrites = false;
   bool aborted = false;             // the program did not end it
   size_t queuedBytes = 0;           // sum of writeQ payloads; bounded by the cap
+  size_t waiting = 0;               // pushed to the program and not taken yet
+  bool readPaused = false;          // no read is armed (see kLuaRpcMaxWaiting)
   std::array<uint8_t, 4096> readBuf{};
   size_t held() const { return queuedBytes + writeQ.size() * kLuaRpcWriteOverhead; }
 };
@@ -226,6 +233,7 @@ void luarpc_drain_writes(uint64_t id, std::shared_ptr<LuaRpcConn> c) {
 // Endpoint strand: read whatever arrives → push Data → repeat. A read error
 // (peer close / reset) → push Closed + drop the conn.
 void luarpc_start_read(uint64_t id, std::shared_ptr<LuaRpcConn> c) {
+  c->readPaused = false;
   c->stream->async_read_some(
     boost::asio::buffer(c->readBuf.data(), c->readBuf.size()),
     [id, c](const boost::system::error_code& ec, std::size_t n) {
@@ -234,11 +242,27 @@ void luarpc_start_read(uint64_t id, std::shared_ptr<LuaRpcConn> c) {
         luarpc_forget(id);
         return;
       }
-      LuaRpcEvent e{LuaRpcEvent::Type::Data, id, {}, {}};
-      e.bytes.assign(reinterpret_cast<const char*>(c->readBuf.data()), n);
-      luarpc_push(std::move(e));
+      if (!c->closing) {   // what comes after a close by the program is dropped
+        LuaRpcEvent e{LuaRpcEvent::Type::Data, id, {}, {}};
+        e.bytes.assign(reinterpret_cast<const char*>(c->readBuf.data()), n);
+        luarpc_push(std::move(e));
+        c->waiting += n + kLuaRpcPieceOverhead;
+        if (c->waiting > kLuaRpcMaxWaiting) { c->readPaused = true; return; }
+      }
       luarpc_start_read(id, c);
     });
+}
+
+// Called from Lua → hop to the strand: the program takes a piece of `n` bytes.
+void luarpc_conn_taken(uint64_t id, size_t n) {
+  if (!g_luarpc_io) return;
+  boost::asio::post(*g_luarpc_io, [id, n]() {
+    auto it = g_luarpc_conns.find(id);
+    if (it == g_luarpc_conns.end()) return;
+    auto c = it->second;
+    c->waiting -= std::min(c->waiting, n + kLuaRpcPieceOverhead);
+    if (c->readPaused && c->waiting <= kLuaRpcMaxWaiting / 2) luarpc_start_read(id, c);
+  });
 }
 
 // End a conn whose reader is too slow, and tell the program.
@@ -294,6 +318,7 @@ void luarpc_conn_close(uint64_t id) {
     c->closeAfterWrites = true;
     luarpc_drain_writes(id, c);
     // The read completion (error after shutdown) erases the conn.
+    if (c->readPaused) luarpc_start_read(id, c);
   });
 }
 
@@ -576,6 +601,7 @@ void luarpc_end_conns(bool clean) {
         c->aborted = !clean;
         c->closeAfterWrites = true;
         luarpc_drain_writes(id, c);
+        if (c->readPaused) luarpc_start_read(id, c);
       }
       left->set_value(g_luarpc_conns.size());
     });

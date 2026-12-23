@@ -1077,4 +1077,56 @@ BOOST_FIXTURE_TEST_CASE(WhatVisitorsLeftBehindIsBounded, SmallBudgetLuaConnFixtu
   BOOST_CHECK_LE(held, 36u);
 }
 
+// A program that is behind makes a caller on its own port wait, as on the relay. No byte
+// is lost.
+BOOST_FIXTURE_TEST_CASE(ASlowProgramMakesADirectCallerWait, PayoutLuaConnFixture) {
+  const std::string path = "/h/" + ownerKey.getPublicKeyHexStr() + "/direct_slow.lua";
+  uploadScript(path, R"lua(
+local got, go = 0, ces.chan()
+ces.conn.set_listener({ on_data = function(conn, data)
+  if data == "go" then go:send(true) return end
+  if data == "ping" then conn:write("pong") return end
+  if got == 0 then go:recv(600000) end
+  got = got + #data
+  if data:sub(-1) == "!" then conn:write("got " .. got .. "\n") end
+end })
+ces.run()
+)lua");
+  const uint64_t pid = launchScript(path);
+  BOOST_REQUIRE(waitInstanceListening(*server, pid));
+  const uint16_t port = server->computeHandler()->testInstanceRpcPort(pid);
+  BOOST_REQUIRE(port != 0);
+
+  PlexLuaPeer flood, other;
+  for (PlexLuaPeer* p : {&flood, &other}) {
+    ces::BindDigest digest{};
+    BOOST_REQUIRE(p->start() != 0);
+    BOOST_REQUIRE(p->bind(port, userKey, digest, kTestWaitLimit, "/ces/luarpc/1"));
+  }
+  auto upload = std::make_shared<ces::Bytes>(4'000'000, 'x');
+  upload->push_back('!');
+  boost::asio::post(flood.taskIO(), [s = flood.stream(), upload] {
+    boost::asio::async_write(*s, boost::asio::buffer(*upload),
+                             [upload](const boost::system::error_code&, std::size_t) {});
+  });
+
+  // The sender goes on until the window is full. Then a round trip changes nothing.
+  const uint64_t window = minx::RudpConfig{}.maxReorderBytesPerChannel;
+  const auto sent = [&] { return flood.stats().txDataBytes; };
+  BOOST_REQUIRE(waitUntil([&] { return sent() >= window; }));
+  uint64_t before = 0, now = sent();
+  while (now != before) {
+    ces::Bytes pong;
+    BOOST_REQUIRE(peerWrite(other, ces::Bytes{'p', 'i', 'n', 'g'}));
+    BOOST_REQUIRE(peerReadExact(other, pong, 4));
+    before = now;
+    now = sent();
+  }
+  BOOST_CHECK_LT(now, window + 200'000);
+
+  BOOST_REQUIRE(peerWrite(other, ces::Bytes{'g', 'o'}));
+  PlexLineReader rd(flood);
+  BOOST_CHECK_EQUAL(rd.nextLine(), "got 4000001");
+}
+
 BOOST_AUTO_TEST_SUITE_END()

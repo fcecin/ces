@@ -161,6 +161,7 @@ static void luarpc_advance(lua_State* mainL, uint64_t id) {
   if (ce.pending.empty()) { g_luarpc_exec.erase(it); return; }   // see conn_advance
   LuaRpcEvent e = std::move(ce.pending.front());
   ce.pending.pop_front();
+  if (e.type == LuaRpcEvent::Type::Data) luarpc_conn_taken(id, e.bytes.size());
   bool isClose = (e.type == LuaRpcEvent::Type::Closed);
 
   lua_State* co = lua_newthread(mainL);
