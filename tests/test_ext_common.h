@@ -174,7 +174,6 @@ inline void meshPeers(std::vector<std::unique_ptr<ExtNode>>& nodes) {
 
 inline void stopExt(ExtNode& n) {
   if (n.server) n.server->stop();
-  std::this_thread::sleep_for(std::chrono::milliseconds(120));
   boost::system::error_code ec;
   fs::remove_all(n.dir, ec);
 }

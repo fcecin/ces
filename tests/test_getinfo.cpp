@@ -55,7 +55,6 @@ BOOST_AUTO_TEST_CASE(RpcPortRoundtrip) {
   client.stop();
   server->stop();
   server.reset();
-  std::this_thread::sleep_for(std::chrono::milliseconds(100));
   boost::system::error_code ec;
   fs::remove_all(dir, ec);
 }
@@ -88,7 +87,6 @@ BOOST_AUTO_TEST_CASE(RpcPortZeroWhenDisabled) {
   client.stop();
   server->stop();
   server.reset();
-  std::this_thread::sleep_for(std::chrono::milliseconds(100));
   boost::system::error_code ec;
   fs::remove_all(dir, ec);
 }
@@ -253,7 +251,6 @@ BOOST_AUTO_TEST_CASE(SetRemoteEndpointRedirectBetweenLiveServers) {
   client.stop();
   serverA.stop();
   serverB.stop();
-  std::this_thread::sleep_for(std::chrono::milliseconds(100));
   boost::system::error_code ec;
   fs::remove_all(dirA, ec);
   fs::remove_all(dirB, ec);

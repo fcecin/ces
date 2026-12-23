@@ -100,7 +100,6 @@ struct ComputeE2EFixture {
 
   ~ComputeE2EFixture() {
     if (server) server->stop();
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
     boost::system::error_code ec;
     fs::remove_all(tempDir, ec);
   }
@@ -884,7 +883,6 @@ BOOST_AUTO_TEST_CASE(ComputeBindRequiresFileHandler) {
 
   cc.disconnect();
   server->stop();
-  std::this_thread::sleep_for(std::chrono::milliseconds(100));
   boost::system::error_code ec;
   fs::remove_all(tmp, ec);
 }
@@ -950,7 +948,6 @@ BOOST_AUTO_TEST_CASE(ComputeThatDidNotStartTakesNoLaunch) {
   cc.disconnect();
   fc.disconnect();
   server->stop();
-  std::this_thread::sleep_for(std::chrono::milliseconds(100));
   boost::system::error_code ec;
   fs::remove_all(tmp, ec);
 }
@@ -1045,7 +1042,6 @@ BOOST_AUTO_TEST_CASE(ComputeLaunchAcceptTimeoutIsClean) {
 
   cc.disconnect();
   server->stop();
-  std::this_thread::sleep_for(std::chrono::milliseconds(100));
   boost::system::error_code ec;
   fs::remove_all(tmp, ec);
 }
@@ -1124,7 +1120,6 @@ BOOST_AUTO_TEST_CASE(LaunchIsNotDeduped) {
 
   cc.disconnect();
   server->stop();
-  std::this_thread::sleep_for(std::chrono::milliseconds(100));
   boost::system::error_code ec;
   fs::remove_all(tmp, ec);
 }
@@ -1189,7 +1184,6 @@ struct PortServer {
   }
   ~PortServer() {
     if (server) server->stop();
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
     boost::system::error_code ec;
     fs::remove_all(dir, ec);
   }

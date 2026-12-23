@@ -151,7 +151,6 @@ struct ThinkLuaFixture {
     backend->release = true;
     if (client) client->stop();
     if (server) server->stop();
-    std::this_thread::sleep_for(std::chrono::milliseconds(150));
     boost::system::error_code ec;
     fs::remove_all(dir, ec);
   }

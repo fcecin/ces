@@ -164,7 +164,6 @@ void linkSeed(std::vector<Node>& nodes,
 
 void stopAll(std::vector<Node>& nodes) {
   for (auto& n : nodes) if (n.server) n.server->stop();
-  std::this_thread::sleep_for(std::chrono::milliseconds(150));
   for (auto& n : nodes) {
     boost::system::error_code ec;
     fs::remove_all(n.dir, ec);

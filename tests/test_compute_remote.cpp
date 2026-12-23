@@ -164,7 +164,6 @@ struct ComputeRemoteFixture {
     clientMinx.reset();
     if (serverA) serverA->stop();
     if (serverB) serverB->stop();
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
     boost::system::error_code ec;
     fs::remove_all(dirA, ec);
     fs::remove_all(dirB, ec);

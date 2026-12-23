@@ -236,7 +236,6 @@ BOOST_AUTO_TEST_CASE(AutomatedBilateralPeering) {
   serverB->stop();
   serverA.reset();
   serverB.reset();
-  std::this_thread::sleep_for(std::chrono::milliseconds(200));
 
   // Assert peer data files were written
   auto peerFileA = (dirA / "peerdata.toml").string();
@@ -440,7 +439,6 @@ BOOST_AUTO_TEST_CASE(CrossServerTransfer) {
   serverB->stop();
   serverA.reset();
   serverB.reset();
-  std::this_thread::sleep_for(std::chrono::milliseconds(200));
   boost::system::error_code ec;
   bfs::remove_all(dirA, ec);
   bfs::remove_all(dirB, ec);
@@ -674,7 +672,6 @@ BOOST_AUTO_TEST_CASE(CrossServerPaymentSettlement) {
   serverB->stop();
   serverA.reset();
   serverB.reset();
-  std::this_thread::sleep_for(std::chrono::milliseconds(200));
   boost::system::error_code ec;
   bfs::remove_all(dirA, ec);
   bfs::remove_all(dirB, ec);
@@ -854,7 +851,6 @@ BOOST_AUTO_TEST_CASE(DedupReplayViaWire) {
   transport.reset();
   server->stop();
   server.reset();
-  std::this_thread::sleep_for(std::chrono::milliseconds(200));
   boost::system::error_code ec;
   bfs::remove_all(dir, ec);
 }
@@ -933,7 +929,6 @@ BOOST_AUTO_TEST_CASE(DedupTimeRejection) {
   serverB->stop();
   serverA.reset();
   serverB.reset();
-  std::this_thread::sleep_for(std::chrono::milliseconds(200));
   boost::system::error_code ec;
   bfs::remove_all(dirA, ec);
   bfs::remove_all(dirB, ec);
@@ -1153,7 +1148,6 @@ BOOST_AUTO_TEST_CASE(VmCrossTransfer) {
   serverB->stop();
   serverA.reset();
   serverB.reset();
-  std::this_thread::sleep_for(std::chrono::milliseconds(200));
   boost::system::error_code ec;
   bfs::remove_all(dirA, ec);
   bfs::remove_all(dirB, ec);
@@ -1242,7 +1236,6 @@ BOOST_AUTO_TEST_CASE(PeerReachabilityDetection) {
   serverB->stop();
   serverA.reset();
   serverB.reset();
-  std::this_thread::sleep_for(std::chrono::milliseconds(200));
   boost::system::error_code ec;
   bfs::remove_all(dirA, ec);
   bfs::remove_all(dirB, ec);

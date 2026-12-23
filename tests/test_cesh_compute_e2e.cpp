@@ -77,7 +77,6 @@ struct CeshComputeFixture {
 
   ~CeshComputeFixture() {
     if (server) server->stop();
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
     boost::system::error_code ec;
     fs::remove_all(tempDir, ec);
   }

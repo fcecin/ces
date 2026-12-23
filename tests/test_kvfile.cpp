@@ -122,13 +122,11 @@ struct KvFixture {
   // on-disk logkv event log — the real persistence guarantee.
   void restartServer() {
     server->stop();
-    std::this_thread::sleep_for(std::chrono::milliseconds(150));
     startServer();
   }
 
   ~KvFixture() {
     if (server) server->stop();
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
     boost::system::error_code ec;
     fs::remove_all(tempDir, ec);
   }

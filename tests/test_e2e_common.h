@@ -178,7 +178,6 @@ struct E2EServerFixture {
   ~E2EServerFixture() {
     if (server)
       server->stop();
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
     boost::system::error_code ec;
     fs::remove_all(tempDir, ec);
   }
@@ -225,8 +224,7 @@ struct E2EServerFixture {
   void ensurePoWEngine() {
     if (!server->isPoWEngineReady()) {
       server->createPoWEngine(false);
-      while (!server->isPoWEngineReady())
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      waitUntil([&] { return server->isPoWEngineReady(); });
     }
   }
 };
