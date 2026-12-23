@@ -237,6 +237,7 @@ public:
     minx::RudpConfig rcfg{};
     rcfg.maxChannelsPerPeer = 8;
     rcfg.baseTickInterval = std::chrono::milliseconds(1);
+    rcfg.clock = getMonotonicMicros;
     rudpListener_.setMinx(minx_.get());
     rudp_ = std::make_unique<minx::Rudp>(&rudpListener_, rcfg);
 

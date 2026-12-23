@@ -514,6 +514,7 @@ void luarpc_ensure_endpoint() {
 
     minx::RudpConfig rudpCfg{};
     rudpCfg.baseTickInterval = std::chrono::milliseconds(1);
+    rudpCfg.clock = ces::getMonotonicMicros;
     // The endpoint is a full server+client: it serves /ces/luarpc/1 AND dials
     // out (luarpc + file + compute), so one program may hold several channels
     // to the SAME peer at once (e.g. a file client then a compute client to

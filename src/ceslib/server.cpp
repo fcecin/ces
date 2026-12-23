@@ -1698,6 +1698,7 @@ uint16_t CesServer::start(uint16_t serverPort) {
     // us ~1000 pkt/s per channel — the pulse only fires when there's
     // data to send, so a quiet channel stays quiet.
     rudpCfg.baseTickInterval = std::chrono::milliseconds(1);
+    rudpCfg.clock = getMonotonicMicros;
     rpcRudp_ = std::make_unique<minx::Rudp>(
       &rpcRudpListener_, rudpCfg, rpcMinx_.get());
 
