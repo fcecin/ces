@@ -125,6 +125,19 @@ inline const fs::path& testFilesDir() {
   return dir;
 }
 
+/// Wait until no server has a settlement or a gossip in flight. A server sends its
+/// own copies of a gossip before it answers the sender, and one time only. So a
+/// message that moves ahead of the looks ends after one round for each server.
+template <class Servers>
+inline bool waitUntilSettled(const Servers& servers) {
+  size_t quiet = 0;
+  return waitUntil([&] {
+    for (const auto& s : servers)
+      if (s->_settlementClientCount(/*busyOnly=*/true) > 0) quiet = 0;
+    return ++quiet > servers.size() + 1;
+  });
+}
+
 /// Create a fresh unique temp directory with the given prefix. The caller removes it.
 /// What a case leaves goes at the end of the program.
 inline fs::path makeUniqueTempDir(const std::string& prefix) {

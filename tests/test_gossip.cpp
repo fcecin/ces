@@ -1,12 +1,10 @@
 /**
  * Gossip tests: CES_GOSSIP spreads across the server mesh, deduped once.
  *
- * N cache-only servers, all mutually peered (minDiff=1, zero fees, 2s miner).
- * One server originates a broadcast gossip; the test asserts it reaches every
- * other server exactly once (reach plus bucketcache dedup kills the cycles)
- * and never the originator. Mirrors the peering-test harness: start on port 0
- * to learn ports, then rebuild with peer configs (peers/peerTarget are const
- * post-construction), restart on the same ports, run the peer miners.
+ * N servers, all mutually peered, with zero fees. They trust the loopback, so
+ * they need no proof of work. One server originates a broadcast gossip; the
+ * test asserts it reaches every other server exactly once (reach plus
+ * bucketcache dedup kills the cycles) and never the originator.
  */
 
 #include "test_common.h"
@@ -99,18 +97,16 @@ BOOST_AUTO_TEST_CASE(GossipFloodReachesAllPeersOnce) {
   Hash broadcast{};
   servers[0]->originateGossip(payload, 500'000, broadcast);
 
-  // Poll: every other server should receive it.
-  bool reachedAll = false;
-  for (int t = 0; t < 600 && !reachedAll; ++t) {  // up to ~30s
-    reachedAll = true;
+  // Every other server should receive it.
+  const bool reachedAll = waitUntil([&] {
     for (int i = 1; i < N; ++i)
-      if (servers[i]->gossipReceivedCount() < 1) reachedAll = false;
-    if (!reachedAll) std::this_thread::sleep_for(std::chrono::milliseconds(50));
-  }
+      if (servers[i]->gossipReceivedCount() < 1) return false;
+    return true;
+  });
   BOOST_CHECK_MESSAGE(reachedAll, "gossip did not reach all peers");
 
   // Let any duplicate (cycle) copies arrive, then assert dedup held: once each.
-  std::this_thread::sleep_for(std::chrono::milliseconds(750));
+  BOOST_REQUIRE(waitUntilSettled(servers));
   for (int i = 1; i < N; ++i)
     BOOST_CHECK_EQUAL(servers[i]->gossipReceivedCount(), 1u);
   BOOST_CHECK_EQUAL(servers[0]->gossipReceivedCount(), 0u);
@@ -145,14 +141,7 @@ BOOST_AUTO_TEST_CASE(GossipChargeDrainsSenderReserve) {
       makeGossipConfig(dirs[i], privs[i], kFeeTx));
     ports[i] = servers[i]->start(0);
     BOOST_REQUIRE(ports[i] > 0);
-    servers[i]->createPoWEngine(false);  // cache-only: verifies main-port tickets
   }
-  for (int t = 0; t < 300; ++t) {
-    if (servers[0]->isPoWEngineReady() && servers[1]->isPoWEngineReady()) break;
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-  }
-  BOOST_REQUIRE(servers[0]->isPoWEngineReady());
-  BOOST_REQUIRE(servers[1]->isPoWEngineReady());
 
   // Wire reachability directly (no miner) and seed server 0's reserve on 1.
   servers[0]->_markPeerReachable(pubkeys[1],
@@ -171,12 +160,9 @@ BOOST_AUTO_TEST_CASE(GossipChargeDrainsSenderReserve) {
   payload.insert(payload.end(), text, text + std::strlen(text));
   servers[0]->originateGossip(payload, 1'000'000, Hash{});
 
-  bool got = false;
-  for (int t = 0; t < 200 && !got; ++t) {
-    if (servers[1]->gossipReceivedCount() >= 1) got = true;
-    else std::this_thread::sleep_for(std::chrono::milliseconds(50));
-  }
-  BOOST_REQUIRE_MESSAGE(got, "gossip did not reach the paid peer");
+  BOOST_REQUIRE_MESSAGE(
+    waitUntil([&] { return servers[1]->gossipReceivedCount() >= 1; }),
+    "gossip did not reach the paid peer");
 
   // Leg 2: server 0's reserve on server 1 drained by exactly feeTx.
   BOOST_CHECK_EQUAL(servers[1]->_adminQueryAccount(pubkeys[0]).balance,
@@ -185,11 +171,10 @@ BOOST_AUTO_TEST_CASE(GossipChargeDrainsSenderReserve) {
   // Leg 1: server 1's reserve on server 0 rose by exactly feeTx, created when
   // server 0 processed the ack. Async (settlement ack -> strand), so poll.
   int64_t legOne = 0;
-  for (int t = 0; t < 200; ++t) {
+  waitUntil([&] {
     legOne = servers[0]->_adminQueryAccount(pubkeys[1]).balance;
-    if (legOne == static_cast<int64_t>(kFeeTx)) break;
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-  }
+    return legOne == static_cast<int64_t>(kFeeTx);
+  });
   BOOST_CHECK_EQUAL(legOne, static_cast<int64_t>(kFeeTx));
 
   for (int i = 0; i < 2; ++i) servers[i]->stop();
@@ -273,14 +258,6 @@ BOOST_AUTO_TEST_CASE(GossipFloodConserved) {
       makeGossipConfig(dirs[i], privs[i], kFeeTx));
     ports[i] = servers[i]->start(0);
     BOOST_REQUIRE(ports[i] > 0);
-    servers[i]->createPoWEngine(false);
-  }
-  for (int t = 0; t < 300; ++t) {
-    bool all = true;
-    for (int i = 0; i < N; ++i)
-      if (!servers[i]->isPoWEngineReady()) all = false;
-    if (all) break;
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
   }
 
   // All-to-all reachability + seed every directed reserve (sender i's reserve
@@ -306,22 +283,16 @@ BOOST_AUTO_TEST_CASE(GossipFloodConserved) {
   ces::Bytes payload{'h', 'i'};
   servers[0]->originateGossip(payload, kBudget, Hash{});
 
-  bool reached = false;
-  for (int t = 0; t < 400 && !reached; ++t) {
-    reached = servers[1]->gossipReceivedCount() >= 1 &&
-              servers[2]->gossipReceivedCount() >= 1;
-    if (!reached) std::this_thread::sleep_for(std::chrono::milliseconds(50));
-  }
-  BOOST_REQUIRE_MESSAGE(reached, "flood did not reach all peers");
+  BOOST_REQUIRE_MESSAGE(waitUntil([&] {
+    return servers[1]->gossipReceivedCount() >= 1 &&
+           servers[2]->gossipReceivedCount() >= 1;
+  }), "flood did not reach all peers");
 
   // Once every async leg settles, total credit is EXACTLY conserved. Poll for
   // convergence (a drain lands before its matching credit, so mid-flight the
   // sum dips, then returns). A mint/burn bug would converge to the wrong value.
   int64_t after = before - 1;
-  for (int t = 0; t < 400 && after != before; ++t) {
-    after = totalCirculating();
-    if (after != before) std::this_thread::sleep_for(std::chrono::milliseconds(50));
-  }
+  waitUntil([&] { return (after = totalCirculating()) == before; });
   BOOST_CHECK_EQUAL(after, before);
 
   // And the flood actually moved value (not a trivial no-op): server 0's
@@ -367,14 +338,6 @@ BOOST_AUTO_TEST_CASE(GossipSinkConserved) {
       makeGossipConfig(dirs[i], privs[i], kFeeTx));
     ports[i] = servers[i]->start(0);
     BOOST_REQUIRE(ports[i] > 0);
-    servers[i]->createPoWEngine(false);
-  }
-  for (int t = 0; t < 300; ++t) {
-    bool all = true;
-    for (int i = 0; i < N; ++i)
-      if (!servers[i]->isPoWEngineReady()) all = false;
-    if (all) break;
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
   }
 
   for (int i = 0; i < N; ++i)
@@ -386,7 +349,7 @@ BOOST_AUTO_TEST_CASE(GossipSinkConserved) {
     }
   // Register D as a sink target on server 1 only.
   servers[1]->registerSinkTarget(D);
-  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  servers[1]->_drainLogic();
 
   auto totalCirculating = [&]() -> int64_t {
     int64_t s = 0;
@@ -400,21 +363,14 @@ BOOST_AUTO_TEST_CASE(GossipSinkConserved) {
   servers[0]->originateGossip(payload, kBudget, D);
 
   // Wait until server 1 has sunk at least once and D is funded.
-  bool sank = false;
-  for (int t = 0; t < 400 && !sank; ++t) {
-    sank = servers[1]->gossipSinkCount() >= 1 &&
+  BOOST_REQUIRE_MESSAGE(waitUntil([&] {
+    return servers[1]->gossipSinkCount() >= 1 &&
            servers[1]->_adminQueryAccount(D).balance > 0;
-    if (!sank) std::this_thread::sleep_for(std::chrono::milliseconds(50));
-  }
-  BOOST_REQUIRE_MESSAGE(sank, "server 1 did not sink the gossip into D");
+  }), "server 1 did not sink the gossip into D");
 
   // Total credit is EXACTLY conserved once the async legs settle.
   int64_t after = before - 1;
-  for (int t = 0; t < 400 && after != before; ++t) {
-    after = totalCirculating();
-    if (after != before)
-      std::this_thread::sleep_for(std::chrono::milliseconds(50));
-  }
+  waitUntil([&] { return (after = totalCirculating()) == before; });
   BOOST_CHECK_EQUAL(after, before);
 
   // D was funded (the multicast payment landed); server 1 sank (never relayed).
@@ -454,11 +410,6 @@ BOOST_AUTO_TEST_CASE(GossipSinkSelfBurns) {
       makeGossipConfig(dirs[i], privs[i], kFeeTx));
     ports[i] = servers[i]->start(0);
     BOOST_REQUIRE(ports[i] > 0);
-    servers[i]->createPoWEngine(false);
-  }
-  for (int t = 0; t < 300; ++t) {
-    if (servers[0]->isPoWEngineReady() && servers[1]->isPoWEngineReady()) break;
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
   }
 
   servers[0]->_markPeerReachable(pubkeys[1],
@@ -478,22 +429,15 @@ BOOST_AUTO_TEST_CASE(GossipSinkSelfBurns) {
   ces::Bytes payload{'b', 'u', 'r', 'n'};
   servers[0]->originateGossip(payload, kBudget, pubkeys[1]);
 
-  bool sank = false;
-  for (int t = 0; t < 400 && !sank; ++t) {
-    sank = servers[1]->gossipSinkCount() >= 1;
-    if (!sank) std::this_thread::sleep_for(std::chrono::milliseconds(50));
-  }
-  BOOST_REQUIRE_MESSAGE(sank, "server 1 did not sink the self-addressed gossip");
+  BOOST_REQUIRE_MESSAGE(
+    waitUntil([&] { return servers[1]->gossipSinkCount() >= 1; }),
+    "server 1 did not sink the self-addressed gossip");
 
   // Circulating drops by exactly delivered = budget - skim (the burn); the skim
   // returns to server 0 as leg 1. Converges as the async ack lands.
   const int64_t expected = before - static_cast<int64_t>(kBudget - kFeeTx);
   int64_t after = before;
-  for (int t = 0; t < 400 && after != expected; ++t) {
-    after = totalCirculating();
-    if (after != expected)
-      std::this_thread::sleep_for(std::chrono::milliseconds(50));
-  }
+  waitUntil([&] { return (after = totalCirculating()) == expected; });
   BOOST_CHECK_EQUAL(after, expected);
   BOOST_CHECK_EQUAL(servers[1]->gossipReceivedCount(), 0u);
   BOOST_CHECK_EQUAL(servers[1]->gossipSinkCount(), 1u);
@@ -533,14 +477,6 @@ BOOST_AUTO_TEST_CASE(GossipSinkNoFanout) {
       makeGossipConfig(dirs[i], privs[i], kFeeTx));
     ports[i] = servers[i]->start(0);
     BOOST_REQUIRE(ports[i] > 0);
-    servers[i]->createPoWEngine(false);
-  }
-  for (int t = 0; t < 300; ++t) {
-    bool all = true;
-    for (int i = 0; i < N; ++i)
-      if (!servers[i]->isPoWEngineReady()) all = false;
-    if (all) break;
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
   }
 
   // Line: 0 reaches 1; 1 reaches 0 and 2; 2 reaches 1. Seed the reserves each
@@ -556,20 +492,17 @@ BOOST_AUTO_TEST_CASE(GossipSinkNoFanout) {
   servers[1]->_brr(pubkeys[0], static_cast<int64_t>(kReserve));  // 0's reserve @1
   servers[2]->_brr(pubkeys[1], static_cast<int64_t>(kReserve));  // 1's reserve @2
   servers[1]->registerSinkTarget(D);
-  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  servers[1]->_drainLogic();
 
   ces::Bytes payload{'x'};
   servers[0]->originateGossip(payload, kBudget, D);
 
-  bool sank = false;
-  for (int t = 0; t < 400 && !sank; ++t) {
-    sank = servers[1]->gossipSinkCount() >= 1;
-    if (!sank) std::this_thread::sleep_for(std::chrono::milliseconds(50));
-  }
-  BOOST_REQUIRE_MESSAGE(sank, "server 1 did not sink");
+  BOOST_REQUIRE_MESSAGE(
+    waitUntil([&] { return servers[1]->gossipSinkCount() >= 1; }),
+    "server 1 did not sink");
 
-  // Give any (erroneous) onward relay ample time to arrive, then assert silence.
-  std::this_thread::sleep_for(std::chrono::milliseconds(750));
+  // Let any (erroneous) onward relay arrive, then assert silence.
+  BOOST_REQUIRE(waitUntilSettled(servers));
   BOOST_CHECK_EQUAL(servers[2]->gossipReceivedCount(), 0u);
   BOOST_CHECK_EQUAL(servers[2]->gossipSinkCount(), 0u);
   BOOST_CHECK_GT(servers[1]->_adminQueryAccount(D).balance, 0);
@@ -685,12 +618,9 @@ BOOST_AUTO_TEST_CASE(GossipOfTheLargestSizeReachesThePeer) {
                                                 Hash{}),
                     500'000u);
 
-  bool got = false;
-  for (int t = 0; t < 200 && !got; ++t) {
-    got = servers[1]->gossipReceivedCount() >= 1;
-    if (!got) std::this_thread::sleep_for(std::chrono::milliseconds(50));
-  }
-  BOOST_CHECK_MESSAGE(got, "a gossip of 1024 bytes did not reach the peer");
+  BOOST_CHECK_MESSAGE(
+    waitUntil([&] { return servers[1]->gossipReceivedCount() >= 1; }),
+    "a gossip of 1024 bytes did not reach the peer");
 
   for (int i = 0; i < 2; ++i) servers[i]->stop();
 }
