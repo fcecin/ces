@@ -21,6 +21,8 @@
 #include <boost/test/unit_test.hpp>
 
 #ifndef _WIN32
+#include <fcntl.h>
+#include <sys/socket.h>
 #include <unistd.h>
 #endif
 
@@ -288,23 +290,37 @@ BOOST_AUTO_TEST_CASE(PlatformHelpers_BasicInvariants) {
 }
 
 #ifndef _WIN32
-// `cesh rpc` stops its search when nobody reads its replies any more.
+// `cesh rpc` stops its search when nobody reads its replies any more. Its caller gives it a
+// pipe, or a socket as Node does.
 BOOST_AUTO_TEST_CASE(PlatformHelpers_StdoutReaderGone) {
-  int fds[2];
-  BOOST_REQUIRE_EQUAL(::pipe(fds), 0);
   const int saved = ::dup(STDOUT_FILENO);
   BOOST_REQUIRE_GE(saved, 0);
   std::cout.flush();
   std::fflush(stdout);
-  ::dup2(fds[1], STDOUT_FILENO);
-  const bool whileRead = ces::platform::stdoutReaderGone();
-  ::close(fds[0]);
-  const bool afterwards = ces::platform::stdoutReaderGone();
-  ::dup2(saved, STDOUT_FILENO);
+  // What the function says while `fd` is stdout.
+  const auto goneOn = [&](int fd) {
+    ::dup2(fd, STDOUT_FILENO);
+    const bool gone = ces::platform::stdoutReaderGone();
+    ::dup2(saved, STDOUT_FILENO);
+    return gone;
+  };
+  for (const bool socket : {false, true}) {
+    BOOST_TEST_CONTEXT((socket ? "socket" : "pipe")) {
+      int fds[2];
+      BOOST_REQUIRE_EQUAL(socket ? ::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) : ::pipe(fds), 0);
+      const bool whileRead = goneOn(fds[1]);
+      ::close(fds[0]);
+      const bool afterwards = goneOn(fds[1]);
+      ::close(fds[1]);
+      BOOST_CHECK(!whileRead);
+      BOOST_CHECK(afterwards);
+    }
+  }
+  const int null = ::open("/dev/null", O_WRONLY);
+  BOOST_REQUIRE_GE(null, 0);
+  BOOST_CHECK(!goneOn(null));
+  ::close(null);
   ::close(saved);
-  ::close(fds[1]);
-  BOOST_CHECK(!whileRead);
-  BOOST_CHECK(afterwards);
 }
 #endif
 

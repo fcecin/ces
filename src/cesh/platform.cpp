@@ -257,8 +257,10 @@ bool stdoutReaderGone() {
 #ifdef _WIN32
   return false;
 #else
-  pollfd p{STDOUT_FILENO, 0, 0};   // poll reports these events without a request
-  return ::poll(&p, 1, 0) > 0 && (p.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0;
+  // macOS reports a closed reader only when the request names an event. For a device
+  // such as /dev/null it gives POLLNVAL.
+  pollfd p{STDOUT_FILENO, POLLOUT, 0};
+  return ::poll(&p, 1, 0) > 0 && (p.revents & (POLLERR | POLLHUP)) != 0;
 #endif
 }
 

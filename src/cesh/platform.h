@@ -66,7 +66,7 @@ std::ptrdiff_t readStdinRaw(void* buf, std::size_t len);
 bool writeAllStdoutRaw(const void* buf, std::size_t len);
 
 // True when stdout is a pipe or a socket and nobody reads it any more. False
-// for a file and for an open terminal, and always on Windows.
+// for a file, a device and an open terminal, and always on Windows.
 bool stdoutReaderGone();
 
 // Replace `dst` with `tmp` (overwriting an existing `dst` reliably on both
