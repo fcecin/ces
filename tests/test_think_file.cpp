@@ -191,6 +191,28 @@ BOOST_AUTO_TEST_CASE(NotOwner_ContextOnly) {
   BOOST_CHECK_EQUAL(getFile(chat()), "shared|");
 }
 
+// A think call cannot show or limit the price of a file. So a file of another person
+// that has a price is not read, and the signer keeps the credits.
+BOOST_AUTO_TEST_CASE(NotOwner_PaysNoPrice) {
+  putFile(chat(), "shared|");
+  CesFileClient fc;
+  fc.setServerPubkey(server->_serverKeyPair().getPublicKeyAsHash());
+  CES_REQUIRE_OK(fc.connect("localhost", rpcPort, owner));
+  uint64_t set = 0;
+  CES_REQUIRE_OK(fc.setPrice(chat(), 1'000'000'000, set));
+  const minx::Hash pk = other.getPublicKeyAsHash();
+  const int64_t before = server->_l2ProgramAccountBalanceSync(pk);
+  std::string reply;
+  uint8_t appendError = 0xFF;
+  BOOST_CHECK_EQUAL(think(other, "hi!", chat(), reply, appendError),
+                    CES_ERROR_PRICE_TOO_HIGH);
+  BOOST_CHECK_EQUAL(backend->calls.load(), 0);
+  BOOST_CHECK_GT(server->_l2ProgramAccountBalanceSync(pk), before - 100'000'000);
+
+  CES_CHECK_OK(think(owner, "hi!", chat(), reply, appendError));   // the owner pays no price
+  BOOST_CHECK_EQUAL(backend->input(), "shared|hi!");
+}
+
 // A file whose balance cannot pay the append: the reply comes back, the
 // file does not change, and the file status says why.
 BOOST_AUTO_TEST_CASE(UnfundedFile_ReplyButNoAppend) {
@@ -347,7 +369,7 @@ BOOST_AUTO_TEST_CASE(APriceNobodyCanPay) {
     std::string reply;
     uint8_t appendError = 0xFF;
     BOOST_CHECK_MESSAGE(think(other, "hi!", chat(), reply, appendError) ==
-                          CES_ERROR_INSUFFICIENT_BALANCE, price);
+                          CES_ERROR_PRICE_TOO_HIGH, price);
     CES_REQUIRE_OK(fc.stat(chat(), after));
     BOOST_CHECK_MESSAGE(after.fileBalance <= before.fileBalance,
                         price << ": " << before.fileBalance << " to " << after.fileBalance);

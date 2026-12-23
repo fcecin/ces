@@ -24,7 +24,8 @@ cesh think --chat [--in <request>] [-v]
 - `--file <path>`: a conversation file in the store. The server sends the
   model the content of the file and then the new text. After the reply, it
   appends the new text and the reply to the file. The signer must own the
-  file, and the file balance pays for the growth.
+  file, and the file balance pays for the growth. A file of another owner
+  that has a price is not read (`CES_ERROR_PRICE_TOO_HIGH`).
 
 ## Chat requests
 

@@ -65,7 +65,7 @@ constexpr uint32_t kFileReadChunk = 1024 * 1024;   // the READ limit
 // and wait for it. Call from a worker thread only.
 FileExecResp fileOp(CesServer* server, const ThinkFile& f, uint8_t verb,
                     uint64_t offset = 0, uint32_t length = 0,
-                    ces::Bytes body = {}) {
+                    ces::Bytes body = {}, bool anyPrice = true) {
   FileExecResp fail;
   FileHandler* fh = server->fileHandler();
   if (!fh) { fail.status = CES_ERROR_DISABLED; return fail; }
@@ -80,6 +80,7 @@ FileExecResp fileOp(CesServer* server, const ThinkFile& f, uint8_t verb,
   req.name = f.path;
   req.offset = offset;
   req.length = length;
+  if (!anyPrice) req.maxPricePerKb = 0;
   req.body = std::move(body);
   auto pr = std::make_shared<std::promise<FileExecResp>>();
   auto fut = pr->get_future();
@@ -117,10 +118,12 @@ uint8_t readWhole(CesServer* server, const ThinkFile& f,
   if (st.size > max) return CES_ERROR_BAD_INPUT;
   out.clear();
   out.reserve(st.size);
+  // The caller sees no price, so a file of another person that has one is not read.
+  const bool own = st.ownerPubkey == f.caller;
   for (uint64_t off = 0; off < st.size;) {
     uint32_t n = static_cast<uint32_t>(
         std::min<uint64_t>(kFileReadChunk, st.size - off));
-    FileExecResp rd = fileOp(server, f, kFileVerbRead, off, n);
+    FileExecResp rd = fileOp(server, f, kFileVerbRead, off, n, {}, own);
     if (rd.status != CES_OK) return rd.status;
     out.append(rd.data.begin(), rd.data.end());
     off += n;
