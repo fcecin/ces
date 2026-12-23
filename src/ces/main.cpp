@@ -131,9 +131,10 @@ nonceless_delay = )" << DEFAULT_NONCELESS_DELAY << R"(
 # Size of the PoW double-spend tracking slots in seconds
 spend_slot_size = )" << DEFAULT_SPEND_SLOT_SIZE << R"(
 
-# Don't create the RandomX verifier (no mining). true = a pure L2/file/
-# compute box that serves no signed main-port ops and accepts no mints
-# (instant boot, no RandomX RAM). Leave false for any node that mints.
+# Don't create the RandomX verifier (no mining). true = the server accepts no
+# mints (instant boot, no RandomX RAM). All its other operations still work:
+# transfers, assets, program runs, names, files and compute. Leave false for
+# any node that mints.
 no_pow_engine = false
 
 # Use cache-only RandomX: ~256 MB instead of the full ~2.5 GB dataset, at
