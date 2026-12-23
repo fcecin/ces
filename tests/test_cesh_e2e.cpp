@@ -1639,6 +1639,14 @@ BOOST_AUTO_TEST_CASE(TheRandomKeyOfAnAssetIsAlwaysShown) {
   }
 }
 
+// The output of a quiet read is the bytes of the alias, so a missing alias gives
+// none, and an exit code that says it.
+BOOST_AUTO_TEST_CASE(AQuietReadOfAMissingAliasGivesNoData) {
+  auto r = run(cmd("-q alias read 4000000000 18 16 2>/dev/null"));
+  BOOST_CHECK_EQUAL(r.exitCode, 1);
+  BOOST_CHECK_EQUAL(r.out, "");
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 // ============================================================================

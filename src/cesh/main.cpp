@@ -1689,9 +1689,8 @@ int ceshRun(int argc, char* argv[]) {
         return 1;
       }
       if (!found) {
-        if (g_quiet) std::cout << "{\"found\":false}\n";
-        else std::cerr << "Alias not found.\n";
-        return g_quiet ? 0 : 1;
+        std::cerr << "Alias not found.\n";
+        return 1;
       }
       if (g_quiet) {
         // Pipe mode: data only, raw bytes.
