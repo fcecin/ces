@@ -193,11 +193,13 @@ std::vector<ExtensionItem> extensionList(CesServer* server) {
     }
   }
   // Not-running rows: harvest CES_MANIFEST from the file via the cesluajitd probe
-  // (cached). Enabled rows already have identity from the live report above.
+  // (cached). An installed row shows the file in /s/, which is the one that Enable
+  // runs; the catalog can hold a newer one. Enabled rows already have identity
+  // from the live report above.
   for (auto& kv : byName) {
     auto& it = kv.second;
     if (it.enabled) continue;
-    fs::path f = it.available ? catalogLua(server, it.name) : sLua(server, it.name);
+    fs::path f = it.installed ? sLua(server, it.name) : catalogLua(server, it.name);
     ProbedManifest pm = probeManifest(server, f);
     if (!pm.name.empty()) it.displayName = pm.name;
     it.version = pm.version;

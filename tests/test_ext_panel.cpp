@@ -615,4 +615,44 @@ BOOST_AUTO_TEST_CASE(AFailedScanOfTheZoneEndsNoExtension) {
   stopExt(n);
 }
 
+// The row of an extension that is installed and stopped shows the installed file,
+// which is the one that Enable runs, and not a newer one of the catalog.
+BOOST_AUTO_TEST_CASE(AStoppedExtensionShowsItsInstalledVersion) {
+  ExtNode n;
+  n.dir = makeUniqueTempDir("extversion");
+  minx::Hash priv;
+  priv.fill(0x7A);
+  CesConfig cfg =
+    makeTestConfig(n.dir, priv, std::numeric_limits<uint64_t>::max());
+  cfg.rpcPort = 0;
+  cfg.rpcAutoPort = true;
+  cfg.cesplexMounts = {{"/ces/file/1", "builtin:file"},
+                       {"/ces/compute/1", "builtin:compute"}};
+  cfg.cesFileStoreDir = (n.dir / "cesfilestore").string();
+  cfg.cesFileStoreMaxBytes = 64ull * 1024 * 1024;
+  cfg.computeMaxInstances = 4;
+  cfg.cesComputeChildBinary = ces::e2e::findBinary("cesluajitd");
+  cfg.cesComputeWorkDir = (n.dir / "cescompute").string();
+  cfg.cesExtensionsDir = (n.dir / "catalog").string();
+  const auto source = [](const std::string& version) {
+    return "CES_MANIFEST = { name = \"vtest\", version = \"" + version + "\" }\n";
+  };
+  writeFile(fs::path(cfg.cesExtensionsDir) / "vtest.lua", source("2.0"));
+  writeFile(fs::path(cfg.cesFileStoreDir) / "s" / "vtest.lua", source("1.0"));
+  n.server = std::make_unique<CesServer>(cfg);
+  BOOST_REQUIRE(n.server->start(0) > 0);
+
+  bool seen = false;
+  for (const auto& it : extensionList(n.server.get())) {
+    if (it.name != "vtest") continue;
+    seen = true;
+    BOOST_TEST(it.available);
+    BOOST_TEST(it.installed);
+    BOOST_TEST(!it.enabled);
+    BOOST_TEST(it.version == "1.0");
+  }
+  BOOST_TEST(seen);
+  stopExt(n);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
