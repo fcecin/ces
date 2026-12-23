@@ -1665,10 +1665,11 @@ BOOST_AUTO_TEST_CASE(CasSealHeadPutAndTargetDeposit) {
     rpc->ok("file_head_put", p({{"path", rHead}, {"seq_ms", nowMs}, {"deposit", 5'000'000},
                                 {"sig", rSig}, {"data", pl1}}));
     auto balance = [&] { return num(rpc->ok("file_stat", p({{"path", rHead}})), "balance"); };
-    // The rent of 1000 days falls due before each put, and only one charge takes it.
-    const int64_t rent = num(rpc->ok("file_stat", p({{"path", rHead}})), "size") * 1000;
+    // The rent of 100 days falls due before each put, and only one charge takes it. A
+    // file pays for its bytes and for the 4 KiB of its sidecar.
+    const int64_t rent = (num(rpc->ok("file_stat", p({{"path", rHead}})), "size") + 4096) * 100;
     int64_t before = balance();
-    ageFile(rHead, 1000);
+    ageFile(rHead, 100);
     json::object eqRes = rpc->ok("file_head_put", p({
         {"path", rHead}, {"seq_ms", nowMs}, {"deposit", 0},
         {"sig", rSig}, {"data", pl1}}));
@@ -1676,7 +1677,7 @@ BOOST_AUTO_TEST_CASE(CasSealHeadPutAndTargetDeposit) {
     BOOST_CHECK_GT(balance(), before - 2 * rent);
 
     before = balance();
-    ageFile(rHead, 1000);
+    ageFile(rHead, 100);
     const uint64_t staleSeq = nowMs - 500;
     rpc->err("file_head_put", p({
         {"path", rHead}, {"seq_ms", staleSeq}, {"deposit", 0},

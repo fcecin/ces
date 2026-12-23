@@ -12,10 +12,9 @@
 // CesPlex / rpcRudp_ go away). cesFileStoreMaxBytes is only the metered-zone
 // cap (/s/ is unmetered and served whenever mounted), not the on/off switch.
 //
-// Rent is collected lazily - on every non-DEPOSIT op touching a file, and on
-// JIT GC during CREATE when the store is at capacity. No periodic "rent pass"
-// runs; dead files stay on disk until the next CREATE (or op touching them)
-// reclaims them. kv cells are the exception: the daily sweepKvRent charges them.
+// Rent is collected lazily, on every non-DEPOSIT op touching a file. A file that
+// cannot pay goes at that op, at the JIT GC of a CREATE when the store is at
+// capacity, or at the daily sweepExpired. kv cells pay in the daily sweepKvRent.
 
 #pragma once
 
@@ -262,6 +261,13 @@ public:
   // its own there, so the other work of that thread goes on between two stores,
   // and this returns after the first one.
   void sweepKvRentInTurns();
+
+  // Daily: remove the flat files and services that cannot pay their rent. The
+  // rent price of all files counts the bytes of the store, and below the cap no
+  // CREATE starts the GC. MUST run OFF logicStrand_. The first one ends before it
+  // returns, the second one works in turns on rpcTaskIO_.
+  void sweepExpired();
+  void sweepExpiredInTurns();
 
   // /s/ file read/write/remove for L2 cross-handler use (the extension
   // manager). Read returns "" and write/remove false if not /s/.

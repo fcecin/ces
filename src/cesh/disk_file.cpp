@@ -68,17 +68,19 @@ DiskPut putDiskFileChunks(const std::function<CesClient&()>& getMain, CesFileCli
   };
 
   // The prices size the default deposit only, so an explicit one costs no query.
-  uint64_t feeFileRent = 0, feeFileWrite = 0;
+  uint64_t feeFileRent = 0, feeFileWrite = 0, fileBaseBytes = 0;
   if (deposit == 0) {
     std::vector<ServerInfoEntry> entries;
     if (!step("builtin-info file", getMain().queryBuiltinInfo("file", entries))) return out;
     for (const auto& e : entries) {
       uint64_t* fee = e.key == "feeFileRent" ? &feeFileRent
-                    : e.key == "feeFileWrite" ? &feeFileWrite : nullptr;
+                    : e.key == "feeFileWrite" ? &feeFileWrite
+                    : e.key == "fileBaseBytes" ? &fileBaseBytes : nullptr;
       if (fee) { try { *fee = std::stoull(e.value); } catch (...) {} }
     }
   }
   const uint64_t writeCost = (totalSize + 1023) / 1024 * feeFileWrite;   // per KB, ceil
+  const uint64_t rentBytes = totalSize + fileBaseBytes;
   // The server does not meter /s/.
   const bool serverZone = remote.rfind("/s/", 0) == 0;
 
@@ -101,7 +103,7 @@ DiskPut putDiskFileChunks(const std::function<CesClient&()>& getMain, CesFileCli
       // upload. An explicit deposit comes on top.
       const uint64_t grow = totalSize > info.size ? totalSize - info.size : 0;
       const uint64_t need = writeCost + upfrontRent(grow, feeFileRent) +
-                            upfrontRent(totalSize, feeFileRent);
+                            upfrontRent(rentBytes, feeFileRent);
       const uint64_t topUp = (need > info.fileBalance ? need - info.fileBalance : 0) + deposit;
       uint64_t newBal = 0;
       if (topUp > 0) {
@@ -118,7 +120,7 @@ DiskPut putDiskFileChunks(const std::function<CesClient&()>& getMain, CesFileCli
     // The default deposit: the burned upfront rent, the write cost, and a 15-min
     // rent float that stays after the WRITE.
     const uint64_t first = serverZone ? 0
-      : deposit > 0 ? deposit : upfrontRent(totalSize, feeFileRent) * 2 + writeCost;
+      : deposit > 0 ? deposit : upfrontRent(rentBytes, feeFileRent) * 2 + writeCost;
     uint64_t bal = 0, cost = 0;
     const uint8_t rc = fc.create(remote, totalSize, /*pricePerKb=*/0, first, bal, cost);
     if (hidden && rc == CES_ERROR_FILE_EXISTS) {

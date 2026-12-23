@@ -2130,9 +2130,9 @@ BOOST_AUTO_TEST_CASE(FileCreateStatWithdraw) {
   const std::string name = "/p/docs/hello.txt";
   const uint64_t deposit = 1'000'000;
   const uint64_t size = 1024;
-  // Upfront burn at CREATE: size × feeFileRent × 900s / 86400s.
-  // fixture feeFileRent=1 → upfront = 1024 × 900 / 86400 = 10.
-  const uint64_t upfrontBurn = size * 1ull * 900 / 86400;
+  // Upfront burn at CREATE: (size + 4096) × feeFileRent × 900s / 86400s.
+  // fixture feeFileRent=1 → upfront = 5120 × 900 / 86400 = 53.
+  const uint64_t upfrontBurn = (size + 4096) * 900 / 86400;
   const uint64_t postCreateBalance = deposit - upfrontBurn;
   auto c = fileCreate(peer.taskIO(), sel.stream, signer, sel.bindDigest, CES_NONCELESS,
                       size, /*pricePerKb=*/10, deposit,
@@ -2179,7 +2179,7 @@ BOOST_AUTO_TEST_CASE(FileDepositResendIsIdempotent) {
   const std::string name = "/p/dedup/deposit.txt";
   const uint64_t size = 1024;
   const uint64_t createDeposit = 1'000'000;
-  const uint64_t upfrontBurn = size * 1ull * 900 / 86400;  // fixture feeFileRent=1
+  const uint64_t upfrontBurn = (size + 4096) * 900 / 86400;  // fixture feeFileRent=1
   auto c = fileCreate(peer.taskIO(), sel.stream, signer, sel.bindDigest,
                       CES_NONCELESS, size, /*pricePerKb=*/0, createDeposit,
                       name);
@@ -2276,7 +2276,7 @@ BOOST_AUTO_TEST_CASE(FileCrossSignerEconomics) {
   const std::string name = "/p/market/thing";
   const uint64_t pricePerKb = 100'000;
   const uint64_t size = 1024;
-  const uint64_t upfrontBurn = size * 1ull * 900 / 86400;
+  const uint64_t upfrontBurn = (size + 4096) * 900 / 86400;
   auto c = fileCreate(peerA.taskIO(), selA.stream, a, selA.bindDigest,
                       CES_NONCELESS, size, pricePerKb,
                       /*initialDeposit=*/500'000,
@@ -2476,8 +2476,8 @@ BOOST_AUTO_TEST_CASE(FileRentKillsBrokeFile) {
   // next STAT triggers rent collection and the file dies.
   //
   // size = 1 MB, feeFileRent = 1 (fixture default).
-  //   upfront(15 min) = 1 MB × 1 × 900 / 86400 = 10922 credits
-  //   — BURNED at CREATE, so deposit=10924 leaves balance=2.
+  //   upfront(15 min) = (1 MB + 4 KB) × 1 × 900 / 86400 = 10965 credits
+  //   — BURNED at CREATE, so deposit=10967 leaves balance=2.
   //   rent per 300 ms ≈ 3 credits → file dies.
   CesPlexFixture fx({ {"/ces/file/1", "builtin:file"} });
   PlexTestPeer peer;
@@ -2494,7 +2494,7 @@ BOOST_AUTO_TEST_CASE(FileRentKillsBrokeFile) {
   const std::string name = "/p/dying/breath.txt";
   auto c = fileCreate(peer.taskIO(), sel.stream, signer, sel.bindDigest, CES_NONCELESS,
                       /*size=*/1024 * 1024, /*pricePerKb=*/0,
-                      /*initialDeposit=*/10924,
+                      /*initialDeposit=*/10967,
                       name);
   CES_REQUIRE_RC_EQ(c.status, CES_OK);
 
@@ -2523,7 +2523,7 @@ BOOST_AUTO_TEST_CASE(FileCreateRejectsUnderfundedDeposit) {
   BOOST_REQUIRE_EQUAL(int(sel.status), 0x01);
 
   const std::string name = "/p/cheap/grief.bin";
-  // 1 MB requires ~10922 upfront; deposit 1 is laughable.
+  // 1 MB requires ~10965 upfront; deposit 1 is laughable.
   auto c = fileCreate(peer.taskIO(), sel.stream, signer, sel.bindDigest, CES_NONCELESS,
                       /*size=*/1024 * 1024, /*pricePerKb=*/0,
                       /*initialDeposit=*/1,

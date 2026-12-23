@@ -6033,9 +6033,10 @@ void CesServer::dailyTaskTick(const boost::system::error_code& ec) {
     doSnapshot("daily maintenance");
   });
 
-  // Flat-file rent is collected lazily (per-op + JIT GC on CREATE), no daily
-  // pass. kv-stores differ: each key is a self-renting cell, which the KV
-  // sweep counts down. The /s/ budget sweep tops up program accounts.
+  // Flat-file rent is collected lazily (per-op + JIT GC on CREATE). The daily
+  // pass only removes the files that cannot pay. Each key of a kv store is a
+  // self-renting cell, which the KV sweep counts down. The /s/ budget sweep tops
+  // up program accounts.
   //
   // The sweeps run on rpcTaskIO_, where the file verbs run. They take the kv
   // mutex and hop to logicStrand_ and wait, in the order of the file verbs.
@@ -6049,7 +6050,8 @@ void CesServer::dailyTaskTick(const boost::system::error_code& ec) {
       boost::asio::post(ex, [this]() {
         fileHandler_->sweepExtensionBudget();
         fileHandler_->sweepQuarantine();
-        // Last, because it goes on in later tasks, one for each store.
+        // These two go on in later tasks.
+        fileHandler_->sweepExpiredInTurns();
         fileHandler_->sweepKvRentInTurns();
       });
     }
@@ -6084,7 +6086,10 @@ void CesServer::_runDailyMaintenance() {
   // result. The caller must not be on rpcTaskIO_ or on a task thread.
   if (fileHandler_)
     if (auto ex = _rpcTaskIOExecutor())
-      runSync(ex, [this]() { fileHandler_->sweepKvRent(); });
+      runSync(ex, [this]() {
+        fileHandler_->sweepExpired();
+        fileHandler_->sweepKvRent();
+      });
 }
 
 void CesServer::_brr(const minx::Hash& accountKey, int64_t amount) {

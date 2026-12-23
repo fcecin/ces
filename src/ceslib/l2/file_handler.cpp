@@ -523,8 +523,8 @@ namespace {
 // more than this floor (so a small store does not snapshot on every write).
 constexpr uint64_t kKvCompactFloorBytes = 64 * 1024;
 
-// Base disk use of a kv-backed store (one filesystem block), and the step of
-// its sidecar size.
+// Base disk use of a file (the block of its sidecar) and of a kv-backed store,
+// and the step of the sidecar size of a store.
 constexpr uint64_t kStoreBaseBytes = 4 * 1024;
 
 // Open (or return the cached) logkv store for kv-file `name`. The content
@@ -1168,6 +1168,9 @@ struct StoreMeta {
   RentIndex::State rent_index;
   RentIndex::State kv_sweep;   // the index at the last kv sweep
   int64_t rent_fee = -1;       // FileHandler::rentFee_
+  // The kStoreBaseBytes that the totals and the rent marks of the flat files have.
+  // 0: from before a flat file had a base.
+  uint64_t base_bytes = 0;
 };
 
 // Debounce window for JIT GC on CREATE. If the last GC pass started
@@ -1220,6 +1223,7 @@ bool readStoreMeta(const std::filesystem::path& path, StoreMeta& m) {
     m.kv_sweep.atUs = static_cast<uint64_t>(*kvUs);
   }
   m.rent_fee = tbl["rent_fee"].value_or<int64_t>(-1);
+  m.base_bytes = static_cast<uint64_t>(tbl["base_bytes"].value_or<int64_t>(0));
   return true;
 }
 
@@ -1233,6 +1237,7 @@ bool writeStoreMeta(FileHandler* fh, const std::filesystem::path& path,
   oss << "total_files = " << m.total_files << "\n";
   oss << "total_bytes = " << m.total_bytes << "\n";
   oss << "last_gc_us = " << m.last_gc_us << "\n";
+  oss << "base_bytes = " << kStoreBaseBytes << "\n";
   if (fh) {
     fh->noteStoreBytes(m.total_bytes);
     const RentIndex::State ri = fh->rentIndexState();
@@ -1298,12 +1303,18 @@ uint64_t computeOwedRent(uint64_t size, int64_t feeRent,
   return static_cast<uint64_t>(owed);
 }
 
+// Bytes that a file takes of the store cap. The size of a kv-backed store has its
+// base in it already.
+inline uint64_t storeBytesOf(const Sidecar& s) {
+  return isKvBacked(s.type) ? s.size : s.size + kStoreBaseBytes;
+}
+
 // Bytes that pay whole-file rent from the program account. The cells of a
 // service and of a kv file pay their own rent (sweepKvRent).
 inline uint64_t wholeFileRentBytes(const Sidecar& s) {
   if (s.type == kFileTypeService) return kStoreBaseBytes;
   if (s.type == kFileTypeKv)      return 0;
-  return s.size;
+  return storeBytesOf(s);
 }
 
 // The rent a file owes from its last charge to now: the rent index span
@@ -1331,21 +1342,27 @@ void markRentCharged(Sidecar& sc, uint64_t nowUs, uint64_t indexNow) {
   sc.has_rent_index = true;
 }
 
-// Set the size of a flat file at (nowUs, indexNow). When the file grows, its mark
-// moves up, so the rent that is not charged yet stays the same and the new bytes
-// pay from now on.
+// The bytes of a file that pay rent grow from `from` to `to` at (nowUs, indexNow).
+// Its mark moves up, so the rent that is not charged yet stays the same and the new
+// bytes pay from now on.
+void growRentBytes(Sidecar& sc, uint64_t from, uint64_t to, uint64_t nowUs,
+                   uint64_t indexNow) {
+  auto moved = [&](uint64_t mark, uint64_t now) -> uint64_t {
+    if (mark >= now) return mark;
+    return now - static_cast<uint64_t>(
+                     static_cast<__uint128_t>(now - mark) * from / to);
+  };
+  sc.last_rent_us = moved(sc.last_rent_us, nowUs);
+  if (sc.has_rent_index) sc.rent_index = moved(sc.rent_index, indexNow);
+}
+
+// Set the size of a flat file at (nowUs, indexNow).
 void setFlatSize(Sidecar& sc, uint64_t newSize, uint64_t nowUs,
                  uint64_t indexNow) {
-  if (newSize > sc.size) {
-    auto moved = [&](uint64_t mark, uint64_t now) -> uint64_t {
-      if (mark >= now) return mark;
-      return now - static_cast<uint64_t>(
-                       static_cast<__uint128_t>(now - mark) * sc.size / newSize);
-    };
-    sc.last_rent_us = moved(sc.last_rent_us, nowUs);
-    if (sc.has_rent_index) sc.rent_index = moved(sc.rent_index, indexNow);
-  }
+  const uint64_t from = wholeFileRentBytes(sc);
   sc.size = newSize;
+  const uint64_t to = wholeFileRentBytes(sc);
+  if (to > from) growRentBytes(sc, from, to, nowUs, indexNow);
 }
 
 // Credits that a call in flight holds for the file's program account
@@ -1614,7 +1631,7 @@ void removeMeteredFile(CesServer* server, const std::string& dir,
   }
   {
     std::lock_guard lk(fh->storeMetaMutex_);
-    adjustStoreMeta(fh, dir, -1, -static_cast<int64_t>(sc.size));
+    adjustStoreMeta(fh, dir, -1, -static_cast<int64_t>(storeBytesOf(sc)));
   }
   unindexFile(fh, sc.name);
   notifyDeletion(server, sc.name);
@@ -2025,7 +2042,7 @@ CreateOutcome createCore(CesServer* server, const std::string& name,
   if (rc != CES_OK) return { rc, 0, 0 };
   const bool serverZone = isServerZone(name);
   const bool kvBacked = isKvBacked(type);
-  const uint64_t storeBytes = kvBacked ? kStoreBaseBytes : size;
+  const uint64_t storeBytes = kStoreBaseBytes + (kvBacked ? 0 : size);
   if (!serverZone) {
     std::lock_guard lk(server->fileHandler()->storeMetaMutex_);
     uint8_t capRc = checkCapAndMaybeGc(server, cfg.cesFileStoreDir, cfg.cesFileStoreMaxBytes,
@@ -2038,10 +2055,8 @@ CreateOutcome createCore(CesServer* server, const std::string& name,
     // (cells are funded, and burned, per-key).
     initialDeposit = 0;
   } else {
-    // A service pays the upfront rent on its base shell.
-    const uint64_t rentBytes = (type == kFileTypeService) ? kStoreBaseBytes : size;
-    upfrontBurn = computeOwedRent(rentBytes, cfg.feeFileRent, 0, kGcDebounceUs,
-                                  server->fileHandler()->rentBpWith(rentBytes));
+    upfrontBurn = computeOwedRent(storeBytes, cfg.feeFileRent, 0, kGcDebounceUs,
+                                  server->fileHandler()->rentBpWith(storeBytes));
     if (initialDeposit < upfrontBurn) return { CES_ERROR_INSUFFICIENT_BALANCE, 0, 0 };
   }
   const uint64_t programAccountInitial =
@@ -2119,7 +2134,7 @@ CreateOutcome createCore(CesServer* server, const std::string& name,
   s.price_per_kb = pricePerKb;
   // A flat file's sidecar size is its byte length; a kv/service store's is its
   // estimated disk use (live + events), which starts at the base size.
-  s.size = storeBytes;
+  s.size = kvBacked ? kStoreBaseBytes : size;
   s.type = type;
   if (type == kFileTypeService && svcInit) {
     s.service_code_path = svcInit->codePath;
@@ -2902,7 +2917,8 @@ DeleteOutcome deleteCore(CesServer* server, const std::string& name,
     unindexFile(server->fileHandler(), name);
     if (!isServerZone(name)) {
       std::lock_guard lk(server->fileHandler()->storeMetaMutex_);
-      adjustStoreMeta(server->fileHandler(), cfg.cesFileStoreDir, -1, -static_cast<int64_t>(size));
+      adjustStoreMeta(server->fileHandler(), cfg.cesFileStoreDir, -1,
+                      -static_cast<int64_t>(storeBytesOf(sc)));
     }
     std::filesystem::path p = cPath.parent_path();
     std::filesystem::path base = cfg.cesFileStoreDir;
@@ -3833,9 +3849,9 @@ void gcTurn(CesServer* server, std::chrono::milliseconds length) {
           if (!std::filesystem::remove(p, rmec)) break;
           p = p.parent_path();
         }
-        walk->freed += s.size;
+        walk->freed += storeBytesOf(s);
         files_delta -= 1;
-        bytes_delta -= static_cast<int64_t>(s.size);
+        bytes_delta -= static_cast<int64_t>(storeBytesOf(s));
         notifyDeletion(server, s.name);
         notifyFileEvent(server, "delete", s.name, s.size,
                         hexOf(s.owner_pubkey.data(), s.owner_pubkey.size()));
@@ -4510,7 +4526,7 @@ SealOutcome sealCasCore(CesServer* server, const std::string& sourceName,
   indexSidecar(fh, nsc);
   {
     std::lock_guard lk(fh->storeMetaMutex_);
-    adjustStoreMeta(fh, cfg.cesFileStoreDir, +1, static_cast<int64_t>(nsc.size));
+    adjustStoreMeta(fh, cfg.cesFileStoreDir, +1, static_cast<int64_t>(storeBytesOf(nsc)));
   }
   removeMeteredFile(server, cfg.cesFileStoreDir, srcCPath, srcSPath, sc);
   notifyFileEvent(server, "seal", casPath, nsc.size,
@@ -4695,8 +4711,9 @@ HeadPutOutcome headPutCore(CesServer* server, const std::string& name,
       "\",\"sig\":\"" + hexOf(sig.data(), sig.size()) + "\"}\n";
   const uint64_t newSize = envJson.size();
   const uint64_t writeCost = mulAmounts(kbCeil(newSize), static_cast<uint64_t>(cfg.feeFileWrite));
+  const uint64_t newBytes = newSize + kStoreBaseBytes;
   const uint64_t upfront = exists ? 0
-      : computeOwedRent(newSize, cfg.feeFileRent, 0, kGcDebounceUs, fh->rentBpWith(newSize));
+      : computeOwedRent(newBytes, cfg.feeFileRent, 0, kGcDebounceUs, fh->rentBpWith(newBytes));
   // Check minimum upfront deposit AND full caller balance BEFORE cap check or ANY disk I/O
   // (billing feeQuery on refusal so underfunded spam cannot trigger mkdir/fsync for free).
   if (!exists && deposit < upfront) {
@@ -4729,9 +4746,8 @@ HeadPutOutcome headPutCore(CesServer* server, const std::string& name,
     }
   }
 
-  const int64_t sizeDelta = exists
-      ? static_cast<int64_t>(newSize) - static_cast<int64_t>(sc.size)
-      : static_cast<int64_t>(newSize);
+  const int64_t sizeDelta = static_cast<int64_t>(newBytes) -
+      (exists ? static_cast<int64_t>(storeBytesOf(sc)) : 0);
   if (sizeDelta > 0) {
     std::lock_guard lk(fh->storeMetaMutex_);
     uint8_t capRc = checkCapAndMaybeGc(
@@ -5017,6 +5033,7 @@ void FileHandler::cesplexInfo(
   const CesConfig& c = server_->_config();
   out.emplace_back("feeFileRent", std::to_string(c.feeFileRent));
   out.emplace_back("fileRentBp", std::to_string(rentBp()));
+  out.emplace_back("fileBaseBytes", std::to_string(kStoreBaseBytes));
   out.emplace_back("feeFileWrite", std::to_string(c.feeFileWrite));
   out.emplace_back("feeFileRead", std::to_string(c.feeFileRead));
   out.emplace_back("cesFileStoreMaxBytes", std::to_string(c.cesFileStoreMaxBytes));
@@ -5180,6 +5197,20 @@ std::vector<std::string> meteredStoreNames(const std::string& dir) {
 }
 
 } // namespace
+
+void FileHandler::sweepExpired() {
+  std::lock_guard lk(storeMetaMutex_);
+  if (!gcWalk_)
+    gcWalk_ = std::make_unique<StoreWalk>(server_->_config().cesFileStoreDir);
+  gcTurn(server_, std::chrono::hours(24));
+}
+
+void FileHandler::sweepExpiredInTurns() {
+  std::lock_guard lk(storeMetaMutex_);
+  if (gcWalk_) return;   // a pass runs already
+  gcWalk_ = std::make_unique<StoreWalk>(server_->_config().cesFileStoreDir);
+  postGcTurn();
+}
 
 void FileHandler::sweepKvRent(uint64_t nowUs) {
   const RentRate rate = beginKvSweep(nowUs);
@@ -5491,7 +5522,7 @@ bool FileHandler::debitBalance(const std::string& name, uint64_t amount,
     {
       std::lock_guard lk(server->fileHandler()->storeMetaMutex_);
       adjustStoreMeta(server->fileHandler(), cfg.cesFileStoreDir, -1,
-                      -static_cast<int64_t>(sc.size));
+                      -static_cast<int64_t>(storeBytesOf(sc)));
     }
     notifyDeletion(server, sc.name);
     return false;
@@ -6258,7 +6289,7 @@ bool FileHandler::adminDeleteFile(const std::string& name) {
     }
     {
       std::lock_guard lk(storeMetaMutex_);
-      adjustStoreMeta(this, dir, -1, -static_cast<int64_t>(size));
+      adjustStoreMeta(this, dir, -1, -static_cast<int64_t>(storeBytesOf(sc)));
     }
     std::filesystem::path p = cPath.parent_path();
     std::filesystem::path base = dir;
@@ -6378,7 +6409,7 @@ bool FileHandler::adminDeleteFileIfMatch(const std::string& name,
         }
         {
           std::lock_guard lk(storeMetaMutex_);
-          adjustStoreMeta(this, dir, -1, -static_cast<int64_t>(size));
+          adjustStoreMeta(this, dir, -1, -static_cast<int64_t>(storeBytesOf(sc)));
         }
         std::filesystem::path p = cPath.parent_path();
         std::filesystem::path base = dir;
@@ -6435,6 +6466,7 @@ size_t FileHandler::sweepQuarantine() {
     // A ban under /p/cas/ or /p/key/ stays until the TTL, as in gcTurn. When
     // only its rent ran out, the content goes and the sidecar stays.
     if (!ttlDead && isReservedPublicPath(name)) {
+      if (sc.size == 0) continue;
       std::error_code rmec;
       std::filesystem::remove(cPath, rmec);
       const uint64_t freed = sc.size;
@@ -6464,7 +6496,7 @@ size_t FileHandler::sweepQuarantine() {
     }
     {
       std::lock_guard lk(storeMetaMutex_);
-      adjustStoreMeta(this, dir, -1, -static_cast<int64_t>(size));
+      adjustStoreMeta(this, dir, -1, -static_cast<int64_t>(storeBytesOf(sc)));
     }
     std::filesystem::path p = cPath.parent_path();
     std::filesystem::path base = dir;
@@ -6677,9 +6709,11 @@ void FileHandler::startupReconcile() {
   // Go on from the saved rent index. The time the server was down counts
   // at the multiplier of the saved totals; the first write below moves the
   // index to now at that multiplier.
+  uint64_t oldBase = 0;
   {
     StoreMeta old;
     if (readStoreMeta(storeMetaPath(dir), old)) {
+      oldBase = old.base_bytes;
       std::lock_guard lk(storeMetaMutex_);
       if (old.has_rent_index) loadRentIndex(old.rent_index, old.kv_sweep);
       rentFee_ = old.rent_fee;
@@ -6829,8 +6863,12 @@ void FileHandler::startupReconcile() {
     }
     // /s/ files live outside the cap - don't count them.
     if (isServerZone(s.name)) return;
+    if (oldBase == 0 && s.type == kFileTypeFlat) {
+      growRentBytes(s, s.size, storeBytesOf(s), getMicrosSinceEpoch(), rentIndex());
+      writeSidecar(sp, s);
+    }
     m.total_files += 1;
-    m.total_bytes += s.size;
+    m.total_bytes += storeBytesOf(s);
     if (s.quarantined && !isMailZone(s.name))
       qIndex[s.name] = sidecarToAdminInfo(s);
   });

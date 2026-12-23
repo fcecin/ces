@@ -660,11 +660,11 @@ BOOST_AUTO_TEST_CASE(JitGcKeepsAKvFile) {
   const std::string name = home() + "gcsafe.kv";
   createStore(name);
   CES_REQUIRE_OK(put(name, "k", "v", 1'000'000'000'000ull));
-  // A flat file that cannot pay for a day.
+  // A flat file that can pay for some hours, and not for a day.
   const std::string broke = home() + "broke.txt";
   auto cr = req(0x01, broke);
   cr.size = 1;
-  cr.initialDeposit = 1'000'000;
+  cr.initialDeposit = kRentFee * (4096 + 1) / 4;
   CES_REQUIRE_OK(exec(cr).status);
   for (const auto& n : {name, broke})
     ageStore(n, 24 * 3600, /*sidecar=*/true, /*files=*/false);
