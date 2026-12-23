@@ -63,6 +63,8 @@ On Ubuntu, install `pkg-config libboost-all-dev libicu-dev libluajit-5.1-dev` (p
 ./build.sh debug --test     # Build and run tests
 ```
 
+After `git pull`, build clean with `./build.sh release --rm`. A build in an existing `build/` directory keeps the MINX and the logkv of its first build.
+
 ### Portable `cesh` CLI & client library (Linux, macOS, FreeBSD/Unix, Windows)
 
 `CES_CLIENT_ONLY=ON` (the default on non-Linux hosts) builds `ceslib`, `cesh`, and the portable `ceshtests` unit suite without LuaJIT, Qt, or server dependencies:
