@@ -207,6 +207,14 @@ struct CesConfig {
   KeyAlgo serverKeyAlgo = KeyAlgo::ED25519;
   std::string version;
 
+  // What the ces program got at its start and CesServer itself does not use. The
+  // live export writes it, so that a start with the exported file gives the same
+  // server. serverKeyFile is empty when the key did not come from a file.
+  std::string logLevel = "info";
+  bool noPowEngine = false;
+  bool cacheOnlyPow = false;
+  std::string serverKeyFile;
+
   uint64_t minAcc = DEFAULT_MIN_ACC;
   uint64_t maxAcc = DEFAULT_MAX_ACC;
   uint8_t minDiff = DEFAULT_MIN_DIFF;

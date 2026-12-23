@@ -1680,6 +1680,10 @@ int main(int argc, char* argv[]) {
   config.dataDir = optDataDir;
   config.serverPrivKey = serverPrivKey;
   config.version = CES_GIT_HASH;
+  config.logLevel = optLogLevel;
+  config.noPowEngine = optNoPowEngine;
+  config.cacheOnlyPow = optCacheOnlyPoWEngine;
+  if (app["--serverkey"]->count() == 0) config.serverKeyFile = optServerKeyFile;
   config.minAcc = optMinAcc;
   config.maxAcc = optMaxAcc;
   config.minAsset = optMinAsset;

@@ -8460,16 +8460,21 @@ std::string CesServer::_exportConfig(std::string* errReason) {
       << "# in hello.txt. Both load automatically and are NOT duplicated here.\n\n";
 
     // The live effective config, so a re-feed reproduces the running server
-    // and set-vs-default is never ambiguous. It leaves out the boot flags
-    // (no_pow_engine, cache_only_pow, log_level), server_key_file (it writes
-    // the key itself) and the [extension] set; see the notes in the file.
+    // and set-vs-default is never ambiguous. It leaves out the [extension]
+    // set; see the note in the file.
     // Every key is exactly the TOML/CLI name (the switch IS the config name —
     // no drift). Top-level scalars first; [table]s last (TOML scoping). Add new
     // CesConfig fields here when you add them, or the export silently rots.
+    o << "log_level = " << q(cfg_.logLevel) << "\n";
     o << "data_dir = " << q(cfg_.dataDir.string()) << "\n";
     o << "port = " << boundPort_ << "\n";
-    o << "# server_key is the 32-byte private key (same identity on re-feed).\n";
-    o << "server_key = \"" << minx::hashToString(cfg_.serverPrivKey) << "\"\n";
+    if (!cfg_.serverKeyFile.empty()) {
+      o << "# The private key of the server stays in its own file.\n";
+      o << "server_key_file = " << q(cfg_.serverKeyFile) << "\n";
+    } else {
+      o << "# server_key is the 32-byte private key (same identity on re-feed).\n";
+      o << "server_key = \"" << minx::hashToString(cfg_.serverPrivKey) << "\"\n";
+    }
     if (!cfg_.serverName.empty())
       o << "server_name = " << q(cfg_.serverName) << "\n";
     if (!cfg_.webGateway.empty())
@@ -8497,9 +8502,8 @@ std::string CesServer::_exportConfig(std::string* errReason) {
     o << "max_log_size_gb = "
       << (cfg_.maxLogBytes / (1024ULL * 1024 * 1024)) << "\n\n";
 
-    o << "# Boot/engine flags (no_pow_engine, cache_only_pow, log_level) are\n"
-         "# launch-time choices not held in the live config;\n"
-         "# carry them over from your launch flags / base config if you used them.\n\n";
+    o << "no_pow_engine = " << (cfg_.noPowEngine ? "true" : "false") << "\n";
+    o << "cache_only_pow = " << (cfg_.cacheOnlyPow ? "true" : "false") << "\n\n";
 
     o << "# Base fees\n";
     o << "fee_account = " << cfg_.feeAccount << "\n";
@@ -8566,10 +8570,18 @@ std::string CesServer::_exportConfig(std::string* errReason) {
       o << "compute_user = " << q(cfg_.cesComputeUser) << "\n";
     if (!cfg_.cesComputeWorkDir.empty())
       o << "compute_work_dir = " << q(cfg_.cesComputeWorkDir) << "\n";
-    if (!cfg_.cesComputeChildBinary.empty())
-      o << "compute_child_binary = " << q(cfg_.cesComputeChildBinary) << "\n";
-    if (!cfg_.cesComputeWorkerBinary.empty())
-      o << "compute_worker_binary = " << q(cfg_.cesComputeWorkerBinary) << "\n";
+    // A program that ces found by itself (next to its own binary, or by the bare
+    // name) is not written, so that another version of ces finds its own.
+    std::error_code exeEc;
+    const auto exeDir =
+      std::filesystem::read_symlink("/proc/self/exe", exeEc).parent_path();
+    const auto binary = [&](const char* key, const std::string& path,
+                            const char* name) {
+      if (!path.empty() && path != name && path != (exeDir / name).string())
+        o << key << " = " << q(path) << "\n";
+    };
+    binary("compute_child_binary", cfg_.cesComputeChildBinary, "cesluajitd");
+    binary("compute_worker_binary", cfg_.cesComputeWorkerBinary, "cesluaworkerd");
     o << "compute_worker_count = " << cfg_.computeWorkerCount << "\n";
     o << "compute_micro_mem_max = " << cfg_.computeMicroMemMax << "\n";
     o << "compute_micro_quantum_ms = " << cfg_.computeMicroQuantumMs << "\n";
@@ -8626,10 +8638,11 @@ std::string CesServer::_exportConfig(std::string* errReason) {
       << cfg_.rpcRudpMaxReorderMsgsPerChannel << "\n";
     o << "channel_idle_secs = " << cfg_.rpcRudpChannelIdleSecs << "\n\n";
 
-#ifdef CES_AGENT
-    if (cfg_.agent.enabled) {
+    // Also when the agent is off or not in this build: quarantine_ttl_hours counts
+    // on each server, and the rest must be there when the agent is on again.
+    {
       o << "[agent]\n";
-      o << "enabled = true\n";
+      o << "enabled = " << (cfg_.agent.enabled ? "true" : "false") << "\n";
       o << "action = " << q(cfg_.agent.action) << "\n";
       o << "daily_token_budget = " << cfg_.agent.dailyTokenBudget << "\n";
       o << "max_scan_bytes = " << cfg_.agent.maxScanBytes << "\n";
@@ -8656,7 +8669,6 @@ std::string CesServer::_exportConfig(std::string* errReason) {
       }
       o << "]\n\n";
     }
-#endif
 
     o << "[audit]\n";
     o << "flat_fee = " << cfg_.audit.flatFee << "\n";

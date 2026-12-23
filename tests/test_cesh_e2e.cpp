@@ -2922,4 +2922,51 @@ BOOST_AUTO_TEST_CASE(ABadKeyIsNamed) {
   fs::remove_all(dir, ec);
 }
 
+// The export holds what ces got at its start: the engine flags, the log level, the
+// key file, and the settings of an agent that is off. A compute program that ces
+// found by itself is not in it.
+BOOST_AUTO_TEST_CASE(TheExportKeepsHowTheServerWasStarted) {
+  fs::path dir = makeUniqueTempDir("ces_cfg_boot");
+  minx::Hash key;
+  key.fill(0x3E);
+  CesConfig cfg = makeTestConfig(dir, key, 0);
+  cfg.logLevel = "warning";
+  cfg.noPowEngine = true;
+  cfg.cacheOnlyPow = true;
+  cfg.serverKeyFile = "./my-key.toml";
+  cfg.agent.enabled = false;
+  cfg.agent.model = "my-model";
+  cfg.agent.quarantineTtlHours = 0;
+  cfg.cesComputeChildBinary = "cesluajitd";
+  cfg.cesComputeWorkerBinary =
+    (fs::read_symlink("/proc/self/exe").parent_path() / "cesluaworkerd").string();
+  std::string path;
+  {
+    CesServer srv(cfg);
+    srv.start(0);
+    path = srv._exportConfig();
+    srv.stop();
+  }
+  BOOST_REQUIRE(!path.empty());
+  std::ifstream f(path);
+  const std::string toml((std::istreambuf_iterator<char>(f)),
+                         std::istreambuf_iterator<char>());
+  for (const char* line :
+       {"\nlog_level = \"warning\"\n", "\nno_pow_engine = true\n", "\ncache_only_pow = true\n",
+        "\nserver_key_file = \"./my-key.toml\"\n", "\n[agent]\nenabled = false\n",
+        "\nmodel = \"my-model\"\n", "\nquarantine_ttl_hours = 0\n"})
+    assertContains(toml, line);
+  assertNotContains(toml, minx::hashToString(key));
+  assertNotContains(toml, "compute_child_binary");
+  assertNotContains(toml, "compute_worker_binary");
+
+  // The loader reads each key of it.
+  RunResult r = loadConfigOnly(findCesBinary(), path);
+  BOOST_CHECK_EQUAL(r.exitCode, 0);
+  assertNotContains(r.out, "Config parse error");
+  assertNotContains(r.out, kNoEffect);
+  boost::system::error_code ec;
+  fs::remove_all(dir, ec);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
