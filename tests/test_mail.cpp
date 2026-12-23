@@ -399,8 +399,10 @@ BOOST_FIXTURE_TEST_CASE(WithNoPriceOnlyTheServerSends, FreeMailFixture) {
   CesComputeClient cc;
   CES_REQUIRE_OK(cc.connect("localhost", port, user));
   std::vector<CesComputeClient::InstanceInfo> live;
-  CES_REQUIRE_OK(cc.instances("/s/poster.lua", live));
-  BOOST_REQUIRE_EQUAL(live.size(), 1u);
+  // The launch goes on after launchInternal returns.
+  BOOST_REQUIRE(waitUntil([&] {
+    return cc.instances("/s/poster.lua", live) == CES_OK && live.size() == 1;
+  }));
   cc.disconnect();
   call(launch(user, theirs), "program@example.com");
   call(live[0].pid, "server@example.com");
