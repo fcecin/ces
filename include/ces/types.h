@@ -262,7 +262,8 @@ using Bytes = std::vector<uint8_t>;
 using Hash = minx::Hash;
 using HashTail = std::array<uint8_t, 24>;
 using HashPrefix = std::array<uint8_t, 8>;
-using PeerAddr = std::array<uint8_t, 64>;
+// The peer table takes no longer address (Resolver::isHostPort).
+using PeerAddr = std::array<uint8_t, 300>;
 
 // 48-bit integers stored in 6 bytes, little-endian. Account balances use these
 // (see account.h) so the two 64-bit balance fields shed 4 bytes total, making

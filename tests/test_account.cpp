@@ -313,6 +313,23 @@ BOOST_AUTO_TEST_CASE(PeerQuerySlotLookup) {
   BOOST_CHECK(!found);
 }
 
+// The address comes in full, also the longest one that the peer table takes.
+BOOST_AUTO_TEST_CASE(PeerQueryGivesTheFullAddress) {
+  const std::string name = std::string(294, 'a') + ":53830";   // 300 characters
+  Hash pk;
+  pk.fill(0x31);
+  server->_upsertPeerForTest(pk, name, 100);
+
+  uint16_t count = 0;
+  bool found = false;
+  Hash gotPk{};
+  std::string gotAddr;
+  CES_REQUIRE_OK(client->queryPeerInfo(0, count, found, gotPk, gotAddr));
+  BOOST_REQUIRE(found);
+  BOOST_CHECK(gotPk == pk);
+  BOOST_CHECK_EQUAL(gotAddr, name);
+}
+
 BOOST_AUTO_TEST_CASE(Test12_AccountRentLogic) {
   LOGINFO << "TEST: Starting AccountRentLogic";
   KeyPair poor;
