@@ -23,6 +23,8 @@
  * thread and post their response back, so the UI never freezes.
  */
 
+#include <ces/types.h>
+
 #include <boost/asio.hpp>
 
 #include <array>
@@ -69,7 +71,9 @@ public:
 private:
   mutable std::mutex mu_;
   std::deque<Line> lines_;
-  uint64_t nextSeq_ = 1;
+  // The clock at the start: an open page keeps the number of its last line over a
+  // restart of the server, and the numbers of the new process must be above it.
+  uint64_t nextSeq_ = getMicrosSinceEpoch();
   static constexpr size_t kCap = 2000;
 };
 

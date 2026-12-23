@@ -330,6 +330,28 @@ BOOST_AUTO_TEST_CASE(LogTailCapturesActivity) {
   BOOST_CHECK(has(r.body, "hello banner set"));
 }
 
+// An open page asks for the lines above the last one that it has. After a restart of
+// the server it gets the lines of the new process.
+BOOST_AUTO_TEST_CASE(TheLogTailGoesOnAfterARestart) {
+  uint64_t lastSeen = 0;
+  {
+    ces::LogRing oldProcess;
+    for (int i = 0; i < 3; ++i) oldProcess.push("INF old");
+    oldProcess.since(0, lastSeen);
+  }
+  BOOST_REQUIRE(waitUntil([&] { return getMicrosSinceEpoch() > lastSeen; }));
+
+  ces::LogRing newProcess;
+  newProcess.push("INF new");
+  uint64_t hi = 0;
+  const auto lines = newProcess.since(lastSeen, hi);
+  BOOST_REQUIRE_EQUAL(lines.size(), 1u);
+  BOOST_CHECK_EQUAL(lines[0].text, "INF new");
+  BOOST_CHECK(newProcess.since(hi, hi).empty());
+  // The page keeps the number as a double, which is exact below 2^53.
+  BOOST_CHECK_LT(hi, uint64_t{1} << 53);
+}
+
 BOOST_AUTO_TEST_CASE(InspectRequiresAddress) {
   // Empty address → the worker-thread path returns an error JSON (no network).
   auto r = httpReq(port, "POST", "/api/inspect", form({{"address", ""}}));
