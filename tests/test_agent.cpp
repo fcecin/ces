@@ -340,8 +340,10 @@ struct FakeBoard : FakeStore {
   size_t readBytes = 1 << 20;
   int refusals = 0;   // calls with a text that the API of the model refuses
   std::function<void()> afterRead;
+  std::function<void(const std::string& chat)> onThink;
 
   ces::agent::ThinkCallResult think(const std::string& chat, uint32_t tokens) override {
+    if (onThink) onThink(chat);
     if (chat.find("REFUSED_WORDS") == std::string::npos)
       return FakeStore::think(chat, tokens);
     ++refusals;
@@ -1900,7 +1902,12 @@ BOOST_AUTO_TEST_CASE(AnAnimatedWebpIsCutIntoPictures) {
   BOOST_CHECK(!moves(webp(vp8(0))));
   BOOST_CHECK(!moves(webp(head + picture(vp8(0), 50))));
   // Cut files and wrong sizes stay inside their bytes.
-  for (size_t n = 0; n < two.size(); ++n) moves(two.substr(0, n));
+  const size_t second = two.size() - picture(vp8(1), 100).size();
+  for (size_t n = 0; n < two.size(); ++n) {
+    const std::string cut = two.substr(0, n);
+    BOOST_CHECK_EQUAL(moves(cut), n >= second + 8 + 16 + 8);
+    if (moves(cut)) copy.sheetOf("webp", cut);
+  }
   BOOST_CHECK(!moves("RIFF\xff\xff\xff\xffWEBPANMF\xff\xff\xff\xff"));
 }
 
@@ -2237,6 +2244,59 @@ BOOST_AUTO_TEST_CASE(AReportNamesTheKeyOfABadEntry) {
   BOOST_CHECK_EQUAL(bk.asked.size(), asked);
   BOOST_CHECK_EQUAL(bk.posts.size(), 3u);
   BOOST_CHECK(!bk.files[board].quarantined);
+}
+
+// A report changes nothing, so the check goes on after each bad entry, also after one
+// that a rule found. The model sees each page of a store that is full of them.
+BOOST_AUTO_TEST_CASE(AReportSeesEachPageOfABadStore) {
+  using namespace ces::agent;
+  const auto dir = makeUniqueTempDir("ces_agent_report_");
+  FakeBoard bk;
+  const std::string board = "/p/kv/board";
+  bk.files[board] = {"any text", kFileTypeKv};
+  for (int i = 100; i < 400; ++i)
+    bk.posts["post" + std::to_string(i)] = "PHISHING_BAIT " + std::string(290, 'x');
+  bk.posts["aaa"] = "Cheap pills here";
+  ContentMonitorConfig cfg;
+  cfg.action = "report";
+  cfg.chunkBytes = 8192;
+  cfg.workDir = dir.string();
+  std::set<std::string> seen;
+  bk.onThink = [&](const std::string& chat) {
+    for (const auto& [key, text] : bk.posts)
+      if (chat.find(key + ": ") != std::string::npos) seen.insert(key);
+  };
+  const auto auditLog = [&] {
+    std::ifstream f(dir / "audit.jsonl");
+    return std::string(std::istreambuf_iterator<char>(f), {});
+  };
+  {
+    ContentMonitor mon(cfg, bk);
+    mon._testSetTools(ToolCapabilities{});
+    mon.stage0().addRule(Stage0Rule{"", "keyword_flag", "cheap pills", "spam", 900, ""});
+    const auto check = [&] {
+      BOOST_REQUIRE_EQUAL(mon._testCheckNext(), board);
+      mon._testAdvanceClock(std::chrono::seconds(90));
+    };
+    mon.enqueueFile(board, /*debounceMs=*/0);
+    check();
+    BOOST_CHECK_LT(seen.size(), bk.posts.size());
+    BOOST_CHECK_EQUAL(bk.marked.load(), 0);
+    BOOST_CHECK(auditLog().find("bad key aaa") != std::string::npos);
+    BOOST_CHECK(auditLog().find("bad key post") != std::string::npos);
+    int checks = 1;
+    while (mon.pendingCount() > 0 && ++checks < 50) check();
+    BOOST_CHECK_LT(checks, 50);
+    BOOST_CHECK_EQUAL(bk.marked.load(), 1);
+    BOOST_CHECK_EQUAL(seen.size(), bk.posts.size());
+    BOOST_CHECK_EQUAL(bk.posts.size(), 301u);
+
+    const size_t asked = bk.asked.size();
+    mon.enqueueFile(board, /*debounceMs=*/0);
+    check();
+    BOOST_CHECK_EQUAL(bk.asked.size(), asked);
+  }
+  fs::remove_all(dir);
 }
 
 // The store of a service is checked as a kv file is, also when it has a zero byte.

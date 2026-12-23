@@ -175,7 +175,7 @@ Bundler (`lang/bundle.h`, `cesc --bundle <dir> [--salt s]`): packages a program 
 
 Cron / `SYS_SCHEDULE`: enqueues a one-shot VM run at absolute wall time; missed deadlines fire ASAP. Recurrence is a scheduled VM re-calling `SYS_SCHEDULE`. The schedule is in memory only: a restart drops each waiting run, and an autoexec asset can start the recurrence again.
 
-Autoexec (`autoexec.h`): boot-time hook. Asset key pattern `[8 zero][8 AUTOEXEC_KEY_MAGIC BE][8 account_prefix][8 random]`; content is a signed `CesRunAsset`. Server scans on boot and runs each at once (`runAutoexec`), with no place in the schedule. The content is public, so `buildAutoexecContent` signs a time of the day before, which the main port refuses.
+Autoexec (`autoexec.h`): boot-time hook. Asset key pattern `[8 zero][8 AUTOEXEC_KEY_MAGIC BE][8 account_prefix][8 random]`; content is a signed `CesRunAsset`. Server scans on boot and runs each at once (`runAutoexec`), with no place in the schedule. The content is public, so `buildAutoexecContent` signs a time of the day before, which the main port refuses. A packet with no limit (`allowance`) lets the program take from the signer only while the signer owns the program asset. Test: `CesVMTests/ASoldBootProgramTakesNothing`.
 
 ## L1 RAM filestore: in-asset file chain (`ramfilestore.h`)
 

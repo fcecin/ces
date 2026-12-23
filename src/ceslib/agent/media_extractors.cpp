@@ -468,7 +468,7 @@ std::vector<WebpPicture> webpPictures(const ces::Bytes& webp) {
     const size_t size =
         std::min<size_t>(ces::Buffer::peekLE<uint32_t>(left.data() + 4), left.size() - 8);
     const auto body = left.subspan(8, size);
-    if (type == "ANMF" && size > 16) {
+    if (type == "ANMF" && size >= 16 + 8) {   // its own fields, and the head of a chunk
       const uint32_t ms = body[12] | body[13] << 8 | body[14] << 16;
       out.push_back({body.subspan(6, 6), body.subspan(16), ms > 10 ? ms : 100});
     }

@@ -17,6 +17,7 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <iomanip>
 #include <limits>
 #include <random>
@@ -1221,9 +1222,9 @@ std::string ContentMonitor::applyAction(const ScanCtx& ctx, uint32_t score,
 }
 
 ScanRecord ContentMonitor::finishScan(ScanRecord rec) {
+  const bool found = rec.actionTaken != "pass" && rec.actionTaken != "skip";
   // Nobody read a part that the API refused, and it can be the worst one.
-  if (!refused_.empty() &&
-      (rec.actionTaken == "pass" || rec.actionTaken == "skip")) {
+  if (!refused_.empty() && !found) {
     rec.actionTaken = "report";
     rec.reason = "the model API refused a part of it: " + refused_;
     {
@@ -1246,7 +1247,8 @@ ScanRecord ContentMonitor::finishScan(ScanRecord rec) {
     stage0_.forgetCached(rec.sha256);
     for (const std::string& sha : pageShas_) stage0_.forgetCached(sha);
   }
-  if (retry_ != Retry::kBudget) appendAuditLog(rec);   // else it has no result yet
+  // A check that goes on later has no result yet, unless it found something.
+  if (retry_ != Retry::kBudget || found) appendAuditLog(rec);
   flushVerdictCache(/*force=*/false);
   notifyChanged();
   return rec;
@@ -1776,7 +1778,10 @@ bool ContentMonitor::scanStore(ScanCtx& ctx, ScanRecord& rec) {
   if (!backend_->storeRead(ctx.path, from, entries, next)) return false;
 
   const bool report = ctx.action == "report";
-  CachedVerdict worst{0, "clean", "no policy violations detected", false};
+  // What the cache says about the pages. It counts in the last check, because an earlier
+  // one said it already.
+  CachedVerdict seen{0, "clean", "no policy violations detected", false};
+  std::string seenRefusal;
   // The pages with no verdict, a random choice of them when they are too many.
   std::vector<StorePage> ask;
   size_t unseen = 0;
@@ -1789,8 +1794,8 @@ bool ContentMonitor::scanStore(ScanCtx& ctx, ScanRecord& rec) {
     p.sha = textSha256Hex(p.text);
     CachedVerdict v;
     if (stage0_.lookupCache(p.sha, v) && (report || v.score < ctx.threshold)) {
-      if (v.category == kRefusedPage) refused_ = v.reason;
-      else if (v.score >= worst.score) worst = v;
+      if (v.category == kRefusedPage) seenRefusal = v.reason;
+      else if (v.score >= seen.score) seen = v;
       return;
     }
     ++unseen;
@@ -1847,7 +1852,14 @@ bool ContentMonitor::scanStore(ScanCtx& ctx, ScanRecord& rec) {
   endPage();
   if (!from.empty()) unclear_ = true;   // a stop, or the store is gone
 
-  if (!bad.empty() || ask.empty()) {
+  const bool more = unseen > ask.size();
+  CachedVerdict worst{0, "clean", "no policy violations detected", false};
+  if (!more) {
+    worst = seen;
+    refused_ = seenRefusal;
+  }
+  // An erase brings the store back, so the model waits for the next check.
+  if (ask.empty() || (!bad.empty() && !report)) {
     {
       std::lock_guard<std::mutex> lk(mu_);
       ++stage0FilteredCount_;
@@ -1862,64 +1874,69 @@ bool ContentMonitor::scanStore(ScanCtx& ctx, ScanRecord& rec) {
       eraseEntries(ctx, bad, rec);
     return true;
   }
-  const bool more = unseen > ask.size();
-  scanPages(ctx, std::move(ask), worst, rec);
+  scanPages(ctx, std::move(ask), std::move(bad), worst, rec);
   if (more && rec.stage != "error") retry_ = std::max(retry_, Retry::kBudget);
   return true;
 }
 
 void ContentMonitor::scanPages(const ScanCtx& ctx, std::vector<StorePage> pages,
-                               CachedVerdict worst, ScanRecord& rec) {
-  std::vector<BadEntry> bad;
-  // Of the pages that need a search for their entries. It can end before its time.
-  std::vector<std::pair<std::string, CachedVerdict>> searched;
+                               std::vector<BadEntry> bad, CachedVerdict worst,
+                               ScanRecord& rec) {
   std::string err;
   bool anyOk = false, failed = false;
-  for (size_t calls = pages.size() + kMaxEntrySearchCalls;
-       !pages.empty() && calls > 0 && !stop_.load(); --calls) {
-    StorePage page = std::move(pages.back());
+  size_t searchCalls = 0;
+  while (!pages.empty() && searchCalls < kMaxEntrySearchCalls) {
+    const std::string sha = pages.back().sha;
+    std::optional<CachedVerdict> keep;   // a bad page changes, unless this is a report
+    std::vector<StorePage> parts;
+    parts.push_back(std::move(pages.back()));
+    size_t calls = 0;
+    for (; !parts.empty() && calls <= kMaxEntrySearchCalls && !stop_.load(); ++calls) {
+      StorePage part = std::move(parts.back());
+      parts.pop_back();
+      const std::string text = part.text.substr(0, ctx.maxScanBytes);
+      CachedVerdict v;
+      bool all = false;
+      const std::string refusedBefore = std::exchange(refused_, {});
+      const bool ok = classifyTextPages(
+          ctx.path, rec.fileKind, text, ctx.policyText, ctx.threshold,
+          ctx.chunkBytes, /*maxCalls=*/std::numeric_limits<uint32_t>::max(),
+          v.score, v.category, v.reason, all, err);
+      const bool refused = !refused_.empty();
+      if (!refused) refused_ = refusedBefore;
+      failed = !ok && !err.empty() && !refused;
+      if (failed) break;
+      anyOk = anyOk || ok;
+      if (ok && v.score >= worst.score) worst = v;
+      v.flagged = v.score >= ctx.threshold;
+      if (calls == 0) {
+        if (v.flagged ? ctx.action == "report" : all) keep = v;
+        else if (!v.flagged && refused) keep = {0, kRefusedPage, refused_, false};
+      }
+      if (!v.flagged && !refused) continue;
+      if (part.entries.size() == 1) {
+        if (v.flagged) bad.push_back({std::move(part.entries[0]), v});
+        continue;
+      }
+      StorePage left, right;
+      for (StoreEntry& e : part.entries) {
+        const bool toLeft = left.entries.empty() ||
+                            (right.entries.empty() && &e != &part.entries.back() &&
+                             left.text.size() + e.text.size() <= part.text.size() / 2);
+        StorePage& half = toLeft ? left : right;
+        half.text += e.text;
+        half.entries.push_back(std::move(e));
+      }
+      parts.push_back(std::move(right));
+      parts.push_back(std::move(left));
+    }
+    if (failed || stop_.load()) break;
+    if (keep) keepPageVerdict(sha, *keep);
+    searchCalls += calls - 1;
     pages.pop_back();
-    const std::string text = page.text.substr(0, ctx.maxScanBytes);
-    CachedVerdict v;
-    bool all = false;
-    const std::string refusedBefore = std::exchange(refused_, {});
-    const bool ok = classifyTextPages(
-        ctx.path, rec.fileKind, text, ctx.policyText, ctx.threshold,
-        ctx.chunkBytes, /*maxCalls=*/std::numeric_limits<uint32_t>::max(),
-        v.score, v.category, v.reason, all, err);
-    const bool refused = !refused_.empty();
-    if (!refused) refused_ = refusedBefore;
-    failed = !ok && !err.empty() && !refused;
-    if (failed) break;
-    anyOk = anyOk || ok;
-    if (ok && v.score >= worst.score) worst = v;
-    v.flagged = v.score >= ctx.threshold;
-    if (!v.flagged && !refused) {
-      if (all && !page.sha.empty()) keepPageVerdict(page.sha, v);
-      continue;
-    }
-    if (!page.sha.empty()) {
-      if (!v.flagged) searched.push_back({page.sha, {0, kRefusedPage, refused_, false}});
-      else if (ctx.action == "report") searched.push_back({page.sha, v});
-    }
-    if (page.entries.size() == 1) {
-      if (v.flagged) bad.push_back({std::move(page.entries[0]), v});
-      continue;
-    }
-    StorePage left, right;
-    for (StoreEntry& e : page.entries) {
-      const bool toLeft = left.entries.empty() ||
-                          (right.entries.empty() && &e != &page.entries.back() &&
-                           left.text.size() + e.text.size() <= page.text.size() / 2);
-      StorePage& half = toLeft ? left : right;
-      half.text += e.text;
-      half.entries.push_back(std::move(e));
-    }
-    pages.push_back(std::move(right));
-    pages.push_back(std::move(left));
   }
-  if (pages.empty() && !failed && !stop_.load())
-    for (const auto& [sha, v] : searched) keepPageVerdict(sha, v);
+  // The pages that are left come in the next check.
+  if (!pages.empty() && !failed) retry_ = std::max(retry_, Retry::kBudget);
 
   rec.stage = "stage2";
   rec.score = worst.score;

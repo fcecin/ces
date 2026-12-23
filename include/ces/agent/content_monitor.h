@@ -278,9 +278,10 @@ class ContentMonitor {
   bool scanStore(ScanCtx& ctx, ScanRecord& rec);
   // Asks the model about pages. A bad page is cut in two until one entry is bad alone,
   // and a refused one until one entry is refused alone. A store that is bad with no such
-  // entry goes as a whole. `worst` is the verdict of the pages that it saw before.
+  // entry goes as a whole. `bad` has the entries that the rules flag, and `worst` is the
+  // verdict of the pages that the model saw before.
   void scanPages(const ScanCtx& ctx, std::vector<StorePage> pages,
-                 CachedVerdict worst, ScanRecord& rec);
+                 std::vector<BadEntry> bad, CachedVerdict worst, ScanRecord& rec);
   void keepPageVerdict(const std::string& sha, const CachedVerdict& v);
   void eraseEntries(const ScanCtx& ctx, const std::vector<BadEntry>& bad,
                     ScanRecord& rec);
