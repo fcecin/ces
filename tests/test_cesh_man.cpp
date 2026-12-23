@@ -372,4 +372,12 @@ BOOST_AUTO_TEST_CASE(TheComputePageGivesADepositThatLasts) {
   BOOST_CHECK(contains(compute->body, "feeComputeRssByteDay"));
 }
 
+// A launched program ends at a restart of the server. The page that tells people to
+// launch one says so.
+BOOST_AUTO_TEST_CASE(TheComputePageTellsWhatARestartDoes) {
+  const Page* compute = Manual::builtin().find("compute");
+  BOOST_REQUIRE(compute);
+  BOOST_CHECK(contains(compute->body, "A restart of the server ends each launched program"));
+}
+
 BOOST_AUTO_TEST_SUITE_END()

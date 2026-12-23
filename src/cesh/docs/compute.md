@@ -81,6 +81,10 @@ cesh compute call tips@olga 5000 --in "text:tip"
 - When the balance cannot pay the running cost, the server stops the program
   and deletes its file. Keep a copy on your disk. When the source file is
   deleted, its instances stop.
+- A restart of the server ends each launched program. The file and its balance
+  stay. Launch the program again, or make it a service (see
+  `cesh compute service --help`): a service has a permanent name, and it comes
+  back after a restart.
 - A call that the balance cannot pay fails with
   `CES_ERROR_INSUFFICIENT_BALANCE`, and the program goes on.
 - A program ends itself with `ces.exit()`.
