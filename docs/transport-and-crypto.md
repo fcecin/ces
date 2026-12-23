@@ -95,7 +95,7 @@ Nobody pays for a channel before its bind. So a channel that does not bind in 30
 **Limits.**
 - Each side states its byte rate and burst at the handshake. A per-channel token bucket applies the lower of the two values. The CES default is no limit.
 - The CES rpc port allows 64 channels for each address and port (`max_channels_per_peer` in the `[rpc_rudp]` table).
-- A channel with no traffic for 60 s closes (`DEFAULT_RPC_RUDP_CHANNEL_IDLE_SECS`). A persistent channel is exempt.
+- A channel with no traffic for 60 s closes (`DEFAULT_RPC_RUDP_CHANNEL_IDLE_SECS`). A persistent channel is exempt. A side can also ask for a probe on each quiet channel (`setChannelKeepAlive`). The ACK of the probe is traffic for both sides, so the channel stays while the other side answers. `cesh dial` with an open input, a `SYS_RPC` call and an HTTP call of `cesh rpc` do this.
 
 **Abuse signals.** A peer that holds the token and sends past the receive window is a strong signal: MINX bans the address block of the source. A wrong token, a CRC failure, a stray packet and a truncated packet are soft signals: they feed the spam filter. `CesPlexClient`, `cesh dial` and the fc bridge build their `Rudp` with no `Minx`, so they do not ban. A server and a program endpoint build it with a `Minx`. A program endpoint also dials out on that `Rudp`, so it can ban the block of a server that it dials.
 
@@ -122,7 +122,7 @@ The server looks up the account by the first 8 bytes of the key, then checks the
 
 **The nonce query.** The client numbers each signed request with the reply to `CES_QUERY_NONCE`. This query is free and has no signature, and the server signs its reply. The request has a random number, and the reply repeats it. So a party on the path cannot give the client an old nonce, and the signed reply to an old request never fits a new one. It also cannot give a nonce that is too high, with which a request that failed would be good later. The reply has the balance too: with a key that has no account there, or an unpaid bill, the client signs nothing, because that request would be good when the first credits come. Gossip and `CES_NONCELESS` runs have no nonce, so this does not help them.
 
-**Presence.** The server keeps a table from each key to the address of its last signed request. It writes that table when the request used up its number, also when the server refused it. So a copy of an old request does not move the presence of a key.
+**Presence.** The server keeps a table from each key to the address of its last signed request. It writes that table when the request used up its number, also when the server refused it. So a copy of an old request does not move the presence of a key. The table keeps the last 250,000 to 500,000 keys, with one address for each. A party on the path can send a new request from its own address before the server gets it. Then the presence of the key is at that address until the next request of the key.
 
 **Application datagrams.** A client can send an unsigned datagram to a program on the main port (`CES_APP_COMPUTE_MSG`). It needs no ticket. The server tells the program a sender: the key whose presence is at that address and port. A program can send an unsigned datagram to the presence address of a key (`ces.client_send`), and the client accepts it by its source address only. So this sender is a claim about an address only, and a program must not give a right to it.
 
@@ -156,8 +156,8 @@ The bind reply covers the status, `client_sha256`, the server time, the server k
 
 | Client | Expected key |
 | --- | --- |
-| `CesPlexChannel` (file, compute, think and mail clients) | If the caller sets one. Otherwise the first bind that succeeds sets it for the later binds of that object. |
-| `cesh` file, compute, mail and think commands | Always: `--server-key`, or the key of the `INFO` of the main port |
+| `CesPlexChannel` (file, compute, think, mail and audit clients) | If the caller sets one. Otherwise the first bind that succeeds sets it for the later binds of that object. |
+| `cesh` file, compute, mail, think and audit commands | Always: `--server-key`, or the key of the `INFO` of the main port |
 | `cesh dial` | `--server-key`, if given |
 | Lua `ces.conn.connect` | Always: the key is an argument |
 | Lua `ces.file_client`, `ces.compute_client`, `ces.think_client` | If the caller gives one |
@@ -169,13 +169,13 @@ The bind reply covers the status, `client_sha256`, the server time, the server k
 
 **What the dialed server can do.** With a client that expects a key: nothing at another server. A party on the path can still relay to that same server, as it can relay any traffic that it sees. With a client that has no expected key: the dialed party can send the hello of another server, pass the bind on while the client is connected, and make the other server bill the client. That is the cost of rule 5. A party on the path that can send with the address of the server can do the same to a client with no expected key, because the hello has no signature.
 
-**Per-op signatures.** After the bind, each file, compute, think and mail verb is `[u8 verb][u32 len][preamble][65 sig]`. The signature covers `SHA-256(verb || preamble || client_sha256)`, with the `client_sha256` of the bind of the channel. That digest covers the protocol name, the client time, the client key, the server key and the challenge. The preamble starts with an 8-byte per-op salt, so two equal operations sign differently, and then an account nonce, or `CES_NONCELESS`. The C++ clients send `CES_NONCELESS` in each verb, and a verb carries no time.
+**Per-op signatures.** After the bind, each file, compute, think, mail and audit verb is `[u8 verb][u32 len][preamble][65 sig]`. The signature covers `SHA-256(verb || preamble || client_sha256)`, with the `client_sha256` of the bind of the channel. That digest covers the protocol name, the client time, the client key, the server key and the challenge. The preamble starts with an 8-byte per-op salt, so two equal operations sign differently, and then an account nonce, or `CES_NONCELESS`. The C++ clients send `CES_NONCELESS` in each verb, and a verb carries no time.
 
-A copy of a verb fails on each other channel and at each other server, because the bind digest differs. This is also true when a dishonest server gives its channel the challenge of a channel at another server: the server keys differ, so the bind digests differ. On the same channel, a copy with an account nonce fails if the operation has a fee. A copy with `CES_NONCELESS` gets `CES_OK` for 65 to 130 minutes: the server does not do a change again, but it does a read of `/ces/compute/1` again, with no fee. After that time, the copy is a new operation. A copy of a `READ`, a `STAT` or a `KV_DEPOSIT` of `/ces/file/1`, of a `SEND` of `/ces/mail/1`, and of a `LAUNCH`, a `CALL` or a `CALL_BY_NAME` of `/ces/compute/1`, gets `CES_ERROR_WRONG_NONCE` for the same time. A copy of a verb that the server refused gets `CES_ERROR_WRONG_NONCE`, and the channel ends. The server knows it by the salt: a client counts the salt up, and after a refusal the server takes a larger one only.
+A copy of a verb fails on each other channel and at each other server, because the bind digest differs. This is also true when a dishonest server gives its channel the challenge of a channel at another server: the server keys differ, so the bind digests differ. On the same channel, a copy with an account nonce fails if the operation has a fee. A copy with `CES_NONCELESS` gets `CES_OK` for 65 to 130 minutes: the server does not do a change again, but it does a read of `/ces/compute/1` again, with no fee. After that time, the copy is a new operation. A copy of a `READ`, a `STAT` or a `KV_DEPOSIT` of `/ces/file/1`, of a `SEND` of `/ces/mail/1`, of a `LAUNCH`, a `CALL` or a `CALL_BY_NAME` of `/ces/compute/1`, and of each verb of `/ces/think/1` and `/ces/audit/1`, gets `CES_ERROR_WRONG_NONCE` for the same time. A copy of a verb that the server refused gets `CES_ERROR_WRONG_NONCE`, and the channel ends. The server knows it by the salt: a client counts the salt up, and after a refusal the server takes a larger one only.
 
 A client with no expected key signs for the server key in the hello. A server that such a client dials can send the hello of another server and relay the bind there. Then it can relay the per-op verbs too. That is the cost of rule 5, as for the bind.
 
-The `ATTACH` verb of `/ces/lua/1` has the same signature. Its preamble is the 8-byte instance id only, with no salt and no nonce.
+The two verbs of `/ces/lua/1` have the same signature, with no salt and no nonce. The preamble of `ATTACH` is the 8-byte instance id, and the preamble of `ATTACH_BY_NAME` is the name of the service.
 
 **Responses.** The server signs each response over the status, the verb, the response preamble, a time and the 8 bytes after the tag byte of the request signature. The C++ client (`CesPlexChannel`) checks this signature with the server key of the bind, and checks that the 8 bytes are of its own request. A response that fails the check closes the channel, and the call gives `CES_ERROR_INTERNAL`. `cesh dial` does the same with the `ATTACH` response. The preamble of a file `READ` has the hash of the body, and the client compares it. The fc bridge reads the `ATTACH` response and does not check its signature.
 
@@ -183,7 +183,7 @@ The `ATTACH` verb of `/ces/lua/1` has the same signature. Its preamble is the 8-
 
 **Raw pipes.** On `/ces/lua/1` after the `ATTACH`, on `/ces/luarpc/1` (a direct channel to a program's own endpoint), on `/ces/peer/1` and on `/ces/rpc/1`, the bytes after the bind have no signature. A party that can read such a channel and send packets with the address of one end can put bytes on it. A program takes each byte as a byte of the bound key, and the bound key pays for it (rule 4).
 
-**Metering.** The server measures each bound channel, except a `/ces/peer/1` channel, and bills its bound key at each tick (60 s) and once more when the channel closes. The payout factor (`compute_payout_factor`, default 2) makes a channel into a program cost its caller the network price (the server's price for the bytes of a channel) times the factor, and the program's account gets the part above the network price. A program in the server zone (`/s/`) gets no payout.
+**Metering.** The server measures each bound channel, except a `/ces/peer/1` channel, and bills its bound key at each tick (60 s) and once more when the channel closes. The payout factor (`compute_payout_factor`, default 2) makes a channel into a program cost its caller the network price (the server's price for the bytes of a channel) times the factor, and the program's account gets the part above the network price. A program in the server zone (`/s/`) gets no payout. A key in `gateway_keys` of the server configuration pays the network price only, and its channels give no payout, because a visitor of a web gateway can own the program.
 
 On `/ces/lua/1`, the server meters the channel itself. On a direct `/ces/luarpc/1` channel, the program's process meters it and reports the payer and the usage to its server, and the server bills that report (rule 8). The server also tells the process when a payer has no credit, and the process ends the channels of that payer.
 
@@ -256,7 +256,7 @@ The CES wire has no encryption: MINX, RUDP, the requests on the main port and Ce
 | Off the path | Fill the spam budget of an address block with about 200,000 forged `GET_INFO` packets. The server then drops the first contacts, the requests and the proofs of work of that block for one to two hours. | — |
 | On the path, reading only | Read each channel and each request | Use a signature at another server or on another channel |
 | On the path, reading and sending | Change the bytes of a raw pipe that it sees, which the program takes as commands of the bound key. End that channel. Change an unsigned reply. For each client, answer in place of the server with the challenge of a channel that it opened at that same server. The server then binds that channel to the client's key (section 6). For a client with no expected key, do the same with the hello of another server, and relay the bind and the per-op verbs there (rule 5) | Use a signature at another server, or open a channel as another key at another server, if the client expects a key |
-| On the path, reading and sending | Move the presence of a key, with a copy of its old signed request | Spend for that key |
+| On the path, reading and sending | Move the presence of a key, when it sends a new signed request of the key from its own address first | Spend for that key |
 | A server that a client dials | Read and answer the channel. If the client expects no key: relay the bind and the per-op verbs to another server (rule 5) | Use the client's bind or per-op verbs elsewhere, if the client expects a key |
 | A gateway (cesweb, MinxProxy) | All that it relays: read, change, choose the server key | — |
 | A custodian (fc) | Sign for its users; mint on its ledger server | — |
@@ -266,7 +266,7 @@ The CES wire has no encryption: MINX, RUDP, the requests on the main port and Ce
 These effects reach past one channel:
 - forged first contacts fill the spam budget of an address block;
 - bytes on a raw pipe to a program are commands of the bound key, and their effect can outlast the channel;
-- a copy of an old signed request moves the presence of its key;
+- a new signed request that a party on the path sends from its own address first moves the presence of its key;
 - a party on the path that answers the hello gets a bound channel of its own at the same server, and the client's close does not end it.
 
 ## 12. The cryptographic principles
@@ -291,8 +291,6 @@ These effects reach past one channel:
 - After a restart, a copy of a signed hop debits its sender one more time when the clock of the sender was ahead, and the time of the message is after the boot (section 5).
 - Autoexec runs a stored signed request at each boot, with no nonce and no time check (section 5).
 - A copy of a `CES_NONCELESS` read of `/ces/compute/1` runs again with no fee, for 65 to 130 minutes (section 6).
-- The table from address to key of the presence has no size limit (section 5).
 - The fc bridge does not check the signature of the `ATTACH` response (section 6).
-- A direct channel between two instances of one program bills the file balance of the program in place of its account, because the report tells the direction by `payer == self`.
 - The raw pipes after a bind have no authentication, and the design accepts this.
 - A client with no expected key trusts the key in the hello, and the design accepts this.
