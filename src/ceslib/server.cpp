@@ -8023,9 +8023,10 @@ CesServer::AdminAsset CesServer::_adminQueryAsset(const minx::Hash& assetId) {
 
 CesServer::FileStat CesServer::_fileStat(const std::string& path) {
   FileStat out;
-  // File feature needs the cap and CesPlex actually up; gate on the BOUND rpc
-  // port (cfg_.rpcPort may be 0 under auto-port) so we never post to a dead IO.
-  if (cfg_.cesFileStoreMaxBytes == 0 || _rpcBoundPort() == 0) return out;
+  // The file handler must be mounted. The cap is not the switch: at 0 the /s/
+  // zone is still served. The BOUND rpc port says that the IO thread runs
+  // (cfg_.rpcPort may be 0 under auto-port).
+  if (!fileHandler_ || _rpcBoundPort() == 0) return out;
   out.enabled = true;
   FileExecReq req;
   req.verb = 0x04;  // kVerbStat — public, no signer/owner required

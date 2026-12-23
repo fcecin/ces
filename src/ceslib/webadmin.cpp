@@ -3463,7 +3463,7 @@ async function applyFileCap(){applyCap('file_store_max_bytes','capFileMax');}
 async function applyComputeCap(){applyCap('compute_max_instances','capCompMax');}
 async function loadFile(){let fs,cfg;try{fs=await api('/api/filestore');cfg=await api('/api/config');}catch(e){return;}
   if(fs.enabled){const pct=fs.maxBytes>0?Math.min(100,fs.totalBytes/fs.maxBytes*100):0;
-    $('#fileStats').innerHTML=[['Files',fmtNum(fs.totalFiles)],['Bytes used',fmtBytes(fs.totalBytes)],['Capacity',fs.maxBytes>0?fmtBytes(fs.maxBytes):'∞'],['Used',fs.maxBytes>0?pct.toFixed(1)+'%':'—']].map(c=>`<div class="card wide"><h3>${c[0]}</h3><div class="stat">${c[1]}</div></div>`).join('');
+    $('#fileStats').innerHTML=[['Files',fmtNum(fs.totalFiles)],['Bytes used',fmtBytes(fs.totalBytes)],['Capacity',fs.maxBytes>0?fmtBytes(fs.maxBytes):'0 (only /s/)'],['Used',fs.maxBytes>0?pct.toFixed(1)+'%':'—']].map(c=>`<div class="card wide"><h3>${c[0]}</h3><div class="stat">${c[1]}</div></div>`).join('');
     $('#fileOff').textContent='';
   }else{$('#fileStats').innerHTML='';$('#fileOff').innerHTML='<b>File handler not mounted.</b> Wire <span class="mono">"/ces/file/1" = "builtin:file"</span> in <span class="mono">[cesplex_mounts]</span> and restart.';}
   if(!fileReady){$('#fileFees').innerHTML=feeRows(FEES_FILE);

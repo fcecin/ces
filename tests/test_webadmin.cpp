@@ -876,4 +876,40 @@ BOOST_AUTO_TEST_CASE(WalletTransferSettlesAPaymentAccount) {
   BOOST_CHECK_EQUAL(server->_nonceOf(bk), 0u);
 }
 
+// The metered cap is not the switch of the file feature. At 0 a lookup still
+// finds a /s/ file, and the page does not call the capacity unlimited.
+BOOST_AUTO_TEST_CASE(FileLookupWorksWithACapOfZero) {
+  fs::path d = makeUniqueTempDir("ces_web_cap0");
+  minx::Hash sp; sp.fill(0xAD);
+  CesConfig cfg = makeTestConfig(d, sp, std::numeric_limits<uint64_t>::max());
+  cfg.rpcPort = 0;
+  cfg.rpcAutoPort = true;
+  cfg.cesplexMounts = {{"/ces/file/1", "builtin:file"}};
+  cfg.cesFileStoreMaxBytes = 0;
+  auto srv = std::make_unique<CesServer>(cfg);
+  srv->start(0);
+  BOOST_REQUIRE(srv->_rpcBoundPort() != 0);
+  BOOST_REQUIRE(runSync(srv->_rpcTaskIOExecutor(), [&] {
+    return srv->fileHandler()->writeServerFile("/s/hello.txt", "hello");
+  }));
+  boost::asio::io_context io;
+  ces::WebAdmin w(io, *srv);
+  BOOST_REQUIRE(w.listen("127.0.0.1", 0));
+  const uint16_t p = w.boundPort();
+  std::thread t([&] { io.run(); });
+
+  const std::string r = httpReq(p, "GET", "/api/filestat?path=/s/hello.txt").body;
+  BOOST_CHECK(has(r, "\"enabled\":true"));
+  BOOST_CHECK(has(r, "\"found\":true"));
+  BOOST_CHECK_EQUAL(jnum(r, "size"), 5);
+  BOOST_CHECK(!has(httpReq(p, "GET", "/").body, "fmtBytes(fs.maxBytes):'∞'"));
+
+  w.stop();
+  io.stop();
+  t.join();
+  srv->stop();
+  boost::system::error_code ec;
+  fs::remove_all(d, ec);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
