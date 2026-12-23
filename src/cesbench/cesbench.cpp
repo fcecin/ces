@@ -325,6 +325,9 @@ int main(int argc, char* argv[]) {
   }
 
   auto endBench = std::chrono::high_resolution_clock::now();
+  // The transfers of the measured time. After a timeout the server goes on with
+  // the rest during the wait below, and these do not count.
+  const uint64_t benchTxs = server->getTxCount();
 
   std::cout << "\nWaiting 10s for straggler replies...\n";
   std::this_thread::sleep_for(std::chrono::seconds(10));
@@ -404,11 +407,11 @@ int main(int argc, char* argv[]) {
   std::cout << " RESULTS\n";
   std::cout << "========================================================\n";
   std::cout << " Time        : " << seconds << " s\n";
-  std::cout << " Throughput  : " << static_cast<uint64_t>(client.getSuccess() / seconds)
-            << " TPS (acked)\n";
-  if (client.getSuccess() > 0)
+  std::cout << " Throughput  : " << static_cast<uint64_t>(benchTxs / seconds)
+            << " TPS\n";
+  if (benchTxs > 0)
     std::cout << " Per transfer: "
-              << (seconds * 1e6 / static_cast<double>(client.getSuccess()))
+              << (seconds * 1e6 / static_cast<double>(benchTxs))
               << " us wall (sig verify parallel on task threads; when the"
                  " logic strand is the bottleneck this approximates strand"
                  " time per transfer)\n";
