@@ -376,7 +376,11 @@ enum CesVMSyscall : uint64_t {
   // `value` and enqueues a persistent call. Settlement is delivery-based and
   // core-owned: delivered -> mint payee; not-delivered (no-handler / timeout /
   // busy) -> refund payer. Resolution schedules a followup run (invokeKind =
-  // INVOKE_L2_RETURN, input [tag][outcome]) unless followup cell is zero.
+  // INVOKE_L2_RETURN) unless followup cell is zero. Its input is [tag 8]
+  // [outcome 8][key of the account that was paid 32][reply, up to 512 bytes].
+  // The key is zero and the reply empty on a refund. Anyone can call another
+  // service with your program as the followup, so compare the key with the
+  // account of your service before you trust the reply.
   SYS_L2_CALL         = 29,
 };
 

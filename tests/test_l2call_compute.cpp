@@ -82,7 +82,8 @@ AssetData buildComputeL2CallProgram(uint64_t value, uint64_t pid) {
 }
 
 // INVOKE_L2_RETURN followup program: input is io[INPUT]=tag, io[INPUT+1]=outcome
-// (0 delivered, 1 no-handler, 2 timeout), io[INPUT+2..]=reply. Transfers
+// (0 delivered, 1 no-handler, 2 timeout), io[INPUT+2..5]=the key that was paid,
+// io[INPUT+6..]=reply. Transfers
 // outcome + 1 + the first cell of the reply to `marker`, so a delivered
 // resolution with no reply credits 1 and a no-handler credits 2 -- both
 // non-zero, so firing, the outcome value and the reply are observable.
@@ -90,7 +91,7 @@ AssetData buildL2Followup(const minx::Hash& marker) {
   VmProgram pgm;
   const uint64_t DEST_CELL = 32, AMT_CELL = 60;
   pgm.writeBytesToIo(DEST_CELL, marker.data(), 32);
-  pgm.add(Ref(CESVM_IO_INPUT + 1), Ref(CESVM_IO_INPUT + 2));   // R = outcome + reply
+  pgm.add(Ref(CESVM_IO_INPUT + 1), Ref(CESVM_IO_INPUT + 6));   // R = outcome + reply
   pgm.set(Imm(AMT_CELL), Ref(CESVM_CELL_R));
   pgm.inc(Imm(AMT_CELL));                                      // + 1
   pgm.hostv(SYS_TRANSFER, { Imm(DEST_CELL), Ref(AMT_CELL) });
@@ -340,6 +341,53 @@ BOOST_AUTO_TEST_CASE(FollowupNotifiesOutcome) {
   BOOST_CHECK_EQUAL(waitMarker(1103), 1103);
   fireAt(pidFull, 3);   // refunded -> outcome 1, no reply -> marker += 2
   BOOST_CHECK_EQUAL(waitMarker(1105), 1105);
+}
+
+// The followup of a paid call sees which account was paid, so a program can
+// refuse the reply of a service that is not its own.
+BOOST_AUTO_TEST_CASE(FollowupKnowsWhoReplied) {
+  const std::string code = "function on_l2call(p, c) return 'd' end\nces.run()\n";
+  const std::string mine = "/h/" + myHex() + "/mine.lua", other = "/h/" + myHex() + "/other.lua";
+  const auto minePk = deploy(mine, code);
+  deploy(other, code);
+  const uint64_t pidMine = launch(mine), pidOther = launch(other);
+
+  // It pays the marker 1 when the key is the account of `mine`, and else 10.
+  minx::Hash marker; marker.fill(0); marker[0] = 0xF1; marker[1] = 0x11;
+  VmProgram f;
+  Region want = f.allocHash(), dest = f.allocHash();
+  f.writeBytesToIo(want.cell, minePk.data(), 32);
+  f.writeBytesToIo(dest.cell, marker.data(), 32);
+  f.cmp(Imm(CESVM_IO_INPUT + 2), want, Imm(4));
+  f.ifThenElse(Ref(CESVM_CELL_R),
+               [&](VmProgram& p) { p.sysTransfer({dest, Imm(1)}); },
+               [&](VmProgram& p) { p.sysTransfer({dest, Imm(10)}); });
+  f.term();
+  minx::Hash fuKey; fuKey.fill(0); fuKey[0] = 0xF1; fuKey[1] = 0x22;
+  CES_REQUIRE_OK(client->createAsset(fuKey, f.buildBootBlock(), 1));
+  server->_brr(marker, 1000);
+  server->_drainLogic();
+
+  auto fireAt = [&](uint64_t pid, uint8_t tag) {
+    minx::Hash gw; gw.fill(0); gw[0] = 0xF1; gw[1] = 0x33; gw[2] = tag;
+    CES_REQUIRE_OK(client->createAsset(gw, buildL2CallWithFollowup(0, 10'000'000, tag), 1));
+    ces::Bytes input(40, 0);
+    std::memcpy(input.data(), fuKey.data(), 32);
+    for (int i = 0; i < 8; ++i) input[32 + i] = uint8_t((pid >> (56 - 8 * i)) & 0xFF);
+    uint64_t vmErr = 0, used = 0;
+    ces::Bytes out;
+    CES_REQUIRE_OK(client->runAsset(gw, 10'000'000, input, vmErr, used, out));
+    BOOST_REQUIRE_EQUAL(vmErr, CESVM_OK);
+  };
+  auto waitMarker = [&](int64_t want) {
+    int64_t b = 0;
+    waitUntil([&] { return (b = balanceOf(marker)) >= want; });
+    return b;
+  };
+  fireAt(pidOther, 1);
+  BOOST_CHECK_EQUAL(waitMarker(1010), 1010);
+  fireAt(pidMine, 2);
+  BOOST_CHECK_EQUAL(waitMarker(1011), 1011);
 }
 
 // The client-facing CALL verb: a bound client pays a live instance, its

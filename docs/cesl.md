@@ -275,6 +275,14 @@ on failure. The plain variant's value is the syscall's R result
 (balance for `read_account`, 1/0 for `verify_sig`, and so on), or 0 for
 a syscall with no result.
 
+The followup of an `l2_call` runs with `invoke_kind == INVOKE_L2_RETURN`.
+`input[0]` is the tag, and `input[1]` the outcome: 0 delivered, 1 no handler,
+2 timeout, 3 busy. `input[2]` to `input[5]` are the key of the account that was
+paid, and the reply starts at `input[6]`. On a refund the key is zero and the
+reply is empty. Anyone can call another service with your program as the
+followup, so compare the key with the account of your service before you trust
+the reply.
+
 A `transfer` or an `owner_transfer` to a key with no account makes the
 account. The budget then also pays three days of account rent, as a
 transfer on the wire does. For a `cross_transfer`, the budget always pays

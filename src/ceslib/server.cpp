@@ -9614,14 +9614,18 @@ void CesServer::completeL2Call(std::shared_ptr<PendingL2Call> pending,
 
   // Followup run (INVOKE_L2_RETURN): notify the caller of the resolution. Fires
   // as the payer, next tick, input io[INPUT]=tag, io[INPUT+1]=outcome (0
-  // delivered, 1 no-handler, 2 timeout, 3 busy), io[INPUT+2..]=reply truncated to the
-  // VM's input window. Skipped when no followup key was set.
+  // delivered, 1 no-handler, 2 timeout, 3 busy), io[INPUT+2..5]=the key of the
+  // account that was paid (zero on a refund), io[INPUT+6..]=reply truncated to
+  // the VM's input window. The caller picks the service and the followup, so only
+  // that key tells the followup who replied. Skipped when no followup key was set.
   bool fuZero = true;
   for (auto b : pending->followupProgramKey) if (b) { fuZero = false; break; }
   if (!fuZero) {
     ces::Bytes fin(16, 0);
     ces::Buffer::pokeLE<uint64_t>(fin.data() + 0, pending->followupTag);
     ces::Buffer::pokeLE<uint64_t>(fin.data() + 8, static_cast<uint64_t>(outcome));
+    const minx::Hash paid = delivered ? payee : minx::Hash{};
+    fin.insert(fin.end(), paid.begin(), paid.end());
     if (delivered) {
       size_t n = std::min<size_t>(reply.size(), CES_L2_CALL_VM_REPLY);
       fin.insert(fin.end(), reply.begin(), reply.begin() + n);
