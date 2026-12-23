@@ -389,6 +389,24 @@ BOOST_AUTO_TEST_CASE(SmallRentAddsUp) {
   BOOST_CHECK_LE(paid, 5u);
 }
 
+// A new price counts for a cell from the moment it is set, as it does for a file.
+BOOST_AUTO_TEST_CASE(ANewPriceDoesNotCountForThePast) {
+  const std::string name = home() + "fee.kv";
+  createStore(name);
+  CES_REQUIRE_OK(put(name, "key", "value", 1'000'000'000'000ull));
+  FileHandler* fh = server->fileHandler();
+  // 30 days pass while rent is free.
+  BOOST_REQUIRE(server->_setConfigKnob("fee_file_rent", 0));
+  fh->sweepKvRent(getMicrosSinceEpoch() - 30 * kDayUs);
+  fh->_testPinRentBp(10000);
+  const uint64_t before = kvStat(name, "key").fileBalance;
+
+  BOOST_REQUIRE(server->_setConfigKnob("fee_file_rent", kRentFee));
+  fh->sweepKvRent();
+  BOOST_CHECK_LT(before - kvStat(name, "key").fileBalance,
+                 (3 + HDR + 5) * kRentFee);
+}
+
 // The sweep saves its mark with the rent index.
 BOOST_AUTO_TEST_CASE(TheMarkOfASweepSurvivesARestart) {
   createStore(home() + "mark.kv");

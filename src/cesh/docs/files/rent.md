@@ -19,6 +19,8 @@ pays:
   must cover the write fee too.
 - The rent price follows how full the server's store is. An empty store
   costs much less than a full one.
+- When the operator changes the rent, the new price counts from that moment. The
+  time before it costs the old price.
 - A key-value store has no balance of its own. Each key has one (see
   [Key-value store](../lua/store.md)).
 - When the balance cannot pay the rent that is owed, the server deletes the

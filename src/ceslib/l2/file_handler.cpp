@@ -42,6 +42,7 @@
 #include <ces/keys.h>
 #include <ces/server.h>
 #include <ces/types.h>
+#include <ces/util/sync_call.h>
 
 #include <minx/blog.h>
 
@@ -1166,6 +1167,7 @@ struct StoreMeta {
   bool has_rent_index = false;
   RentIndex::State rent_index;
   RentIndex::State kv_sweep;   // the index at the last kv sweep
+  int64_t rent_fee = -1;       // FileHandler::rentFee_
 };
 
 // Debounce window for JIT GC on CREATE. If the last gcReclaim ran
@@ -1217,6 +1219,7 @@ bool readStoreMeta(const std::filesystem::path& path, StoreMeta& m) {
     m.kv_sweep.index = static_cast<uint64_t>(*kvIdx);
     m.kv_sweep.atUs = static_cast<uint64_t>(*kvUs);
   }
+  m.rent_fee = tbl["rent_fee"].value_or<int64_t>(-1);
   return true;
 }
 
@@ -1239,6 +1242,7 @@ bool writeStoreMeta(FileHandler* fh, const std::filesystem::path& path,
     const RentIndex::State kv = fh->kvSweepState();
     oss << "kv_sweep_index = " << kv.index << "\n";
     oss << "kv_sweep_us = " << kv.atUs << "\n";
+    if (fh->rentFee_ >= 0) oss << "rent_fee = " << fh->rentFee_ << "\n";
   }
   std::filesystem::path tmp = path;
   tmp += ".tmp";
@@ -5132,8 +5136,9 @@ std::vector<std::string> meteredStoreNames(const std::string& dir) {
 
 void FileHandler::sweepKvRent(uint64_t nowUs) {
   const RentRate rate = beginKvSweep(nowUs);
-  for (const auto& name : meteredStoreNames(server_->_config().cesFileStoreDir))
-    sweepKvStore(name, nowUs, rate);
+  const auto& cfg = server_->_config();
+  for (const auto& name : meteredStoreNames(cfg.cesFileStoreDir))
+    sweepKvStore(name, nowUs, rate, cfg.feeFileRent);
 }
 
 void FileHandler::sweepKvRentInTurns() {
@@ -5146,8 +5151,9 @@ void FileHandler::sweepKvStoresFrom(
     std::shared_ptr<const std::vector<std::string>> names, size_t at,
     RentRate rate) {
   if (stopped_.load() || at >= names->size()) return;
-  sweepKvStore((*names)[at], getMicrosSinceEpoch(), rate);
   CesServer* server = server_;
+  sweepKvStore((*names)[at], getMicrosSinceEpoch(), rate,
+               server->_config().feeFileRent);
   if (auto ex = server->_rpcTaskIOExecutor())
     boost::asio::post(ex, [server, names, at, rate]() {
       if (FileHandler* fh = server->fileHandler())
@@ -5155,11 +5161,61 @@ void FileHandler::sweepKvStoresFrom(
     });
 }
 
+void FileHandler::settleRent(int64_t fee, const boost::asio::any_io_executor& ex) {
+  const std::string& dir = server_->_config().cesFileStoreDir;
+  const int64_t old = rentFee_;
+  if (old >= 0 && old != fee) {
+    const RentRate kvRate = beginKvSweep(getMicrosSinceEpoch());
+    std::vector<std::string> names;
+    walkFileStore(dir, [&](const std::filesystem::path&,
+                           const std::filesystem::path&, Sidecar& s) {
+      if (!isServerZone(s.name)) names.push_back(s.name);
+    });
+    for (const auto& name : names) {
+      auto settle = [&] { settleFile(name, old, kvRate); };
+      if (ex) runSync(ex, settle);
+      else settle();
+    }
+    LOGINFO << "file rent settled" << VAR(old) << VAR(fee) << VAR(names.size());
+  }
+  std::lock_guard lk(storeMetaMutex_);
+  rentFee_ = fee;
+  adjustStoreMeta(this, dir, 0, 0);
+}
+
+void FileHandler::settleFile(const std::string& name, int64_t fee, RentRate kvRate) {
+  const std::string& dir = server_->_config().cesFileStoreDir;
+  const auto sPath = resolveSidecarPath(dir, name);
+  Sidecar sc{};
+  if (!readSidecar(sPath, sc)) return;
+  if (isKvBacked(sc.type))
+    sweepKvStore(name, getMicrosSinceEpoch(), kvRate, fee);
+  if (sc.type == kFileTypeKv) return;
+
+  SealPathGuard guard(this, name, /*acquire=*/false);
+  if (!guard.tryAcquireWait() || !readSidecar(sPath, sc)) return;
+  const uint64_t now = getMicrosSinceEpoch();
+  const uint64_t index = rentIndex();
+  const uint64_t owed = owedRentOf(sc, fee, now, index);
+  if (owed == 0) {
+    markRentCharged(sc, now, index);
+    writeSidecar(sPath, sc);
+    return;
+  }
+  // The record of a hidden file does not end with its rent.
+  if (sc.quarantined && !coveredWithHold(server_, sc, owed)) return;
+  chargeRentOrDelete(server_, resolveContentPath(dir, name), sPath, sc, fee, dir);
+}
+
+void FileHandler::noteCapChange() {
+  std::lock_guard lk(storeMetaMutex_);
+  adjustStoreMeta(this, server_->_config().cesFileStoreDir, 0, 0);
+}
+
 void FileHandler::sweepKvStore(const std::string& name, uint64_t now,
-                               RentRate rate) {
+                               RentRate rate, int64_t feeRent) {
   CesServer* server = server_;
   const auto& cfg = server->_config();
-  const int64_t feeRent = cfg.feeFileRent;
 
   // logkv update/flush throw on a disk error. This runs on rpcTaskIO_, so an
   // escaped throw would terminate the server; contain it per store (one bad
@@ -6579,6 +6635,7 @@ void FileHandler::startupReconcile() {
     if (readStoreMeta(storeMetaPath(dir), old)) {
       std::lock_guard lk(storeMetaMutex_);
       if (old.has_rent_index) loadRentIndex(old.rent_index, old.kv_sweep);
+      rentFee_ = old.rent_fee;
       std::lock_guard<std::mutex> rl(rentMu_);
       storeBytes_ = old.total_bytes;
     }
@@ -6785,10 +6842,13 @@ void FileHandler::startupReconcile() {
     pathToOwnerHex_ = std::move(pathToOwner);
     servicesByOwner_ = std::move(svcByOwner);
   }
-  std::lock_guard lk(server->fileHandler()->storeMetaMutex_);
-  writeStoreMeta(server->fileHandler(), storeMetaPath(dir), m);
+  {
+    std::lock_guard lk(storeMetaMutex_);
+    writeStoreMeta(this, storeMetaPath(dir), m);
+  }
   LOGINFO << "store reconciled"
           << VAR(m.total_files) << VAR(m.total_bytes);
+  settleRent(server->_config().feeFileRent, {});
 }
 
 // --- /s/ file read/write/remove for L2 cross-handler use (the extension manager) -

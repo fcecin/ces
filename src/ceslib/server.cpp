@@ -8073,6 +8073,10 @@ bool CesServer::_setConfigKnob(const std::string& key, uint64_t value) {
   // as an immutable shared_ptr<const CesConfig> snapshot (RCU) loaded atomically,
   // skipped here as the only writer is this rare operator action.
   bool ok = false;
+  // Rent for the time until now is due at the old price. This charges through the
+  // strand, so it runs before the task on it.
+  if (key == "fee_file_rent" && fileHandler_)
+    fileHandler_->settleRent(static_cast<int64_t>(value), _rpcTaskIOExecutor());
   logicSync([&]() {
     if      (key == "fee_account")  { cfg_.feeAccount = value; ok = true; }
     else if (key == "fee_asset")    { cfg_.feeAsset   = value; ok = true; }
@@ -8131,6 +8135,7 @@ bool CesServer::_setConfigKnob(const std::string& key, uint64_t value) {
     }
     if (ok) { LOGINFO << "config knob set via admin" << SVAR(key) << VAR(value); }
   });
+  if (ok && key == "file_store_max_bytes" && fileHandler_) fileHandler_->noteCapChange();
   return ok;
 }
 

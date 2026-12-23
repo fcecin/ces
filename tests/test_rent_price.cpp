@@ -417,6 +417,65 @@ BOOST_AUTO_TEST_CASE(FreeRent_StaysFreeAfterARestart) {
   CES_REQUIRE_OK(stat(a, info));
 }
 
+// A new base price counts from the moment it is set. The time before is charged at
+// the old one, so a file that was paid for stays.
+BOOST_AUTO_TEST_CASE(NewBaseFee_DoesNotBillThePast) {
+  const std::string a = "/h/" + ownerKey.getPublicKeyHexStr() + "/a";
+  const uint64_t hour = rentFor(kMiB, 625, kHourUs);
+  CES_REQUIRE_OK(create(a, kMiB, upfrontAt(kMiB, 625) + 10 * hour));
+  ageFile(a, 6 * kHourUs, 625);   // 6 of the 10 hours are used
+
+  BOOST_REQUIRE(server->_setConfigKnob("fee_file_rent", 5));
+
+  CesFileClient::StatInfo info;
+  CES_REQUIRE_OK(stat(a, info));
+  BOOST_CHECK_LE(info.fileBalance, 4 * hour);
+  BOOST_CHECK_GE(info.fileBalance + 50, 4 * hour);
+}
+
+// The same with a new price in the config and a restart.
+BOOST_AUTO_TEST_CASE(NewBaseFeeAtAStart_DoesNotBillThePast) {
+  const std::string a = "/h/" + ownerKey.getPublicKeyHexStr() + "/a";
+  const uint64_t hour = rentFor(kMiB, 625, kHourUs);
+  CES_REQUIRE_OK(create(a, kMiB, upfrontAt(kMiB, 625) + 10 * hour));
+  ageFile(a, 6 * kHourUs, 625);
+  server->stop();
+  server.reset();
+  cfg.feeFileRent = 5;
+  server = std::make_unique<CesServer>(cfg);
+  server->start(0);
+  rpcPort = server->_rpcBoundPort();
+
+  CesFileClient::StatInfo info;
+  CES_REQUIRE_OK(stat(a, info));
+  BOOST_CHECK_LE(info.fileBalance, 4 * hour);
+  BOOST_CHECK_GE(info.fileBalance + 100, 4 * hour);
+}
+
+// The time of a free store stays free.
+BOOST_AUTO_TEST_CASE(NewBaseFeeAfterAFreeOne_DoesNotBillThePast) {
+  const std::string a = "/h/" + ownerKey.getPublicKeyHexStr() + "/a";
+  BOOST_REQUIRE(server->_setConfigKnob("fee_file_rent", 0));
+  const uint64_t hour = rentFor(kMiB, 625, kHourUs);
+  CES_REQUIRE_OK(create(a, kMiB, hour));
+  ageFile(a, 6 * kHourUs, 625);
+
+  BOOST_REQUIRE(server->_setConfigKnob("fee_file_rent", 1));
+
+  CesFileClient::StatInfo info;
+  CES_REQUIRE_OK(stat(a, info));
+  BOOST_CHECK_GE(info.fileBalance + 50, hour);
+}
+
+// The multiplier follows a new cap from the moment it is set.
+BOOST_AUTO_TEST_CASE(NewCap_ChangesTheMultiplierAtOnce) {
+  const std::string a = "/h/" + ownerKey.getPublicKeyHexStr() + "/a";
+  CES_REQUIRE_OK(create(a, kMiB, upfrontAt(kMiB, 625)));
+  BOOST_REQUIRE_EQUAL(fh()->rentIndexState().bp, 625);
+  BOOST_REQUIRE(server->_setConfigKnob("file_store_max_bytes", 10 * kCap));
+  BOOST_CHECK_EQUAL(fh()->rentIndexState().bp, 62);
+}
+
 // New bytes pay rent from the moment they are there. A file of 1 byte owes less
 // than 1 raw for a long time, so its last charge is far back when it grows.
 BOOST_AUTO_TEST_CASE(Growth_PaysNothingForTheTimeBefore) {

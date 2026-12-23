@@ -507,6 +507,12 @@ public:
   RentIndex::State rentIndexState();
   RentIndex::State kvSweepState();
   void loadRentIndex(const RentIndex::State& s, const RentIndex::State& kvSweep);
+  // fee_file_rent is `fee` from now on. Each file and each kv cell first pays the
+  // time until now at the old price. `ex` runs a task for each file, so its other
+  // work goes on. Do not call this on `ex`. With no `ex` it all runs here.
+  void settleRent(int64_t fee, const boost::asio::any_io_executor& ex);
+  // file_store_max_bytes changed. The multiplier follows it from now on.
+  void noteCapChange();
   // Test hook: make rentBp return `bp` (0 = follow the gauge again). For
   // tests that check rent at a known price. The index follows the pin, and the
   // time before the pin is not in the price of the next kv sweep.
@@ -549,11 +555,17 @@ public:
   std::condition_variable sealCv_;
   std::unordered_set<std::string> sealingPaths_;
   std::unique_ptr<FileKvCache> kv_;
+  // The fee_file_rent of the time that is not paid yet. Saved with the totals, so
+  // a new price in the config settles at the start. -1: none saved. Written under
+  // storeMetaMutex_.
+  int64_t rentFee_ = -1;
 
 private:
   // The price of a kv sweep at `nowUs`. The next sweep counts from there.
   RentRate beginKvSweep(uint64_t nowUs);
-  void sweepKvStore(const std::string& name, uint64_t nowUs, RentRate rate);
+  void sweepKvStore(const std::string& name, uint64_t nowUs, RentRate rate,
+                    int64_t feeRent);
+  void settleFile(const std::string& name, int64_t fee, RentRate kvRate);
   void sweepKvStoresFrom(std::shared_ptr<const std::vector<std::string>> names,
                          size_t at, RentRate rate);
   std::atomic<bool> stopped_{false};
