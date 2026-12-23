@@ -98,10 +98,15 @@ CesPlexEndpoint::CesPlexEndpoint(uint16_t port,
   }
 
   LOGINFO << "CesPlexEndpoint listening" << VAR(boundPort_);
-  netThread_ = std::thread(
-    [this]() { runGuardedThread([this]{ netIO_.run(); }, "cesplexEndpointNetIO"); });
-  taskThread_ = std::thread(
-    [this]() { runGuardedThread([this]{ taskIO_.run(); }, "cesplexEndpointTaskIO"); });
+  try {
+    netThread_ = std::thread(
+      [this]() { runGuardedThread([this]{ netIO_.run(); }, "cesplexEndpointNetIO"); });
+    taskThread_ = std::thread(
+      [this]() { runGuardedThread([this]{ taskIO_.run(); }, "cesplexEndpointTaskIO"); });
+  } catch (...) {   // the system gives no more threads
+    close();
+    throw;
+  }
 
   // Rudp tick pulse on taskIO_; reschedules itself until running_ clears.
   tickTimer_ = std::make_shared<boost::asio::steady_timer>(taskIO_);
@@ -110,9 +115,12 @@ CesPlexEndpoint::CesPlexEndpoint(uint16_t port,
 
 CesPlexEndpoint::~CesPlexEndpoint() {
   running_.store(false);
-  if (!minx_) return;   // socket never opened (or already torn down)
+  if (minx_) close();   // else the socket never opened
+}
 
-  minx_->closeSocket(false);
+void CesPlexEndpoint::close() {
+  // After a start that got no thread, nobody else runs the handlers.
+  minx_->closeSocket(/*shouldPoll=*/!taskThread_.joinable());
   netIO_.stop();
   taskIO_.stop();
   if (netThread_.joinable()) netThread_.join();

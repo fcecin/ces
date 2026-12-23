@@ -101,6 +101,7 @@ private:
   };
 
   void scheduleTick();
+  void close();
 
   CesPlexHost* host_;
   MinxNoopListener minxListener_;

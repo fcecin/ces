@@ -9,18 +9,23 @@
 #define BOOST_TEST_DYN_LINK
 #include "test_common.h"
 
+#include <ces/cesplex/endpoint.h>
+#include <ces/cesplex/session.h>
 #include <ces/client.h>
 #include <ces/protocol.h>
+#include <ces/util/wallet.h>
 
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/ip/udp.hpp>
 #include <boost/test/unit_test.hpp>
 
+#include <pthread.h>
 #include <unistd.h>
 
 #include <atomic>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <memory>
 #include <thread>
 #include <utility>
@@ -196,6 +201,59 @@ BOOST_AUTO_TEST_CASE(ASolutionWithNoReceiptGetsItsState) {
   BOOST_CHECK_EQUAL(server.works.load(), 1);   // the ticket was good one time
   c.stop();
 }
+
+#ifdef __GLIBC__
+// While this lives, the system refuses each new thread: its stack is larger than the
+// address space.
+struct NoNewThreads {
+  pthread_attr_t old, huge;
+  NoNewThreads() {
+    ::pthread_getattr_default_np(&old);
+    ::pthread_attr_init(&huge);
+    ::pthread_attr_setstacksize(&huge, size_t{1} << 56);
+    ::pthread_setattr_default_np(&huge);
+  }
+  ~NoNewThreads() {
+    ::pthread_setattr_default_np(&old);
+    ::pthread_attr_destroy(&huge);
+    ::pthread_attr_destroy(&old);
+  }
+};
+
+// Each of them says that it did not start, and goes away.
+BOOST_AUTO_TEST_CASE(WithNoThreadNothingHangs) {
+  blog::init();
+  blog::set_level(blog::fatal);
+  struct Host : CesPlexHost {
+    KeyPair key;
+    const KeyPair& cesplexSigningKey() const override { return key; }
+    void cesplexReportUsage(const HashPrefix&, const HashPrefix&, const minx::SockAddr&,
+                            uint32_t, const CesPlexUsage&) override {}
+  };
+  auto done = std::make_shared<std::promise<int>>();   // how many of them started
+  auto fut = done->get_future();
+  std::thread([done] {
+    int started = 0;
+    {
+      Host host;
+      CesClient client(testServerEp(9), /*useDataset=*/false);
+      CesPlexClient plex;
+      NoNewThreads none;
+      started += client.start(0);
+      try {
+        started += plex.connect("::1", 9, "/ces/file/1", host.key) == CES_OK;
+      } catch (const std::exception&) {}
+      try {
+        CesPlexEndpoint endpoint(0, &host, {}, CesClient::clientConfig(), minx::RudpConfig{});
+        started += endpoint.listening();
+      } catch (const std::exception&) {}
+    }
+    done->set_value(started);
+  }).detach();   // a client that hangs holds this thread for ever
+  BOOST_REQUIRE(fut.wait_for(kTestWaitLimit) == std::future_status::ready);
+  BOOST_TEST(fut.get() == 0);
+}
+#endif
 
 // The operator raises the difficulty, or turns the engine off, while a search runs. The
 // server can never take that solution, so the client does not send it again.

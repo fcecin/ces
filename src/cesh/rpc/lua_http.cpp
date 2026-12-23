@@ -275,12 +275,17 @@ public:
 
     netGuard_ = std::make_unique<WorkGuard>(netIO_.get_executor());
     taskGuard_ = std::make_unique<WorkGuard>(taskIO_.get_executor());
-    netThread_ = std::thread([this]() {
-      runGuardedThread([this] { netIO_.run(); }, "luaHttpNetIO");
-    });
-    taskThread_ = std::thread([this]() {
-      runGuardedThread([this] { taskIO_.run(); }, "luaHttpTaskIO");
-    });
+    try {
+      netThread_ = std::thread([this]() {
+        runGuardedThread([this] { netIO_.run(); }, "luaHttpNetIO");
+      });
+      taskThread_ = std::thread([this]() {
+        runGuardedThread([this] { taskIO_.run(); }, "luaHttpTaskIO");
+      });
+    } catch (const std::exception& e) {   // the system gives no more threads
+      close();
+      return std::string("failed to start a thread: ") + e.what();
+    }
 
     boost::asio::post(taskIO_, [this]() {
       tickTimer_ = std::make_shared<boost::asio::steady_timer>(taskIO_);
@@ -315,7 +320,7 @@ public:
       fut.wait_for(std::chrono::seconds(1));
     }
     flushSends();
-    minx_->closeSocket(false);
+    minx_->closeSocket(/*shouldPoll=*/!taskThread_.joinable());
     if (netGuard_) netGuard_->reset();
     if (taskGuard_) taskGuard_->reset();
     netIO_.stop();

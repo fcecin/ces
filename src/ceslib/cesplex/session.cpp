@@ -1188,7 +1188,8 @@ public:
   void stop() {
     if (!minx_) return;
     flushSends();
-    minx_->closeSocket(false);
+    // After a connect that got no thread, nobody else runs the handlers.
+    minx_->closeSocket(/*shouldPoll=*/!taskThread_.joinable());
     if (netGuard_) netGuard_->reset();
     if (taskGuard_) taskGuard_->reset();
     netIO_.stop();
