@@ -27,6 +27,7 @@
 #include <ces/server.h>
 #include <ces/util/wallet.h>
 #include "cesh_run.h"
+#include "man/manual.h"
 
 #include <boost/asio/post.hpp>
 #include <boost/json.hpp>
@@ -1056,6 +1057,42 @@ BOOST_AUTO_TEST_CASE(ReviewCacheBillingInsufficientBalanceAndSterileError) {
   BOOST_CHECK_EQUAL(r2.stage, "cache");
   BOOST_CHECK_EQUAL(r2.charged, 0u);
   BOOST_CHECK_EQUAL(llmCalls.load(), 2);
+}
+
+// The manual page names each price that the server tells. As the page says, a
+// flagged verdict is not kept, and a changed script is a new audit.
+BOOST_AUTO_TEST_CASE(TheManualSaysWhatAnAuditCosts) {
+  AuditFixture fx([](CesConfig& cfg) { cfg.audit.action = "report"; });
+  std::atomic<uint32_t> score{950};
+  fx.server->auditHandler()->_testSetLlmFn(
+      [&](const AuditLlmRequest&) -> AuditLlmResult {
+        AuditLlmResult r;
+        r.ok = true;
+        r.score = score.load();
+        return r;
+      });
+
+  const ces::man::Page* page = ces::man::Manual::builtin().find("audit");
+  BOOST_REQUIRE(page != nullptr);
+  json::object caps = json::parse(fx.capsViaWire(fx.bobKey)).as_object();
+  for (const auto& rate : caps["rates"].as_object()) {
+    const std::string name(rate.key());
+    BOOST_CHECK_MESSAGE(page->body.find("`" + name + "`") != std::string::npos,
+                        "the page does not name " + name);
+  }
+
+  fx.putFile(fx.aliceKey, "/p/twice.txt", "a text that somebody audits twice");
+  const std::string script = "audit.submit(audit.read('/p/twice.txt'))";
+  const auto flagged = fx.runViaWire(fx.bobKey, script);
+  BOOST_CHECK_EQUAL(flagged.verdict, "flagged");
+  BOOST_CHECK_GT(flagged.charged, 0u);
+  BOOST_CHECK_EQUAL(fx.runViaWire(fx.bobKey, script).charged, flagged.charged);
+
+  score = 10;
+  BOOST_CHECK_EQUAL(fx.runViaWire(fx.bobKey, script).charged, flagged.charged);
+  BOOST_CHECK_EQUAL(fx.runViaWire(fx.bobKey, script).charged, 0u);
+  BOOST_CHECK_EQUAL(fx.runViaWire(fx.bobKey, script + " -- why").charged,
+                    flagged.charged);
 }
 
 BOOST_AUTO_TEST_CASE(DeleteActionModeDeletesFlaggedSourceFile) {

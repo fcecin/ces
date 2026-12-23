@@ -16,12 +16,13 @@ cesh audit run --in 'text:...'
 ```
 
 - `cesh audit caps` returns JSON describing enabled capabilities (`stage0`,
-  `llm`, `vision`, `transforms`), current rates (`flat_fee`, `byte_fee`,
-  `llm_surcharge`), resource limits, and your account balance.
+  `llm`, `vision`, `transforms`), current rates in raw units (`flat_fee`,
+  `byte_fee`, `llm_surcharge`, `fee_query`), the raw units of 1 credit
+  (`price_unit`), resource limits, and your account balance.
 - `cesh audit run` submits a text-only Lua DSL script (file path, `--in`, or
   stdin) and prints the verdict (`clean`, `flagged`, `rejected`, `error`),
-  action (`none`, `report`, `quarantine`, `delete`), stage, cache status,
-  credits charged, and files acted on. An audit of more than one file gives a
+  action (`none`, `report`, `quarantine`, `delete`), stage, cache status, the
+  charge in raw units, and files acted on. An audit of more than one file gives a
   `report`, and the operator decides what to do with the files. An audit of a
   key-value store gives a `report` too: many people write into one store, so only
   the moderator acts on it, and it erases the bad entry alone.
@@ -71,12 +72,20 @@ block. The caller does not pay for this question.
 
 ## Billing and caching
 
-- Each non-cached `audit.submit()` burns `flat_fee + byte_fee * artifact_bytes`
-  (plus `llm_surcharge` when Stage-2 LLM evaluation runs) from the signer's
-  account. When the server uses the model of `cesh think` for it, the surcharge
-  is at least the price of `think` for the text.
-- Identical submissions hit the server's review cache and incur zero audit fee
-  and zero repeat LLM invocation.
+- Each `cesh audit caps` and each `cesh audit run` costs `fee_query`, also when
+  the script submits nothing.
+- Each `audit.submit()` burns `flat_fee + byte_fee * artifact_bytes` from the
+  signer's account, and `llm_surcharge` too when the model runs. When the server
+  uses the model of `cesh think` for it, the surcharge is at least the price of
+  `think` for the text. The charge in the reply is this sum, without `fee_query`.
+- The server keeps a `clean` or `rejected` verdict in memory for some time. Until
+  it forgets it, the same script on the same files costs only `fee_query`. A
+  changed script is a new audit, also when only a comment changed.
+- The server does not keep a `flagged` or `error` verdict, so the same audit costs
+  its price again.
+- The verdict is `error` when the model fails. When it fails before it answers, or
+  the server stops, you get the charge back. When it breaks off, refuses an image,
+  or gives an answer that the server cannot read, the charge stays.
 - `audit.stat` and `audit.read` of a key-value store that is closed pay the read
   fee for its bytes, as a program does (see [Key-value store](lua/store.md)).
   Without the credits for it, the store is not found.
