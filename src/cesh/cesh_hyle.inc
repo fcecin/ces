@@ -157,6 +157,33 @@ std::string hyResolveName(const std::string& arg) {
   return std::string(buf.begin(), buf.end());
 }
 
+// A name or a value in one line, so that it cannot look like another line.
+std::string hyOneLine(const hyle::wire::Bytes& b) {
+  const std::string s(b.begin(), b.end());
+  return s.find_first_of("\r\n") == std::string::npos ? hyRenderBlob(s) : "hex:" + hyHex(b);
+}
+
+// What an act of a sudo proposal does.
+std::string hyAct(const hyle::services::TransferOp& t) {
+  const hyle::wire::Bytes dest(t.to.begin() + (t.to.empty() ? 0 : 1), t.to.end());
+  const bool entry = !t.to.empty() && t.to[0] == hyle::services::ENTRY_PREFIX;
+  const std::string to = " to " + (entry ? "the entry " + hyOneLine(dest) : hyHex(dest));
+  if (hyle::services::is_mint_sentinel(t.from)) return "mint " + std::to_string(t.amount) + to;
+  return "take " + std::to_string(t.amount) + " from " + hyHex(t.from) + to;
+}
+std::string hyAct(const hyle::services::EntryOp& e) {
+  const std::string name = "the entry " + hyOneLine(e.name);
+  switch (e.kind) {
+    case hyle::services::EntryKind::Put:
+      return "write " + name + " for " + hyHex(e.signer) + ", with " + std::to_string(e.amount) +
+             " new credits and the value " + hyOneLine(e.payload);
+    case hyle::services::EntryKind::Give: return "give " + name + " to " + hyHex(e.aux);
+    case hyle::services::EntryKind::Del: return "delete " + name + " and pay its credits to its owner";
+    case hyle::services::EntryKind::Rip: return "delete " + name + " with its credits";
+  }
+  return "?";
+}
+
 // `cesh hyle list`: enumerate the instances of a source (default /s/hylesolo.lua) with their
 // pids, so the operator picks one and names it explicitly on every other command. This tool
 // does not guess a pid; a stateful client would cache the mapping.
@@ -239,7 +266,7 @@ int runHyle(const HyleCli& c) {
   if (c.args.size() < 2)
     return hyErr("usage: cesh hyle <pid> <verb> [args] -- verb is one of info|config|self|height|"
                  "account|entry|get|txr|nodekey|put|del|give|rip|transfer|mint|seize|"
-                 "propose|approve|submit");
+                 "propose|pending|approve|submit");
   const std::string verb = c.args[1];
   const std::vector<std::string> op(c.args.begin() + 2, c.args.end());  // the verb's operands
 
@@ -249,7 +276,7 @@ int runHyle(const HyleCli& c) {
   static const std::map<std::string, std::size_t> kOperands = {
     {"get", 1},      {"account", 1}, {"entry", 1}, {"put", 2},     {"del", 1},
     {"give", 2},     {"rip", 1},     {"mint", 2},  {"seize", 3},   {"propose", 0},
-    {"transfer", 2}, {"approve", 1}, {"submit", 0}};
+    {"transfer", 2}, {"approve", 1}, {"submit", 0}, {"pending", 1}};
   if (const auto it = kOperands.find(verb); it != kOperands.end() && op.size() > it->second)
     return hyErr(verb + " takes at most " + std::to_string(it->second) + " operand(s) and got " +
                  std::to_string(op.size()) + ". Put quotes around a value with spaces");
@@ -342,6 +369,33 @@ int runHyle(const HyleCli& c) {
     print_field("Modified", hyField(reply, "modified"));
     print_field("Rent", hyField(reply, "rent"));
     print_field("Value", hyRenderBlob(std::string(pl.begin(), pl.end())));
+    std::cout << std::endl;
+    return 0;
+  }
+
+  // pending: the open proposal of a validator. An approval signs exactly these bytes, so show what
+  // they do, and the command that approves them and nothing else.
+  if (verb == "pending") {
+    if (op.empty()) return hyErr("pending <proposer-hex32>");
+    std::string reply;
+    if (std::string e = ask("pending " + op[0], reply); !e.empty()) return hyErr(e);
+    if (reply.rfind("ok ", 0) != 0) { std::cerr << reply << "\n"; return 1; }
+    if (c.quiet) { std::cout << reply << "\n"; return 0; }
+    const std::string inner = hyField(reply, "inner");
+    const ces::Bytes raw = ces::parseHex(inner);
+    hyle::services::Decoded acts;
+    try {
+      acts = hyle::services::decode_ops(hyle::wire::View(raw.data(), raw.size()));
+    } catch (const hyle::wire::Error&) {
+      return hyErr("the act of this proposal cannot be read");
+    }
+    print_header("Hyle Proposal");
+    print_field("Proposer", op[0]);
+    print_field("Votes", hyField(reply, "approvals") + " of " + hyField(reply, "quorum"));
+    for (const auto& t : acts.transfers) print_field("Act", hyAct(t));
+    for (const auto& e : acts.entries) print_field("Act", hyAct(e));
+    print_field("To approve",
+                "cesh hyle " + c.args[0] + " approve " + op[0] + " --in hex:" + inner);
     std::cout << std::endl;
     return 0;
   }
@@ -478,7 +532,17 @@ int runHyle(const HyleCli& c) {
     return hyErr(std::string("bad argument: ") + e.what());
   }
 
-  return hySubmit(sess, hyHex(hyle::services::encode_ops(d)), c, chain);
+  const int rc = hySubmit(sess, hyHex(hyle::services::encode_ops(d)), c, chain);
+  // With several validators, "applied" says only that the vote is there.
+  if (rc == 0 && c.wait && !c.quiet && !d.sudos.empty()) {
+    const std::string proposer = hyHex(d.sudos[0].proposer);
+    std::string p;
+    if (ask("pending " + proposer, p).empty() && p.rfind("ok ", 0) == 0)
+      std::cout << "the act waits: " << hyField(p, "approvals") << " of " << hyField(p, "quorum")
+                << " votes. The other validators see it with: cesh hyle <pid> pending " << proposer
+                << "\n";
+  }
+  return rc;
 }
 
 }  // namespace

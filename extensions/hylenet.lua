@@ -38,6 +38,7 @@ __mods["main"] = function()
 --   account <hex32>           balance, sequence
 --   entry <name>              owner, balance, timestamps, payload
 --   txr <hex32>               did this tx apply, and at what height
+--   pending <hex32>           the open sudo proposal of a validator: its votes and its act
 --   submit <hex>              admit signed ops; the bytes are opaque, sign them yourself
 --
 -- `submit` is the whole service: the K,V verbs (publish, update, give, delete, fund) are
@@ -238,6 +239,16 @@ function cmds.txr(conn, rest)
   local r = ces.hyle.tx_result(id)
   if not r then return "err not_found" end
   return string.format("ok height=%d applied=%d", r.height, r.applied and 1 or 0)
+end
+
+-- An approval signs the hash of `inner`, so the other validators need these bytes.
+function cmds.pending(conn, rest)
+  local pk = unhex(rest:match("^(%S+)"))
+  if not pk or #pk ~= 32 then return "err bad_pubkey" end
+  local p = ces.hyle.sudo.pending(pk)
+  if not p then return "err not_found" end
+  return string.format("ok approvals=%d quorum=%d created=%d inner=%s",
+                       p.approvals, p.quorum, p.created, hex(p.inner))
 end
 
 -- The carrier: opaque bytes in, tx ids out. We do not parse them and we could not have

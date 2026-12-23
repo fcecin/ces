@@ -863,6 +863,48 @@ BOOST_AUTO_TEST_CASE(NetLargeEntriesAtOnceAllCommit) {
   BOOST_TEST(no == "err too large for a block", no.substr(0, 80));
 }
 
+// A mint needs three of four validators. The others read the act on their own node, and approve it.
+BOOST_AUTO_TEST_CASE(NetAMintNeedsTheVotesOfThree) {
+  NetChain nc(4);
+  const auto key = [&](int i) { return hyleKeyOf(nc.nodes[i]->server->_serverKeyPair()); };
+  const auto enc = [](const hyle::services::SudoOp& op) {
+    hyle::services::Decoded d;
+    d.sudos.push_back(op);
+    const hyle::wire::Bytes b = hyle::services::encode_ops(d);
+    return hexBytes(b.data(), b.size());
+  };
+  for (int i = 0; i < 3; i++)   // each one pays the fee of its vote
+    BOOST_REQUIRE(waitUntil([&] { return nc.balOf(i, serverPubOf(i)) > 0; }));
+
+  const hyle::PubKey user = hyleKeyOf(ces::KeyPair::generate()).pub;
+  hyle::services::TransferOp mint;
+  mint.from = hyle::services::MINT_SENTINEL;
+  mint.to = acctDest(user);
+  mint.amount = 777;
+  hyle::services::Decoded act;
+  act.transfers.push_back(mint);
+  const hyle::wire::Bytes inner = hyle::services::encode_ops(act);
+  const hyle::wire::View innerView(inner.data(), inner.size());
+  BOOST_REQUIRE(submitApplied(nc.ls[0],
+      enc(hyle::services::make_sudo_propose(key(0), 0, innerView, nc.cv()))));
+
+  const std::string ask = "pending " + hexOf(serverPubOf(0));
+  for (int i : {1, 2}) {
+    std::string p;
+    BOOST_REQUIRE_MESSAGE(waitUntil([&] {
+      p = nc.cmd(i, ask);
+      return field(p, "approvals") == std::to_string(i);
+    }), "node " << i << " does not see the votes: " << p);
+    BOOST_TEST(field(p, "quorum") == "3");
+    BOOST_TEST(field(p, "inner") == hexBytes(inner.data(), inner.size()));
+    BOOST_TEST(nc.balOf(i, user) == 0u);
+    BOOST_REQUIRE(submitApplied(nc.ls[i], enc(hyle::services::make_sudo_approve(
+        key(i), 0, key(0).pub, hyle::sha256(innerView), nc.cv()))));
+  }
+  BOOST_TEST(waitUntil([&] { return nc.balOf(3, user) == 777u; }));
+  BOOST_TEST(nc.cmd(3, ask) == "err not_found");
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 #endif  // CES_HYLE

@@ -120,6 +120,7 @@ height
 account <hex32>           balance, sequence
 entry <name>              owner, balance, timestamps, payload
 txr <hex32>               did this tx apply, and at what height
+pending <hex32>           the open sudo proposal of a validator: its votes and its act
 submit <hex>              admit signed ops; the bytes are opaque
 vote_add <hex32>          (owner only) vote to add a validator, by its server pubkey
 vote_remove <hex32>       (owner only) vote to remove a validator
@@ -186,6 +187,17 @@ member's; the vote that reaches quorum executes the act. On a real N-validator
 set a proposal WAITS, collecting `approve`s from the other validators until it
 reaches 2f+1 -- so governance actually requires the other operators to agree,
 unlike the one-validator dev net where a proposal is its own quorum.
+
+With cesh, each operator uses its own server, with the key of this server in the wallet:
+
+```
+cesh hyle <pid> mint <key> 1000000 --wait     # the first one proposes
+cesh hyle <pid> pending <key of the first>    # each other one looks at the act,
+cesh hyle <pid> approve <key of the first> --in hex:<...>   # and approves it with the line shown
+```
+
+The vote that completes more than two thirds mints. The same `mint` from two validators makes two
+proposals with one vote each.
 
 Autofill, a sudo transfer from the **mint sentinel** (the all-zero key), and a sudo
 entry put with a `fund` create credit. Every other act must find the money it moves.

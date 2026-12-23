@@ -1145,7 +1145,7 @@ int ceshRun(int argc, char* argv[]) {
     "account <hex32> | entry <name> | get <name> | txr <hex32> | nodekey | "
     "put <name> [value] | del <name> | give <name> <newowner-hex32> | rip <name> | "
     "transfer <hex32|e:name> <amount> | mint <hex32> <amount> | seize <from> <to> <amount> | "
-    "propose --in <inner> | approve <proposer> --in <inner> | submit --in <op bytes> "
+    "propose --in <inner> | pending <proposer> | approve <proposer> --in <inner> | submit --in <op bytes> "
     "(mint/seize/propose/approve are validator-only)")->required();
   cmd_hyle->add_option("--source", hyle_source_arg,
                        "list: compute source path to enumerate (default /s/hylesolo.lua).");
