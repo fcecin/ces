@@ -41,7 +41,7 @@ export function serverPids(pids) {
 }
 
 // Poll `cond` every `everyMs` until it is true or `limitMs` passes.
-export function waitUntil(cond, limitMs = SERVER_WAIT_LIMIT_MS, everyMs = 50) {
+export function waitUntil(cond, limitMs = SERVER_WAIT_LIMIT_MS, everyMs = 10) {
   const end = Date.now() + limitMs;
   for (;;) {
     if (cond()) return true;
@@ -81,8 +81,11 @@ export function launchServer(cesBin, dir, idx) {
 export function waitServerUp(ceshBin, pid, port, pub) {
   return waitUntil(() => {
     if (!isAlive(pid)) return true;
-    const r = spawnSync(ceshBin, ["--server", `127.0.0.1:${port}`, "query", pub],
+    // The first question can come before the server has its port, and is lost. So
+    // wait a short time for the answer, and ask again.
+    const r = spawnSync(ceshBin, ["--server", `127.0.0.1:${port}`, "--tries", "1",
+                                  "--test-reply-ms", "250", "query", pub],
                         { stdio: "ignore", timeout: 10_000 });
     return r.status === 0;
-  }, SERVER_WAIT_LIMIT_MS, 200) && isAlive(pid);
+  }) && isAlive(pid);
 }

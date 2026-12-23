@@ -8,6 +8,16 @@
 #include "test_common.h"
 #include "test_compute_wait.h"
 #include "test_e2e_common.h"
+
+#include <fcntl.h>
+#include <poll.h>
+#include <spawn.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <csignal>
 #endif
 #include "test_portable_tmp.h"
 
@@ -27,9 +37,9 @@
 
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <mutex>
 #include <regex>
 #include <sstream>
@@ -1131,27 +1141,20 @@ BOOST_AUTO_TEST_CASE(Context_Text) {
 BOOST_AUTO_TEST_CASE(Socket_ClientFailsWhenTheChatLeaves) {
   ces::test_util::TempDirGuard dir("cs");
   const std::string path = (dir.path / "c.sock").string();
-  std::atomic<bool> ready{false};
-  std::atomic<bool> ok{false};
-  std::atomic<bool> gotNext{false};
-  std::string gotMsg;
+  auto sock = std::make_unique<ChatSocket>();
   std::string listenErr;
+  BOOST_REQUIRE_MESSAGE(sock->listen(path, listenErr),
+                        "ChatSocket::listen failed: " << listenErr);
+  bool gotNext = false;
+  std::string gotMsg;
   std::thread server([&] {
-    ChatSocket sock;
-    ok = sock.listen(path, listenErr);
-    ready = true;
-    if (!ok) return;
-    gotNext = sock.next(gotMsg);
-    sock.send("show", "half a turn");
-    // The socket goes away here, with no done.
+    gotNext = sock->next(gotMsg);
+    sock->send("show", "half a turn");
+    sock.reset();   // the chat goes away, with no done
   });
-  while (!ready.load()) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(5));
-  }
-  BOOST_REQUIRE_MESSAGE(ok.load(), "ChatSocket::listen failed: " << listenErr);
   BOOST_CHECK_EQUAL(chatClient(path, "say hi"), 1);
   server.join();
-  BOOST_CHECK(gotNext.load());
+  BOOST_CHECK(gotNext);
   BOOST_CHECK_EQUAL(gotMsg, "say hi");
 }
 
@@ -1427,19 +1430,15 @@ BOOST_AUTO_TEST_CASE(Keys_HelpAsksNothing) {
 BOOST_AUTO_TEST_CASE(Socket_ATextWithTwoLinesIsOneMessage) {
   ces::test_util::TempDirGuard dir("cs");
   const std::string path = (dir.path / "c.sock").string();
-  std::atomic<bool> ready{false};
   std::string first, second, err;
+  ChatSocket sock;
+  BOOST_REQUIRE_MESSAGE(sock.listen(path, err), "ChatSocket::listen failed: " << err);
   std::thread server([&] {
-    ChatSocket sock;
-    const bool ok = sock.listen(path, err);
-    ready = true;
-    if (!ok) return;
     sock.next(first);
     sock.send("done");
     sock.next(second);
     sock.send("bye");
   });
-  while (!ready.load()) std::this_thread::sleep_for(std::chrono::milliseconds(5));
   BOOST_CHECK_EQUAL(chatClient(path, "say send 50 to bob\nyes"), 0);
   BOOST_CHECK_EQUAL(chatClient(path, "quit"), 0);
   server.join();
@@ -1541,6 +1540,18 @@ struct SeqBackend : ces::ThinkBackend {
   }
 };
 
+// True when a chat takes connections on `path`. A client that says nothing does
+// not disturb it.
+bool takesConnections(const std::string& path) {
+  sockaddr_un a{};
+  a.sun_family = AF_UNIX;
+  path.copy(a.sun_path, sizeof(a.sun_path) - 1);
+  const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  const bool up = ::connect(fd, reinterpret_cast<sockaddr*>(&a), sizeof(a)) == 0;
+  ::close(fd);
+  return up;
+}
+
 }  // namespace
 
 // A server with think on a scripted model, and a funded key.
@@ -1573,9 +1584,7 @@ struct ChatServerFixture {
                         {"Your account is there. Done.", {}}};
     server->thinkHandler()->_testSetBackend(backend);
     server->_brr(key.getPublicKeyAsHash(), 10'000'000'000);
-    BOOST_REQUIRE(ces::waitUntil([&] {
-      return ces::e2e::runShell(ceshPrefix() + " query @0", 30).exitCode == 0;
-    }));
+    server->_drainLogic();
   }
   ~ChatServerFixture() {
     if (server) server->stop();
@@ -1634,22 +1643,48 @@ BOOST_AUTO_TEST_CASE(Think_SaysThatTheReplyIsCut) {
 
 // Ctrl+C ends a chat that waits for the user's next line. ceslib's SIGINT
 // handler only sets a flag, and a chat that waits in getline never reads it.
-// The chat's stdin is a FIFO that stays open, so the chat waits; the script
-// sends SIGINT after the chat prints its banner. The loops only bound a
-// failure.
+// The chat's stdin is a pipe that stays open, so the chat waits. Its banner
+// reaches the pipe of its stdout when it starts to wait.
 BOOST_AUTO_TEST_CASE(Chat_CtrlC_EndsIt) {
-  const std::string d = dir.string();
-  std::string script =
-    "mkfifo " + d + "/in; sleep 600 > " + d + "/in & hold=$!; " +
-    ceshPrefix() + " chat --memory " + d + "/m.md < " + d + "/in > " + d + "/out 2>&1 & pid=$!; "
-    "i=0; while [ $i -lt 600 ] && ! grep -q 'Type exit to end' " + d + "/out; do sleep 0.1; i=$((i+1)); done; "
-    "kill -INT $pid; "
-    "i=0; while [ $i -lt 100 ] && kill -0 $pid 2>/dev/null; do sleep 0.1; i=$((i+1)); done; "
-    "if kill -0 $pid 2>/dev/null; then echo STILL_RUNNING; kill -9 $pid; fi; "
-    "kill $hold; wait $pid; echo status=$?";
-  auto r = ces::e2e::runShell(script, 120);
-  BOOST_CHECK_MESSAGE(!has(r.out, "STILL_RUNNING"), r.out);
-  BOOST_CHECK_MESSAGE(has(r.out, "status=130"), r.out);
+  int in[2], out[2];
+  BOOST_REQUIRE(::pipe2(in, O_CLOEXEC) == 0 && ::pipe2(out, O_CLOEXEC) == 0);
+  const std::string line =
+    "exec env " + ceshPrefix() + " chat --memory " + (dir / "m.md").string();
+  const char* argv[] = {"sh", "-c", line.c_str(), nullptr};
+  posix_spawn_file_actions_t fds;
+  posix_spawn_file_actions_init(&fds);
+  posix_spawn_file_actions_adddup2(&fds, in[0], 0);
+  posix_spawn_file_actions_adddup2(&fds, out[1], 1);
+  posix_spawn_file_actions_adddup2(&fds, out[1], 2);
+  pid_t pid = -1;
+  const int rc = ::posix_spawn(&pid, "/bin/sh", &fds, nullptr,
+                               const_cast<char* const*>(argv), environ);
+  posix_spawn_file_actions_destroy(&fds);
+  ::close(in[0]);
+  ::close(out[1]);
+  BOOST_REQUIRE_EQUAL(rc, 0);
+
+  std::string text;
+  char buf[4096];
+  pollfd p{out[0], POLLIN, 0};
+  while (!has(text, "Type exit to end") && ::poll(&p, 1, 60'000) == 1) {
+    const ssize_t n = ::read(out[0], buf, sizeof buf);
+    if (n <= 0) break;
+    text.append(buf, static_cast<size_t>(n));
+  }
+  BOOST_CHECK_MESSAGE(has(text, "Type exit to end"), text);
+
+  ::kill(pid, SIGINT);
+  int status = 0;
+  const bool ended = ces::waitUntil([&] { return ::waitpid(pid, &status, WNOHANG) == pid; });
+  BOOST_CHECK_MESSAGE(ended, "the chat still runs");
+  if (!ended) {
+    ::kill(pid, SIGKILL);
+    ::waitpid(pid, &status, 0);
+  }
+  BOOST_CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGINT);
+  ::close(in[1]);
+  ::close(out[0]);
 }
 
 // A program uses the chat over its socket: a say that leads to an action,
@@ -1665,7 +1700,7 @@ BOOST_AUTO_TEST_CASE(Socket_SayAskYesQuit) {
     server = ces::e2e::runShell(ceshPrefix() + " chat --trace --memory " + (dir / "m.md").string() +
                                 " --listen " + sock + " < /dev/null", 120);
   });
-  BOOST_REQUIRE(ces::waitUntil([&] { return fs::exists(sock); }));
+  BOOST_REQUIRE(ces::waitUntil([&] { return takesConnections(sock); }));
   const std::string client = ces::e2e::findCeshBinary() + " chat --connect " + sock + " ";
 
   auto r1 = ces::e2e::runShell(client + "say send one credit", 60);
@@ -1710,7 +1745,7 @@ BOOST_AUTO_TEST_CASE(Socket_YoloSkipsTheQuestion) {
     server = ces::e2e::runShell(ceshPrefix() + " chat --yolo --memory " + (dir / "m.md").string() +
                                 " --listen " + sock + " < /dev/null", 120);
   });
-  BOOST_REQUIRE(ces::waitUntil([&] { return fs::exists(sock); }));
+  BOOST_REQUIRE(ces::waitUntil([&] { return takesConnections(sock); }));
   const std::string client = ces::e2e::findCeshBinary() + " chat --connect " + sock + " ";
   auto r = ces::e2e::runShell(client + "say send one credit", 60);
   BOOST_CHECK_EQUAL(r.exitCode, 0);
@@ -1737,7 +1772,7 @@ BOOST_AUTO_TEST_CASE(Socket_OwnCommandShowsItsOutput) {
     server = ces::e2e::runShell(ceshPrefix() + " chat --memory " + (dir / "m.md").string() +
                                 " --listen " + sock + " < /dev/null", 120);
   });
-  BOOST_REQUIRE(ces::waitUntil([&] { return fs::exists(sock); }));
+  BOOST_REQUIRE(ces::waitUntil([&] { return takesConnections(sock); }));
   const std::string client = ces::e2e::findCeshBinary() + " chat --connect " + sock + " ";
   auto r = ces::e2e::runShell(client + "say '$ ping'", 60);
   BOOST_CHECK_EQUAL(r.exitCode, 0);

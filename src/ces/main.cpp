@@ -565,6 +565,7 @@ int main(int argc, char* argv[]) {
   // -- CLI Options --
   std::string optLogLevel;
   std::string optDataDir;
+  uint32_t optTestLockWaitMs = 5000;
   uint16_t optServerPort;
   std::string optServerPrivKey;
   uint64_t optMinAcc;
@@ -709,6 +710,8 @@ int main(int argc, char* argv[]) {
       ->default_val("info");
     app.add_option("-d,--datadir", optDataDir, "Data directory")
       ->default_val(DEFAULT_DATA_DIR);
+    // Hidden, for the tests: how long a server waits for a ledger in use, in ms.
+    app.add_option("--test-lock-wait-ms", optTestLockWaitMs)->group("");
     app.add_option("-p,--port", optServerPort, "Server port")
       ->default_val(DEFAULT_PORT);
     app.add_option("-k,--serverkey", optServerPrivKey,
@@ -1807,7 +1810,7 @@ int main(int argc, char* argv[]) {
   bool locked = lockDataDir(optDataDir);
   if (!cmd_credit->parsed() && !cmd_debit->parsed() && !cmd_snapshot->parsed()) {
     // A server that is still stopping gets 5 seconds.
-    for (int i = 0; !locked && i < 50; ++i) {
+    for (uint32_t ms = 0; !locked && ms < optTestLockWaitMs; ms += 100) {
       std::this_thread::sleep_for(std::chrono::milliseconds(100));
       locked = lockDataDir(optDataDir);
     }

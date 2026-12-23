@@ -366,11 +366,13 @@ void startProxyOrThrow(CesClient& client, const boost::asio::ip::tcp::endpoint& 
 
 ClientSession::ClientSession(bool cacheOnly, uint16_t port,
                              const boost::asio::ip::udp::endpoint& ep,
-                             const KeyPair* kp, int tries)
+                             const KeyPair* kp, int tries, int replyMs)
     : isTcp(false) {
   client_.emplace(ep, !cacheOnly);
   startOrThrow(*client_, port);
   client_->setTries(tries);
+  if (replyMs > 0)
+    client_->setRetryIntervalMs(replyMs);
   if (kp)
     client_->setKey(*kp);
   if (!client_->connect())
@@ -379,11 +381,13 @@ ClientSession::ClientSession(bool cacheOnly, uint16_t port,
 
 ClientSession::ClientSession(bool cacheOnly,
                              const boost::asio::ip::tcp::endpoint& proxyEp,
-                             const KeyPair* kp, int tries)
+                             const KeyPair* kp, int tries, int replyMs)
     : isTcp(true) {
   client_.emplace(proxyEp, !cacheOnly);
   startProxyOrThrow(*client_, proxyEp);
   client_->setTries(tries);
+  if (replyMs > 0)
+    client_->setRetryIntervalMs(replyMs);
   if (kp)
     client_->setKey(*kp);
   if (!client_->connect())

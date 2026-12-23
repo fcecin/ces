@@ -511,6 +511,8 @@ Production policy: INFO = lifecycle only. DEBUG = failure conditions. TRACE = pe
 
 CesFixture (`tests/test_common.h`): in-process server plus CesClient plus temp dir; client pre-funded 10B; auto-cleaned. All tests compile into one `cestests` binary; filter by suite name.
 
+Hidden options for the tests: `cesh --test-reply-ms N` is the wait for each answer of the main port, and `ces --test-lock-wait-ms N` is the wait of a server for a ledger in use.
+
 ```bash
 ./build.sh debug --test AccountTests
 ./build.sh debug --test CeshE2E       # E2E only (shells out to cesh + cesnet/cesnetbot)

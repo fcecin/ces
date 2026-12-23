@@ -20,8 +20,6 @@
 #include <boost/asio/io_context.hpp>
 #include <boost/test/unit_test.hpp>
 
-#include <atomic>
-#include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -222,16 +220,12 @@ BOOST_AUTO_TEST_CASE(ChatSocket_RoundTripAndRejectNonSocket) {
 
   // Real AF_UNIX round-trip (works on Linux, macOS, BSD/Unix, and Windows 10+).
   const sfs::path sockPath = tmp.path / "c.sock";
-  std::atomic<bool> ready{false};
-  std::atomic<bool> listenOk{false};
+  ces::chat::ChatSocket sock;
   std::string listenErr;
+  BOOST_REQUIRE_MESSAGE(sock.listen(sockPath.string(), listenErr),
+                        "ChatSocket::listen failed: " << listenErr);
 
   std::thread server([&] {
-    ces::chat::ChatSocket sock;
-    listenOk = sock.listen(sockPath.string(), listenErr);
-    ready = true;
-    if (!listenOk) return;
-
     std::string line;
     if (sock.next(line) && line == "say hello") {
       sock.send("show", "world");
@@ -241,11 +235,6 @@ BOOST_AUTO_TEST_CASE(ChatSocket_RoundTripAndRejectNonSocket) {
       sock.send("bye");
     }
   });
-
-  while (!ready.load()) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(5));
-  }
-  BOOST_REQUIRE_MESSAGE(listenOk.load(), "ChatSocket::listen failed: " << listenErr);
 
   // Capture chatClient stdout so the test stays quiet and verifies the events.
   std::ostringstream cap1, cap2;

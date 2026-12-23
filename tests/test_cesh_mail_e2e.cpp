@@ -27,7 +27,6 @@
 #include <limits>
 #include <mutex>
 #include <string>
-#include <thread>
 
 using namespace ces;
 using namespace ces::e2e;
@@ -36,7 +35,7 @@ namespace {
 
 struct RecordedMail {
   std::mutex mu;
-  bool got = false;
+  int count = 0;
   CesServer::MailMessage last;
 };
 
@@ -77,7 +76,7 @@ struct CeshMailFixture {
     server->_testSetMailSink([this](const CesServer::MailMessage& m) {
       std::lock_guard<std::mutex> lk(rec.mu);
       rec.last = m;
-      rec.got = true;
+      ++rec.count;
     });
     mainPort = server->start(0);
     BOOST_REQUIRE(mainPort > 0);
@@ -114,12 +113,10 @@ struct CeshMailFixture {
     return runShell(cmd);
   }
 
-  bool waitGot() {
-    for (int i = 0; i < 60; ++i) {
-      { std::lock_guard<std::mutex> lk(rec.mu); if (rec.got) return true; }
-      std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    }
-    return false;
+  // How many mails the sink got. It gets a mail before cesh gets the answer.
+  int mails() {
+    std::lock_guard<std::mutex> lk(rec.mu);
+    return rec.count;
   }
 };
 
@@ -132,7 +129,7 @@ BOOST_AUTO_TEST_CASE(SendPlain) {
   RunResult r = ceshMail(
     "--to u@example.com --subject Hi --in text:BodyLine");
   BOOST_CHECK_EQUAL(r.exitCode, 0);
-  BOOST_REQUIRE(waitGot());
+  BOOST_REQUIRE_EQUAL(mails(), 1);
   std::lock_guard<std::mutex> lk(rec.mu);
   BOOST_CHECK_EQUAL(rec.last.to, "u@example.com");
   BOOST_CHECK_EQUAL(rec.last.subject, "Hi");
@@ -150,7 +147,7 @@ BOOST_AUTO_TEST_CASE(SendLargeBody) {
   RunResult r = ceshMail(
     "--to u@example.com --subject Big --in file:" + bodyPath.string());
   BOOST_CHECK_EQUAL(r.exitCode, 0);
-  BOOST_REQUIRE(waitGot());
+  BOOST_REQUIRE_EQUAL(mails(), 1);
   std::lock_guard<std::mutex> lk(rec.mu);
   BOOST_CHECK_EQUAL(rec.last.body.size(), big.size());
   BOOST_CHECK(rec.last.body == big);
@@ -164,7 +161,7 @@ BOOST_AUTO_TEST_CASE(SendWithAttachment) {
     "--to u@example.com --subject WithAtt --in text:seeattached --attach " +
     path);
   BOOST_CHECK_EQUAL(r.exitCode, 0);
-  BOOST_REQUIRE(waitGot());
+  BOOST_REQUIRE_EQUAL(mails(), 1);
   std::lock_guard<std::mutex> lk(rec.mu);
   BOOST_CHECK_EQUAL(rec.last.attachmentName, "note.txt");
   BOOST_CHECK_EQUAL(rec.last.attachmentData, "ATTACH-DATA");
@@ -177,9 +174,12 @@ BOOST_AUTO_TEST_CASE(SendForeignAttachmentFails) {
     "--to u@example.com --subject Nope --in text:x --attach " + foreign);
   BOOST_CHECK_NE(r.exitCode, 0);
   assertContains(r.out, "Failed", "error diagnostic");
-  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+
+  // A good mail after it is the only one that the sink gets.
+  BOOST_CHECK_EQUAL(ceshMail("--to u@example.com --subject After --in text:x").exitCode, 0);
   std::lock_guard<std::mutex> lk(rec.mu);
-  BOOST_CHECK(!rec.got);
+  BOOST_CHECK_EQUAL(rec.count, 1);
+  BOOST_CHECK_EQUAL(rec.last.subject, "After");
 }
 
 // A bare name is a file in the home of the signer, as in the file commands.
@@ -188,7 +188,7 @@ BOOST_AUTO_TEST_CASE(SendWithAttachmentByItsBareName) {
   RunResult r = ceshMail(
     "--to u@example.com --subject S --in text:T --attach note.txt");
   BOOST_CHECK_EQUAL(r.exitCode, 0);
-  BOOST_REQUIRE(waitGot());
+  BOOST_REQUIRE_EQUAL(mails(), 1);
   std::lock_guard<std::mutex> lk(rec.mu);
   BOOST_CHECK_EQUAL(rec.last.attachmentName, "note.txt");
   BOOST_CHECK_EQUAL(rec.last.attachmentData, "ATTACH-DATA");

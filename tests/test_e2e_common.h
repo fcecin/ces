@@ -5,6 +5,7 @@
  *
  * Provides:
  *   - RunResult / runShell() — popen wrapper
+ *   - ChildProcess — a command that runs while the test goes on
  *   - findCeshBinary() / findCesBinary() — locate binaries relative to test
  *   - makeUniqueTempDir() — temp directory creation
  *   - assertContains() / assertNotContains() — output matchers
@@ -16,6 +17,11 @@
  */
 
 #include "test_common.h"
+
+#include <signal.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include <array>
 #include <cstdio>
@@ -59,6 +65,47 @@ inline RunResult runShell(const std::string& cmd, int timeoutSecs = 300) {
   int code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
   return {code, output};
 }
+
+/// A shell command that runs while the test goes on. Its output goes to the
+/// file `log`. It ends with SIGTERM at the latest when the object goes.
+class ChildProcess {
+public:
+  ChildProcess(const std::string& command, const std::string& log) : log_(log) {
+    { std::ofstream(log_, std::ios::trunc); }   // the lines of an earlier one go
+    const std::string line = "exec " + command + " > " + log_ + " 2>&1";
+    const char* argv[] = {"sh", "-c", line.c_str(), nullptr};
+    const int rc = ::posix_spawn(&pid_, "/bin/sh", nullptr, nullptr,
+                                 const_cast<char* const*>(argv), environ);
+    BOOST_REQUIRE_EQUAL(rc, 0);
+  }
+  ~ChildProcess() {
+    if (stop()) return;
+    ::kill(pid_, SIGKILL);
+    ::waitpid(pid_, nullptr, 0);
+  }
+  ChildProcess(const ChildProcess&) = delete;
+  ChildProcess& operator=(const ChildProcess&) = delete;
+
+  std::string output() const {
+    std::ifstream in(log_);
+    return std::string(std::istreambuf_iterator<char>(in), {});
+  }
+
+  bool ended() {
+    if (pid_ > 0 && ::waitpid(pid_, nullptr, WNOHANG) == pid_) pid_ = -1;
+    return pid_ <= 0;
+  }
+
+  /// SIGTERM, and wait until it ended.
+  bool stop() {
+    if (!ended()) ::kill(pid_, SIGTERM);
+    return waitUntil([&] { return ended(); });
+  }
+
+private:
+  std::string log_;
+  pid_t pid_ = -1;
+};
 
 /// Run a command and dump output to stderr if it fails (for debugging).
 inline RunResult runExpect(const std::string& cmd, int expectedExit = 0) {

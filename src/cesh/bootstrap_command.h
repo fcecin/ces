@@ -31,6 +31,7 @@ struct BootstrapEnv {
   std::string server;                 // --server of the command line, or empty
   bool cacheOnly = false;             // -c: light PoW engine
   int tries = 3;
+  int replyMs = 0;                    // the wait for each answer, 0 = the default (for tests)
 };
 
 CLI::App* addBootstrapCommand(CLI::App& app, BootstrapArgs& args);

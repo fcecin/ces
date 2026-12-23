@@ -53,7 +53,9 @@ struct BootstrapFixture : E2EServerFixture {
 BOOST_FIXTURE_TEST_SUITE(CeshBootstrapTests, BootstrapFixture)
 
 BOOST_AUTO_TEST_CASE(ExistingAccount_MinesOneAndPrintsExport) {
-  ensurePoWEngine();
+  // The server holds the solution until its engine is ready, so its engine and the one
+  // of cesh start side by side.
+  server->createPoWEngine(false);
   const int64_t before = balanceOf(fundedKey);
   auto r = runShell(cesh("CESH_WALLET=" + fundedWalletHex, "bootstrap --solutions 1 -t 1"));
   BOOST_CHECK_EQUAL(r.exitCode, 0);
@@ -89,7 +91,8 @@ BOOST_AUTO_TEST_CASE(NoWallet_DeclinedStops) {
 BOOST_AUTO_TEST_CASE(DeadServer_Says_So) {
   auto r = runShell(inTempDir("env -u CESH_SERVER CESH_WALLET=" + fundedWalletHex +
                               " timeout -k 3 60 " + ceshBin +
-                              " -l fatal --tries 1 --server localhost:1 bootstrap --solutions 0 < /dev/null"));
+                              " -l fatal --tries 1 --test-reply-ms 50 --server localhost:1"
+                              " bootstrap --solutions 0 < /dev/null"));
   BOOST_CHECK_EQUAL(r.exitCode, 1);
   BOOST_CHECK_MESSAGE(has(r.out, "localhost:1 does not answer"), r.out);
 }
@@ -107,7 +110,7 @@ BOOST_AUTO_TEST_CASE(ServerInItsPowDelay_IsNotMined) {
   server = std::make_unique<CesServer>(cfg);
   serverPort = server->start(0);
   BOOST_REQUIRE_GT(serverPort, 0);
-  ensurePoWEngine();
+  server->_testClaimPoWEngine();
 
   const std::string wallet = "CESH_WALLET=" + fundedWalletHex;
   const std::string text = "takes no proof of work for about 12";   // 124 or 125 minutes
@@ -116,18 +119,22 @@ BOOST_AUTO_TEST_CASE(ServerInItsPowDelay_IsNotMined) {
   BOOST_CHECK_MESSAGE(has(mine.out, text), mine.out);
 
   // bootstrap mines until a signal, so it waits. The signal ends the wait.
-  const auto boot = runShell(inTempDir("env -u CESH_SERVER " + wallet + " timeout 4 " + ceshBin +
-                                       " -l fatal -c --server localhost:" + std::to_string(serverPort) +
-                                       " bootstrap -t 1 < /dev/null"));
-  BOOST_CHECK_MESSAGE(has(boot.out, text), boot.out);
-  BOOST_CHECK_MESSAGE(has(boot.out, "0 solutions"), boot.out);
-  BOOST_CHECK_MESSAGE(has(boot.out, "export CESH_SERVER="), boot.out);
+  ChildProcess boot("env -u CESH_SERVER " + wallet + " " + ceshBin +
+                      " -l fatal -c --server localhost:" + std::to_string(serverPort) +
+                      " bootstrap -t 1 < /dev/null",
+                    (tempDir / "boot.log").string());
+  BOOST_CHECK(waitUntil([&] { return has(boot.output(), text) || boot.ended(); }));
+  BOOST_CHECK(boot.stop());
+  const std::string out = boot.output();
+  BOOST_CHECK_MESSAGE(has(out, text), out);
+  BOOST_CHECK_MESSAGE(has(out, "0 solutions"), out);
+  BOOST_CHECK_MESSAGE(has(out, "export CESH_SERVER="), out);
 }
 
 // A machine with no room for the RandomX dataset: bootstrap says what helps, and
 // goes on to its last step.
 BOOST_AUTO_TEST_CASE(NoMemoryForTheEngine_SaysSo) {
-  ensurePoWEngine();
+  server->_testClaimPoWEngine();
   auto r = runShell(inTempDir("ulimit -v 2000000; env -u CESH_SERVER CESH_WALLET=" + fundedWalletHex +
                               " timeout -k 3 120 " + ceshBin + " -l fatal --server localhost:" +
                               std::to_string(serverPort) + " bootstrap --solutions 1 -t 1 < /dev/null"));

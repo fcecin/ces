@@ -157,6 +157,7 @@ int runBootstrap(const BootstrapArgs& args, BootstrapEnv env) {
   client.start(0);
   client.setKey(key);
   client.setTries(env.tries);
+  if (env.replyMs > 0) client.setRetryIntervalMs(env.replyMs);
   bool up = client.connect();
   s.clearLine();
   if (!up) {

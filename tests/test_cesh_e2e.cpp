@@ -16,13 +16,14 @@
 #include <array>
 #include <csignal>
 #include <fstream>
+#include <spawn.h>
 #include <sys/wait.h>
+#include <unistd.h>
 #include <regex>
 #include <set>
 #include <sstream>
 
 using namespace ces::e2e;
-using ces::kTestWaitLimit;
 using ces::waitUntil;
 
 // Make `run()` an alias for runShell() so existing call sites keep working.
@@ -56,6 +57,12 @@ struct E2EFixture : public E2EServerFixture {
 
   std::string fundedPubHex() const { return fundedKey.getPublicKeyHexStr(); }
   std::string secondPubHex() const { return secondKey.getPublicKeyHexStr(); }
+
+  /// The content of a file in the temp dir.
+  std::string fileText(const std::string& name) const {
+    std::ifstream in((tempDir / name).string(), std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(in), {});
+  }
 };
 
 // ============================================================================
@@ -411,7 +418,7 @@ BOOST_AUTO_TEST_CASE(PingUnreachableServerReportsError) {
   // and emit the parseable error shape.
   std::string cmdline =
     inTempDir(std::string(ceshBin) +
-              " --server 127.0.0.1:1 --tries 1 ping");
+              " --server 127.0.0.1:1 --tries 1 --test-reply-ms 50 ping");
   auto r = run(cmdline);
   BOOST_CHECK_EQUAL(r.exitCode, 1);
   assertContains(r.out, "status=error");
@@ -834,43 +841,28 @@ BOOST_AUTO_TEST_CASE(FilePutGetWithData) {
   BOOST_CHECK_EQUAL(r.exitCode, 0);
   assertContains(r.out, "File Uploaded");
 
-  auto r2 = run(cmd("ramfile get testfile1 /tmp/ces_e2e_testfile1.bin"));
+  auto r2 = run(cmd("ramfile get testfile1 got1.bin"));
   BOOST_CHECK_EQUAL(r2.exitCode, 0);
   assertContains(r2.out, "File Downloaded");
-
-  std::ifstream ifs("/tmp/ces_e2e_testfile1.bin");
-  std::string content((std::istreambuf_iterator<char>(ifs)),
-                       std::istreambuf_iterator<char>());
-  BOOST_CHECK_EQUAL(content, "HelloWorld");
-  std::remove("/tmp/ces_e2e_testfile1.bin");
+  BOOST_CHECK_EQUAL(fileText("got1.bin"), "HelloWorld");
 }
 
 BOOST_AUTO_TEST_CASE(FilePutWithHexdata) {
   auto r = run(cmd("ramfile put testfile2 --in hex:48454c4c4f --days 10"));
   BOOST_CHECK_EQUAL(r.exitCode, 0);
 
-  auto r2 = run(cmd("ramfile get testfile2 /tmp/ces_e2e_testfile2.bin"));
+  auto r2 = run(cmd("ramfile get testfile2 got2.bin"));
   BOOST_CHECK_EQUAL(r2.exitCode, 0);
-
-  std::ifstream ifs("/tmp/ces_e2e_testfile2.bin");
-  std::string content((std::istreambuf_iterator<char>(ifs)),
-                       std::istreambuf_iterator<char>());
-  BOOST_CHECK_EQUAL(content, "HELLO");
-  std::remove("/tmp/ces_e2e_testfile2.bin");
+  BOOST_CHECK_EQUAL(fileText("got2.bin"), "HELLO");
 }
 
 BOOST_AUTO_TEST_CASE(FilePutComposed) {
   auto r = run(cmd("ramfile put testfile3 --in AB --in hex:4344 --in EF --days 10"));
   BOOST_CHECK_EQUAL(r.exitCode, 0);
 
-  auto r2 = run(cmd("ramfile get testfile3 /tmp/ces_e2e_testfile3.bin"));
+  auto r2 = run(cmd("ramfile get testfile3 got3.bin"));
   BOOST_CHECK_EQUAL(r2.exitCode, 0);
-
-  std::ifstream ifs("/tmp/ces_e2e_testfile3.bin");
-  std::string content((std::istreambuf_iterator<char>(ifs)),
-                       std::istreambuf_iterator<char>());
-  BOOST_CHECK_EQUAL(content, "ABCDEF");
-  std::remove("/tmp/ces_e2e_testfile3.bin");
+  BOOST_CHECK_EQUAL(fileText("got3.bin"), "ABCDEF");
 }
 
 BOOST_AUTO_TEST_CASE(FilePutEmptyIsTouch) {
@@ -912,7 +904,7 @@ BOOST_AUTO_TEST_CASE(FileTouch) {
 }
 
 BOOST_AUTO_TEST_CASE(FileGetNonexistent) {
-  auto r = run(cmd("ramfile get nonexistent /tmp/ces_e2e_nofile.bin"));
+  auto r = run(cmd("ramfile get nonexistent nofile.bin"));
   BOOST_CHECK_NE(r.exitCode, 0);
 }
 
@@ -920,34 +912,23 @@ BOOST_AUTO_TEST_CASE(FilePutWithTextPrefix) {
   auto r = run(cmd("ramfile put testfile8 --in text:hex:notactuallyhex --days 10"));
   BOOST_CHECK_EQUAL(r.exitCode, 0);
 
-  auto r2 = run(cmd("ramfile get testfile8 /tmp/ces_e2e_testfile8.bin"));
+  auto r2 = run(cmd("ramfile get testfile8 got8.bin"));
   BOOST_CHECK_EQUAL(r2.exitCode, 0);
-
-  std::ifstream ifs("/tmp/ces_e2e_testfile8.bin");
-  std::string content((std::istreambuf_iterator<char>(ifs)),
-                       std::istreambuf_iterator<char>());
-  BOOST_CHECK_EQUAL(content, "hex:notactuallyhex");
-  std::remove("/tmp/ces_e2e_testfile8.bin");
+  BOOST_CHECK_EQUAL(fileText("got8.bin"), "hex:notactuallyhex");
 }
 
 BOOST_AUTO_TEST_CASE(FilePutFromFile) {
   // Write a temp file then upload it
   {
-    std::ofstream ofs("/tmp/ces_e2e_srcfile.txt");
+    std::ofstream ofs((tempDir / "src9.txt").string());
     ofs << "fromfile";
   }
-  auto r = run(cmd("ramfile put testfile9 --in file:/tmp/ces_e2e_srcfile.txt --days 10"));
+  auto r = run(cmd("ramfile put testfile9 --in file:src9.txt --days 10"));
   BOOST_CHECK_EQUAL(r.exitCode, 0);
 
-  auto r2 = run(cmd("ramfile get testfile9 /tmp/ces_e2e_testfile9.bin"));
+  auto r2 = run(cmd("ramfile get testfile9 got9.bin"));
   BOOST_CHECK_EQUAL(r2.exitCode, 0);
-
-  std::ifstream ifs("/tmp/ces_e2e_testfile9.bin");
-  std::string content((std::istreambuf_iterator<char>(ifs)),
-                       std::istreambuf_iterator<char>());
-  BOOST_CHECK_EQUAL(content, "fromfile");
-  std::remove("/tmp/ces_e2e_srcfile.txt");
-  std::remove("/tmp/ces_e2e_testfile9.bin");
+  BOOST_CHECK_EQUAL(fileText("got9.bin"), "fromfile");
 }
 
 // ===========================================================================
@@ -1099,9 +1080,11 @@ BOOST_AUTO_TEST_CASE(ThreePartyAssetScenario) {
 // ---------------------------------------------------------------------------
 
 BOOST_AUTO_TEST_CASE(MineExistingAccount) {
-  ensurePoWEngine();
+  // The server holds the solution until its engine is ready, so its engine and
+  // the one of cesh start at the same time.
+  server->createPoWEngine(false);
   auto fk = makeFunded();
-  // -c for cache-only (fast init), 30s timeout for mining
+  // -c for cache-only (fast init)
   auto mineCmd = ceshCmd(serverPort, fk.walletHex, ceshBin) + " -c mine";
   auto r = runExpect(mineCmd, 0);
   assertContains(r.out, "Success!", "mine existing account");
@@ -1115,13 +1098,12 @@ BOOST_AUTO_TEST_CASE(MineExistingAccount) {
 // the fee ((1<<13)*1000 = 8,192,000), and diff 14 on a test VM is slow.
 
 // ---------------------------------------------------------------------------
-// Gossip — the signed main-port producer (needs a real PoW ticket, hence the
-// PoW engine). The lone server has no peers, so the flood reaches nobody, but
-// the home server still accepts/charges/acks: exit 0 is the producer working.
+// Gossip, the signed main-port producer. The lone server has no peers, so the
+// flood reaches nobody, but the home server still accepts/charges/acks: exit 0
+// is the producer working.
 // ---------------------------------------------------------------------------
 
 BOOST_AUTO_TEST_CASE(GossipBroadcast) {
-  ensurePoWEngine();
   auto r = run(cmd("gossip hello 1000000"));
   BOOST_CHECK_EQUAL(r.exitCode, 0);
   assertContains(r.out, "Gossip Sent");
@@ -1129,14 +1111,12 @@ BOOST_AUTO_TEST_CASE(GossipBroadcast) {
 }
 
 BOOST_AUTO_TEST_CASE(GossipTargeted) {
-  ensurePoWEngine();
   auto r = run(cmd("gossip hi 500000 " + secondPubHex()));
   BOOST_CHECK_EQUAL(r.exitCode, 0);
   assertContains(r.out, "Gossip Sent");
 }
 
 BOOST_AUTO_TEST_CASE(GossipQuietJson) {
-  ensurePoWEngine();
   auto r = run(cmd("-q gossip hi 1000"));
   BOOST_CHECK_EQUAL(r.exitCode, 0);
   assertContains(r.out, "\"ok\":true");
@@ -1289,7 +1269,8 @@ BOOST_AUTO_TEST_CASE(GossipHelpGivesTheRealUnit) {
 // A payment with no reply can have taken place, and cesh says so.
 BOOST_AUTO_TEST_CASE(APaymentWithNoReplyIsNotCalledRefused) {
   auto nobody = makeUnfunded();
-  auto r = run(cmdW(nobody.walletHex, "--tries 1 transfer " + fundedPubHex() + " 1000"));
+  auto r = run(cmdW(nobody.walletHex, "--tries 1 --test-reply-ms 500 transfer " +
+                                        fundedPubHex() + " 1000"));
   BOOST_CHECK_EQUAL(r.exitCode, 1);
   assertContains(r.out, "CES_ERROR_TIMEOUT");
   assertContains(r.out, "can have taken place");
@@ -1508,12 +1489,9 @@ struct ProxyE2EFixture : public E2EServerFixture {
     BOOST_REQUIRE(proxyPort > 0);
 
     // Wait for proxy handshake
-    for (int i = 0; i < 50; ++i) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(100));
-      if (proxy->hasCachedInfo() && proxy->readyChannelCount() > 0)
-        break;
-    }
-    BOOST_REQUIRE(proxy->hasCachedInfo());
+    BOOST_REQUIRE(waitUntil([&] {
+      return proxy->hasCachedInfo() && proxy->readyChannelCount() > 0;
+    }));
   }
 
   ~ProxyE2EFixture() {
@@ -1685,6 +1663,42 @@ BOOST_AUTO_TEST_SUITE_END()
 // SIGTERM graceful shutdown — data persistence test
 // ============================================================================
 
+namespace {
+
+// A ces server in its own process.
+class CesProcess : public ChildProcess {
+public:
+  CesProcess(const std::string& args, const std::string& log)
+    : ChildProcess(findCesBinary() + " " + args, log) {}
+
+  // Wait until the server serves. False when it ended before that.
+  bool serves() {
+    waitUntil([&] { return !servingLine().empty() || ended(); });
+    return !servingLine().empty() && !ended();
+  }
+
+  // The port in the line of a server that serves. The line has color codes.
+  uint16_t port() const {
+    static const std::regex color("\\x1b\\[[0-9;]*m"), number("boundPort=([0-9]+)");
+    const std::string line = std::regex_replace(servingLine(), color, "");
+    std::smatch m;
+    BOOST_REQUIRE_MESSAGE(std::regex_search(line, m, number), "no port in: " + line);
+    return static_cast<uint16_t>(std::stoi(m[1].str()));
+  }
+
+private:
+  // The whole log line of a server that serves, or "".
+  std::string servingLine() const {
+    const std::string text = output();
+    const auto at = text.find("ces running server");
+    if (at == std::string::npos) return "";
+    const auto end = text.find('\n', at);
+    return end == std::string::npos ? "" : text.substr(at, end - at);
+  }
+};
+
+}  // namespace
+
 BOOST_AUTO_TEST_SUITE(SigtermPersistence)
 
 BOOST_AUTO_TEST_CASE(SigtermPreservesData) {
@@ -1738,36 +1752,13 @@ BOOST_AUTO_TEST_CASE(SigtermPreservesData) {
     BOOST_REQUIRE_EQUAL(r.exitCode, 0);
   }
 
-  // Helper: start ces and extract the bound port from the log
-  std::string logPath = (tempDir / "ces.log").string();
-  auto startServer = [&]() -> std::pair<pid_t, uint16_t> {
-    { std::ofstream(logPath, std::ios::trunc); }
-    std::string cmd = cesBin + " --config " + tomlPath +
-                      " -l info > " + logPath + " 2>&1 & echo $!";
-    auto r = run(cmd);
-    BOOST_REQUIRE_EQUAL(r.exitCode, 0);
-    pid_t pid = std::stoi(r.out);
-    BOOST_TEST_MESSAGE("Started ces pid=" + std::to_string(pid));
-
-    // Poll log for "boundPort" followed by a port number.
-    // Boost.Log inserts ANSI color codes, so we strip them first.
-    uint16_t port = 0;
-    std::regex ansiRe("\\x1b\\[[0-9;]*m");
-    std::regex portRe("boundPort=(\\d+)");
-    waitUntil([&] {
-      std::ifstream logFile(logPath);
-      std::string line;
-      while (std::getline(logFile, line)) {
-        std::string clean = std::regex_replace(line, ansiRe, "");
-        std::smatch m;
-        if (std::regex_search(clean, m, portRe))
-          port = static_cast<uint16_t>(std::stoi(m[1].str()));
-      }
-      return port != 0;
-    }, kTestWaitLimit, std::chrono::milliseconds(100));
-    BOOST_REQUIRE_MESSAGE(port > 0, "Server did not report bound port");
-    BOOST_TEST_MESSAGE("Server bound to port " + std::to_string(port));
-    return {pid, port};
+  // Helper: start ces, and wait until it serves
+  auto startServer = [&] {
+    auto server = std::make_unique<CesProcess>("--config " + tomlPath + " -l info",
+                                               (tempDir / "ces.log").string());
+    BOOST_REQUIRE_MESSAGE(server->serves(), "ces did not start: " + server->output());
+    BOOST_TEST_MESSAGE("Server bound to port " + std::to_string(server->port()));
+    return server;
   };
 
   // Helper: query balance via cesh
@@ -1784,32 +1775,9 @@ BOOST_AUTO_TEST_CASE(SigtermPreservesData) {
     return std::stoll(m[1].str());
   };
 
-  // Helper: wait for server to respond to queries
-  auto waitReady = [&](uint16_t port) {
-    for (int i = 0; i < 50; ++i) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(200));
-      auto r = run(ceshBin + " --server localhost:" + std::to_string(port) +
-                   " -l fatal query " + testPubHex);
-      if (r.exitCode == 0) return;
-    }
-    BOOST_FAIL("Server not responsive on port " + std::to_string(port));
-  };
-
-  // Helper: SIGTERM a process and wait for exit
-  auto killAndWait = [](pid_t pid) {
-    kill(pid, SIGTERM);
-    for (int i = 0; i < 100; ++i) {
-      if (kill(pid, 0) != 0) break;
-      std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    }
-    BOOST_REQUIRE_MESSAGE(kill(pid, 0) != 0,
-                          "Process did not exit after SIGTERM");
-    waitpid(pid, nullptr, WNOHANG);
-  };
-
   // --- Phase 1: start, transfer, verify ---
-  auto [pid1, port1] = startServer();
-  waitReady(port1);
+  auto first = startServer();
+  const uint16_t port1 = first->port();
 
   int64_t bal1 = queryBalance(port1);
   BOOST_CHECK_EQUAL(bal1, static_cast<int64_t>(initialCredit));
@@ -1833,19 +1801,17 @@ BOOST_AUTO_TEST_CASE(SigtermPreservesData) {
 
   // --- Phase 2: SIGTERM, restart, verify data survived ---
   BOOST_TEST_MESSAGE("Sending SIGTERM...");
-  killAndWait(pid1);
+  BOOST_REQUIRE_MESSAGE(first->stop(), "Process did not exit after SIGTERM");
   BOOST_TEST_MESSAGE("Server exited. Restarting...");
 
-  auto [pid2, port2] = startServer();
-  waitReady(port2);
-
-  int64_t bal3 = queryBalance(port2);
+  auto second = startServer();
+  int64_t bal3 = queryBalance(second->port());
   BOOST_TEST_MESSAGE("Post-restart balance: " + std::to_string(bal3));
   BOOST_CHECK_EQUAL(bal3, bal2);
 
   // --- Phase 3: SIGTERM again, snapshot offline, restart, verify ---
   BOOST_TEST_MESSAGE("Sending SIGTERM (2nd)...");
-  killAndWait(pid2);
+  BOOST_REQUIRE_MESSAGE(second->stop(), "Process did not exit after SIGTERM");
 
   // Run snapshot command to absorb events into a snapshot
   {
@@ -1885,15 +1851,13 @@ BOOST_AUTO_TEST_CASE(SigtermPreservesData) {
   }
 
   // Restart and verify data survived the snapshot cycle
-  auto [pid3, port3] = startServer();
-  waitReady(port3);
-
-  int64_t bal4 = queryBalance(port3);
+  auto third = startServer();
+  int64_t bal4 = queryBalance(third->port());
   BOOST_TEST_MESSAGE("Post-snapshot-restart balance: " + std::to_string(bal4));
   BOOST_CHECK_EQUAL(bal4, bal2);
 
   // Cleanup
-  killAndWait(pid3);
+  BOOST_REQUIRE_MESSAGE(third->stop(), "Process did not exit after SIGTERM");
   boost::system::error_code ec;
   fs::remove_all(tempDir, ec);
 }
@@ -1941,23 +1905,24 @@ BOOST_AUTO_TEST_CASE(CescoLiveSnapshot) {
     BOOST_REQUIRE_EQUAL(r.exitCode, 0);
   }
 
-  // Start server
-  std::string logPath = (tempDir / "ces.log").string();
-  auto startCesco = [&]() -> pid_t {
-    { std::ofstream(logPath, std::ios::trunc); }
-    std::string cmd = cesBin + " --config " + tomlPath +
-                      " -l info > " + logPath + " 2>&1 & echo $!";
-    auto r = run(cmd);
-    BOOST_REQUIRE_EQUAL(r.exitCode, 0);
-    return std::stoi(r.out);
+  // Start server. Its admin socket listens before it says that it serves.
+  CesProcess server("--config " + tomlPath + " -l info", (tempDir / "ces.log").string());
+  BOOST_REQUIRE_MESSAGE(server.serves(), "ces did not start: " + server.output());
+  BOOST_REQUIRE_MESSAGE(fs::exists(sockPath), "Admin socket did not appear: " + sockPath);
+
+  // The name of the newest accounts snapshot that is not empty. A snapshot gets its
+  // name when it is whole, and then the older one goes.
+  auto newestSnapshot = [&] {
+    std::string newest;
+    for (auto& entry : fs::directory_iterator(tempDir / "data" / "accounts")) {
+      boost::system::error_code sizeEc;
+      const auto size = fs::file_size(entry.path(), sizeEc);
+      if (!sizeEc && size > 0 && entry.path().extension() == ".snapshot")
+        newest = std::max(newest, entry.path().filename().string());
+    }
+    return newest;
   };
-
-  pid_t pid = startCesco();
-  BOOST_TEST_MESSAGE("Started ces pid=" + std::to_string(pid));
-
-  // Wait for admin socket to appear
-  const bool sockReady = waitUntil([&] { return fs::exists(sockPath); });
-  BOOST_REQUIRE_MESSAGE(sockReady, "Admin socket did not appear: " + sockPath);
+  const std::string offlineSnapshot = newestSnapshot();   // of the credit above
 
   // Send "snapshot" via the admin socket using socat
   {
@@ -1967,25 +1932,9 @@ BOOST_AUTO_TEST_CASE(CescoLiveSnapshot) {
     assertContains(r.out, "Snapshot");
   }
 
-  // The snapshot runs in processes of its own. The log says when they are done.
-  BOOST_CHECK(waitUntil([&] {
-    std::ifstream f(logPath);
-    const std::string log(std::istreambuf_iterator<char>(f), {});
-    return log.find("snapshot written") != std::string::npos;
-  }));
-
-  // Verify snapshot files exist for accounts
-  {
-    fs::path accDir = tempDir / "data" / "accounts";
-    bool hasSnapshot = false;
-    for (auto& entry : fs::directory_iterator(accDir)) {
-      if (entry.path().extension() == ".snapshot" &&
-          fs::file_size(entry.path()) > 0)
-        hasSnapshot = true;
-    }
-    BOOST_CHECK_MESSAGE(hasSnapshot,
-      "No non-empty accounts snapshot after cesco snapshot command");
-  }
+  // The snapshot runs in a process of its own.
+  BOOST_CHECK_MESSAGE(waitUntil([&] { return newestSnapshot() > offlineSnapshot; }),
+    "No new non-empty accounts snapshot after cesco snapshot command");
 
   // Send "help" and verify response
   {
@@ -2014,12 +1963,7 @@ BOOST_AUTO_TEST_CASE(CescoLiveSnapshot) {
   }
 
   // Cleanup
-  kill(pid, SIGTERM);
-  for (int i = 0; i < 100; ++i) {
-    if (kill(pid, 0) != 0) break;
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-  }
-  waitpid(pid, nullptr, WNOHANG);
+  BOOST_CHECK(server.stop());
 
   boost::system::error_code ec2;
   fs::remove_all(tempDir, ec2);
@@ -2054,10 +1998,8 @@ BOOST_AUTO_TEST_CASE(ALedgerInUseIsRefused) {
   // No server: the command works.
   BOOST_REQUIRE_EQUAL(run(base + " credit 1000 " + user).exitCode, 0);
 
-  auto started = run(base + " -l info > " + logPath + " 2>&1 & echo $!");
-  BOOST_REQUIRE_EQUAL(started.exitCode, 0);
-  const pid_t pid = std::stoi(started.out);
-  BOOST_REQUIRE(waitUntil([&] { return fs::exists(sockPath); }));
+  CesProcess server("--config " + tomlPath + " -l info", logPath);
+  BOOST_REQUIRE_MESSAGE(server.serves(), "ces did not start: " + server.output());
 
   auto files = [&] {
     std::set<std::string> names;
@@ -2066,8 +2008,10 @@ BOOST_AUTO_TEST_CASE(ALedgerInUseIsRefused) {
     return names;
   };
   const auto before = files();
+  // A second server waits 5 seconds for the ledger, and here 0.1.
   for (const std::string& cmd : {" credit 1 " + user, " debit 1 " + user,
-                                 std::string(" snapshot"), std::string()}) {
+                                 std::string(" snapshot"),
+                                 std::string(" --test-lock-wait-ms 100")}) {
     auto r = run("timeout 20 " + base + cmd);
     BOOST_CHECK_NE(r.exitCode, 0);
     assertContains(r.out, "another ces process uses the ledger");
@@ -2075,8 +2019,7 @@ BOOST_AUTO_TEST_CASE(ALedgerInUseIsRefused) {
   BOOST_CHECK(files() == before);
 
   // The server stops, and the command works again.
-  kill(pid, SIGTERM);
-  BOOST_REQUIRE(waitUntil([&] { return kill(pid, 0) != 0; }));
+  BOOST_REQUIRE(server.stop());
   BOOST_CHECK_EQUAL(run(base + " credit 1 " + user).exitCode, 0);
 
   boost::system::error_code ec;
@@ -2202,18 +2145,15 @@ BOOST_AUTO_TEST_CASE(ConfigDumpRoundTrips) {
   // Round-trip: ces loads its own dump and starts. Light boot (no rpc / no PoW,
   // ephemeral main port, throwaway data dir). The dump carries a fresh usable
   // server_key, so no -k is needed.
-  static int n = 0;
-  fs::path dir = fs::temp_directory_path() /
-                 ("ces_cfg_rt_" + std::to_string(++n));
-  fs::create_directories(dir);
+  fs::path dir = makeUniqueTempDir("ces_cfg_rt");
   fs::path cfg = dir / "server.toml";
   { std::ofstream f(cfg.string()); f << dump.out; }
-  RunResult boot = runShell(
-    "\"" + ces + "\" --config \"" + cfg.string() + "\" --port 0 --rpcport 0 "
-    "--nopowengine --datadir \"" + dir.string() + "\"", /*timeoutSecs=*/5);
-  assertContains(boot.out, "ces starting server",
-                 "ces must load its own --config dump");
-  assertNotContains(boot.out, "Config parse error");
+  CesProcess boot("--config " + cfg.string() + " --port 0 --rpcport 0 --nopowengine --datadir " +
+                    dir.string(),
+                  (dir / "ces.log").string());
+  BOOST_CHECK_MESSAGE(boot.serves(), "ces must load its own --config dump\n" + boot.output());
+  BOOST_CHECK(boot.stop());
+  assertNotContains(boot.output(), "Config parse error");
   boost::system::error_code ec;
   fs::remove_all(dir, ec);
 }
@@ -2426,11 +2366,11 @@ BOOST_AUTO_TEST_CASE(TheDefaultThreadCountStartsAServer) {
 
   // No config file and no --threads, as lang/devnet.sh does.
   fs::path dir = makeUniqueTempDir("ces_threads");
-  RunResult boot = runShell(
-    "\"" + findCesBinary() + "\" --port 0 --nopowengine --datadir \"" +
-    (dir / "data").string() + "\"", /*timeoutSecs=*/5);
-  assertContains(boot.out, "ces starting server");
-  assertNotContains(boot.out, "bad value for taskThreads");
+  CesProcess boot("--port 0 --nopowengine --datadir " + (dir / "data").string(),
+                  (dir / "ces.log").string());
+  BOOST_CHECK_MESSAGE(boot.serves(), boot.output());
+  BOOST_CHECK(boot.stop());
+  assertNotContains(boot.output(), "bad value for taskThreads");
   boost::system::error_code ec;
   fs::remove_all(dir, ec);
 }

@@ -122,33 +122,78 @@ void drain(int outFd, int errFd, std::string& out, std::string& err, int secs = 
   ::close(errFd);
 }
 
-// One request with pipes for stdin, stdout and stderr. It uses no Boost.Test
+// A command that runs while the test goes on. `out` and `err` read its output.
+struct Running {
+  int conn = -1;   // -1: ceshd did not take the request, and `error` says why
+  int out = -1, err = -1;
+  std::string error;
+};
+
+// Starts a request with pipes for stdin, stdout and stderr. It uses no Boost.Test
 // macro, because some tests call it from several threads.
-Result request(const std::string& sock, const ceshd::Request& req) {
-  Result r;
+Running startRequest(const std::string& sock, const ceshd::Request& req) {
+  Running r;
   int in[2], out[2], err[2];
   if (::pipe2(in, O_CLOEXEC) != 0 || ::pipe2(out, O_CLOEXEC) != 0 ||
       ::pipe2(err, O_CLOEXEC) != 0) {
-    r.reply = "error pipe";
+    r.error = "error pipe";
     return r;
   }
   ::close(in[1]);
-  std::string e;
-  int conn = ceshd::send(sock, req, in[0], out[1], err[1], e);
+  r.conn = ceshd::send(sock, req, in[0], out[1], err[1], r.error);
   // Only the child keeps the write ends now, so its exit ends the output.
   ::close(in[0]);
   ::close(out[1]);
   ::close(err[1]);
-  if (conn < 0) {
+  if (r.conn < 0) {
     ::close(out[0]);
     ::close(err[0]);
-    r.reply = e;
     return r;
   }
-  drain(out[0], err[0], r.out, r.err);
-  r.reply = ceshd::wait(conn);
+  r.out = out[0];
+  r.err = err[0];
   return r;
 }
+
+// The output of a command to its end, and then the reply.
+Result finish(const Running& run) {
+  Result r;
+  if (run.conn < 0) {
+    r.reply = run.error;
+    return r;
+  }
+  drain(run.out, run.err, r.out, r.err);
+  r.reply = ceshd::wait(run.conn);
+  return r;
+}
+
+Result request(const std::string& sock, const ceshd::Request& req) {
+  return finish(startRequest(sock, req));
+}
+
+// A UDP port that answers nobody. A command that asks it runs until something
+// stops it.
+struct SilentServer {
+  int fd = ::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+  std::string address;
+
+  SilentServer() {
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t len = sizeof(a);
+    BOOST_REQUIRE(::bind(fd, reinterpret_cast<sockaddr*>(&a), sizeof(a)) == 0);
+    BOOST_REQUIRE(::getsockname(fd, reinterpret_cast<sockaddr*>(&a), &len) == 0);
+    address = "127.0.0.1:" + std::to_string(ntohs(a.sin_port));
+  }
+  ~SilentServer() { ::close(fd); }
+
+  // Wait until a command asks. Then it runs, and waits for the answer.
+  bool asked() const {
+    pollfd p{fd, POLLIN, 0};
+    return ::poll(&p, 1, 60'000) == 1;
+  }
+};
 
 // A raw message to the socket, with `fds` (for the requests that ceshd
 // must refuse).
@@ -216,12 +261,8 @@ struct CeshdFixture : E2EServerFixture {
     if (x.pid <= 0)
       return true;
     ::kill(x.pid, SIGTERM);
-    bool ended = false;
-    for (int i = 0; i < 300 && !ended; ++i) {
-      ended = ::waitpid(x.pid, nullptr, WNOHANG) == x.pid;
-      if (!ended)
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
+    const bool ended = waitUntil(
+        [&] { return ::waitpid(x.pid, nullptr, WNOHANG) == x.pid; }, std::chrono::seconds(3));
     if (!ended) {
       ::kill(x.pid, SIGKILL);
       ::waitpid(x.pid, nullptr, 0);
@@ -371,7 +412,9 @@ BOOST_AUTO_TEST_CASE(HomeHasAQuota) {
 // draws in color), and Ctrl+C on the terminal stops the command, because
 // the terminal is its controlling terminal.
 BOOST_AUTO_TEST_CASE(RunsOnATerminal) {
-  auto onPty = [&](const std::vector<std::string>& args, bool interrupt, std::string& reply) {
+  // With `silent`, Ctrl+C comes when the command waits for that server.
+  auto onPty = [&](const std::vector<std::string>& args, const SilentServer* silent,
+                   std::string& reply) {
     int master = -1, slave = -1;
     winsize ws{30, 100, 0, 0};
     BOOST_REQUIRE(::openpty(&master, &slave, nullptr, nullptr, &ws) == 0);
@@ -382,14 +425,13 @@ BOOST_AUTO_TEST_CASE(RunsOnATerminal) {
     std::string out;
     char buf[4096];
     const auto t0 = Clock::now();
-    bool sent = false;
-    while (Clock::now() - t0 < std::chrono::seconds(30)) {
-      if (interrupt && !sent && Clock::now() - t0 > std::chrono::milliseconds(500)) {
+    pollfd p[2] = {{master, POLLIN, 0}, {silent ? silent->fd : -1, POLLIN, 0}};
+    while (::poll(p, 2, 30'000) > 0) {
+      if (p[1].revents != 0) {
+        p[1].fd = -1;
         BOOST_REQUIRE(::write(master, "\x03", 1) == 1);
-        sent = true;
       }
-      pollfd p{master, POLLIN, 0};
-      if (::poll(&p, 1, 100) <= 0)
+      if (p[0].revents == 0)
         continue;
       ssize_t n = ::read(master, buf, sizeof(buf));
       if (n <= 0)
@@ -401,13 +443,14 @@ BOOST_AUTO_TEST_CASE(RunsOnATerminal) {
     return std::make_pair(out, std::chrono::duration_cast<std::chrono::seconds>(Clock::now() - t0).count());
   };
   std::string reply;
-  auto page = onPty({"man", "basics"}, false, reply);
+  auto page = onPty({"man", "basics"}, nullptr, reply);
   BOOST_CHECK_EQUAL(reply, "exit 0");
   BOOST_CHECK_MESSAGE(contains(page.first, "\x1b["), page.first);
   auto plain = request(d.sock, {{}, {"man", "basics"}});
   BOOST_CHECK(!contains(plain.out, "\x1b["));
 
-  auto stopped = onPty({"--server", "127.0.0.1:9", "--tries", "16", "ping"}, true, reply);
+  SilentServer silent;
+  auto stopped = onPty({"--server", silent.address, "--tries", "16", "ping"}, &silent, reply);
   BOOST_CHECK_NE(reply, "timeout");
   BOOST_CHECK(contains(reply, "exit ") || contains(reply, "signal "));
   BOOST_CHECK_LT(stopped.second, 8);
@@ -504,9 +547,10 @@ BOOST_AUTO_TEST_CASE(JailStartsNoProgram) {
   BOOST_CHECK_EQUAL(reply, "exit 1");
 }
 
-// A command that runs past the timeout ends, and the reply says so.
+// A command that runs past the timeout ends, and the reply says so. With 0, a
+// command is past it at once.
 BOOST_AUTO_TEST_CASE(TimeoutStopsACommand) {
-  Daemon t = start({"--timeout", "1"}, "t");
+  Daemon t = start({"--timeout", "0"}, "t");
   const auto t0 = Clock::now();
   auto r = request(t.sock, {{}, {"--server", "127.0.0.1:9", "--tries", "16", "ping"}});
   auto secs = std::chrono::duration_cast<std::chrono::seconds>(Clock::now() - t0).count();
@@ -519,22 +563,14 @@ BOOST_AUTO_TEST_CASE(TimeoutStopsACommand) {
 // A client that leaves stops its command: the output ends, and the scratch
 // directory goes.
 BOOST_AUTO_TEST_CASE(ClientLeavingStopsTheCommand) {
-  int in[2], out[2], err[2];
-  BOOST_REQUIRE(::pipe2(in, O_CLOEXEC) == 0 && ::pipe2(out, O_CLOEXEC) == 0 &&
-                ::pipe2(err, O_CLOEXEC) == 0);
-  ::close(in[1]);
-  std::string e;
-  int conn = ceshd::send(d.sock, {{}, {"--server", "127.0.0.1:9", "--tries", "16", "ping"}},
-                         in[0], out[1], err[1], e);
-  BOOST_REQUIRE(conn >= 0);
-  ::close(in[0]);
-  ::close(out[1]);
-  ::close(err[1]);
-  std::this_thread::sleep_for(std::chrono::milliseconds(300));
-  ::close(conn);
+  SilentServer silent;
+  Running run = startRequest(d.sock, {{}, {"--server", silent.address, "--tries", "16", "ping"}});
+  BOOST_REQUIRE_MESSAGE(run.conn >= 0, run.error);
+  BOOST_REQUIRE(silent.asked());
+  ::close(run.conn);
   const auto t0 = Clock::now();
   std::string o, er;
-  drain(out[0], err[0], o, er, 10);
+  drain(run.out, run.err, o, er, 10);
   BOOST_CHECK_LT(std::chrono::duration_cast<std::chrono::seconds>(Clock::now() - t0).count(), 5);
   const bool gone = waitUntil([&] { return fs::is_empty(d.scratch); });
   BOOST_CHECK(gone);
@@ -557,24 +593,16 @@ BOOST_AUTO_TEST_CASE(RefusesBadRequests) {
 // the socket file goes.
 BOOST_AUTO_TEST_CASE(StopsOnSigterm) {
   Daemon s = start({}, "s");
-  int in[2], out[2], err[2];
-  BOOST_REQUIRE(::pipe2(in, O_CLOEXEC) == 0 && ::pipe2(out, O_CLOEXEC) == 0 &&
-                ::pipe2(err, O_CLOEXEC) == 0);
-  ::close(in[1]);
-  std::string e;
-  int conn = ceshd::send(s.sock, {{}, {"--server", "127.0.0.1:9", "--tries", "16", "ping"}},
-                         in[0], out[1], err[1], e);
-  BOOST_REQUIRE(conn >= 0);
-  ::close(in[0]);
-  ::close(out[1]);
-  ::close(err[1]);
-  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  SilentServer silent;
+  Running run = startRequest(s.sock, {{}, {"--server", silent.address, "--tries", "16", "ping"}});
+  BOOST_REQUIRE_MESSAGE(run.conn >= 0, run.error);
+  BOOST_REQUIRE(silent.asked());
   BOOST_CHECK(stop(s));
-  BOOST_CHECK_EQUAL(ceshd::wait(conn), "error ceshd stopped");
+  BOOST_CHECK_EQUAL(ceshd::wait(run.conn), "error ceshd stopped");
   BOOST_CHECK(!fs::exists(s.sock));
   BOOST_CHECK(fs::is_empty(s.scratch));
-  ::close(out[0]);
-  ::close(err[0]);
+  ::close(run.out);
+  ::close(run.err);
 }
 
 // Commands run at the same time, each in its own child.
@@ -609,11 +637,11 @@ BOOST_AUTO_TEST_CASE(RelativeHomes) {
 }
 
 // `cesh chat --connect` reaches a socket in the home of the command, and no
-// other Unix socket of the host. Nobody answers it, so --timeout ends it.
+// other Unix socket of the host. The listener hangs up, and that ends the command.
 BOOST_AUTO_TEST_CASE(JailBlocksUnixSockets) {
   const fs::path homes = tempDir / "sh";
   fs::create_directories(homes);
-  Daemon t = start({"--timeout", "2", "--homes", homes.string()}, "u");
+  Daemon t = start({"--homes", homes.string()}, "u");
   KeyPair k;
   request(t.sock, {wallet(k), {"keys", "list"}});   // makes the home
   auto reaches = [&](const fs::path& at, const std::string& name) {
@@ -625,10 +653,16 @@ BOOST_AUTO_TEST_CASE(JailBlocksUnixSockets) {
     std::memcpy(a.sun_path, path.c_str(), path.size() + 1);
     BOOST_REQUIRE(::bind(l, reinterpret_cast<sockaddr*>(&a), sizeof(a)) == 0);
     BOOST_REQUIRE(::listen(l, 4) == 0);
-    request(t.sock, {wallet(k), {"chat", "--connect", name, "credit", "5", "key"}});
+    Running run =
+        startRequest(t.sock, {wallet(k), {"chat", "--connect", name, "credit", "5", "key"}});
+    BOOST_REQUIRE_MESSAGE(run.conn >= 0, run.error);
+    // The command connects, or it ends.
+    pollfd p[2] = {{l, POLLIN, 0}, {run.conn, POLLIN, 0}};
+    ::poll(p, 2, 60'000);
     int c = ::accept4(l, nullptr, nullptr, SOCK_NONBLOCK);
     if (c >= 0)
       ::close(c);
+    finish(run);
     ::close(l);
     return c >= 0;
   };

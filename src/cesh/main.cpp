@@ -253,6 +253,10 @@ int ceshRun(int argc, char* argv[]) {
   app.add_option("--tries", tries_arg, "Number of send attempts (1-16)")
     ->default_val(3)->check(CLI::Range(1, 16));
 
+  // Hidden, for the tests: the wait for each answer of the main port, in ms.
+  int reply_ms = 0;
+  app.add_option("--test-reply-ms", reply_ms)->group("");
+
   app.add_option("--port", clientPort, "Local UDP port")
     ->default_val(CESH_LOCAL_PORT);
 
@@ -1174,10 +1178,10 @@ int ceshRun(int argc, char* argv[]) {
     std::unique_ptr<ClientSession> s;
     if (useProxy)
       s = std::make_unique<ClientSession>(cacheOnly, proxy_endpoint, kp,
-                                           tries_arg);
+                                           tries_arg, reply_ms);
     else
       s = std::make_unique<ClientSession>(cacheOnly, clientPort,
-                                           server_endpoint, kp, tries_arg);
+                                           server_endpoint, kp, tries_arg, reply_ms);
     s->client().setTries(tries_arg);
     if (!server_key_arg.empty() && s->client().getServerKey() != expectedKey)
       throw std::runtime_error("the server has the key " +
@@ -1298,6 +1302,7 @@ int ceshRun(int argc, char* argv[]) {
       be.server = app.get_option("--server")->as<std::string>();
     be.cacheOnly = cacheOnly;
     be.tries = tries_arg;
+    be.replyMs = reply_ms;
     return runBootstrap(bootstrap_args, be);
   }
 
