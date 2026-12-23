@@ -295,6 +295,8 @@ std::string describeAction(const std::vector<std::string>& args) {
   if (c == "cross")
     return "Send " + creditsOf(at(2)) + " from " + actor + " here to " + shortKey(at(1)) +
            " on the server " + at(3);
+  if (c == "payment")
+    return "Open a bill of " + creditsOf(at(2)) + " on " + shortKey(at(1)) + ". It sends no credits";
   const std::string sub = w.size() > 1 ? w[1] : "";
   if (c == "file" && sub == "put") return "Upload " + at(2) + " to " + at(3) + ", paid by " + actor;
   if (c == "file" && sub == "deposit") return "Put " + creditsOf(at(3)) + " from " + actor + " into " + at(2);

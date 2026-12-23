@@ -7,3 +7,4 @@ order: 2
 - [Accounts](accounts.md)
 - [Send credits](transfer.md)
 - [Cross-server transfers](cross.md)
+- [Bills](bills.md)

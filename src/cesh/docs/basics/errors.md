@@ -16,7 +16,7 @@ These are the common codes.
 | `CES_ERROR_INSUFFICIENT_BALANCE_WITH_CREATE` | The payer cannot pay the amount plus the cost to open the destination | Send less, or add credits |
 | `CES_ERROR_TARGET_NOT_FOUND` | The destination account does not exist. For `cesh asset buy`, the seller has no account, so nobody could get the price. For `cesh compute call`, no service has that name | Add `--open` to a transfer. The asset can be bought when the seller has an account again. Look a service up with `cesh compute service resolve <name>` |
 | `CES_ERROR_WRONG_NONCE` | The replay counter did not match. It costs nothing | Run the command again |
-| `CES_ERROR_WRONG_PAYMENT_AMOUNT` | A transfer to a payment account must be its exact amount | Send the exact amount |
+| `CES_ERROR_WRONG_PAYMENT_AMOUNT` | A transfer to a [bill](../transfers/bills.md) must be its exact amount | Send the exact amount |
 | `CES_ERROR_BALANCE_OVERFLOW` | The result is too large | Send less |
 
 ## Files and programs

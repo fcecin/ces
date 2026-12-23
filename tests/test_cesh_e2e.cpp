@@ -708,6 +708,22 @@ BOOST_AUTO_TEST_CASE(TransferWithPayment) {
   assertContains(r2.out, "Account (Unsigned)");
 }
 
+// `payment` opens a bill and moves nothing. Its output says so, and gives the command that
+// pays the bill.
+BOOST_AUTO_TEST_CASE(PaymentSaysThatItOpensABill) {
+  auto dest = makeUnfunded();
+  auto r = run(cmd("payment " + dest.pubHex + " 50000 --days 5"));
+  BOOST_CHECK_EQUAL(r.exitCode, 0);
+  assertNotContains(r.out, "Payment Created");
+  assertContains(r.out, "No credits moved");
+  const std::string pay = "transfer " + dest.pubHex + " 50000";
+  assertContains(r.out, pay);
+
+  BOOST_REQUIRE_EQUAL(run(cmd(pay)).exitCode, 0);
+  server->_drainLogic();
+  BOOST_CHECK_EQUAL(server->_balanceOf(dest.kp.getPublicKeyAsHash()), 50000);
+}
+
 // ===========================================================================
 // Server info
 // ===========================================================================

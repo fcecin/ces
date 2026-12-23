@@ -3921,11 +3921,14 @@ int ceshRun(int argc, char* argv[]) {
       uint8_t rc = cc.createPayment(dest, payment_amount_arg,
                                      static_cast<uint8_t>(payment_days_arg), nb);
       if (rc == CES_OK) {
-        print_header("Payment Created");
-        print_field("To", payment_dest_arg);
+        print_header("Bill Opened");
+        print_field("Key", payment_dest_arg);
         print_field("Amount", payment_amount_arg);
         print_field("Days", (uint64_t)payment_days_arg);
         print_field("Rem. Bal", nb);
+        if (!g_quiet)
+          std::cout << "No credits moved. To pay this bill: cesh transfer "
+                    << minx::hashToString(dest) << " " << payment_amount_arg << "\n";
         std::cout << "Success.\n";
       } else {
         std::cerr << "Payment Failed: " << errorString(rc) << "\n";

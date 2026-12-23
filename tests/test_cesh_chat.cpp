@@ -294,6 +294,8 @@ BOOST_AUTO_TEST_CASE(DescribeAction_InCreditsAndShortKeys) {
                     "Put 0.5 credits from @0 into n.txt");
   BOOST_CHECK_EQUAL(describeAction({"dial", "3", "--line", "hi there"}),
                     "Send \"hi there\" to program 3 and read one reply");
+  BOOST_CHECK(describeAction({"payment", k, "500000000"}).find("sends no credits") !=
+              std::string::npos);
   BOOST_CHECK(describeAction({"some-new-verb"}).empty());
   {
     std::vector<std::string> a;
