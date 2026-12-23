@@ -9,7 +9,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { validateConfig } from '../src/config.js';
-import { RpcWorker } from '../src/rpc.js';
+import { RpcPool, RpcWorker } from '../src/rpc.js';
 import { createGateway } from '../src/server.js';
 
 function createFakeRpcScript(dir) {
@@ -189,6 +189,33 @@ readline.createInterface({ input: process.stdin }).on('line', (l) => {
     await Promise.all(slow);
   } finally {
     await gw.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a service that starts slowly does not stop the lookups', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cesweb-start-'));
+  const script = path.join(dir, 'fake-cesh.mjs');
+  // One session of `cesh rpc` runs its requests in order. This start never ends, and a
+  // request behind it gets an error at once.
+  fs.writeFileSync(script, `#!/usr/bin/env node
+import readline from 'node:readline';
+let starting = false;
+readline.createInterface({ input: process.stdin }).on('line', (line) => {
+  const req = JSON.parse(line);
+  if (req.method === 'shutdown') process.exit(0);
+  if (req.method === 'service_start') { starting = true; return; }
+  const reply = starting ? { ok: false, error: { code: 'BEHIND_A_START' } } : { ok: true, result: { size: 1 } };
+  process.stdout.write(JSON.stringify({ id: req.id, ...reply }) + '\\n');
+});
+`, { mode: 0o755 });
+  const pool = new RpcPool({ cesh: script, wallet: '/dev/null', log: () => {} });
+  try {
+    const start = pool.serviceStart('n:1', '/p/svc');
+    start.catch(() => {});
+    assert.equal((await pool.fileStat('n:1', '/p/b')).size, 1);
+  } finally {
+    await pool.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

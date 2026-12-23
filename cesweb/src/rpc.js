@@ -2,10 +2,11 @@
 //
 // Maintains isolated persistent `cesh rpc` workers, each capped strictly
 // below cesh rpc's kMaxOpenRequests (256) so stdin can never deadlock:
-//   1. lookupWorker: fast control RPCs (ping, service_resolve, service_start,
-//      service_list, keyname_resolve, file_stat, compute_stat)
+//   1. lookupWorker: fast control RPCs (ping, service_resolve, service_list,
+//      keyname_resolve, file_stat, compute_stat)
 //   2. httpWorkers:  parallel lua_http lanes. One `cesh rpc` runs 8 lua_http
 //      of one key at a time, so one worker would let one slow service take all.
+//      service_start goes here too. It can take seconds, and would stop the lookups.
 //   3. bulkWorker:   dedicated file_get transfers to out_path
 
 import { spawn } from 'node:child_process';
@@ -341,7 +342,7 @@ export class RpcPool {
   }
 
   serviceStart(server, target, opts) {
-    return this.lookup.call('service_start', this._withWallet(server, { target }), opts);
+    return this._freeHttpWorker().call('service_start', this._withWallet(server, { target }), opts);
   }
 
   serviceList(server, opts) {
@@ -367,8 +368,11 @@ export class RpcPool {
   }
 
   luaHttp(server, params, opts) {
-    const w = this.http.reduce((a, b) => (b.pending.size < a.pending.size ? b : a));
-    return w.call('lua_http', this._withWallet(server, params), opts);
+    return this._freeHttpWorker().call('lua_http', this._withWallet(server, params), opts);
+  }
+
+  _freeHttpWorker() {
+    return this.http.reduce((a, b) => (b.pending.size < a.pending.size ? b : a));
   }
 
   async close() {
