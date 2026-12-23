@@ -319,6 +319,30 @@ BOOST_AUTO_TEST_CASE(Submit_ALongLineGoesOutInBase64) {
   }
 }
 
+// The text comes from a user. It cannot end its part and start another one.
+BOOST_AUTO_TEST_CASE(Submit_ATextCannotAddAPart) {
+  MockSmtp mock;
+  SmtpConfig cfg;
+  cfg.host = "127.0.0.1";
+  cfg.port = mock.port;
+  cfg.from = "relay@ces";
+  MailAttachment att;
+  att.filename = "a.txt";
+  att.data = "hi";
+  std::string err;
+  const bool ok = smtpSend(cfg, "u@example.com", "S",
+                           "Hi\n--ces_mime_boundary_a1b2c3d4\nContent-Type: text/html\n\n<b>forged</b>",
+                           &att, &err);
+  BOOST_CHECK_MESSAGE(ok, "smtpSend failed: " << err);
+  waitUntil([&] { return mock.completed.load(); });
+  std::smatch m;
+  BOOST_REQUIRE(std::regex_search(mock.data, m, std::regex("boundary=\"([^\"]+)\"")));
+  const std::string line = "\n--" + m[1].str() + "\n";
+  size_t parts = 0;
+  for (size_t at = 0; (at = mock.data.find(line, at)) != std::string::npos; ++at) ++parts;
+  BOOST_CHECK_EQUAL(parts, 2u);   // the text and the file
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 #endif  // CES_MAIL

@@ -145,19 +145,24 @@ std::string mailDate() {
   return buf;
 }
 
-// A new id for each mail: 128 random bits at the domain of `from`.
-std::string mailId(const std::string& from) {
+// 128 random bits as hex.
+std::string randomHex() {
   unsigned char bits[16];
   if (RAND_bytes(bits, sizeof(bits)) != 1) throw std::runtime_error("no random bytes");
-  std::string id = "<";
+  std::string out;
   for (unsigned char b : bits) {
-    id.push_back("0123456789abcdef"[b >> 4]);
-    id.push_back("0123456789abcdef"[b & 15]);
+    out.push_back("0123456789abcdef"[b >> 4]);
+    out.push_back("0123456789abcdef"[b & 15]);
   }
+  return out;
+}
+
+// A new id for each mail, at the domain of `from`.
+std::string mailId(const std::string& from) {
   const size_t at = from.rfind('@');
   std::string domain = at == std::string::npos ? "" : from.substr(at + 1);
   domain = domain.substr(0, domain.find_first_of("> "));
-  return id + "@" + (domain.empty() ? "ces" : domain) + ">";
+  return "<" + randomHex() + "@" + (domain.empty() ? "ces" : domain) + ">";
 }
 
 // The text of a header. A text that is not ASCII goes out as RFC 2047 words.
@@ -219,7 +224,8 @@ std::string buildMessage(const SmtpConfig& cfg, const std::string& to,
     "Message-ID: " + mailId(cfg.from) + "\r\n" +
     "MIME-Version: 1.0\r\n";
   if (!attachment) return headers + textPart(text);
-  const std::string b = "ces_mime_boundary_a1b2c3d4";
+  // Random, so that no text can have it and end its part.
+  const std::string b = "ces_" + randomHex();
   const std::string name = quotedName(attachment->filename);
   return
     headers +
