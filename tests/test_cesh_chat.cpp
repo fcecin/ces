@@ -488,7 +488,7 @@ BOOST_AUTO_TEST_CASE(Turn_StopEndsAtOnce) {
 // The chat sees one directory, its scratch (~/.cesh/scratch). No command of
 // the model may name a local file outside it: not the wallet (an upload would
 // publish the private keys), not the notes, not any other file. Server paths
-// (/h/ /f/ /p/ /s/ /m/) are not local and pass.
+// (/h/ /f/ /p/ /s/ /m/ /c/ /k/) are not local and pass.
 BOOST_AUTO_TEST_CASE(Scratch_IsTheOnlyLocalPlace) {
   auto home = makeUniqueTempDir("chathome");
   const std::filesystem::path ceshPath = std::filesystem::path(home.string()) / ".cesh";
@@ -516,6 +516,8 @@ BOOST_AUTO_TEST_CASE(Scratch_IsTheOnlyLocalPlace) {
   BOOST_CHECK(out("transfer fabi 500000000 --open").empty());
   BOOST_CHECK(out("file stat /h/" + std::string(64, 'a') + "/x").empty());      // a server path
   BOOST_CHECK(out("file get /p/shared.txt copy.txt").empty());
+  BOOST_CHECK(out("file get /c/" + std::string(64, 'a') + " kit.js").empty());
+  BOOST_CHECK(out("file get /k/" + std::string(64, 'a') + "/site head.json").empty());
   BOOST_CHECK(out("keys gen 1 -w " + cesh + "/CESH_WALLET").empty());           // the chat's own -w
   // Free text is not a path.
   BOOST_CHECK(out("think what is in /etc/hosts").empty());

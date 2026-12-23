@@ -1,6 +1,6 @@
 ---
 title: File commands
-summary: Exact syntax of cesh file put, get, stat, deposit, withdraw, set-price and rm
+summary: Exact syntax of cesh file put, get, stat, deposit, withdraw, set-price, seal and rm
 order: 3
 ---
 
@@ -14,6 +14,7 @@ The file commands use the server's rpc port (see [Servers](../basics/servers.md)
 | `cesh file deposit <remote> <raw>` | Add credits to the file balance | Anyone |
 | `cesh file withdraw <remote> <raw>` | Take credits from the file balance | Owner |
 | `cesh file set-price <remote> <raw-per-kb>` | Set the read price | Owner |
+| `cesh file seal <remote>` | Move the file to `/c/<sha256>`, where it has no owner and cannot change (see [Zones](zones.md)) | Owner |
 | `cesh file rm <remote>` | Delete the file | Owner |
 
 `<remote>` is a path on the server: a full path (`/h/...`, `/f/...`,

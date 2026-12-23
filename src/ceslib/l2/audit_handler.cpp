@@ -445,6 +445,8 @@ std::string zonePrefixOf(const std::string& path) {
   if (path.rfind("/p/", 0) == 0) return "/p/";
   if (path.rfind("/f/", 0) == 0) return "/f/";
   if (path.rfind("/h/", 0) == 0) return "/h/";
+  if (path.rfind("/c/", 0) == 0) return "/c/";
+  if (path.rfind("/k/", 0) == 0) return "/k/";
   return "/";
 }
 

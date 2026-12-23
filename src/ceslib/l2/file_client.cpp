@@ -35,8 +35,8 @@ constexpr uint8_t kVerbDelete   = 0x08;
 constexpr uint8_t kVerbAppend   = 0x09;
 constexpr uint8_t kVerbResize   = 0x0a;
 constexpr uint8_t kVerbKvDeposit = 0x10;  // fund a key in a kv-store (any signer)
-constexpr uint8_t kVerbSeal      = 0x13;  // atomic promote to ownerless /p/cas/<sha256>
-constexpr uint8_t kVerbHeadPut   = 0x14;  // signed mutable head /p/key/<pub>/<label>
+constexpr uint8_t kVerbSeal      = 0x13;  // atomic promote to ownerless /c/<sha256>
+constexpr uint8_t kVerbHeadPut   = 0x14;  // signed mutable head /k/<pub>/<label>
 
 constexpr const char* kFileProto = "/ces/file/1";
 
@@ -224,7 +224,7 @@ uint8_t CesFileClient::deposit(const std::string& name,
   return CES_OK;
 }
 
-// ---- SEAL_CAS (atomic promote to ownerless /p/cas/<sha256>) ----
+// ---- SEAL_CAS (atomic promote to ownerless /c/<sha256>) ----
 uint8_t CesFileClient::sealCas(const std::string& sourceName,
                                std::string& outCasPath,
                                minx::Hash& outSha256,
@@ -244,11 +244,11 @@ uint8_t CesFileClient::sealCas(const std::string& sourceName,
   outDeduplicated = (resp[0] != 0);
   std::memcpy(outSha256.data(), resp.data() + 1, 32);
   outFileBalance = ces::Buffer::peek<uint64_t>(resp.data() + 33);
-  outCasPath = "/p/cas/" + minx::hashToString(outSha256);
+  outCasPath = "/c/" + minx::hashToString(outSha256);
   return CES_OK;
 }
 
-// ---- HEAD_PUT (signed mutable head /p/key/<pubkey>/<label>) ----
+// ---- HEAD_PUT (signed mutable head /k/<pubkey>/<label>) ----
 uint8_t CesFileClient::headPut(const std::string& name,
                                uint64_t seqMs,
                                uint64_t deposit,

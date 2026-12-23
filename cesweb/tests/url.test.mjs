@@ -163,6 +163,34 @@ test('static zones (/s/, /p/, /h/, /f/) and trailing-slash / index.html rules', 
   });
 });
 
+test('a sealed file (/c/) and a signed head (/k/) have one form each, with no directories', () => {
+  for (const hex of [HEX64, HEX64.toUpperCase()]) {
+    assert.deepEqual(parseUrl(`/c/${hex}?v=1`, 'ces.pubcom.org', CFG), {
+      kind: 'static',
+      zone: 'c',
+      cesPath: `/c/${HEX64}`,
+      trusted: false,
+    });
+    assert.deepEqual(parseUrl(`/k/${hex}/my-site_2`, 'ces.pubcom.org', CFG), {
+      kind: 'static',
+      zone: 'k',
+      cesPath: `/k/${HEX64}/my-site_2`,
+      trusted: false,
+    });
+  }
+  for (const bad of [
+    '/c', '/c/', `/c/${HEX64}/`, `/c/${HEX64}/index.html`, `/c/${HEX64}0`, `/c/${HEX64.slice(1)}`,
+    `/c/%61${HEX64.slice(1)}`, `/c/${HEX64}.js`,
+    '/k', '/k/', `/k/${HEX64}`, `/k/${HEX64}/`, `/k/${HEX64}/site/`, `/k/${HEX64}/a/b`,
+    `/k/${HEX64}/Site`, `/k/${HEX64}/-site`, `/k/${HEX64}/site.json`, `/k/${HEX64}/${'x'.repeat(33)}`,
+    `/k/${HEX64.slice(1)}/site`,
+  ]) {
+    assert.deepEqual(parseUrl(bad, 'ces.pubcom.org', CFG), { kind: 'bad_request', reason: 'invalid_path' }, bad);
+  }
+  // In /p/ each name is a plain file name.
+  assert.equal(parseUrl('/p/cas/x', 'ces.pubcom.org', CFG).cesPath, '/p/cas/x');
+});
+
 test('legacy /i/<pid>/ honors legacy_pid toggle and rejects PIDs > MAX_SAFE_INTEGER', () => {
   assert.deepEqual(parseUrl('/i/42', 'ces.pubcom.org', CFG), {
     kind: 'redirect',

@@ -788,7 +788,7 @@ int ceshRun(int argc, char* argv[]) {
     "Top up only the gap up to this target balance in raw units (capped at amount)");
 
   auto* cmd_dfseal = cmd_dfile->add_subcommand(
-    "seal", "Atomically promote a flat staging file to ownerless /p/cas/<sha256>");
+    "seal", "Atomically promote a flat staging file to ownerless /c/<sha256>");
   cmd_dfseal->add_option("remote", df_remote_arg, "Staging remote path")->required();
 
   auto* cmd_dfw = cmd_dfile->add_subcommand(
@@ -3005,7 +3005,7 @@ int ceshRun(int argc, char* argv[]) {
         return 0;
       }
 
-      // ---- seal (atomic CAS promote to /p/cas/<sha256>) ----
+      // ---- seal (atomic CAS promote to /c/<sha256>) ----
       if (cmd_dfseal->parsed()) {
         std::string remote = normalizePath(df_remote_arg);
         std::string casPath;

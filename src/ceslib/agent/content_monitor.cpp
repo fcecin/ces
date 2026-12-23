@@ -544,6 +544,14 @@ void ContentMonitor::initCommon() {
                               z.rfind("/s", 0) == 0;
                      }),
       cfg_.zones.end());
+  // A seal moves a file to /c/. When the list leaves the zone out, a file there
+  // is not checked.
+  for (const std::string zone : {"/c/", "/k/"}) {
+    if (!cfg_.zones.empty() && !detail::zoneAllowed(cfg_.zones, zone + "x")) {
+      LOGWARNING << "agent: [agent] zones leaves out a zone, so nobody checks its files"
+                 << VAR(zone);
+    }
+  }
   loadPersistentState();
 }
 

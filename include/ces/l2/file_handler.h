@@ -612,7 +612,7 @@ public:
   std::unordered_map<std::string, std::map<std::string, ServiceMeta>> servicesByOwner_;
   // Exclusive per-path lock serializing mutations (SEAL, HEAD_PUT, WRITE,
   // DEPOSIT, WITHDRAW, SET_PRICE, DELETE, APPEND, RESIZE, GC, quarantine)
-  // and reserved-zone (/p/cas/, /p/key/) READ/STAT rent-advance writes.
+  // and ownerless-zone (/c/, /k/) READ/STAT rent-advance writes.
   std::mutex sealMutex_;
   std::condition_variable sealCv_;
   std::unordered_set<std::string> sealingPaths_;

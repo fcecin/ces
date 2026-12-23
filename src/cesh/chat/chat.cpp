@@ -248,7 +248,7 @@ std::string outsideScratch(const std::vector<std::string>& args, const std::stri
     if (p.rfind("file:", 0) == 0) p = p.substr(5);
     if (p.empty()) continue;
     bool server = false;
-    for (const char* z : {"/h/", "/f/", "/p/", "/s/", "/m/"})
+    for (const char* z : {"/h/", "/f/", "/p/", "/s/", "/m/", "/c/", "/k/"})
       if (p.rfind(z, 0) == 0) server = true;
     if (server) continue;
     if (p[0] == '~' && !home.empty() && (p.size() == 1 || p[1] == '/' || p[1] == '\\')) {

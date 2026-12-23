@@ -2784,6 +2784,7 @@ BOOST_AUTO_TEST_CASE(FileNameValidationRejectsBadPaths) {
   auto sel = peer.select(fx.rpcPort, "/ces/file/1", signer);
   BOOST_REQUIRE_EQUAL(int(sel.status), 0x01);
 
+  const std::string hex(64, 'a');
   std::string nullComp = "/p/a";
   nullComp.push_back('\0');
   nullComp += "b/x";              // embedded NUL inside a component
@@ -2801,6 +2802,8 @@ BOOST_AUTO_TEST_CASE(FileNameValidationRejectsBadPaths) {
     "/p/secret.sidecar.toml",     // reserved sidecar suffix — would alias a sidecar
     "/p/d/inner.sidecar.toml",    // reserved suffix in a nested component
     nullComp,                     // NUL byte in a component
+    "/c/" + hex,                  // only SEAL makes a sealed file
+    "/k/" + hex + "/site",        // only HEAD_PUT makes a head
   };
 
   for (const auto& name : bad) {
@@ -2811,6 +2814,26 @@ BOOST_AUTO_TEST_CASE(FileNameValidationRejectsBadPaths) {
                         "expected BAD_NAME for '" << name << "' got "
                         << int(c.status));
   }
+  // The names in /p/ are free.
+  for (const char* name : {"/p/cas/x", "/p/key/x"})
+    CES_CHECK_RC_EQ(fileCreate(peer.taskIO(), sel.stream, signer, sel.bindDigest,
+                               CES_NONCELESS, /*size=*/16, /*pricePerKb=*/0,
+                               /*initialDeposit=*/1'000'000, name).status, CES_OK);
+}
+
+// A sealed file and a signed head have one form each.
+BOOST_AUTO_TEST_CASE(TheNamesOfSealedFilesAndHeads) {
+  const std::string hex(64, 'a');
+  for (const std::string& name : {"/c/" + hex, "/k/" + hex + "/site", "/k/" + hex + "/a-b_c9",
+                                  "/k/" + hex + "/" + std::string(32, 'x')})
+    BOOST_CHECK_MESSAGE(ces::FileHandler::checkName(name) == CES_OK, name);
+  for (const std::string& name : {
+         "/c/" + std::string(64, 'A'), "/c/" + std::string(63, 'a'), "/c/" + hex + "a",
+         "/c/" + hex + ".js", "/c/" + hex + "/index.html",
+         "/k/" + hex, "/k/" + hex + "/Site", "/k/" + hex + "/-site", "/k/" + hex + "/site.json",
+         "/k/" + hex + "/a/b", "/k/" + hex + "/" + std::string(33, 'x'),
+         "/k/" + std::string(64, 'A') + "/site", "/k/" + std::string(64, '0') + "/site"})
+    BOOST_CHECK_MESSAGE(ces::FileHandler::checkName(name) == CES_ERROR_BAD_NAME, name);
 }
 
 // Regression: acceptInbound must reject a duplicate (peer, channelId) - returning

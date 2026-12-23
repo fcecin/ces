@@ -6,13 +6,15 @@
 const NAME_BAD = /[\x00-\x20\x7f/\\:*?"<>|#%&{}[\]^~;@=+,`'()$!]/;
 const APP_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
 const HEX64_RE = /^[0-9a-fA-F]{64}$/;
+const SEALED_RE = /^\/c\/([0-9a-fA-F]{64})$/;
+const HEAD_RE = /^\/k\/([0-9a-fA-F]{64})(\/[a-z0-9](?:[a-z0-9_-]{0,30}[a-z0-9])?)$/;
 const PID_RE = /^[1-9]\d{0,18}$/;
 const MAX_SAFE_PID_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
 const SUBDOMAIN_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const RAW_BAD = /[\s\x00-\x1f\x7f\\]/;
 const CTL_OR_NUL = /[\x00-\x1f\x7f]/;
 const CTL_OR_WS_OR_BS = /[\s\x00-\x1f\x7f\\]/;
-const ZONES = new Set(['s', 'p', 'h', 'f']);
+const ZONES = new Set(['s', 'p', 'h', 'f', 'c', 'k']);
 
 function stripHostPort(hostHeader) {
   if (!hostHeader || typeof hostHeader !== 'string') return '';
@@ -240,7 +242,7 @@ export function parseUrl(rawUrl, hostHeader = '', config = {}) {
     };
   }
 
-  // Static zones: /s/, /p/, /h/<owner>/, /f/<name>/
+  // Static zones: /s/, /p/, /h/<owner>/, /f/<name>/, /c/<sha256>, /k/<owner>/<label>
   const firstSlash = rawPath.indexOf('/', 1);
   const firstSeg = firstSlash < 0 ? rawPath.slice(1) : rawPath.slice(1, firstSlash);
   if (ZONES.has(firstSeg)) {
@@ -256,6 +258,18 @@ export function parseUrl(rawUrl, hostHeader = '', config = {}) {
         zone,
         cesPath: `/${zone}/${rel}`,
         trusted: zone === 's',
+      };
+    }
+
+    // A sealed file and a signed head have one form each, with no directories.
+    if (zone === 'c' || zone === 'k') {
+      const m = (zone === 'c' ? SEALED_RE : HEAD_RE).exec(rawPath);
+      if (!m) return { kind: 'bad_request', reason: 'invalid_path' };
+      return {
+        kind: 'static',
+        zone,
+        cesPath: `/${zone}/${m[1].toLowerCase()}${m[2] ?? ''}`,
+        trusted: false,
       };
     }
 

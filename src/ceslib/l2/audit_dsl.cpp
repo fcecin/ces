@@ -536,7 +536,7 @@ int pushHandleId(lua_State* L, uint32_t id) {
   return 1;
 }
 
-// A file in /p/cas/ or /p/key/ has an all-zero owner key. Two of them have no
+// A file in /c/ or /k/ has an all-zero owner key. Two of them have no
 // known common author, so each one counts by its path.
 bool hasMultipleDistinctOwners(const std::vector<AuditSourceRef>& sources) {
   const std::string* first = nullptr;
@@ -662,6 +662,8 @@ std::string redactPathForDag(const std::string& path) {
   if (path.rfind("/p/", 0) == 0) zone = "/p/";
   else if (path.rfind("/f/", 0) == 0) zone = "/f/";
   else if (path.rfind("/h/", 0) == 0) zone = "/h/";
+  else if (path.rfind("/c/", 0) == 0) zone = "/c/";
+  else if (path.rfind("/k/", 0) == 0) zone = "/k/";
   minx::Hash h = ces::sha256(
       reinterpret_cast<const uint8_t*>(path.data()), path.size());
   return zone + "#" + ces::bytesToHex(std::span<const uint8_t>(h.data(), 6));

@@ -466,20 +466,21 @@ BOOST_AUTO_TEST_CASE(SealCasAndTargetDeposit) {
   const std::string body = "shared ownerless public commons payload";
   auto local = writeTempFile(tempDir, "commons.txt", body);
 
-  // Direct create under reserved /p/cas/ or /p/key/ must fail with BAD_NAME.
-  auto bad1 = runShell(cmd("file put " + local + " /p/cas/bad"));
-  BOOST_CHECK_NE(bad1.exitCode, 0);
-  auto bad2 = runShell(cmd("file put " + local + " /p/key/bad"));
-  BOOST_CHECK_NE(bad2.exitCode, 0);
+  // Only a seal makes a file in /c/, and only a signed head one in /k/.
+  for (const std::string& path : {"/c/" + std::string(64, 'a'), "/k/" + fundedPubHex() + "/site"}) {
+    auto bad = runShell(cmd("file put " + local + " " + path));
+    BOOST_CHECK_NE(bad.exitCode, 0);
+    assertContains(bad.out, "CES_ERROR_BAD_NAME");
+  }
 
-  // Stage in home zone and atomically seal into /p/cas/<sha256>.
+  // Stage in home zone and atomically seal into /c/<sha256>.
   auto stagePath = "/h/" + fundedPubHex() + "/stage_commons.bin";
   auto r1 = runShell(cmd("file put " + local + " " + stagePath + " --deposit 5000000"));
   BOOST_REQUIRE_EQUAL(r1.exitCode, 0);
   auto r2 = runShell(cmd("file seal " + stagePath));
   BOOST_REQUIRE_EQUAL(r2.exitCode, 0);
   auto casPath = extractField(r2.out, "Remote");
-  BOOST_REQUIRE(casPath.rfind("/p/cas/", 0) == 0);
+  BOOST_REQUIRE(casPath.rfind("/c/", 0) == 0);
   BOOST_CHECK_EQUAL(extractField(r2.out, "Deduplicated"), "no");
 
   // Staging file is removed; CAS file is ownerless (all zeros) and readable.

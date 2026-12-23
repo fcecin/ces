@@ -274,10 +274,58 @@ bool hexTo(const std::string& s, uint8_t* out, size_t outLen) {
 // Name validation + path mapping
 // ---------------------------------------------------------------------------
 
+bool isNonZero32(const std::array<uint8_t, 32>& a) {
+  for (auto b : a) if (b != 0) return true;
+  return false;
+}
+
+// The sealed files (/c/) and the signed heads (/k/) have no owner. Only SEAL and
+// HEAD_PUT make them.
+bool isOwnerlessZone(const std::string& name) {
+  return name.rfind("/c/", 0) == 0 || name.rfind("/k/", 0) == 0;
+}
+
+// `/c/<64-lowercase-hex-sha256>`, the path of a sealed file.
+bool isSealedPath(const std::string& name) {
+  return name.size() == 3 + 64 && name.rfind("/c/", 0) == 0 &&
+         name.find_first_not_of("0123456789abcdef", 3) == std::string::npos;
+}
+
+// Parse `/k/<64-lowercase-hex-pubkey>/<label>` where label is 1..32
+// lowercase [a-z0-9_-] starting and ending with [a-z0-9].
+bool parseHeadPath(const std::string& name, std::string& outPubHex,
+                   minx::Hash& outPubHash, std::string& outLabel) {
+  static constexpr const char* kPrefix = "/k/";
+  if (name.rfind(kPrefix, 0) != 0) return false;
+  const size_t pubStart = 3;
+  if (name.size() < pubStart + 64 + 2) return false;
+  if (name[pubStart + 64] != '/') return false;
+  std::string pub = name.substr(pubStart, 64);
+  for (char c : pub) {
+    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+  }
+  std::string label = name.substr(pubStart + 65);
+  if (label.empty() || label.size() > 32) return false;
+  auto isAlnum = [](char c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z');
+  };
+  if (!isAlnum(label.front()) || !isAlnum(label.back())) return false;
+  for (char c : label) {
+    if (!isAlnum(c) && c != '_' && c != '-') return false;
+  }
+  minx::Hash h{};
+  if (!hexTo(pub, h.data(), h.size())) return false;
+  if (!isNonZero32(h)) return false;
+  outPubHex = std::move(pub);
+  outPubHash = h;
+  outLabel = std::move(label);
+  return true;
+}
+
 // Validates a CES file name against the spec. Returns CES_OK or a
 // specific CES_ERROR_BAD_NAME. Never throws.
 //
-// Five mandatory zones - the first path component must be one of:
+// The first path component is the zone, and it must be one of:
 //   "h" -> /h/<64 hex>/<path...>   (self-owned "home" dir; see dispatchCreate)
 //   "m" -> /m/<64 hex>/<path...>   (private files of that key)
 //   "f" -> /f/<name>/<path...>    (of the key that holds the name)
@@ -285,10 +333,12 @@ bool hexTo(const std::string& s, uint8_t* out, size_t outLen) {
 //   "s" -> /s/<anything>/<...>    (server-deployed, unmetered, outside
 //                                 the cap - only the server's own
 //                                 private key may CREATE/WRITE here)
+//   "c" -> /c/<64 hex>             (a sealed file: the SHA-256 of its content)
+//   "k" -> /k/<64 hex>/<label>     (a head that this key signed)
 //
-// The minimum path is /<zone>/<something> (2 components). Zone-specific
-// rules on the second component are enforced here; ledger/asset checks
-// are the caller's job (dispatchCreate).
+// The minimum path is /<zone>/<something> (2 components). The form of the
+// zone is enforced here; ledger/asset checks are the caller's job
+// (dispatchCreate).
 uint8_t validateCesFileName(const std::string& name) {
   if (name.empty()) return CES_ERROR_BAD_NAME;
   if (name[0] != '/') return CES_ERROR_BAD_NAME;
@@ -337,8 +387,16 @@ uint8_t validateCesFileName(const std::string& name) {
   if (firstLen != 1) return CES_ERROR_BAD_NAME;
   char zone = name[firstStart];
   if (zone != 'h' && zone != 'f' && zone != 'p' && zone != 's' &&
-      zone != 'm')
+      zone != 'm' && zone != 'c' && zone != 'k')
     return CES_ERROR_BAD_NAME;
+
+  // A sealed file and a head have one form each, with no directories.
+  if (zone == 'c') return isSealedPath(name) ? CES_OK : CES_ERROR_BAD_NAME;
+  if (zone == 'k') {
+    std::string pubHex, label;
+    minx::Hash pub{};
+    return parseHeadPath(name, pubHex, pub, label) ? CES_OK : CES_ERROR_BAD_NAME;
+  }
 
   // Zone-specific rules on the second component.
   if (zone == 'h' || zone == 'm') {
@@ -789,11 +847,6 @@ void markContentChanged(Sidecar& sc) {
   if (sc.type == kFileTypeFlat) sc.released = false;
 }
 
-bool isNonZero32(const std::array<uint8_t, 32>& a) {
-  for (auto b : a) if (b != 0) return true;
-  return false;
-}
-
 // Owner authorization gate: explicitly rejects all-zero owner_pubkey (ownerless
 // commons files) as defense-in-depth against small-order Ed25519 keys.
 bool isOwnerMatch(const std::array<uint8_t, 32>& ownerPubkey,
@@ -802,14 +855,8 @@ bool isOwnerMatch(const std::array<uint8_t, 32>& ownerPubkey,
          std::memcmp(ownerPubkey.data(), caller.data(), 32) == 0;
 }
 
-// Reserved server-enforced public subzones where direct CREATE is forbidden.
-bool isReservedPublicPath(const std::string& name) {
-  return name == "/p/cas" || name.rfind("/p/cas/", 0) == 0 ||
-         name == "/p/key" || name.rfind("/p/key/", 0) == 0;
-}
-
 // Exclusive per-path guard serializing mutations, GC, quarantine, and
-// reserved-zone (/p/cas/, /p/key/) READ/STAT rent-advance sidecar writes.
+// ownerless-zone (/c/, /k/) READ/STAT rent-advance sidecar writes.
 struct SealPathGuard {
   FileHandler* fh = nullptr;
   std::string path;
@@ -906,37 +953,6 @@ std::string base64EncodeSimple(const uint8_t* data, size_t len) {
     out.push_back((i + 2 < len) ? kTab[v & 0x3F] : '=');
   }
   return out;
-}
-
-// Parse `/p/key/<64-lowercase-hex-pubkey>/<label>` where label is 1..32
-// lowercase [a-z0-9_-] starting and ending with [a-z0-9].
-bool parseHeadPath(const std::string& name, std::string& outPubHex,
-                   minx::Hash& outPubHash, std::string& outLabel) {
-  static constexpr const char* kPrefix = "/p/key/";
-  if (name.rfind(kPrefix, 0) != 0) return false;
-  const size_t pubStart = 7;
-  if (name.size() < pubStart + 64 + 2) return false;
-  if (name[pubStart + 64] != '/') return false;
-  std::string pub = name.substr(pubStart, 64);
-  for (char c : pub) {
-    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
-  }
-  std::string label = name.substr(pubStart + 65);
-  if (label.empty() || label.size() > 32) return false;
-  auto isAlnum = [](char c) {
-    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z');
-  };
-  if (!isAlnum(label.front()) || !isAlnum(label.back())) return false;
-  for (char c : label) {
-    if (!isAlnum(c) && c != '_' && c != '-') return false;
-  }
-  minx::Hash h{};
-  if (!hexTo(pub, h.data(), h.size())) return false;
-  if (!isNonZero32(h)) return false;
-  outPubHex = std::move(pub);
-  outPubHash = h;
-  outLabel = std::move(label);
-  return true;
 }
 
 ServiceMeta sidecarToServiceMeta(const Sidecar& s) {
@@ -1891,8 +1907,8 @@ void dispatchDelete (std::shared_ptr<ReqCtx> ctx, ces::Bytes pre);
 //     u16 ct_len, ct, u16 name_len, name
 // ---------------------------------------------------------------------------
 
-// Extract zone ('h', 'f', or 'p') and the second-component offset +
-// length from a name that has already passed validateCesFileName.
+// Extract the zone and the second-component offset + length from a
+// name that has already passed validateCesFileName.
 // Pre: name starts with /<zone>/<second>/... with zone exactly 1
 // char. Returns zone char, and span of the second component.
 void extractZoneAndNamespace(const std::string& name,
@@ -1944,6 +1960,10 @@ void checkZoneOwnership(
   extractZoneAndNamespace(name, zone, second);
   if (zone == 'p') {
     onDone(CES_OK);
+    return;
+  }
+  if (isOwnerlessZone(name)) {
+    onDone(CES_ERROR_BAD_NAME);
     return;
   }
   if (zone == 's') {
@@ -2139,7 +2159,6 @@ CreateOutcome createCore(CesServer* server, const std::string& name,
                          const L2Billing& bill, const minx::Hash* payer,
                          uint8_t type = kFileTypeFlat,
                          const ServiceSidecarInit* svcInit = nullptr) {
-  if (isReservedPublicPath(name)) return { CES_ERROR_BAD_NAME, 0, 0 };
   // The sidecar is TOML, so another name does not come back from it, and then no
   // rent, no GC and no owner reaches the file.
   if (!thinkValidUtf8(name)) return { CES_ERROR_BAD_NAME, 0, 0 };
@@ -2497,15 +2516,15 @@ ReadOutcome readCore(CesServer* server, const std::string& name,
   // builtin:think reads a signer's own /m/ conversation (ownPrivate).
   if (name.size() > 1 && name[1] == 'm' && !(ownPrivate && ownMailPath(name, caller)))
     return { CES_ERROR_NOT_OWNER, {} };
-  const bool reservedPath = isReservedPublicPath(name);
+  const bool ownerless = isOwnerlessZone(name);
   SealPathGuard pathGuard(server->fileHandler(), name, /*acquire=*/false);
-  if (reservedPath && !pathGuard.tryAcquireWait(4, 15)) return { CES_ERROR_BUSY, {} };
+  if (ownerless && !pathGuard.tryAcquireWait(4, 15)) return { CES_ERROR_BUSY, {} };
   const auto& cfg = server->_config();
   auto sPath = resolveSidecarPath(cfg.cesFileStoreDir, name);
   auto cPath = resolveContentPath(cfg.cesFileStoreDir, name);
   Sidecar sc{};
   if (!loadSidecar(server, cfg.cesFileStoreDir, name, sc)) return { CES_ERROR_FILE_NOT_FOUND, {} };
-  if (sc.quarantined) return { reservedPath ? CES_ERROR_QUARANTINED : CES_ERROR_FILE_NOT_FOUND, {} };
+  if (sc.quarantined) return { ownerless ? CES_ERROR_QUARANTINED : CES_ERROR_FILE_NOT_FOUND, {} };
   if (isKvBacked(sc.type)) return { CES_ERROR_BAD_INPUT, {} };
   if (!chargeRentOrDelete(server, cPath, sPath, sc, cfg.feeFileRent, cfg.cesFileStoreDir))
     return { CES_ERROR_FILE_NOT_FOUND, {} };
@@ -2622,7 +2641,7 @@ DepositOutcome depositCore(CesServer* server, const std::string& name,
   Sidecar sc{};
   if (!readSidecar(sPath, sc)) return { CES_ERROR_FILE_NOT_FOUND, 0 };
   if (sc.quarantined)
-    return { isReservedPublicPath(name) ? CES_ERROR_QUARANTINED : CES_ERROR_FILE_NOT_FOUND, 0 };
+    return { isOwnerlessZone(name) ? CES_ERROR_QUARANTINED : CES_ERROR_FILE_NOT_FOUND, 0 };
   // The keys of a kv file pay their own rent (KV_DEPOSIT), and a generated /s/
   // page has no account. Credits here would pay for nothing.
   if (!hasProgramAccount(sc.type) || !sidecarHasProgramAccount(sc))
@@ -2908,9 +2927,9 @@ StatOutcome statCore(CesServer* server, const std::string& name,
   // stats a signer's own /m/ conversation (privateOwner).
   if (name.size() > 1 && name[1] == 'm' && !(privateOwner && ownMailPath(name, *privateOwner)))
     return { CES_ERROR_NOT_OWNER, {}, 0, 0, 0, 0, 0 };
-  const bool reservedPath = isReservedPublicPath(name);
+  const bool ownerless = isOwnerlessZone(name);
   SealPathGuard pathGuard(server->fileHandler(), name, /*acquire=*/false);
-  if (reservedPath && !pathGuard.tryAcquireWait(4, 15)) return { CES_ERROR_BUSY, {}, 0, 0, 0, 0, 0 };
+  if (ownerless && !pathGuard.tryAcquireWait(4, 15)) return { CES_ERROR_BUSY, {}, 0, 0, 0, 0, 0 };
   const auto& cfg = server->_config();
   auto sPath = resolveSidecarPath(cfg.cesFileStoreDir, name);
   auto cPath = resolveContentPath(cfg.cesFileStoreDir, name);
@@ -2918,7 +2937,7 @@ StatOutcome statCore(CesServer* server, const std::string& name,
   if (!loadSidecar(server, cfg.cesFileStoreDir, name, sc))
     return { CES_ERROR_FILE_NOT_FOUND, {}, 0, 0, 0, 0, 0 };
   if (sc.quarantined)
-    return { reservedPath ? CES_ERROR_QUARANTINED : CES_ERROR_FILE_NOT_FOUND, {}, 0, 0, 0, 0, 0 };
+    return { ownerless ? CES_ERROR_QUARANTINED : CES_ERROR_FILE_NOT_FOUND, {}, 0, 0, 0, 0, 0 };
   if (!chargeRentOrDelete(server, cPath, sPath, sc, cfg.feeFileRent, cfg.cesFileStoreDir))
     return { CES_ERROR_FILE_NOT_FOUND, {}, 0, 0, 0, 0, 0 };
   // The size of an open kv store is its live data. A STAT loads no store, so a
@@ -4055,7 +4074,7 @@ void gcTurn(CesServer* server, std::chrono::milliseconds length) {
       // an empty one).
       if (isServerZone(s.name)) return;
       if (s.type == kFileTypeKv) return;
-      // Skip paths currently locked by an active mutation or reserved-zone READ/STAT
+      // Skip paths currently locked by an active mutation or ownerless-zone READ/STAT
       // and re-read sidecar under lock so GC never races with an in-flight commit or rescue.
       SealPathGuard gcGuard(fh, s.name, /*acquire=*/true);
       if (!gcGuard.locked) return;
@@ -4072,11 +4091,11 @@ void gcTurn(CesServer* server, std::chrono::milliseconds length) {
                            isQuarantineTtlExpired(s, now, server);
       uint64_t owed = owedRentOf(s, feeRent, now, indexNow);
       const bool rentDead = owed > 0 && !coveredWithHold(server, s, owed);
-      const bool reservedBanned = s.quarantined && isReservedPublicPath(s.name);
-      // For quarantined /p/cas/ and /p/key/ ban records whose rent ran out before
+      const bool ownerlessBan = s.quarantined && isOwnerlessZone(s.name);
+      // For quarantined /c/ and /k/ ban records whose rent ran out before
       // quarantineTtlHours: reclaim the content bytes immediately so banned files
       // hold zero store space, while keeping the sidecar ban stub until ttlDead.
-      if (!ttlDead && reservedBanned && rentDead && s.size > 0) {
+      if (!ttlDead && ownerlessBan && rentDead && s.size > 0) {
         std::error_code rmec;
         std::filesystem::remove(cp, rmec);
         const uint64_t freed = s.size;
@@ -4086,7 +4105,7 @@ void gcTurn(CesServer* server, std::chrono::milliseconds length) {
         bytes_delta -= static_cast<int64_t>(freed);
         return;
       }
-      if (ttlDead || (!reservedBanned && rentDead)) {
+      if (ttlDead || (!ownerlessBan && rentDead)) {
         if (ttlDead) refundProgramAccountToOwner(server, s);
         // Dead. Delete content + sidecar. Best-effort rmdir of
         // empty parents.
@@ -4557,7 +4576,7 @@ void execKvCreate(CesServer* server, FileExecReq req,
 }
 
 // ---------------------------------------------------------------------------
-// Dispatch: SEAL (kVerbSeal = 0x13, CAS-only atomic promote to /p/cas/<sha256>)
+// Dispatch: SEAL (kVerbSeal = 0x13, CAS-only atomic promote to /c/<sha256>)
 //   preamble (after reqNonce):
 //     u8 flags (must be 0x01), u16 name_len, name
 // ---------------------------------------------------------------------------
@@ -4577,7 +4596,7 @@ SealOutcome sealCasCore(CesServer* server, const std::string& sourceName,
   if (rc != CES_OK) return { rc, false, {}, 0 };
   rc = FileHandler::checkPrivateZone(sourceName, caller);
   if (rc != CES_OK) return { rc, false, {}, 0 };
-  if (isServerZone(sourceName) || isReservedPublicPath(sourceName))
+  if (isServerZone(sourceName) || isOwnerlessZone(sourceName))
     return { CES_ERROR_BAD_INPUT, false, {}, 0 };
 
   const auto& cfg = server->_config();
@@ -4636,7 +4655,7 @@ SealOutcome sealCasCore(CesServer* server, const std::string& sourceName,
   // Single-pass copy + SHA-256 into a private temp file under the store dir so
   // the hashed bytes and the committed CAS file are guaranteed bit-identical.
   static std::atomic<uint64_t> casTmpSeq{1};
-  std::filesystem::path tmpDir = std::filesystem::path(cfg.cesFileStoreDir) / "p" / "cas";
+  std::filesystem::path tmpDir = std::filesystem::path(cfg.cesFileStoreDir) / "c";
   std::error_code ec;
   std::filesystem::create_directories(tmpDir, ec);
   if (ec) { refundHashCost(); return { CES_ERROR_INTERNAL, false, {}, 0 }; }
@@ -4660,7 +4679,7 @@ SealOutcome sealCasCore(CesServer* server, const std::string& sourceName,
     return { CES_ERROR_INTERNAL, false, {}, 0 };
   }
 
-  const std::string casPath = "/p/cas/" + hexOf(sha.data(), sha.size());
+  const std::string casPath = "/c/" + hexOf(sha.data(), sha.size());
   SealPathGuard dstGuard(fh, casPath, /*acquire=*/false);
   if (!dstGuard.tryAcquireWait(5, 40)) {
     // Do NOT refund hashCost on BUSY (work was already performed; prevents free-hashing DoS).
@@ -4836,7 +4855,7 @@ void dispatchSeal(std::shared_ptr<ReqCtx> ctx, ces::Bytes pre) {
 }
 
 // ---------------------------------------------------------------------------
-// Dispatch: HEAD_PUT (kVerbHeadPut = 0x14, signed mutable head /p/key/<pub>/<label>)
+// Dispatch: HEAD_PUT (kVerbHeadPut = 0x14, signed mutable head /k/<pub>/<label>)
 //   preamble (after reqNonce):
 //     u64 seq_ms, u64 deposit, u64 target_balance, u32 payload_len,
 //     u8[65] ces::Signature, u16 name_len, name
@@ -4859,7 +4878,6 @@ HeadPutOutcome headPutCore(CesServer* server, const std::string& name,
                            const L2Billing& bill) {
   if (payload.empty() || payload.size() > kMaxHeadPayloadBytes || seqMs == 0)
     return { CES_ERROR_BAD_INPUT, false, 0, 0 };
-  if (validateCesFileName(name) != CES_OK) return { CES_ERROR_BAD_NAME, false, 0, 0 };
   std::string pubHex, label;
   minx::Hash pubHash{};
   if (!parseHeadPath(name, pubHex, pubHash, label))
@@ -4913,11 +4931,6 @@ HeadPutOutcome headPutCore(CesServer* server, const std::string& name,
       return { CES_ERROR_QUARANTINED, false, 0, 0 };
     }
     if (!chargeRentOrDelete(server, cPath, sPath, sc, cfg.feeFileRent, cfg.cesFileStoreDir)) {
-      exists = false;
-    } else if (isNonZero32(sc.owner_pubkey) || sc.type != kFileTypeFlat || sc.head_seq_ms == 0) {
-      // Evict any pre-upgrade non-head squatted file under /p/key/.
-      refundProgramAccountToOwner(server, sc);
-      removeMeteredFile(server, cfg.cesFileStoreDir, cPath, sPath, sc);
       exists = false;
     } else {
       // Persist rent advance immediately so STALE_HEAD / deposit=0 exits cannot double-charge rent.
@@ -5032,7 +5045,7 @@ HeadPutOutcome headPutCore(CesServer* server, const std::string& name,
 
   // Write and fsync the temp content file BEFORE charging caller so a full disk
   // or I/O error never forfeits the deposit into an unreferenced key.
-  // Remove an empty parent /p/key/<pub>/ directory if creation fails later.
+  // Remove an empty parent /k/<pub>/ directory if creation fails later.
   std::error_code ec;
   const bool parentExisted = std::filesystem::exists(cPath.parent_path(), ec);
   std::filesystem::create_directories(cPath.parent_path(), ec);
@@ -6559,17 +6572,17 @@ bool FileHandler::unquarantineFile(const std::string& name) {
     const bool contentMissing =
         (cst.type() == std::filesystem::file_type::not_found &&
          (!qec || qec == std::errc::no_such_file_or_directory));
-    // If GC already stripped content bytes from a rent-expired quarantined reserved stub
+    // If GC already stripped content bytes from a rent-expired quarantined ownerless stub
     // (size == 0 or content confirmed missing — never on transient EIO!), remove the stub
     // cleanly via removeMeteredFile so store-meta totals stay exact.
-    if (isReservedPublicPath(name) && (sc.size == 0 || contentMissing)) {
+    if (isOwnerlessZone(name) && (sc.size == 0 || contentMissing)) {
       refundProgramAccountToOwner(server_, sc);
       removeMeteredFile(server_, dir, cPath, sPath, sc);
       {
         std::lock_guard lk(quarantineIndexMutex_);
         quarantinedFiles_.erase(name);
       }
-      LOGINFO << "file: unquarantined (removed rent-expired reserved stub)" << SVAR(name);
+      LOGINFO << "file: unquarantined (removed rent-expired ownerless stub)" << SVAR(name);
       return true;
     }
     sc.quarantined = false;
@@ -6770,9 +6783,9 @@ size_t FileHandler::sweepQuarantine() {
     }
     if (!ttlDead && !rentDead) continue;
 
-    // A ban under /p/cas/ or /p/key/ stays until the TTL, as in gcTurn. When
+    // A ban under /c/ or /k/ stays until the TTL, as in gcTurn. When
     // only its rent ran out, the content goes and the sidecar stays.
-    if (!ttlDead && isReservedPublicPath(name)) {
+    if (!ttlDead && isOwnerlessZone(name)) {
       if (sc.size == 0) continue;
       std::error_code rmec;
       std::filesystem::remove(cPath, rmec);
@@ -7065,115 +7078,99 @@ void FileHandler::startupReconcile() {
         writeSidecar(sp, s);
       }
     }
-    // Evict any pre-upgrade squatted/unsealed files under /p/cas/ or /p/key/
-    // on startup (refunding owner balance) while keeping quarantined evidence.
-    if (!s.quarantined && isReservedPublicPath(s.name)) {
-      const bool isCas = (s.name.rfind("/p/cas/", 0) == 0);
-      const bool validReserved = isCas
-          ? (!isNonZero32(s.owner_pubkey) && s.price_per_kb == 0 && s.sealed_cas && s.type == kFileTypeFlat)
-          : (!isNonZero32(s.owner_pubkey) && s.head_seq_ms > 0 && s.type == kFileTypeFlat);
-      if (!validReserved) {
-        refundProgramAccountToOwner(server, s);
-        std::error_code rmec;
-        if (isKvBacked(s.type)) std::filesystem::remove_all(cp, rmec);
-        else                    std::filesystem::remove(cp, rmec);
-        std::filesystem::remove(sp, rmec);
-        return;
-      }
-      // Crash-recovery self-heal for /p/key/ heads:
+    if (!s.quarantined && s.name.rfind("/k/", 0) == 0) {
+      // Crash-recovery self-heal for /k/ heads:
       // 1) If content is missing (crash mid-rollback), restore matching `.head.bak.*` BEFORE sweeping!
       // 2) If content differs from sidecar (crash between rename and writeSidecar), rebuild sidecar
       //    from the verified signed envelope on disk.
-      if (!isCas) {
-        std::error_code existEc;
-        if (!std::filesystem::is_regular_file(cp, existEc)) {
-          const std::string bakPrefix = cp.filename().string() + ".head.bak.";
-          std::error_code itEc;
-          for (auto it = std::filesystem::directory_iterator(cp.parent_path(), itEc);
-               !itEc && it != std::filesystem::directory_iterator();
-               it.increment(itEc)) {
-            const std::string fn = it->path().filename().string();
-            if (fn.rfind(bakPrefix, 0) != 0) continue;
-            std::ifstream bf(it->path(), std::ios::binary);
-            if (!bf) continue;
-            std::string bbytes((std::istreambuf_iterator<char>(bf)),
-                               std::istreambuf_iterator<char>());
-            minx::Hash bHash = ces::sha256(
-                reinterpret_cast<const uint8_t*>(bbytes.data()), bbytes.size());
-            if (bbytes.size() == s.size && bHash == s.program_hash) {
-              std::error_code rnec;
-              std::filesystem::rename(it->path(), cp, rnec);
-              if (!rnec) break;
-            }
-          }
-          std::error_code postEc;
-          if (!std::filesystem::is_regular_file(cp, postEc)) {
-            preserveBakPrefixes.insert((cp.parent_path() / bakPrefix).string());
+      std::error_code existEc;
+      if (!std::filesystem::is_regular_file(cp, existEc)) {
+        const std::string bakPrefix = cp.filename().string() + ".head.bak.";
+        std::error_code itEc;
+        for (auto it = std::filesystem::directory_iterator(cp.parent_path(), itEc);
+             !itEc && it != std::filesystem::directory_iterator();
+             it.increment(itEc)) {
+          const std::string fn = it->path().filename().string();
+          if (fn.rfind(bakPrefix, 0) != 0) continue;
+          std::ifstream bf(it->path(), std::ios::binary);
+          if (!bf) continue;
+          std::string bbytes((std::istreambuf_iterator<char>(bf)),
+                             std::istreambuf_iterator<char>());
+          minx::Hash bHash = ces::sha256(
+              reinterpret_cast<const uint8_t*>(bbytes.data()), bbytes.size());
+          if (bbytes.size() == s.size && bHash == s.program_hash) {
+            std::error_code rnec;
+            std::filesystem::rename(it->path(), cp, rnec);
+            if (!rnec) break;
           }
         }
-        std::ifstream cf(cp, std::ios::binary);
-        if (cf) {
-          std::string bytes((std::istreambuf_iterator<char>(cf)),
-                            std::istreambuf_iterator<char>());
-          minx::Hash diskHash = ces::sha256(
-              reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size());
-          if (diskHash != s.program_hash || bytes.size() != s.size) {
-            std::string pHex, lbl;
-            minx::Hash pHash{};
-            if (parseHeadPath(s.name, pHex, pHash, lbl)) {
-              auto findStr = [&](const std::string& key, std::string& out) -> bool {
-                size_t pos = bytes.find("\"" + key + "\":\"");
-                if (pos == std::string::npos) return false;
-                pos += key.size() + 4;
-                size_t end = bytes.find('"', pos);
-                if (end == std::string::npos) return false;
-                out = bytes.substr(pos, end - pos);
-                return true;
+        std::error_code postEc;
+        if (!std::filesystem::is_regular_file(cp, postEc)) {
+          preserveBakPrefixes.insert((cp.parent_path() / bakPrefix).string());
+        }
+      }
+      std::ifstream cf(cp, std::ios::binary);
+      if (cf) {
+        std::string bytes((std::istreambuf_iterator<char>(cf)),
+                          std::istreambuf_iterator<char>());
+        minx::Hash diskHash = ces::sha256(
+            reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size());
+        if (diskHash != s.program_hash || bytes.size() != s.size) {
+          std::string pHex, lbl;
+          minx::Hash pHash{};
+          if (parseHeadPath(s.name, pHex, pHash, lbl)) {
+            auto findStr = [&](const std::string& key, std::string& out) -> bool {
+              size_t pos = bytes.find("\"" + key + "\":\"");
+              if (pos == std::string::npos) return false;
+              pos += key.size() + 4;
+              size_t end = bytes.find('"', pos);
+              if (end == std::string::npos) return false;
+              out = bytes.substr(pos, end - pos);
+              return true;
+            };
+            auto findU64 = [&](const std::string& key, uint64_t& out) -> bool {
+              size_t pos = bytes.find("\"" + key + "\":");
+              if (pos == std::string::npos) return false;
+              pos += key.size() + 3;
+              size_t end = pos;
+              while (end < bytes.size() && bytes[end] >= '0' && bytes[end] <= '9') ++end;
+              if (end == pos) return false;
+              try { out = std::stoull(bytes.substr(pos, end - pos)); return true; }
+              catch (...) { return false; }
+            };
+            uint64_t dSeq = 0;
+            std::string dSha, dSig;
+            minx::Hash shaH{};
+            ces::Signature sigBytes{};
+            auto decodeHexBuf = [](const std::string& h, uint8_t* dst, size_t nBytes) -> bool {
+              if (h.size() != nBytes * 2) return false;
+              auto hv = [](char c) -> int {
+                if (c >= '0' && c <= '9') return c - '0';
+                if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+                return -1;
               };
-              auto findU64 = [&](const std::string& key, uint64_t& out) -> bool {
-                size_t pos = bytes.find("\"" + key + "\":");
-                if (pos == std::string::npos) return false;
-                pos += key.size() + 3;
-                size_t end = pos;
-                while (end < bytes.size() && bytes[end] >= '0' && bytes[end] <= '9') ++end;
-                if (end == pos) return false;
-                try { out = std::stoull(bytes.substr(pos, end - pos)); return true; }
-                catch (...) { return false; }
-              };
-              uint64_t dSeq = 0;
-              std::string dSha, dSig;
-              minx::Hash shaH{};
-              ces::Signature sigBytes{};
-              auto decodeHexBuf = [](const std::string& h, uint8_t* dst, size_t nBytes) -> bool {
-                if (h.size() != nBytes * 2) return false;
-                auto hv = [](char c) -> int {
-                  if (c >= '0' && c <= '9') return c - '0';
-                  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-                  return -1;
-                };
-                for (size_t i = 0; i < nBytes; ++i) {
-                  int hi = hv(h[i * 2]), lo = hv(h[i * 2 + 1]);
-                  if (hi < 0 || lo < 0) return false;
-                  dst[i] = static_cast<uint8_t>((hi << 4) | lo);
-                }
-                return true;
-              };
-              if (findU64("seq", dSeq) && dSeq > 0 &&
-                  findStr("sha256", dSha) && decodeHexBuf(dSha, shaH.data(), 32) &&
-                  findStr("sig", dSig) && decodeHexBuf(dSig, sigBytes.data(), 65)) {
-                const std::string canon =
-                    "CESH1|" + pHex + "|" + lbl + "|" + std::to_string(dSeq) + "|" + dSha;
-                ces::PublicKey hp(pHash);
-                if (hp.verifySignature(canon.data(), canon.size(), sigBytes)) {
-                  s.size = bytes.size();
-                  s.program_hash = diskHash;
-                  s.head_seq_ms = dSeq;
-                  s.head_sha256 = shaH;
-                  // A cache that has the old text looks at the size and the time.
-                  s.modified_us = std::max(s.modified_us + 1, getMicrosSinceEpoch());
-                  markContentChanged(s);
-                  writeSidecar(sp, s);
-                }
+              for (size_t i = 0; i < nBytes; ++i) {
+                int hi = hv(h[i * 2]), lo = hv(h[i * 2 + 1]);
+                if (hi < 0 || lo < 0) return false;
+                dst[i] = static_cast<uint8_t>((hi << 4) | lo);
+              }
+              return true;
+            };
+            if (findU64("seq", dSeq) && dSeq > 0 &&
+                findStr("sha256", dSha) && decodeHexBuf(dSha, shaH.data(), 32) &&
+                findStr("sig", dSig) && decodeHexBuf(dSig, sigBytes.data(), 65)) {
+              const std::string canon =
+                  "CESH1|" + pHex + "|" + lbl + "|" + std::to_string(dSeq) + "|" + dSha;
+              ces::PublicKey hp(pHash);
+              if (hp.verifySignature(canon.data(), canon.size(), sigBytes)) {
+                s.size = bytes.size();
+                s.program_hash = diskHash;
+                s.head_seq_ms = dSeq;
+                s.head_sha256 = shaH;
+                // A cache that has the old text looks at the size and the time.
+                s.modified_us = std::max(s.modified_us + 1, getMicrosSinceEpoch());
+                markContentChanged(s);
+                writeSidecar(sp, s);
               }
             }
           }
@@ -7183,7 +7180,7 @@ void FileHandler::startupReconcile() {
     // A stop between the content and the sidecar can leave bytes behind the end
     // of a file. No READ gives them, but a LAUNCH and a SEAL read them.
     if (s.type == kFileTypeFlat && !s.quarantined && !isServerZone(s.name) &&
-        !isReservedPublicPath(s.name)) {
+        !isOwnerlessZone(s.name)) {
       std::error_code lec;
       const uint64_t length = std::filesystem::file_size(cp, lec);
       if (!lec && length > s.size) std::filesystem::resize_file(cp, s.size, lec);
@@ -7220,7 +7217,7 @@ void FileHandler::startupReconcile() {
   });
   // Sweep leftover crash temp/backup files from interrupted SEAL / HEAD_PUT commits
   // AFTER walkFileStore has restored any needed `.head.bak.*` recovery backups.
-  for (const char* sub : {"p/cas", "p/key"}) {
+  for (const char* sub : {"c", "k"}) {
     std::error_code swec;
     std::filesystem::path root = std::filesystem::path(dir) / sub;
     if (!std::filesystem::is_directory(root, swec)) continue;
@@ -7237,10 +7234,7 @@ void FileHandler::startupReconcile() {
           "/" + it->path().lexically_relative(dir).generic_string();
       std::string pubHex, label;
       minx::Hash pub{};
-      const bool isCas =
-          name.size() == 7 + 64 && name.rfind("/p/cas/", 0) == 0 &&
-          name.find_first_not_of("0123456789abcdef", 7) == std::string::npos;
-      if (isCas || parseHeadPath(name, pubHex, pub, label)) {
+      if (isSealedPath(name) || parseHeadPath(name, pubHex, pub, label)) {
         std::error_code scec;
         if (!std::filesystem::exists(resolveSidecarPath(dir, name), scec) && !scec) {
           LOGWARNING << "file: removed content with no sidecar" << SVAR(name);

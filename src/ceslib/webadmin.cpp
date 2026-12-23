@@ -2762,7 +2762,7 @@ R"DASH(  <div class="tab" data-tab="logs">Logs</div>
     <div class="section" id="fileLookupSec" style="display:none">
       <h2>File lookup <span class="sub">L2 file store &middot; STAT</span></h2>
       <div class="row">
-        <input type="text" id="fileLookupPath" class="k" placeholder="/h/&lt;hex&gt;/path, /f/&lt;name&gt;/path, /p/&hellip;, or /s/name">
+        <input type="text" id="fileLookupPath" class="k" placeholder="/h/&lt;hex&gt;/path, /f/&lt;name&gt;/path, /p/&hellip;, /c/&lt;sha256&gt;, or /s/name">
         <button onclick="lookupFile()">Query</button>
       </div>
       <div id="fileResult"></div>

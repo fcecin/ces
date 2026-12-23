@@ -119,7 +119,7 @@ public:
                   std::optional<uint64_t> targetBalance = std::nullopt);
 
   // Atomically promote an owned flat staging file to server-enforced ownerless
-  // content-addressed storage at `/p/cas/<sha256>` (owner = 0000...0000,
+  // content-addressed storage at `/c/<sha256>` (owner = 0000...0000,
   // price = 0, fresh program account). Deletes the staging file on success.
   uint8_t sealCas(const std::string& sourceName,
                   std::string& outCasPath,
@@ -127,7 +127,7 @@ public:
                   uint64_t& outFileBalance,
                   bool& outDeduplicated);
 
-  // Submit a signed mutable head at `/p/key/<64-hex-pubkey>/<label>`. Any
+  // Submit a signed mutable head at `/k/<64-hex-pubkey>/<label>`. Any
   // signer may submit and pay its rent; the server verifies the signature of
   // `<pubkey>` (65-byte native ces::Signature: 1-byte SigType + 64-byte raw)
   // and accepts strictly newer `(seqMs, sha256)` heads than any currently-stored

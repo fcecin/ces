@@ -313,8 +313,10 @@ test('immutable versioned blobs keep serveEntry safe across concurrent backgroun
 test('static XSS neutralization: CSP sandbox on untrusted zones & SVG everywhere; trusted /s/ HTML allowed', async () => {
   const { cfg, cleanup } = makeTemp();
   const aliceHex = 'ef'.repeat(32);
+  const sealed = `/c/${'ab'.repeat(32)}`;
   const files = {
     [`/h/${aliceHex}/doc.html`]: Buffer.from('<h1>untrusted</h1>'),
+    [sealed]: Buffer.from('a library that many pages share'),
     '/p/site/page.html': Buffer.from('<h1>public</h1>'),
     '/p/site/title.woff2': Buffer.from('font'),
     '/s/index.html': Buffer.from('<h1>operator</h1>'),
@@ -354,16 +356,23 @@ test('static XSS neutralization: CSP sandbox on untrusted zones & SVG everywhere
     assert.equal(rPub.headers['content-security-policy'], pageCsp);
     assert.equal(rPub.headers['access-control-allow-origin'], undefined);
 
-    // The page has the origin "null", so its fonts need the header, also in a 304.
-    for (const p of ['/p/site/title.woff2', '/s/title.woff2']) {
-      const rFont = await reqHttp(port, { path: p });
-      assert.equal(rFont.status, 200);
-      assert.equal(rFont.headers['content-type'], 'font/woff2');
-      assert.equal(rFont.headers['access-control-allow-origin'], '*');
-      const r304 = await reqHttp(port, { path: p, headers: { 'If-None-Match': rFont.headers.etag } });
+    // The page has the origin "null", so its fonts and the sealed files need the header,
+    // also in a 304 and a 206.
+    for (const [p, type] of [
+      ['/p/site/title.woff2', 'font/woff2'], ['/s/title.woff2', 'font/woff2'],
+      [sealed, 'application/octet-stream'],
+    ]) {
+      const r200 = await reqHttp(port, { path: p });
+      assert.equal(r200.status, 200);
+      assert.equal(r200.headers['content-type'], type);
+      const r304 = await reqHttp(port, { path: p, headers: { 'If-None-Match': r200.headers.etag } });
       assert.equal(r304.status, 304);
-      assert.equal(r304.headers['access-control-allow-origin'], '*');
+      const r206 = await reqHttp(port, { path: p, headers: { Range: 'bytes=0-1' } });
+      assert.equal(r206.status, 206);
+      for (const r of [r200, r304, r206]) assert.equal(r.headers['access-control-allow-origin'], '*', p);
     }
+    const rSealed = await reqHttp(port, { path: sealed });
+    assert.equal(rSealed.headers['content-security-policy'], pageCsp);
 
     const rSvg = await reqHttp(port, { path: '/s/icon.svg' });
     assert.equal(rSvg.status, 200);
@@ -555,9 +564,33 @@ test('a visitor that leaves during a cold fetch leaves no open file behind', asy
   }
 });
 
+test('a missing sealed file or head is one question to the server, with no index.html', async () => {
+  const { cfg, cleanup } = makeTemp();
+  const asked = [];
+  const fakeRpc = {
+    async fileStat(_node, p) {
+      asked.push(p);
+      throw new RpcError('FILE_NOT_FOUND', 'missing', true);
+    },
+    async close() {},
+  };
+  const gw = createGateway(cfg, { rpc: fakeRpc, log: () => {} });
+  const { port } = await gw.listen();
+  const paths = [`/c/${'ab'.repeat(32)}`, `/k/${'ab'.repeat(32)}/site`];
+  try {
+    for (const p of paths) assert.equal((await reqHttp(port, { path: p })).status, 404);
+    assert.deepEqual(asked, paths);
+    assert.equal((await reqHttp(port, { path: '/p/site' })).status, 404);
+    assert.deepEqual(asked.slice(2), ['/p/site', '/p/site/index.html']);
+  } finally {
+    await gw.close();
+    cleanup();
+  }
+});
+
 test('a file in quarantine leaves the cache, also when the server names the quarantine', async () => {
   const { cfg, dir, cleanup } = makeTemp();
-  const casPath = `/p/cas/${'ab'.repeat(32)}`;
+  const casPath = `/c/${'ab'.repeat(32)}`;
   let fakeNow = 1000;
   let quarantined = false;
   const fakeRpc = {
@@ -587,7 +620,7 @@ test('a file in quarantine leaves the cache, also when the server names the quar
     assert.equal((await reqHttp(port, { path: casPath })).status, 404);
 
     // With no copy the answer is 404 too, and not "Could not reach CES backend".
-    assert.equal((await reqHttp(port, { path: `/p/cas/${'cd'.repeat(32)}` })).status, 404);
+    assert.equal((await reqHttp(port, { path: `/c/${'cd'.repeat(32)}` })).status, 404);
   } finally {
     await gw.close();
     cleanup();

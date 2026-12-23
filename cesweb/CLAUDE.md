@@ -57,6 +57,7 @@ No remote arbitrary-host proxying and no `<host>-<port>` parsing:
 - `/service/<target>[/<subpath>]` - Compute Service by alias (`blog-2026`, `app@user`) or encoded zone path (`%2Fh%2F...`, `%2Fp%2F...`) (HTTP + WS)
 - `<alias>.<service_domain>/...` - optional wildcard subdomain mode when `service_domain` is set
 - `/s/<path>`, `/p/<path>`, `/h/<pubkey>/<path>`, `/f/<name>/<path>` - static file zones
+- `/c/<sha256>`, `/k/<pubkey>/<label>` - sealed files and signed heads: these forms only, no directories
 - `/i/<pid>[/<subpath>]` - legacy PID route when `legacy_pid = true` (default `false`)
 
 ## Configuration
@@ -84,13 +85,14 @@ Zero `CESWEB_*` environment variables are read.
   `X-Powered-By`, and hop-by-hop headers, validate header token/value bytes, and
   enforce `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and
   `X-Frame-Options: SAMEORIGIN`.
-- Untrusted static zones (`/h/`, `/p/`, `/f/`, `/@user/files/`) emit
+- Untrusted static zones (`/@user/files/` and all but `/s/`) emit
   `Content-Security-Policy: sandbox` with the words of `page_sandbox`. By default these
   permit downloads and new tabs. Scripts, forms and the origin of the gateway stay off,
   because all these pages share one address. `image/svg+xml` everywhere emits
   `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; sandbox`.
-- Fonts emit `Access-Control-Allow-Origin: *`: a page in the sandbox has the origin
-  `null`, and a browser loads a font of another origin only with this header.
+- Fonts and sealed files (`/c/`) emit `Access-Control-Allow-Origin: *`: a page in the
+  sandbox has the origin `null`, and a browser gives it such a file of another origin only
+  with this header.
 
 ## Development and Tests
 

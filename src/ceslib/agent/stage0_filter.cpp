@@ -44,7 +44,8 @@ bool isExecutableKind(const std::string& kind) {
 
 bool isPublicUserZone(const std::string& name) {
   return name.rfind("/p/", 0) == 0 || name.rfind("/f/", 0) == 0 ||
-         name.rfind("/h/", 0) == 0;
+         name.rfind("/h/", 0) == 0 || name.rfind("/c/", 0) == 0 ||
+         name.rfind("/k/", 0) == 0;
 }
 
 bool hasTextExtensionName(const std::string& p) {

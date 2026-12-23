@@ -6621,7 +6621,7 @@ bool ComputeHandler::resolveTarget(const std::string& rawTarget,
   };
 
   if (rawTarget[0] == '/') {
-    // Explicit zone path (/h/..., /f/..., /p/..., /s/...).
+    // Explicit path of any zone but /m/.
     if (rawTarget.rfind("/m/", 0) == 0) return false;
     pushWithLuaFallback(rawTarget);
   } else if (rawTarget[0] == '@' && rawTarget.find('/') != std::string::npos) {

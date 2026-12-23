@@ -317,6 +317,16 @@ ces.run()
       "default-src 'none'; style-src 'unsafe-inline'; sandbox",
     );
 
+    // The path of a sealed file is its address here, and a page of each origin can use it.
+    const kitPath = path.join(workDir, 'kit.js');
+    fs.writeFileSync(kitPath, 'export const kit = 1;');
+    ceshAlice(['file', 'put', kitPath, 'kit.js', '--deposit', '5000000']);
+    const sealed = JSON.parse(ceshAlice(['file', 'seal', 'kit.js'])).remote;
+    const rSealed = await httpReq(port, { path: sealed });
+    assert.equal(rSealed.status, 200, `${sealed}: ${rSealed.body.toString()}`);
+    assert.equal(rSealed.body.toString(), 'export const kit = 1;');
+    assert.equal(rSealed.headers['access-control-allow-origin'], '*');
+
     // 6. Paid file /h/<alice>/paid.txt -> 402 with 0 read-price credits credited to the file!
     const paidBefore = JSON.parse(ceshAlice(['file', 'stat', `/h/${aliceKey.pub}/paid.txt`]));
     const rPaid = await httpReq(port, { path: `/h/${aliceKey.pub}/paid.txt` });

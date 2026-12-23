@@ -9,6 +9,7 @@
 
 #define BOOST_TEST_DYN_LINK
 #include "test_common.h"
+#include "test_log_capture.h"
 
 #include <ces/account.h>
 #include <ces/buffer.h>
@@ -31,11 +32,6 @@
 
 #include <boost/asio/post.hpp>
 #include <boost/json.hpp>
-#include <boost/log/attributes/value_extraction.hpp>
-#include <boost/log/core.hpp>
-#include <boost/log/sinks/sync_frontend.hpp>
-#include <boost/log/sinks/text_ostream_backend.hpp>
-#include <boost/make_shared.hpp>
 #include <boost/test/unit_test.hpp>
 
 #include <cryptopp/aes.h>
@@ -377,8 +373,7 @@ struct AuditFixture {
   }
 
   bool isQuarantined(const std::string& path) {
-    auto list = server->fileHandler()->listFiles({"/h/", "/f/", "/p/"},
-                                                 /*onlyQuarantined=*/true);
+    auto list = server->fileHandler()->listFiles({}, /*onlyQuarantined=*/true);
     for (const auto& info : list) {
       if (info.name == path && info.quarantined) return true;
     }
@@ -4956,7 +4951,7 @@ BOOST_AUTO_TEST_CASE(Hardening_R15_H1_M1_AgentEicarPolyglotAndBlockPrecedence) {
 }
 #endif
 
-// Files in /p/cas/ have no owner, so two of them can have two authors. An
+// Files in /c/ have no owner, so two of them can have two authors. An
 // audit over both only reports, as it does for two owners.
 BOOST_AUTO_TEST_CASE(OwnerlessFilesDoNotCountAsOneOwner) {
   AuditFixture fx([](CesConfig& cfg) { cfg.audit.enableLlm = false; });
@@ -5330,31 +5325,15 @@ BOOST_AUTO_TEST_CASE(AReportIsInTheLogOfTheOperator) {
   fx.server->auditHandler()->addStage0Rule(kw);
   fx.putFile(fx.aliceKey, "/p/reported.txt", "a text with REPORT_ONLY_MARKER");
 
-  namespace bl = boost::log;
-  using Backend = bl::sinks::text_ostream_backend;
-  auto text = boost::make_shared<std::ostringstream>();
-  auto backend = boost::make_shared<Backend>();
-  backend->add_stream(text);
-  auto sink = boost::make_shared<bl::sinks::synchronous_sink<Backend>>(backend);
-  sink->set_formatter([](const bl::record_view& rec, bl::formatting_ostream& os) {
-    if (auto m = bl::extract<std::string>("Message", rec)) os << m.get();
-    if (auto f = bl::extract<std::string>("files", rec)) os << " files=" << f.get();
-  });
-  bl::core::get()->add_sink(sink);
-  blog::set_level("audit", blog::warning);
+  ces::test::LogCapture log("audit", blog::warning, {"files"});
   auto rep = fx.runViaWire(
       fx.bobKey, "audit.submit(audit.read('/p/reported.txt'))");
-  blog::set_level("audit", blog::fatal);
-  bl::core::get()->remove_sink(sink);
-  sink->flush();
 
   BOOST_CHECK_EQUAL(rep.verdict, "flagged");
   BOOST_CHECK_EQUAL(rep.action, "report");
   BOOST_CHECK(!fx.isQuarantined("/p/reported.txt"));
-  BOOST_CHECK_MESSAGE(
-      text->str().find("audit: flagged") != std::string::npos &&
-          text->str().find("/p/reported.txt") != std::string::npos,
-      "no log line for the report: " + text->str());
+  BOOST_CHECK_MESSAGE(log.has("audit: flagged") && log.has("/p/reported.txt"),
+                      "no log line for the report: " + log.text());
 }
 
 // A stop of the server ends the model call of an audit. The caller gets the

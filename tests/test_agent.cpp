@@ -12,6 +12,7 @@
 //   - In-process ContentMonitor + CesServer + WebAdmin end-to-end tests
 
 #include "test_common.h"
+#include "test_log_capture.h"
 
 #include <ces/l2/file_client.h>
 #include <ces/l2/file_handler.h>
@@ -817,9 +818,10 @@ BOOST_AUTO_TEST_CASE(Stage0ExtractorsLruAndParsers) {
   BOOST_CHECK_EQUAL(rEicar.score, 1000u);
   BOOST_CHECK_EQUAL(rEicar.category, "malware");
 
-  // Executables flagged across ALL public zones: /p/, /f/, and /h/.
+  // Executables flagged across ALL public zones.
   ces::Bytes elf = {0x7F, 'E', 'L', 'F', 2, 1, 1, 0, 0, 0};
-  for (const char* p : {"/p/dropper", "/f/site/dropper", "/h/deadbeef/dropper"}) {
+  for (const char* p : {"/p/dropper", "/f/site/dropper", "/h/deadbeef/dropper",
+                        "/c/deadbeef", "/k/deadbeef/dropper"}) {
     auto rElf = f.evaluate(p, "bbb", elf, elf.size());
     BOOST_CHECK_EQUAL(rElf.decision, Stage0Result::kFlag);
     BOOST_CHECK_EQUAL(rElf.fileKind, "elf");
@@ -1331,6 +1333,18 @@ BOOST_AUTO_TEST_CASE(ContentMonitorDataAndControlPlaneSeparation) {
     emptyZoneCfg.zones.clear();
     ContentMonitor monEmpty(emptyZoneCfg, bk);
     BOOST_CHECK_EQUAL(monEmpty.scanFileNow("/p/good.txt").actionTaken, "skip");
+  }
+
+  // A seal moves a file to /c/. A list from before that zone leaves it out, and the
+  // log says so.
+  for (const bool oldList : {false, true}) {
+    ContentMonitorConfig zonesCfg = cfg;
+    zonesCfg.workDir = (dir / (oldList ? "old_zones" : "all_zones")).string();
+    if (oldList) zonesCfg.zones = {"/h/", "/f/", "/p/"};
+    ces::test::LogCapture log("agent", blog::warning, {"zone"});
+    ContentMonitor monZones(zonesCfg, bk);
+    BOOST_CHECK_EQUAL(log.has("zone=/c/"), oldList);
+    BOOST_CHECK_EQUAL(log.has("zone=/k/"), oldList);
   }
 
   // Control-Plane operator chat executes add_stage0_rule cleanly
@@ -2329,7 +2343,7 @@ BOOST_AUTO_TEST_CASE(TheMarksOfTheModeratorFollowTheContent) {
     KeyPair user = KeyPair::generate();
     srv->_brr(user.getPublicKeyAsHash(), 500'000'000'000LL);
     const auto info = [&](const std::string& path) {
-      for (const auto& f : srv->fileHandler()->listFiles({"/p/"}))
+      for (const auto& f : srv->fileHandler()->listFiles({}))
         if (f.name == path) return f;
       return AdminFileInfo{};
     };
@@ -2349,7 +2363,7 @@ BOOST_AUTO_TEST_CASE(TheMarksOfTheModeratorFollowTheContent) {
     connect(fc);
     const std::string page = "/p/page.txt";
     const std::string board = "/p/kv/board";
-    const std::string head = "/p/key/" + user.getPublicKeyHexStr() + "/news";
+    const std::string head = "/k/" + user.getPublicKeyHexStr() + "/news";
     const auto putBoard = [&](const std::string& text, bool first) {
       putUserKvEntry(*srv, cb.io, user, board, "msg", text, first);
     };
@@ -2799,7 +2813,7 @@ BOOST_AUTO_TEST_CASE(InProcessContentMonitorEndToEndWithWebAdmin) {
   cb.stop();
 }
 
-// A seal moves the bytes to /p/cas/<sha256>. The monitor must check them there,
+// A seal moves the bytes to /c/<sha256>. The monitor must check them there,
 // because the staging path is gone.
 BOOST_AUTO_TEST_CASE(ASealedFileIsChecked) {
   auto dir = makeUniqueTempDir("ces_agent_seal_");

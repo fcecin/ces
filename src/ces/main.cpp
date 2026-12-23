@@ -286,7 +286,7 @@ rpc_rudp_burst_bytes = )" << DEFAULT_RPC_RUDP_BURST_BYTES << R"(
 # File storage is integral to the system, so its knobs are active below (not
 # commented). They still read as defaults; editing them is the common case.
 #
-# Metered-storage cap (bytes) for the user zones /h/ /f/ /p/. This is NOT the
+# Metered-storage cap (bytes) for the user zones (all but /s/). This is NOT the
 # on/off switch -- the file handler is on iff /ces/file/1 is wired in
 # [cesplex_mounts]. 0 = no metered user storage (CREATE in those zones is
 # rejected); the unmetered /s/ zone (extensions, operator content) still works
@@ -534,7 +534,7 @@ channel_idle_secs = )" << DEFAULT_RPC_RUDP_CHANNEL_IDLE_SECS << R"(
 # [agent]
 # enabled = true
 # action = "quarantine"           # report | quarantine | delete
-# zones = ["/h/", "/f/", "/p/"]   # zones to inspect (/m/ and /s/ are always excluded)
+# zones = ["/h/", "/f/", "/p/", "/c/", "/k/"]   # zones to inspect (never /m/ and /s/)
 # daily_token_budget = )" << DEFAULT_AGENT_DAILY_TOKEN_BUDGET << R"(   # hard daily cap (input + output tokens)
 # max_scan_bytes = )" << DEFAULT_AGENT_MAX_SCAN_BYTES << R"(         # max bytes of a file that one check reads
 # chunk_bytes = )" << DEFAULT_AGENT_CHUNK_BYTES << R"(             # page size per Stage-2 classification call
@@ -575,7 +575,7 @@ channel_idle_secs = )" << DEFAULT_RPC_RUDP_CHANNEL_IDLE_SECS << R"(
 # review_cache_max = 4096
 # score_threshold = 700
 # action = "quarantine"           # report | quarantine | delete
-# zones = ["/h/", "/f/", "/p/"]   # /m/ and /s/ are always excluded
+# zones = ["/h/", "/f/", "/p/", "/c/", "/k/"]   # /m/ and /s/ are always excluded
 # enable_llm = true
 # enable_think_fallback = true
 # vision_enabled = true
@@ -1390,7 +1390,7 @@ int main(int argc, char* argv[]) {
       //   [agent]
       //   enabled = true
       //   action = "quarantine"
-      //   zones = ["/h/", "/f/", "/p/"]
+      //   zones = ["/h/", "/f/", "/p/", "/c/", "/k/"]
       //   daily_token_budget = 2000000
       readKeys.insert("agent");
       if (auto agTbl = tbl["agent"].as_table()) {

@@ -390,7 +390,7 @@ struct CesConfig {
   uint32_t rpcRudpChannelIdleSecs           = DEFAULT_RPC_RUDP_CHANNEL_IDLE_SECS;
 
   // --- File storage feature (CesPlex builtin:file, v2) ---
-  // Capacity cap of the user zones (/h/, /f/, /p/), not the switch of the
+  // Capacity cap of the user zones (all but /s/), not the switch of the
   // feature: the FileHandler exists when builtin:file is in cesplexMounts.
   // 0 = no user storage; /s/ is still served. A positive value is a hard ceiling
   // on store-wide total_bytes: CREATE is rejected with
@@ -668,7 +668,7 @@ struct CesConfig {
     bool enabled = false;
     std::string action = "quarantine";         // report | quarantine | delete
     uint64_t dailyTokenBudget = DEFAULT_AGENT_DAILY_TOKEN_BUDGET;
-    std::vector<std::string> zones = {"/h/", "/f/", "/p/"};
+    std::vector<std::string> zones = {"/h/", "/f/", "/p/", "/c/", "/k/"};
     uint32_t maxScanBytes = DEFAULT_AGENT_MAX_SCAN_BYTES;
     uint32_t chunkBytes = DEFAULT_AGENT_CHUNK_BYTES;
     uint32_t scoreThreshold = DEFAULT_AGENT_SCORE_THRESHOLD;
@@ -707,7 +707,7 @@ struct CesConfig {
     uint32_t reviewCacheMax = 4'096;
     uint32_t scoreThreshold = 700;
     std::string action = "quarantine";  // report | quarantine | delete
-    std::vector<std::string> zones = {"/h/", "/f/", "/p/"};
+    std::vector<std::string> zones = {"/h/", "/f/", "/p/", "/c/", "/k/"};
     bool enableLlm = true;
     bool enableThinkFallback = true;
     bool visionEnabled = true;

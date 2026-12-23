@@ -1483,9 +1483,9 @@ BOOST_AUTO_TEST_CASE(TheDailyPassLetsOtherWorkRun) {
 BOOST_AUTO_TEST_CASE(ACrashInASealOrAHeadLeavesTheNameFree) {
   const std::string body = "sealed bytes";
   const std::string pub = toHex(ownerKey.getPublicKeyAsHash());
-  const std::string cas = "/p/cas/" + toHex(ces::sha256(
+  const std::string cas = "/c/" + toHex(ces::sha256(
       reinterpret_cast<const uint8_t*>(body.data()), body.size()));
-  const std::string head = "/p/key/" + pub + "/profile";
+  const std::string head = "/k/" + pub + "/profile";
   for (const auto& [name, bytes] : {std::pair{cas, body}, std::pair{head, std::string("{}")}}) {
     fs::create_directories(contentPath(name).parent_path());
     std::ofstream(contentPath(name).string(), std::ios::binary) << bytes;
@@ -1548,7 +1548,7 @@ BOOST_AUTO_TEST_CASE(TheStartCutsBytesBehindTheEnd) {
 // takes the new text and gives it a new time, so a cache asks for it.
 BOOST_AUTO_TEST_CASE(ARepairedHeadHasANewTime) {
   const std::string pub = toHex(ownerKey.getPublicKeyAsHash());
-  const std::string head = "/p/key/" + pub + "/site";
+  const std::string head = "/k/" + pub + "/site";
   uint64_t seq = getMicrosSinceEpoch() / 1000;
   auto client = [&] {
     auto fc = std::make_unique<CesFileClient>();

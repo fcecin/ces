@@ -214,7 +214,7 @@ enum error_code_t : uint8_t {
   CES_ERROR_COMPUTE_SERVICE_OFFLINE = 0x2d,
   // File READ - file's price_per_kb exceeds the caller's max_price_per_kb cap.
   CES_ERROR_PRICE_TOO_HIGH = 0x2e,
-  // File ops - target path in a reserved zone (/p/cas/, /p/key/) is operator-quarantined.
+  // File ops - target path in an ownerless zone (/c/, /k/) is operator-quarantined.
   CES_ERROR_QUARANTINED = 0x2f,
   // File HEAD_PUT - incoming signed head is strictly older than stored head.
   CES_ERROR_STALE_HEAD = 0x30,

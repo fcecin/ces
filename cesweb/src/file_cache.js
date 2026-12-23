@@ -456,8 +456,10 @@ export class FileCache {
           return { ok: false, status: 400, kind: 'bad_name' };
         }
         // Directory hint: probe <cesPath>/index.html when last segment has no dot.
+        // /c/ and /k/ have no directories.
         const lastSeg = cesPath.slice(cesPath.lastIndexOf('/') + 1);
-        if (lastSeg && !lastSeg.includes('.') && !cesPath.endsWith('/index.html')) {
+        const hasDirs = !cesPath.startsWith('/c/') && !cesPath.startsWith('/k/');
+        if (hasDirs && lastSeg && !lastSeg.includes('.') && !cesPath.endsWith('/index.html')) {
           const dirProbe = await this.resolver.resolveFile(`${cesPath}/index.html`);
           if (dirProbe.found) {
             return { ok: false, status: 301, kind: 'is_dir' };
@@ -527,17 +529,20 @@ export class FileCache {
 
     // Static XSS neutralization:
     // - SVG everywhere gets a strict non-script sandbox CSP.
-    // - Untrusted zones (/h/, /p/, /f/, /@user/files/) get CSP: sandbox, with the words of
-    //   `page_sandbox` in the config.
+    // - Untrusted zones (all but /s/) get CSP: sandbox, with the words of `page_sandbox`
+    //   in the config.
     // - Operator /s/ non-SVG content stays trusted.
     if (contentType === 'image/svg+xml') {
       headers['content-security-policy'] = "default-src 'none'; style-src 'unsafe-inline'; sandbox";
     } else if (!trusted) {
       headers['content-security-policy'] = this.pageCsp;
     }
-    // A page in the sandbox has the origin "null", so each font is one of another site for it.
-    // A browser loads such a font only with this header. The files are public.
-    if (contentType.startsWith('font/')) headers['access-control-allow-origin'] = '*';
+    // A page in the sandbox has the origin "null", so each font and each sealed file is one
+    // of another site for it. A browser gives it such a file only with this header. The files
+    // are public.
+    if (contentType.startsWith('font/') || entry.path.startsWith('/c/')) {
+      headers['access-control-allow-origin'] = '*';
+    }
 
     // Conditional 304 Not Modified.
     const inm = req.headers['if-none-match'];

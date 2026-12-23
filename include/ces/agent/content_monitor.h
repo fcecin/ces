@@ -104,7 +104,7 @@ class AgentBackend {
 
 struct ContentMonitorConfig {
   std::string action = "quarantine";  // report | quarantine | delete
-  std::vector<std::string> zones = {"/h/", "/f/", "/p/"};
+  std::vector<std::string> zones = {"/h/", "/f/", "/p/", "/c/", "/k/"};
   uint64_t dailyTokenBudget = 2'000'000;
   uint32_t maxScanBytes = 262'144;
   uint32_t chunkBytes = 32'768;

@@ -1541,20 +1541,20 @@ BOOST_AUTO_TEST_CASE(CasSealHeadPutAndTargetDeposit) {
   BOOST_CHECK_EQUAL(str(fi, "depositTarget"), "1");
   BOOST_CHECK_EQUAL(str(fi, "maxSealBytes"), "16777216");
 
-  // 2. Direct file_put to /p/cas/ or /p/key/ fails closed with BAD_NAME.
-  rpc->err("file_put", p({{"path", "/p/cas/squat"}, {"data", "junk"}, {"deposit", 2000000}}),
-           "BAD_NAME", true);
-  rpc->err("file_put", p({{"path", "/p/key/squat"}, {"data", "junk"}, {"deposit", 2000000}}),
-           "BAD_NAME", true);
+  // 2. Direct file_put to /c/ or /k/ fails closed with BAD_NAME.
+  for (const std::string& path : {"/c/" + std::string(64, 'a'),
+                                  "/k/" + owner.getPublicKeyHexStr() + "/profile"})
+    rpc->err("file_put", p({{"path", path}, {"data", "junk"}, {"deposit", 2000000}}),
+             "BAD_NAME", true);
 
-  // 3. Stage + file_seal promotes atomically to ownerless /p/cas/<sha256>.
+  // 3. Stage + file_seal promotes atomically to ownerless /c/<sha256>.
   const std::string body = "hello ownerless cas world";
   const std::string wantSha = minx::hashToString(
       ces::sha256(reinterpret_cast<const uint8_t*>(body.data()), body.size()));
   const std::string stage1 = home() + "stage_cas_1.bin";
   rpc->ok("file_put", p({{"path", stage1}, {"data", body}, {"deposit", 4000000}}));
   json::object s1 = rpc->ok("file_seal", p({{"path", stage1}}));
-  BOOST_CHECK_EQUAL(str(s1, "remote"), "/p/cas/" + wantSha);
+  BOOST_CHECK_EQUAL(str(s1, "remote"), "/c/" + wantSha);
   BOOST_CHECK_EQUAL(str(s1, "sha256"), wantSha);
   BOOST_CHECK(!s1.at("deduplicated").as_bool());
   const int64_t bal1 = num(s1, "balance");
@@ -1562,16 +1562,16 @@ BOOST_AUTO_TEST_CASE(CasSealHeadPutAndTargetDeposit) {
 
   // Staging file was deleted; CAS entry is ownerless and cannot be deleted.
   rpc->err("file_stat", p({{"path", stage1}}), "FILE_NOT_FOUND", true);
-  json::object st = rpc->ok("file_stat", p({{"path", "/p/cas/" + wantSha}}));
+  json::object st = rpc->ok("file_stat", p({{"path", "/c/" + wantSha}}));
   BOOST_CHECK_EQUAL(str(st, "owner"), std::string(64, '0'));
   BOOST_CHECK_EQUAL(num(st, "pricePerKb"), 0);
-  rpc->err("file_delete", p({{"path", "/p/cas/" + wantSha}}), "NOT_OWNER", true);
+  rpc->err("file_delete", p({{"path", "/c/" + wantSha}}), "NOT_OWNER", true);
 
   // 4. Friend seals identical content -> deduplicates & merges staging balance.
   const std::string stage2 = "/h/" + friendKey.getPublicKeyHexStr() + "/stage_cas_2.bin";
   rpc->ok("file_put", p({{"account", "@1"}, {"path", stage2}, {"data", body}, {"deposit", 3000000}}));
   json::object s2 = rpc->ok("file_seal", p({{"account", "@1"}, {"path", stage2}}));
-  BOOST_CHECK_EQUAL(str(s2, "remote"), "/p/cas/" + wantSha);
+  BOOST_CHECK_EQUAL(str(s2, "remote"), "/c/" + wantSha);
   BOOST_CHECK(s2.at("deduplicated").as_bool());
   BOOST_CHECK_GT(num(s2, "balance"), bal1);
   rpc->err("file_stat", p({{"account", "@1"}, {"path", stage2}}), "FILE_NOT_FOUND", true);
@@ -1579,19 +1579,19 @@ BOOST_AUTO_TEST_CASE(CasSealHeadPutAndTargetDeposit) {
   // 5. file_deposit with target_balance caps deposit at target.
   const int64_t target = num(s2, "balance") + 2000000;
   json::object td1 = rpc->ok("file_deposit", p({{"account", "@1"},
-                                                {"path", "/p/cas/" + wantSha},
+                                                {"path", "/c/" + wantSha},
                                                 {"amount", 10000000},
                                                 {"target_balance", target}}));
   BOOST_CHECK_LE(num(td1, "balance"), target);
   BOOST_CHECK_GE(num(td1, "balance"), target - 100000);
   const int64_t afterTd1 = num(td1, "balance");
   json::object td2 = rpc->ok("file_deposit", p({{"account", "@1"},
-                                                {"path", "/p/cas/" + wantSha},
+                                                {"path", "/c/" + wantSha},
                                                 {"amount", 10000000},
                                                 {"target_balance", target}}));
   BOOST_CHECK_LE(num(td2, "balance"), afterTd1);
 
-  // 6. Signed mutable head /p/key/<owner_pub>/profile submitted by friend (@1)!
+  // 6. Signed mutable head /k/<owner_pub>/profile submitted by friend (@1)!
   auto signHead = [&](const KeyPair& kp, const std::string& label, uint64_t seqMs,
                       const std::string& pl) -> std::string {
     const std::string pubHex = kp.getPublicKeyHexStr();
@@ -1613,7 +1613,7 @@ BOOST_AUTO_TEST_CASE(CasSealHeadPutAndTargetDeposit) {
   const uint64_t nowMs = static_cast<uint64_t>(
       std::chrono::duration_cast<std::chrono::milliseconds>(
           std::chrono::system_clock::now().time_since_epoch()).count());
-  const std::string headPath = "/p/key/" + owner.getPublicKeyHexStr() + "/profile";
+  const std::string headPath = "/k/" + owner.getPublicKeyHexStr() + "/profile";
   const std::string pl1 = "{\"servers\":[\"a.example:53830\"]}";
   const std::string sig1 = signHead(owner, "profile", nowMs, pl1);
 
@@ -1679,7 +1679,7 @@ BOOST_AUTO_TEST_CASE(CasSealHeadPutAndTargetDeposit) {
            "BAD_PARAMS", true);
 
   // 8. Brand-new head with target_balance caps deposit at target_balance (no overcharge).
-  const std::string capHead = "/p/key/" + owner.getPublicKeyHexStr() + "/capped";
+  const std::string capHead = "/k/" + owner.getPublicKeyHexStr() + "/capped";
   json::object hCap = rpc->ok("file_head_put", p({
       {"path", capHead}, {"seq_ms", nowMs},
       {"deposit", 50'000'000}, {"target_balance", 3'000'000},
@@ -1713,7 +1713,7 @@ BOOST_AUTO_TEST_CASE(CasSealHeadPutAndTargetDeposit) {
 
   // 10. Equal-head (deposit=0) and STALE_HEAD persist rent advance (no double-charge).
   {
-    const std::string rHead = "/p/key/" + owner.getPublicKeyHexStr() + "/renthead";
+    const std::string rHead = "/k/" + owner.getPublicKeyHexStr() + "/renthead";
     const std::string rSig = signHead(owner, "renthead", nowMs, pl1);
     rpc->ok("file_head_put", p({{"path", rHead}, {"seq_ms", nowMs}, {"deposit", 5'000'000},
                                 {"sig", rSig}, {"data", pl1}}));
@@ -1741,7 +1741,7 @@ BOOST_AUTO_TEST_CASE(CasSealHeadPutAndTargetDeposit) {
     BOOST_CHECK_GT(after, before - 2 * rent);
   }
 
-  // 11. Quarantined /p/cas/ and /p/key/ return QUARANTINED (never masked as NOT_FOUND),
+  // 11. Quarantined /c/ and /k/ return QUARANTINED (never masked as NOT_FOUND),
   //     while ordinary /p/site/ still returns FILE_NOT_FOUND.
   {
     const std::string ordPath = "/p/site/ordinary_q.txt";
@@ -1750,7 +1750,7 @@ BOOST_AUTO_TEST_CASE(CasSealHeadPutAndTargetDeposit) {
     rpc->err("file_stat", p({{"path", ordPath}}), "FILE_NOT_FOUND", true);
     rpc->err("file_deposit", p({{"path", ordPath}, {"amount", 100000}}), "FILE_NOT_FOUND", true);
 
-    const std::string casPath = "/p/cas/" + wantSha;
+    const std::string casPath = "/c/" + wantSha;
     BOOST_REQUIRE(server->fileHandler()->quarantineFile(casPath, "policy", "test"));
     rpc->err("file_stat", p({{"path", casPath}}), "QUARANTINED", true);
     rpc->err("file_deposit", p({{"path", casPath}, {"amount", 100000}}), "QUARANTINED", true);
@@ -1767,10 +1767,10 @@ BOOST_AUTO_TEST_CASE(CasSealHeadPutAndTargetDeposit) {
   }
 
   // 12. Underfunded new head fails with INSUFFICIENT_BALANCE before creating
-  //     any /p/key/<pub>/ directory on disk and bills feeQuery.
+  //     any /k/<pub>/ directory on disk and bills feeQuery.
   {
     KeyPair fresh;
-    const std::string freshPath = "/p/key/" + fresh.getPublicKeyHexStr() + "/spam";
+    const std::string freshPath = "/k/" + fresh.getPublicKeyHexStr() + "/spam";
     server->fileHandler()->_testPinRentBp(10000);
     server->_drainLogic();
     const int64_t balBefore =
@@ -1784,7 +1784,7 @@ BOOST_AUTO_TEST_CASE(CasSealHeadPutAndTargetDeposit) {
     const int64_t balAfter =
         server->_l2ProgramAccountBalanceSync(owner.getPublicKeyAsHash());
     BOOST_CHECK_LT(balAfter, balBefore);
-    const fs::path pubDir = fs::path(server->_config().cesFileStoreDir) / "p" / "key" / fresh.getPublicKeyHexStr();
+    const fs::path pubDir = fs::path(server->_config().cesFileStoreDir) / "k" / fresh.getPublicKeyHexStr();
     BOOST_CHECK(!fs::exists(pubDir));
   }
 
@@ -1810,10 +1810,10 @@ BOOST_AUTO_TEST_CASE(CasSealHeadPutAndTargetDeposit) {
   }
 
   // 14. Caller specifying a huge deposit that exceeds their own balance fails
-  //     BEFORE creating /p/key/<pub>/ directory or writing temp files, billing feeQuery.
+  //     BEFORE creating /k/<pub>/ directory or writing temp files, billing feeQuery.
   {
     KeyPair brokeHead;
-    const std::string bhPath = "/p/key/" + brokeHead.getPublicKeyHexStr() + "/huge";
+    const std::string bhPath = "/k/" + brokeHead.getPublicKeyHexStr() + "/huge";
     server->_drainLogic();
     const int64_t balBefore =
         server->_l2ProgramAccountBalanceSync(owner.getPublicKeyAsHash());
@@ -1827,11 +1827,11 @@ BOOST_AUTO_TEST_CASE(CasSealHeadPutAndTargetDeposit) {
     const int64_t balAfter =
         server->_l2ProgramAccountBalanceSync(owner.getPublicKeyAsHash());
     BOOST_CHECK_LT(balAfter, balBefore);
-    const fs::path pubDir = fs::path(server->_config().cesFileStoreDir) / "p" / "key" / brokeHead.getPublicKeyHexStr();
+    const fs::path pubDir = fs::path(server->_config().cesFileStoreDir) / "k" / brokeHead.getPublicKeyHexStr();
     BOOST_CHECK(!fs::exists(pubDir));
   }
 
-  // 15. Unquarantining a rent-expired 0-byte reserved CAS stub removes the stub
+  // 15. Unquarantining a rent-expired 0-byte CAS stub removes the stub
   //     cleanly so the CAS path can be sealed fresh instead of returning a broken 0-byte file.
   {
     const std::string uqBody = "reclaimable-quarantined-cas-body";
@@ -1841,11 +1841,11 @@ BOOST_AUTO_TEST_CASE(CasSealHeadPutAndTargetDeposit) {
     rpc->ok("file_put", p({{"path", uqStage}, {"data", uqBody}, {"deposit", 4'000'000}}));
     json::object uqSealed = rpc->ok("file_seal", p({{"path", uqStage}}));
     const std::string uqCas = str(uqSealed, "remote");
-    BOOST_REQUIRE_EQUAL(uqCas, "/p/cas/" + uqSha);
+    BOOST_REQUIRE_EQUAL(uqCas, "/c/" + uqSha);
     BOOST_REQUIRE(server->fileHandler()->quarantineFile(uqCas, "policy", "test"));
     // Simulate rent-expiry stripping content while quarantine tombstone remained:
-    // truncate content to 0 bytes so it matches a rent-expired reserved stub.
-    const fs::path contentFile = fs::path(server->_config().cesFileStoreDir) / "p" / "cas" / uqSha;
+    // truncate content to 0 bytes so it matches a rent-expired ownerless stub.
+    const fs::path contentFile = fs::path(server->_config().cesFileStoreDir) / "c" / uqSha;
     BOOST_REQUIRE(fs::exists(contentFile));
     fs::remove(contentFile);
     BOOST_REQUIRE(server->fileHandler()->unquarantineFile(uqCas));

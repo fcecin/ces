@@ -283,7 +283,7 @@ export class NodeResolver {
         if (code === 'RPC_BUSY') {
           return { found: false, code: 'RPC_BUSY', node: this.node, nodeDown: true, busy: true };
         }
-        // The server names a quarantine only under /p/cas/ and /p/key/. For the web
+        // The server names a quarantine only in /c/ and /k/. For the web
         // it is a missing file, so a cached copy goes too.
         if (code === 'FILE_NOT_FOUND' || code === 'QUARANTINED') {
           const out = { found: false, code: 'FILE_NOT_FOUND', node: this.node, nodeDown: false, busy: false };

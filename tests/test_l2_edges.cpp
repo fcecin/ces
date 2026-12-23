@@ -241,7 +241,7 @@ constexpr uint8_t kVerbHeadPut = 0x14;
 // The first part of a HEAD_PUT of the head "site" of a key.
 static ces::Bytes headRequest(const KeyPair& owner, uint32_t number, const std::string& text) {
   const std::string pub = owner.getPublicKeyHexStr();
-  const std::string head = "/p/key/" + pub + "/site";
+  const std::string head = "/k/" + pub + "/site";
   const uint64_t seq = getMicrosSinceEpoch() / 1000;
   const minx::Hash sha = ces::sha256(reinterpret_cast<const uint8_t*>(text.data()), text.size());
   const std::string canon = "CESH1|" + pub + "|site|" + std::to_string(seq) + "|" + minx::hashToString(sha);
@@ -272,7 +272,7 @@ BOOST_FIXTURE_TEST_CASE(ACopyOfAHeadIsNotWritten, L2EdgeFixture) {
                          ces::Bytes(text.begin(), text.end()), resp, body);
   };
   CES_REQUIRE_OK(send());
-  fs::remove_all(fs::path(server->_config().cesFileStoreDir) / "p/key");
+  fs::remove_all(fs::path(server->_config().cesFileStoreDir) / "k");
   CES_CHECK_RC_EQ(send(), CES_ERROR_WRONG_NONCE);
   CES_CHECK_RC_EQ(send(), CES_ERROR_WRONG_NONCE);
   cpc.disconnect();

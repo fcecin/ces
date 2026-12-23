@@ -375,7 +375,7 @@ BOOST_AUTO_TEST_CASE(ACreateThatFailsOnTheDiskGivesTheDepositBack) {
   make(name);   // the name is free
 }
 
-// A /p/cas/ file that an operator banned keeps its ban when its rent runs out.
+// A /c/ file that an operator banned keeps its ban when its rent runs out.
 // Only its bytes go.
 BOOST_AUTO_TEST_CASE(TheDailySweepKeepsABan) {
   const std::string stage = home + "stage.bin";
@@ -700,6 +700,7 @@ BOOST_AUTO_TEST_CASE(ANameHasOneZone) {
   }
   CES_CHECK_OK(makeStore("/f/Ada_Lovelace/db"));
   make("/f/Ada_Lovelace/page");
+  CES_CHECK_RC_EQ(makeStore("/c/" + std::string(64, 'a')), CES_ERROR_BAD_NAME);   // not of a name
 
   // Move the page to the directory where an older server made it.
   const fs::path right = dir / "cesfilestore/f/Ada_Lovelace";

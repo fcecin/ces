@@ -943,6 +943,8 @@ ces.run()
     p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::Manual);
     CesComputeClient::ServiceCreateResult r;
     BOOST_CHECK_EQUAL(ac.serviceCreate(p, r), CES_ERROR_BAD_NAME);
+    p.path = "/c/" + std::string(64, 'a');   // no service has no owner
+    BOOST_CHECK_EQUAL(ac.serviceCreate(p, r), CES_ERROR_BAD_NAME);
   }
 
   // F22: RESOLVE does not show that a dormant flat file exists, and a call by
