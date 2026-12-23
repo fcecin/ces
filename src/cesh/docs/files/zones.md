@@ -17,6 +17,12 @@ Each file path starts with a zone. A path in no zone fails with
 
 - With `cesh file put`, a bare name such as `notes.txt` becomes
   `/h/<signer>/notes.txt`.
+- A path has at most 5 parts, and the zone is the first one. So a file in a
+  home can be two directories deep: `/h/<key>/site/img/logo.png`. No part
+  starts with a dot, the path does not end with `/` or `.sidecar.toml`, it has
+  at most 512 bytes, and the key is in small letters. Each other path fails
+  with `CES_ERROR_BAD_NAME`. For a deeper directory, give the files names such
+  as `site/img-icons-mail.png`.
 - Files are public. Anyone who knows the path of a file in `/h/`, `/f/`,
   `/p/` or `/s/` can read it. Only `/s/` has a list, but a path is not a
   secret: for example, the server shows everyone the path of a program that
