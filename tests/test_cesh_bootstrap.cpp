@@ -196,6 +196,21 @@ BOOST_AUTO_TEST_CASE(FileStat_WithoutRpcPortFlag_ReachesTheServer) {
   BOOST_CHECK_MESSAGE(has(r.out, "NOT_FOUND"), r.out);
 }
 
+// A dial to an address where nobody answers says so, as each other command.
+BOOST_AUTO_TEST_CASE(Dial_DeadServer_SaysSo) {
+  const std::string pre = "env -u CESH_SERVER CESH_WALLET=00" + key.getPrivateKeyHexStr() +
+                          " timeout -k 3 60 " + findCeshBinary() +
+                          " -l fatal --tries 1 --test-reply-ms 50 --server ";
+  auto dead = runShell(pre + "localhost:1 dial 5 < /dev/null");
+  BOOST_CHECK_EQUAL(dead.exitCode, 1);
+  BOOST_CHECK_MESSAGE(has(dead.out, "no reply from") && !has(dead.out, "did not announce"), dead.out);
+
+  // An address with no port.
+  auto noPort = runShell(pre + "localhost dial 5 < /dev/null");
+  BOOST_CHECK_EQUAL(noPort.exitCode, 1);
+  BOOST_CHECK_MESSAGE(has(noPort.out, "host:port"), noPort.out);
+}
+
 // /h/@N/... in a remote path is the home of wallet key @N.
 BOOST_AUTO_TEST_CASE(RemotePath_AtLabelIsTheKeysHome) {
   auto r = runShell("env -u CESH_SERVER CESH_WALLET=00" + key.getPrivateKeyHexStr() +

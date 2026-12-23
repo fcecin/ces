@@ -1772,7 +1772,11 @@ int ceshRun(int argc, char* argv[]) {
         ClientSession sess(cacheOnly, clientPort, ces::Resolver::resolveUdp(server_arg),
                            &actorKey, tries_arg);
         da.rpcPort = sess.client().getServerRpcPort();
-      } catch (...) {}
+      } catch (const std::exception& e) {
+        // Nobody answers there, or it is not an address.
+        std::cerr << "Error: " << e.what() << "\n";
+        return 1;
+      }
       if (da.rpcPort == 0) {
         std::cerr << "Error: dial needs the server's rpc port, and the server did not "
                      "announce one. Give --rpc-port.\n";
