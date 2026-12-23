@@ -28,7 +28,8 @@ if(DEFINED Qt6_DIR AND NOT Qt6_DIR STREQUAL "Qt6_DIR-NOTFOUND")
   return()
 endif()
 
-# --- helper: given a qmake binary path, prepend its QT_INSTALL_PREFIX -------
+# find_package takes the first prefix that has Qt, so each step appends.
+# --- helper: given a qmake binary path, append its QT_INSTALL_PREFIX --------
 function(_qt_disc_try_qmake qmake_path label)
   if(NOT EXISTS "${qmake_path}")
     return()
@@ -41,17 +42,22 @@ function(_qt_disc_try_qmake qmake_path label)
     ERROR_QUIET)
   if(_rc EQUAL 0 AND _prefix AND EXISTS "${_prefix}")
     message(STATUS "QtDiscovery: ${label} -> ${_prefix}")
-    list(PREPEND CMAKE_PREFIX_PATH "${_prefix}")
+    list(APPEND CMAKE_PREFIX_PATH "${_prefix}")
     set(CMAKE_PREFIX_PATH "${CMAKE_PREFIX_PATH}" PARENT_SCOPE)
   endif()
 endfunction()
 
 # --- 2 & 3: environment variables -------------------------------------------
-foreach(_var Qt6_DIR QTDIR QT_DIR)
+# Qt6_DIR is the directory of Qt6Config.cmake. CMake reads the variable before the
+# prefixes, and the one of the environment only after them.
+if(NOT "$ENV{Qt6_DIR}" STREQUAL "")
+  set(Qt6_DIR "$ENV{Qt6_DIR}" CACHE PATH "The directory of Qt6Config.cmake" FORCE)
+endif()
+foreach(_var QTDIR QT_DIR)
   if(DEFINED ENV{${_var}} AND NOT "$ENV{${_var}}" STREQUAL "")
     set(_path "$ENV{${_var}}")
     message(STATUS "QtDiscovery: env ${_var}=${_path}")
-    list(PREPEND CMAKE_PREFIX_PATH "${_path}")
+    list(APPEND CMAKE_PREFIX_PATH "${_path}")
   endif()
 endforeach()
 
