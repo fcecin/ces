@@ -188,6 +188,9 @@ class ContentMonitor {
   // persistence, activity logging, and dashboard push stay consistent).
   void allowOperatorReleasedSha256(const std::string& sha256Hex,
                                    const std::string& pathLabel);
+  // Add a block rule of builtin:audit and save rules.json, so that the block holds
+  // after a restart. False when the hash has a rule already.
+  bool addAuditBlockRule(Stage0Rule rule, size_t maxAutoRules);
 
   // Control Plane: operator chat & commands (never ingest untrusted bytes).
   boost::json::object handleChat(const std::string& userMessage);

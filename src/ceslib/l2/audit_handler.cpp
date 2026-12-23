@@ -1604,8 +1604,7 @@ uint32_t AuditHandler::applyFlagAction(
       ar.category = safeCat;
       ar.score = autoScore;
       ar.reason = kStaticAutoReason;
-      if (mon->stage0().addAutoBlockRuleIfUnallowed(std::move(ar),
-                                                    kMaxAutoStage0Rules)) {
+      if (mon->addAuditBlockRule(std::move(ar), kMaxAutoStage0Rules)) {
         rulesVersion_.fetch_add(1, std::memory_order_relaxed);
       }
       return acted;

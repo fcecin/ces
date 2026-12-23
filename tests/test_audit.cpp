@@ -1215,6 +1215,35 @@ BOOST_AUTO_TEST_CASE(AgentContentMonitorIntegrationAndSha256RuleSync) {
   fx.server->setContentMonitor(nullptr);
 }
 
+// An audit blocks the content of a bad file. The block is in the rules file, so the
+// agent of the next start hides a copy, and needs no model for it.
+BOOST_AUTO_TEST_CASE(TheBlockOfAnAuditHoldsAfterARestart) {
+  AuditFixture fx;
+  fx.server->auditHandler()->_testSetLlmFn(
+      [](const AuditLlmRequest&) -> AuditLlmResult {
+        AuditLlmResult r;
+        r.ok = true;
+        r.score = 950;
+        r.category = "malware";
+        return r;
+      });
+  const std::string body = "bytes that an audit flags";
+  {
+    agent::ContentMonitor before(*fx.server);
+    fx.server->setContentMonitor(&before);
+    fx.putFile(fx.aliceKey, "/p/flagged.txt", body);
+    const auto rep = fx.runViaWire(
+        fx.bobKey, "audit.submit(audit.read('/p/flagged.txt'))");
+    BOOST_CHECK_EQUAL(rep.filesActed, 1u);
+    fx.server->setContentMonitor(nullptr);
+  }
+
+  agent::ContentMonitor after(*fx.server);
+  fx.putFile(fx.aliceKey, "/p/again.txt", body);
+  BOOST_CHECK_EQUAL(after.scanFileNow("/p/again.txt").stage, "stage0");
+  BOOST_CHECK(fx.isQuarantined("/p/again.txt"));
+}
+
 // The agent has the releases and the rules of the operator. The rpc port opens
 // before it starts, so an audit in between is refused and costs nothing.
 BOOST_AUTO_TEST_CASE(AnAuditNeedsTheAgentOfTheConfig) {

@@ -817,6 +817,14 @@ void ContentMonitor::allowOperatorReleasedSha256(const std::string& sha256Hex,
   }
 }
 
+bool ContentMonitor::addAuditBlockRule(Stage0Rule rule, size_t maxAutoRules) {
+  if (!stage0_.addAutoBlockRuleIfUnallowed(std::move(rule), maxAutoRules))
+    return false;
+  saveRulesFile();
+  notifyChanged();
+  return true;
+}
+
 ContentMonitor::Retry ContentMonitor::retryFor(const std::string& err) const {
   if (err == "budget_exceeded") {
     // A limit of 0 turns the model off.
