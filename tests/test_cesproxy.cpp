@@ -7,6 +7,7 @@
  */
 
 #include "test_common.h"
+#include "test_e2e_common.h"
 
 #include <ces/cesproxy.h>
 #include <ces/buffer.h>
@@ -829,6 +830,17 @@ BOOST_AUTO_TEST_CASE(AliasRangeAndPeerOpsThroughProxy) {
 // The proxy does not build the 2 GB dataset of RandomX to check a solution.
 BOOST_AUTO_TEST_CASE(ProxyChecksSolutionsWithTheCacheOnly) {
   BOOST_CHECK(!cesProxyConfig().powFullDataset);
+}
+
+// A second proxy on the port of the fixture ends with a message and the code 1. It
+// does not abort.
+BOOST_AUTO_TEST_CASE(ATakenPortIsAnErrorAndNotACrash) {
+  const auto r = ces::e2e::runShell(
+    ces::e2e::findBinary("cesproxy") + " 127.0.0.1 " + std::to_string(serverPort) +
+      " --listen 127.0.0.1 --listen-port " + std::to_string(proxyPort),
+    /*timeoutSecs=*/20);
+  BOOST_CHECK_EQUAL(r.exitCode, 1);
+  ces::e2e::assertContains(r.out, "cesproxy: cannot start on 127.0.0.1:");
 }
 
 BOOST_AUTO_TEST_SUITE_END()

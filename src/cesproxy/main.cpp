@@ -9,6 +9,7 @@
 #include <CLI/CLI.hpp>
 
 #include <iostream>
+#include <memory>
 #include <string>
 
 int main(int argc, char** argv) {
@@ -53,7 +54,13 @@ int main(int argc, char** argv) {
   config.maxClients = maxClients;
   config.maxQueueSize = maxQueue;
 
-  CesProxy proxy(listenEp, upstreamEp, config);
+  std::unique_ptr<CesProxy> proxy;
+  try {
+    proxy = std::make_unique<CesProxy>(listenEp, upstreamEp, config);
+  } catch (const std::exception& e) {
+    std::cerr << "cesproxy: cannot start on " << listenEp << ": " << e.what() << "\n";
+    return 1;
+  }
 
   std::cout << "cesproxy listening on " << listenEp << " -> upstream "
             << upstreamEp << " (" << channels << " channels, max " << maxClients
@@ -64,7 +71,7 @@ int main(int argc, char** argv) {
     ces::sleep(100);
 
   std::cout << "cesproxy stopping...\n";
-  proxy.stop();
+  proxy->stop();
 
   return 0;
 }
