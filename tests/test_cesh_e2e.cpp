@@ -977,6 +977,21 @@ BOOST_AUTO_TEST_CASE(NoWalletSignedQueryFails) {
   assertContains(r.out, "No keys");
 }
 
+// A wallet file that is not there is named. It does not look like an empty one.
+BOOST_AUTO_TEST_CASE(AMissingWalletFileIsNamed) {
+  auto list = run(cmdNoWallet("-r no_such.wallet keys list"));
+  BOOST_CHECK_EQUAL(list.exitCode, 0);
+  assertContains(list.out, "there is no wallet file no_such.wallet");
+  auto pay = run(cmdNoWallet("-r no_such.wallet transfer " + fundedPubHex() + " 100"));
+  BOOST_CHECK_NE(pay.exitCode, 0);
+  assertContains(pay.out, "there is no wallet file no_such.wallet");
+
+  // The commands that make the file say nothing.
+  auto gen = run(cmdNoWallet("-r made.wallet keys gen -w made.wallet"));
+  BOOST_CHECK_EQUAL(gen.exitCode, 0);
+  assertNotContains(gen.out, "there is no wallet file");
+}
+
 BOOST_AUTO_TEST_CASE(ActorSelection) {
   auto actor = makeFunded();
   std::string bothWallet = fundedWalletHex + ":" + actor.walletHex;

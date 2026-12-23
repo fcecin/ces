@@ -10,12 +10,13 @@ private key to a server.
 
 ## The wallet
 
-cesh loads keys from the first of these that it finds:
+cesh loads its keys from one place. It takes the first of these:
 
-1. `-r PATH` or `--wallet PATH`: a wallet file.
-2. `$CESH_WALLET`: the keys inline, separated by colons (the format that
-   `cesh keys export` prints). It is not a path.
-3. `~/.cesh/CESH_WALLET`.
+1. `-r PATH` or `--wallet PATH`, when it is on the command line: a wallet
+   file. When the file is not there, cesh says so, and has no keys.
+2. `$CESH_WALLET`, when it is set: the keys inline, separated by colons (the
+   format that `cesh keys export` prints). It is not a path.
+3. The file `~/.cesh/CESH_WALLET`.
 
 ## Select a key
 

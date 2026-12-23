@@ -1312,6 +1312,11 @@ int ceshRun(int argc, char* argv[]) {
       if (std::filesystem::exists(wp)) {
         wallet.loadFromFile(wp);
         walletLoadedPath = wp;
+      } else if (!cmd_keys_gen->parsed() && !cmd_keys_add->parsed() &&
+                 !cmd_bootstrap->parsed()) {
+        // Those three can make the file. Each other command wants the keys in it,
+        // and an empty wallet would look as if they were lost.
+        std::cerr << "Warning: there is no wallet file " << wp.string() << "\n";
       }
     } else if (const char* envVal = std::getenv("CESH_WALLET")) {
       wallet.loadFromString(envVal);
