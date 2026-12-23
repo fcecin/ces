@@ -37,6 +37,7 @@
 #include <map>
 #include <sstream>
 #include <thread>
+#include <utility>
 #include <vector>
 
 using namespace ces;
@@ -64,11 +65,40 @@ std::string wire(std::initializer_list<std::string> fields) {
 #ifdef CES_CESHD
 namespace {
 
+// A ceshd process. It ends with its test, also when a check fails.
 struct Daemon {
   pid_t pid = -1;
   std::string sock;
   fs::path scratch;
   fs::path log;
+
+  Daemon() = default;
+  Daemon(Daemon&& o) noexcept
+      : pid(std::exchange(o.pid, -1)), sock(std::move(o.sock)), scratch(std::move(o.scratch)),
+        log(std::move(o.log)) {}
+  Daemon& operator=(Daemon&& o) noexcept {
+    std::swap(pid, o.pid);
+    sock.swap(o.sock);
+    scratch.swap(o.scratch);
+    log.swap(o.log);
+    return *this;
+  }
+  ~Daemon() { stop(); }
+
+  // SIGTERM, and SIGKILL after 3 s. Returns true if ceshd ended on SIGTERM.
+  bool stop() {
+    if (pid <= 0)
+      return true;
+    ::kill(pid, SIGTERM);
+    const bool ended = waitUntil(
+        [&] { return ::waitpid(pid, nullptr, WNOHANG) == pid; }, std::chrono::seconds(3));
+    if (!ended) {
+      ::kill(pid, SIGKILL);
+      ::waitpid(pid, nullptr, 0);
+    }
+    pid = -1;
+    return ended;
+  }
 };
 
 std::string readFile(const fs::path& p) {
@@ -226,8 +256,6 @@ struct CeshdFixture : E2EServerFixture {
 
   CeshdFixture() : E2EServerFixture("ceshd_e2e") { d = start({}, "d"); }
 
-  ~CeshdFixture() { stop(d); }
-
   Daemon start(const std::vector<std::string>& extra, const std::string& name) {
     Daemon x;
     x.sock = (tempDir / (name + ".sock")).string();
@@ -254,21 +282,6 @@ struct CeshdFixture : E2EServerFixture {
         waitUntil([&] { return contains(readFile(x.log), "ceshd: ready"); });
     BOOST_REQUIRE_MESSAGE(ready, "ceshd did not start: " + readFile(x.log));
     return x;
-  }
-
-  // SIGTERM, and SIGKILL after 3 s. Returns true if ceshd ended on SIGTERM.
-  bool stop(Daemon& x) {
-    if (x.pid <= 0)
-      return true;
-    ::kill(x.pid, SIGTERM);
-    const bool ended = waitUntil(
-        [&] { return ::waitpid(x.pid, nullptr, WNOHANG) == x.pid; }, std::chrono::seconds(3));
-    if (!ended) {
-      ::kill(x.pid, SIGKILL);
-      ::waitpid(x.pid, nullptr, 0);
-    }
-    x.pid = -1;
-    return ended;
   }
 
   std::string server() const { return "localhost:" + std::to_string(serverPort); }
@@ -387,7 +400,7 @@ BOOST_AUTO_TEST_CASE(HomeStaysForItsKey) {
   BOOST_CHECK(fs::is_empty(h.scratch));
   BOOST_CHECK_EQUAL(request(h.sock, {{{"CESH_WALLET", "00zz"}}, {"man"}}).reply,
                     "error the first key of the wallet is not valid");
-  stop(h);
+  h.stop();
 }
 
 // A home holds --home-mb at most: in a full home, a command that writes a
@@ -406,7 +419,7 @@ BOOST_AUTO_TEST_CASE(HomeHasAQuota) {
   BOOST_CHECK_EQUAL(request(q.sock, {wallet(a), {"keys", "gen", "-w", "two.txt"}}).reply,
                     "signal " + std::to_string(SIGXFSZ));
   BOOST_CHECK_EQUAL(request(q.sock, {wallet(a), {"man"}}).reply, "exit 0");
-  stop(q);
+  q.stop();
 }
 
 // A pty as the three descriptors: the command gets a terminal (cesh man
@@ -558,7 +571,7 @@ BOOST_AUTO_TEST_CASE(TimeoutStopsACommand) {
   BOOST_CHECK_EQUAL(r.reply, "timeout");
   BOOST_CHECK_LT(secs, 10);
   BOOST_CHECK(fs::is_empty(t.scratch));
-  stop(t);
+  t.stop();
 }
 
 // A client that leaves stops its command: the output ends, and the scratch
@@ -598,7 +611,7 @@ BOOST_AUTO_TEST_CASE(StopsOnSigterm) {
   Running run = startRequest(s.sock, {{}, {"--server", silent.address, "--tries", "16", "ping"}});
   BOOST_REQUIRE_MESSAGE(run.conn >= 0, run.error);
   BOOST_REQUIRE(silent.asked());
-  BOOST_CHECK(stop(s));
+  BOOST_CHECK(s.stop());
   BOOST_CHECK_EQUAL(ceshd::wait(run.conn), "error ceshd stopped");
   BOOST_CHECK(!fs::exists(s.sock));
   BOOST_CHECK(fs::is_empty(s.scratch));
@@ -634,7 +647,7 @@ BOOST_AUTO_TEST_CASE(RelativeHomes) {
   auto gen = request(h.sock, {wallet(a), {"keys", "gen", "-w", "kept.txt"}});
   BOOST_CHECK_MESSAGE(gen.reply == "exit 0", gen.reply + gen.out + gen.err);
   BOOST_CHECK(fs::exists(homes / a.getPublicKeyHexStr() / "kept.txt"));
-  stop(h);
+  h.stop();
 }
 
 // `cesh chat --connect` reaches a socket in the home of the command, and no
@@ -670,7 +683,7 @@ BOOST_AUTO_TEST_CASE(JailBlocksUnixSockets) {
   const fs::path host = tempDir / "host.sock";
   BOOST_CHECK(!reaches(host, host.string()));
   BOOST_CHECK(reaches(homes / k.getPublicKeyHexStr() / "in.sock", "in.sock"));
-  stop(t);
+  t.stop();
 }
 
 // A scratch directory with 900 levels goes too, also when the shell of the
@@ -689,7 +702,7 @@ BOOST_AUTO_TEST_CASE(ADeepScratchGoesToo) {
   auto r = request(t.sock, {{}, {"keys", "gen", "1", "-w", path + "k"}});
   BOOST_CHECK_MESSAGE(r.reply == "exit 0", r.reply + r.err);
   BOOST_CHECK(fs::is_empty(t.scratch));
-  stop(t);
+  t.stop();
 }
 
 // A download that ceshd stopped leaves its part in the home. The next command
@@ -713,7 +726,7 @@ BOOST_AUTO_TEST_CASE(ADeadPartGoes) {
   BOOST_CHECK_EQUAL(request(q.sock, {wallet(a), {"keys", "gen", "-w", "two.txt"}}).reply, "exit 0");
   BOOST_CHECK(!fs::exists(dead));
   BOOST_CHECK(fs::exists(alive));
-  stop(q);
+  q.stop();
 }
 
 BOOST_AUTO_TEST_SUITE_END()
