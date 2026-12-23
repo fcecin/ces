@@ -130,8 +130,9 @@ Rules, all enforced server-side, reject-whole on any violation:
   (`ALIAS_OP_HOOK_GATE/WATCH`), the trigger asset named by content[0..32)
   must exist and be immutable or owned by the SIGNER (owner or editor,
   whoever is patching): `CES_ERROR_HOOK_TARGET` otherwise. This runs on
-  every patch that leaves a pointer-hook op in place, so an editor cannot
-  repoint an installed hook at code the account did not commit to.
+  every patch that leaves a pointer-hook op in place. It does not protect
+  the owner from the editor, because an asset of the editor passes too
+  (section 9).
 - Fee: the SIGNER pays one day of `feeAlias` per patch (anti-spam floor;
   editors pay for their own writes; the owner keeps paying rent).
 - Returns the target/created id.
@@ -184,7 +185,7 @@ carries rcode, vmError, budgetUsed, allowanceUsed, output (up to 1024 bytes).
 0x0013 ALIAS_OP_INLINE_HOOK_WATCH  inline hook, watch form
 0x0014 ALIAS_OP_INLINE_PROGRAM     inline code, publicly invocable
                                    (CES_RUN_ALIAS / SYS_SCHEDULE_ALIAS),
-                                   never deposit-fired
+                                   never fired by a transfer
 0xFFFF ALIAS_OP_SYSTEM             reserved (the id-0 generator cell)
 ```
 
@@ -214,7 +215,7 @@ The ceiling trailer is the hook refill cap (section 4.3), meaningful for
 
 ### 4.3 Account hooks (gate / watch)
 
-Hooks are deposit-triggered runs of the account's cell, in two forms
+Hooks are transfer-triggered runs of the account's cell, in two forms
 (pointer: cell names a trigger asset; inline: cell holds the code) and two
 classes:
 
@@ -225,14 +226,32 @@ classes:
   delivery. A bulk transfer runs the watches of each payment that it made,
   after the last one. It runs no gate.
 
-Fire points: local transfer in (`INVOKE_HOOK_XFER_IN`) and out
-(`INVOKE_HOOK_XFER_OUT`), and a program's `SYS_TRANSFER` crediting a hooked
-account (`INVOKE_HOOK_XFER_VM`, deferred until the crediting run commits,
-watch-only). Class matching spans both forms: a WATCH fire point matches
-`HOOK_WATCH` and `INLINE_HOOK_WATCH`; `INLINE_PROGRAM` cells never fire as
-hooks. Hooks never fire from inside a hook (no cascades). Transfers below
-the free grant fire nothing (the dust floor: screening must cost less than
-the amount screened).
+Fire points:
+
+- `INVOKE_HOOK_XFER_IN`: a local transfer came in.
+- `INVOKE_HOOK_XFER_OUT`: the account sent a local transfer.
+- `INVOKE_HOOK_SETTLE_IN`: a `CES_OPEN_TRANSFER` came in. That is
+  `cesh transfer --open`, or the end of a cross-transfer from another server.
+  Watch only.
+- `INVOKE_HOOK_SETTLE_OUT`: the account sent a cross-transfer. Watch only.
+- `INVOKE_HOOK_XFER_VM`: a VM program paid the account with `SYS_TRANSFER` or
+  `SYS_OWNER_TRANSFER`. Watch only. It fires after the run of the program
+  commits.
+
+A gate runs for `CES_TRANSFER` only, so `cesh transfer --open` goes past it.
+
+Nothing else fires a hook. `SYS_DEPOSIT`, `SYS_WITHDRAW`, `ces.transfer` of a
+Lua program, the price of a sold asset, mined credits and gossip change a
+balance with no event. What a VM program pays has no event on the side that
+pays. That is the caller for `SYS_TRANSFER` and `SYS_CROSS_TRANSFER`, and the
+owner of the program for `SYS_OWNER_TRANSFER`. So a watch is no complete
+history of an account.
+
+Class matching spans both forms: a WATCH fire point matches `HOOK_WATCH` and
+`INLINE_HOOK_WATCH`; `INLINE_PROGRAM` cells never fire as hooks. Hooks never
+fire from inside a hook (no cascades). An incoming amount below the free
+grant fires nothing (the dust floor: screening must cost less than the
+amount screened). An outgoing amount has no floor.
 
 Execution economics: the run gets a free gas grant (`hookFreeGrant`,
 minimum-compute at live rates, debited from no one) with the hooked account
@@ -268,20 +287,24 @@ sentinel, never overloaded:
 
 ```
 caller        account        who invoked me; pays gas; allowance binds
-                             caller-side debits. Always real.
-self          asset key | 0  the boot asset: the identity that holds
-                             deposits, owns managed assets, and anchors
-                             asset-owned chains. ZERO for alias code: no
-                             boot asset, so the asset-custody syscalls
-                             (SYS_DEPOSIT/WITHDRAW/CREATE_ASSET_MANAGED)
-                             error; the program's funds are its account's,
-                             reached through the principal.
+                             caller-side debits. The run can change and
+                             give away the assets of the caller, but a
+                             hook with no principal cannot. Always real.
+self          asset key | 0  the boot asset: the identity that owns
+                             managed assets and anchors asset-owned
+                             chains. ZERO for alias code: no boot asset,
+                             so SYS_CREATE_ASSET_MANAGED gives
+                             CES_ERROR_DISABLED. SYS_DEPOSIT and
+                             SYS_WITHDRAW use the principal, not self.
+                             They work in alias code.
 programOwner  account | 0    the consenting principal: the account the run
-                             ACTS AS for the allowance-exempt syscalls
-                             (SYS_OWNER_TRANSFER, SYS_WITHDRAW,
-                             SYS_DEPOSIT, asset write auth) and for alias
-                             writes. ZERO = no principal: those syscalls
-                             no-op and alias writes are rejected.
+                             ACTS AS for asset and alias writes.
+                             SYS_OWNER_TRANSFER and SYS_WITHDRAW spend
+                             its credits, with no allowance. SYS_DEPOSIT
+                             pays it from the caller, within the
+                             allowance. ZERO = no principal: these three
+                             calls give CES_ERROR_ORIGIN_NOT_FOUND, and
+                             an alias write gives CES_ERROR_NOT_OWNER.
 ```
 
 Preloaded, informational copies for the program (authorization always reads
@@ -300,27 +323,26 @@ reserved at creation (`CES_ERROR_BAD_INPUT` from every create path) so the
 sentinel is unmintable.
 
 The principal is derived from CONSENT to the code, never from who invoked
-it and never from who authored it:
+it:
 
 - Inline cell code: principal = the cell's owner. Patching code into your
   own cell is consent to that exact bytecode.
-- Pointer WATCH whose trigger the hooked account owns AT FIRE TIME:
-  principal = the hooked account (owning the code is the same consent).
+- Program asset (`CES_RUN_ASSET`, a scheduled run): principal = the owner of
+  the asset, when that owner wrote the content, whoever runs it. Deploying
+  the asset is consent (the dice house pattern). An asset that another
+  account gave, sold or created for you has NO principal until you sign a
+  full `CES_UPDATE_ASSET` of it. A managed asset has none.
+- Pointer WATCH: principal = the hooked account, when it owns the trigger
+  asset AT FIRE TIME and wrote its content.
 - Pointer hook on someone else's immutable asset: NO principal. Installing
   a stranger's code grants it the ceiling, never the authority to act as
   you.
-- Program asset (CES_RUN_ASSET, a scheduled run, a pointer WATCH): principal
-  = the owner of the asset, when that owner wrote the content. An asset that
-  another account gave, sold or created for you has NO principal until you
-  sign a full `CES_UPDATE_ASSET` of it. A managed asset has none.
 - Every GATE: NO principal (purity).
-- `CES_RUN_ASSET`: principal = the boot asset's owner (pre-existing
-  semantics: deploying the asset is consent; the dice house pattern).
 - `CES_RUN_ALIAS` / `SYS_SCHEDULE_ALIAS` fires: principal = the cell's
   owner, whoever invoked it. Any caller pokes the actor; the actor acts as
   its account.
 - No cell or consenting asset in the invocation path = no principal: the
-  run can spend only its caller (allowance-bounded) and write nothing.
+  run can spend only its caller (allowance-bounded) and write no alias.
 
 Invoke kinds added for cells: `INVOKE_DIRECT_ALIAS` (3, CES_RUN_ALIAS) and
 `INVOKE_SCHEDULED_ALIAS` (4, SYS_SCHEDULE_ALIAS fire).
@@ -330,8 +352,8 @@ Invoke kinds added for cells: `INVOKE_DIRECT_ALIAS` (3, CES_RUN_ALIAS) and
 ```
 25 SYS_READ_ALIAS    io[4]=alias id, io[5]=offset, io[6]=len,
                      io[7]=dest cell ptr
-                     -> R=len, S=OK / ALIAS_NOT_FOUND (incl. out-of-bounds
-                     window) / BAD_INPUT. Public read; bills feeQuery.
+                     -> R=len, S=OK / ALIAS_NOT_FOUND / BAD_INPUT
+                     (out-of-bounds window). Public read; bills feeQuery.
 
 26 SYS_WRITE_ALIAS   io[4]=alias id, io[5]=offset, io[6]=len,
                      io[7]=src cell ptr
@@ -389,6 +411,10 @@ a scheduled asset run whose asset died. A prepaid future-time run whose
 target dies before firing burns its budget (same policy as assets: the
 reservation paid for the slot, and there is no one to run for).
 
+A restart of the server drops each run that waits, so a program that queues
+itself again each day stops there. An autoexec asset (`cesh autoexec install`)
+runs at each start of the server, and its program can queue the next run.
+
 There is deliberately NO synchronous call between programs. Trusted sync
 composition is `SYS_LOAD_CODE`/`SYS_LOAD_CODE_ALIAS` linking (callee shares
 your io, gas, undo scope, identities). Untrusted composition is
@@ -400,11 +426,11 @@ construction and stays that way.
 
 ## 8. Economics
 
-- Rent: the owner account pays `feeAlias` per day (daily maintenance;
-  default `ALIAS_BYTES x MEMORY_PRICE`, the same per-byte-day price as
-  every ledger row). Owner cannot pay, or owner account gone: the cell is
-  reclaimed and the link cleared. No per-cell balance; the account is the
-  funding source.
+- Rent: the owner account pays `feeAlias` per day (daily maintenance). It is
+  16 times `fee_account`, the ratio of the row sizes, with the discount of
+  the account rent. It has no setting of its own. Owner cannot pay, or owner
+  account gone: the cell is reclaimed and the link cleared. No per-cell
+  balance; the account is the funding source.
 - `feeAlias` again as a per-patch anti-spam day, charged to the SIGNER of a
   wire patch or the BUDGET of a VM write.
 - `feeQuery` per VM read/load; the unsigned wire read is free.
@@ -424,6 +450,11 @@ construction and stays that way.
   the program that runs with the owner as principal (allowance-exempt spend is
   unbounded by design). Grant editors on data cells freely; grant one on a
   program cell only when "this key may reprogram my agent" is the intent.
+- An editor grant on a POINTER HOOK cell lets the editor spend your gas. The
+  trigger key and the refill ceiling are content, so the editor can name a
+  program of their own and raise the ceiling. A transfer in or out then runs
+  that program as a watch, and you pay, up to your full balance. As a gate, it
+  decides which transfers you get and send.
 - `ALIAS_OP_INLINE_PROGRAM` is a public run surface with your principal:
   anyone can invoke it with arbitrary input, and the code decides what the
   principal does (exactly like deploying an asset program that calls
@@ -450,8 +481,9 @@ construction and stays that way.
 
 - Mailbox pair (untrusted duplex): A hosts cell_A with editor = B; B hosts
   cell_B with editor = A. Each side writes the other's cell and reads its
-  own. Doorbell: a minimal transfer to the reader fires their WATCH (the
-  transfer is the interrupt, and it pays its own gas via refill).
+  own. Doorbell: a small transfer to the reader, above the dust floor, fires
+  their WATCH (the transfer is the interrupt, and it pays its own gas via
+  refill).
 - Ring: N accounts, each granting editorship to its predecessor: a bounded
   queue of registers, a token ring with signed, serialized, audit-trailed
   hops.
@@ -484,14 +516,16 @@ construction and stays that way.
   bounds, grants, revocation, strangers), generator behavior, rent and
   reclaim, wire round trip and windowed reads.
 - `test_account_hooks.cpp`: pointer gates/watches end to end, set-time
-  target validation, refill ceilings, dust floor, conservation.
+  target validation, the gas that an editor of a hook spends, refill
+  ceilings, dust floor, conservation.
 - `test_alias_vm.cpp`: identity preloads, the mailbox watch write, gate
   purity (reject and accept paths), owned-pointer-watch principal, foreign
-  foreign immutable code running principal-less, editor hook-repoint
-  re-validation,
-  abort/revert of cell writes, ungranted-principal rejection, schedule
-  fire-time re-check and dead-target abort, load-code linking, budget
-  refund on load failure, aliasId discovery on both read surfaces.
+  immutable code running principal-less, editor hook-repoint re-validation,
+  abort/revert of cell writes, ungranted-principal rejection, deposit and
+  withdraw in alias code, the alias write of a program asset, out-of-bounds
+  windows, schedule fire-time re-check and dead-target abort, load-code
+  linking, budget refund on load failure, aliasId discovery on both read
+  surfaces.
 - `test_persistence.cpp`: cell + editor grant + VM-written bytes across
   snapshot/reload; generator counter survival.
 - `test_cesh_e2e.cpp`: raw write/read round trip, partial patches, quiet

@@ -289,6 +289,10 @@ reply is empty. Anyone can call another service with your program as the
 followup, so compare the key with the account of your service before you trust
 the reply.
 
+`schedule` and `schedule_alias` keep the run in the memory of the server. A
+restart drops it. A program that queues itself again each day needs an autoexec
+asset (`cesh autoexec install`), which runs at each start of the server.
+
 A `transfer` or an `owner_transfer` to a key with no account makes the
 account. The budget then also pays three days of account rent, as a
 transfer on the wire does. When the transfer starts a watch of the
@@ -322,7 +326,7 @@ owner's account, who consented by deploying the code.
 | `INVOKE_DIRECT`, `INVOKE_SCHEDULED` | const | direct `CES_RUN_ASSET` / scheduled run |
 | `INVOKE_L2_RETURN` | const | the followup run of an `l2_call` |
 | `INVOKE_XFER_IN`, `INVOKE_XFER_OUT`, `INVOKE_XFER_VM` | const | account-hook transfer events |
-| `INVOKE_SETTLE_IN`, `INVOKE_SETTLE_OUT` | const | account-hook cross-transfer events |
+| `INVOKE_SETTLE_IN`, `INVOKE_SETTLE_OUT` | const | account-hook events: an open transfer in, a cross-transfer out |
 
 ## 10a. Account hooks
 
@@ -347,6 +351,9 @@ Read `invoke_kind` to see which event fired, and the event descriptor from the
 A run that is not a hook reads `invoke_kind == INVOKE_DIRECT`. An inbound
 transfer worth less than the cost of screening it fires no hook at all (the
 dust floor). Examples: `lang/examples/hook_gate.cesl`, `hook_watch.cesl`.
+
+Some payments fire no hook, and a gate does not see each transfer. The list is
+in `docs/aliases.md`, section 4.3.
 
 `gas_left` lets a program bail out gracefully (`require(gas_left >
 50000);`) before a hard out-of-gas abort. `arg1`/`arg3` expose

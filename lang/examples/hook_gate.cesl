@@ -16,7 +16,8 @@
 // Deploy: compile, create an IMMUTABLE asset with the bytecode, then point
 // your account's alias at it as a GATE (op = ALIAS_OP_HOOK_GATE, content =
 // the asset key). Gates run on the free grant only (no refill), so keep them
-// cheap. Amounts below the dust floor never fire a hook at all.
+// cheap. Amounts below the dust floor never fire a hook at all, and an open
+// transfer (cesh transfer --open) goes past a gate.
 
 if (invoke_kind == INVOKE_XFER_IN) {
   require(input[4] >= PRICE_UNIT);   // at least 1.0 credit, else reject

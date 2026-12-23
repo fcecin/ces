@@ -8,6 +8,10 @@ An alias is a cell of 1024 bytes that belongs to an account. The server gives
 it a number. The owner pays its rent. The owner can grant one editor, who can
 change the content.
 
+Grant an editor only on an alias that holds data. On an alias with a hook or a
+program, the content decides what runs and how much gas it can take. An editor
+there can spend the credits of the owner.
+
 | Command | What it does |
 | --- | --- |
 | `cesh alias write ...` | Write bytes into the alias (signed) |

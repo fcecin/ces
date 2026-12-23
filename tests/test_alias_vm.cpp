@@ -401,6 +401,79 @@ BOOST_FIXTURE_TEST_CASE(VmWriteUngrantedCellRejected, CesFixture) {
   BOOST_CHECK_EQUAL(window[0], static_cast<uint8_t>('m'));   // untouched
 }
 
+// SYS_DEPOSIT and SYS_WITHDRAW work in alias code. The other side is the owner of
+// the cell. A managed asset needs a boot asset, so alias code cannot make one.
+BOOST_FIXTURE_TEST_CASE(AliasCodeDepositsAndWithdraws, CesFixture) {
+  KeyPair owner;
+  const minx::Hash ownerKey = owner.getPublicKeyAsHash();
+  server->_brr(ownerKey, 1'000'000'000);
+  server->_drainLogic();
+
+  VmProgram p;
+  p.sysDeposit({.amount = Imm(7'000)});
+  p.sysWithdraw({.amount = Imm(5'000)});
+  p.hostv(SYS_CREATE_ASSET_MANAGED,
+          {Imm(CESVM_IO_CALLER_KEY), Imm(CESVM_IO_OUTPUT), Imm(1)});
+  p.mov(Imm(CESVM_IO_OUTPUT), Imm(CESVM_CELL_S), Imm(1));
+  p.set(Imm(CESVM_IO_OUTPUT_LEN), Imm(1));
+  p.term();
+  const uint32_t id = patchOwn(*server, owner, ALIAS_OFF_OP,
+                               opBytes(ALIAS_OP_INLINE_PROGRAM, p.buildBytes()));
+
+  const int64_t before = server->_balanceOf(ownerKey);
+  uint64_t vmError = 0, budgetUsed = 0;
+  ces::Bytes output;
+  CES_REQUIRE_OK(client->runAlias(id, 1'000'000'000, {}, vmError, budgetUsed,
+                                  output));
+  server->_drainLogic();
+  BOOST_CHECK_EQUAL(server->_balanceOf(ownerKey), before + 2'000);
+  BOOST_REQUIRE_EQUAL(output.size(), 1u);
+  BOOST_CHECK_EQUAL(output[0], static_cast<uint8_t>(CES_ERROR_DISABLED));
+}
+
+// A program asset acts for its owner, whoever runs it, so it can write the alias
+// of the owner. A read past the end of a cell is BAD_INPUT, and a dead id is
+// ALIAS_NOT_FOUND.
+BOOST_FIXTURE_TEST_CASE(AProgramAssetWritesTheAliasOfItsOwner, CesFixture) {
+  KeyPair owner;
+  const minx::Hash ownerKey = owner.getPublicKeyAsHash();
+  server->_brr(ownerKey, 1'000'000'000);
+  server->_drainLogic();
+  const uint32_t id = patchOwn(*server, owner, ALIAS_OFF_CONTENT, str("a"));
+
+  VmProgram p;
+  p.set(Imm(20), Imm('Z'));
+  p.sysWriteAlias({.aliasId = Imm(id),
+                   .offset = Imm(ALIAS_OFF_CONTENT),
+                   .len = Imm(1),
+                   .srcPtr = Imm(20)});
+  p.hostv(SYS_READ_ALIAS, {Imm(id), Imm(ALIAS_VALUE_BYTES), Imm(1), Imm(21)});
+  p.mov(Imm(CESVM_IO_OUTPUT), Imm(CESVM_CELL_S), Imm(1));
+  p.hostv(SYS_READ_ALIAS, {Imm(999999), Imm(0), Imm(1), Imm(21)});
+  p.mov(Imm(CESVM_IO_OUTPUT + 1), Imm(CESVM_CELL_S), Imm(1));
+  p.set(Imm(CESVM_IO_OUTPUT_LEN), Imm(16));
+  p.term();
+  minx::Hash program;
+  program.fill(0x79);
+  CES_REQUIRE_OK(server->createAsset(ownerKey, Account::getMapKey(ownerKey),
+                                     program, p.buildBootBlock(), /*days=*/5, 0));
+  server->_drainLogic();
+
+  uint64_t vmError = 0, budgetUsed = 0;
+  ces::Bytes output;
+  CES_REQUIRE_OK(client->runAsset(program, 1'000'000'000, {}, vmError, budgetUsed,
+                                  output));
+  BOOST_REQUIRE_EQUAL(output.size(), 16u);
+  BOOST_CHECK_EQUAL(output[0], static_cast<uint8_t>(CES_ERROR_BAD_INPUT));
+  BOOST_CHECK_EQUAL(output[8], static_cast<uint8_t>(CES_ERROR_ALIAS_NOT_FOUND));
+
+  ces::Bytes window;
+  bool found = false;
+  CES_REQUIRE_OK(client->readAlias(id, ALIAS_OFF_CONTENT, 1, window, found));
+  BOOST_REQUIRE(found);
+  BOOST_CHECK_EQUAL(window[0], static_cast<uint8_t>('Z'));
+}
+
 // An inline GATE that cleanly TERMs accepts: pins inline code extraction on
 // the gate path (including the zero-padded tail) and the accept verdict.
 BOOST_FIXTURE_TEST_CASE(InlineGateAcceptsTransfer, CesFixture) {

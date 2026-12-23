@@ -106,7 +106,7 @@ cesweb/             L3 HTTP/WebSocket gateway (Node) serving the files and
 
 ## Data model: the ledger tables
 
-CES has four ledger tables: Account, Asset, Alias, and KeyName. Files, programs, schedules, namespaces, autoexec, and the market all compose out of the first three; no separate file/program/namespace tables.
+CES has four ledger tables: Account, Asset, Alias, and KeyName. Files, programs, namespaces, autoexec, and the market all compose out of the first three; no separate file/program/namespace tables. Scheduled runs are in memory only.
 
 Account (map key = first 8 bytes of the raw pubkey, not a hash of it; a key-tail disambiguates prefix collisions):
 - `balance` is sign-overloaded: positive = ordinary account, negative = unsettled payment account.
@@ -121,12 +121,12 @@ Asset (map key = full 32-byte hash):
 - `price` non-zero means any signer can `CES_BUY_ASSET` for that amount.
 - `content` is ~210 bytes of arbitrary user bytes.
 
-The asset is the generative primitive. Files are chains of assets; VM programs are assets (`CES_RUN_ASSET`); autoexec and scheduled runs are key-patterns on assets; `/f/<name>` namespaces are gated SOLELY by who owns the name in `key_names` (one source of truth; no asset gate).
+The asset is the generative primitive. Files are chains of assets; VM programs are assets (`CES_RUN_ASSET`); autoexec is a key-pattern on assets; `/f/<name>` namespaces are gated SOLELY by who owns the name in `key_names` (one source of truth; no asset gate).
 
 Alias (map key = server-allocated uint32, never reused; full reference: docs/aliases.md):
 - a 1024-byte account-bound memory cell: owner(8) | editor(8) | op(2) | content(1002), patch-written (`CES_SET_ALIAS` offset+bytes; owner floor 8, editor floor 18), window-read (`CES_QUERY_ALIAS`), rent paid by the owner account.
 - `editor` is a single granted co-writer (content only): the shared-memory/mailbox primitive. One writer per trust domain; untrusted duplex = a pair of cells.
-- executable: account hooks (pointer or inline GATE/WATCH fired by transfers) and `ALIAS_OP_INLINE_PROGRAM` cells run via `CES_RUN_ALIAS`/`SYS_SCHEDULE_ALIAS`. VM runs carry three identities: caller (pays gas, allowance-bounded), self (the boot asset; 0 = alias program, asset-custody syscalls disabled), programOwner (the consenting principal: the account the run ACTS AS for alias writes and the allowance-exempt syscalls; derived from the cell or asset that carries the code, never from the invoker; 0 = none, also for an asset whose content its owner did not write: `Asset::principal`). Alias syscalls: SYS_READ/WRITE_ALIAS, SYS_LOAD_CODE_ALIAS, SYS_SCHEDULE_ALIAS.
+- executable: account hooks (pointer or inline GATE/WATCH fired by transfers) and `ALIAS_OP_INLINE_PROGRAM` cells run via `CES_RUN_ALIAS`/`SYS_SCHEDULE_ALIAS`. VM runs carry three identities: caller (pays gas, allowance-bounded), self (the boot asset; 0 = alias program, `SYS_CREATE_ASSET_MANAGED` disabled), programOwner (the consenting principal: the account the run ACTS AS for alias writes and the allowance-exempt syscalls; derived from the cell or asset that carries the code, never from the invoker; 0 = none, also for an asset whose content its owner did not write: `Asset::principal`). Alias syscalls: SYS_READ/WRITE_ALIAS, SYS_LOAD_CODE_ALIAS, SYS_SCHEDULE_ALIAS.
 
 KeyName (map key = full 32-byte pubkey; `keyname.h`/`keynames.h`, table `keyNames_`):
 - a 32-byte name cell keyed BY the pubkey: "the key IS the owner", no owner field. To register/update/delete (`CES_REGISTER_KEYNAME`/`CES_CLEAR_KEYNAME`), the signer must BE that key (crypto-enforced, no impersonation). Free unsigned queries: `CES_QUERY_KEYNAME` (key->name) and `CES_QUERY_KEYNAME_BY_NAME` (name->key). `CES_SIGNED_QUERY_KEYNAME_BY_NAME` is the second one for a query fee, with a signed answer that repeats a random number of the request. A payment to a name must use it (`NameQuery::Signed`), because a party on the path can change a free answer.
@@ -171,9 +171,9 @@ Toolchain (`include/ces/lang/`, CLI `cesc`): `casm` is the 1:1 textual assembler
 
 Bundler (`lang/bundle.h`, `cesc --bundle <dir> [--salt s]`): packages a program larger than one boot block into deployable assets. The body is compiled with codeBase 210 (VmProgram label relocation; byte length is base-independent) and split into 210-byte chunk assets that SYS_LOAD_CODE reassembles contiguously at 210, 420, ...; instructions may straddle chunk boundaries and all jump targets are link-time constants. Chunk keys live in a chain of key-table assets (5 chunk keys + next-table key each), so one root key in the boot loader covers the full 8 KB. Keys are deterministic (sha256 of tag+salt+index+body); deploy chunks and tables at their listed keys, boot last (`cesh asset deploy-bundle <name> <dir> --days N` does all of it; existing content-keyed blocks are reused). Each run pays feeQuery per table read and chunk load.
 
-Cron / `SYS_SCHEDULE`: enqueues a one-shot VM run at absolute wall time; missed deadlines fire ASAP. Recurrence is a scheduled VM re-calling `SYS_SCHEDULE`. Schedule state persisted as ledger entries.
+Cron / `SYS_SCHEDULE`: enqueues a one-shot VM run at absolute wall time; missed deadlines fire ASAP. Recurrence is a scheduled VM re-calling `SYS_SCHEDULE`. The schedule is in memory only: a restart drops each waiting run, and an autoexec asset can start the recurrence again.
 
-Autoexec (`autoexec.h`): boot-time hook. Asset key pattern `[8 zero][8 AUTOEXEC_KEY_MAGIC BE][8 account_prefix][8 random]`; content is a signed `CesRunAsset`. Server scans on boot and runs each via `scheduleRun` at `now`. The content is public, so `buildAutoexecContent` signs a time of the day before, which the main port refuses.
+Autoexec (`autoexec.h`): boot-time hook. Asset key pattern `[8 zero][8 AUTOEXEC_KEY_MAGIC BE][8 account_prefix][8 random]`; content is a signed `CesRunAsset`. Server scans on boot and runs each at once (`runAutoexec`), with no place in the schedule. The content is public, so `buildAutoexecContent` signs a time of the day before, which the main port refuses.
 
 ## L1 RAM filestore: in-asset file chain (`ramfilestore.h`)
 

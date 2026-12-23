@@ -73,11 +73,12 @@
  *   io[755]        = start time (microseconds since epoch)
  *   io[756..759]   = caller public key (32 bytes)
  *   io[760..763]   = self asset key (32 bytes; all-zero = alias program:
- *                    no boot asset, asset-custody syscalls disabled)
+ *                    no boot asset, SYS_CREATE_ASSET_MANAGED disabled)
  *   io[892..1019]  = input data (up to 1024 bytes)
  *   io[1023]       = programOwner account prefix (8 bytes; all-zero = no
- *                    principal: allowance-exempt syscalls no-op, alias
- *                    writes rejected)
+ *                    principal: SYS_DEPOSIT, SYS_WITHDRAW and
+ *                    SYS_OWNER_TRANSFER give ORIGIN_NOT_FOUND, alias
+ *                    writes give NOT_OWNER)
  *
  * Program-writable io locations:
  *   io[753]        = output length (bytes, set by program)
@@ -241,6 +242,7 @@ enum CesVMSyscall : uint64_t {
   SYS_LOAD_CODE            = 13,
   SYS_CREATE_ASSET         = 14,
   SYS_SEND_CLIENT          = 15,
+  // A run for later. It is in memory only, so a restart of the server drops it.
   SYS_SCHEDULE             = 16,
   SYS_CREATE_ASSET_MANAGED = 17, // caller pays, boot asset owns
   // SYS_RPC — MINX/RUDP stream call to an external service.
@@ -334,18 +336,18 @@ enum CesVMSyscall : uint64_t {
   // SYS_READ_ALIAS — public windowed read of an alias's value image
   // (owner|editor|op|content; see alias.h layout constants). io[4]=alias id,
   // io[5]=offset, io[6]=len, io[7]=dest cell ptr. R=len, S=ok /
-  // ALIAS_NOT_FOUND (also for an out-of-bounds window) / BAD_INPUT.
+  // ALIAS_NOT_FOUND / BAD_INPUT (an out-of-bounds window).
   // Bills feeQuery.
   SYS_READ_ALIAS      = 25,
   // SYS_WRITE_ALIAS — patch bytes into an alias's value image, acting as the
   // run's programOwner principal (the owner of the cell or asset that
   // carries this code, when that owner consented to it; see docs/aliases.md
-  // section 5). Same
+  // section 5). A program asset acts as its owner, whoever runs it. Same
   // floors as the wire op: owner from ALIAS_PATCH_MIN_OWNER, editor from
   // ALIAS_PATCH_MIN_EDITOR. A principal-less run (empty programOwner: any
-  // gate, a foreign-code hook, bare CES_RUN_ASSET) always gets NOT_OWNER —
-  // no consenting principal, no write authority; the same emptiness keeps
-  // gates pure. io[4]=alias id,
+  // gate, a foreign-code hook, an asset that its owner did not write) always
+  // gets NOT_OWNER: no consenting principal, no write authority; the same
+  // emptiness keeps gates pure. io[4]=alias id,
   // io[5]=offset, io[6]=len, io[7]=src cell ptr. S=error_code. Bills
   // feeAlias (one upfront day, wire parity). Undo-log atomic.
   SYS_WRITE_ALIAS     = 26,
@@ -411,20 +413,21 @@ enum CesVMInvoke : uint64_t {
   // Account-hook subrange.
   INVOKE_HOOK_XFER_IN  = 16,  // a local transfer credited this account.
   INVOKE_HOOK_XFER_OUT = 17,  // this account sent a local transfer.
-  INVOKE_HOOK_XFER_VM  = 18,  // a program's SYS_TRANSFER credited this account
-                              // (deferred, never nested).
+  INVOKE_HOOK_XFER_VM  = 18,  // a program's SYS_TRANSFER or SYS_OWNER_TRANSFER
+                              // credited this account (deferred, never nested).
 
   // Reserved: real events, not yet wired. See the design doc.
   INVOKE_HOOK_MINT      = 32, // PoW mint credited this account.
   INVOKE_HOOK_ASSET_BUY = 33, // CES_BUY_ASSET paid this account (asset owner).
-  // Cross-transfer settlement events, for complete transaction histories.
+  // Cross-transfer settlement events, for the history of an account.
+  // docs/aliases.md section 4.3 has the payments that no event reports.
   // Both WATCH-ONLY: a landed cross already committed on the origin so it
   // cannot be gated (SETTLE_IN), and outbound gating is a porous soft
-  // guardrail not worth the settlement path (SETTLE_OUT). Fire points are on
-  // the settlement path (the dest credit / the crossTransfer origin debit),
-  // NOT the exempt transfer(Open) path.
-  INVOKE_HOOK_SETTLE_IN  = 34, // a cross transfer landed on this account.
-  INVOKE_HOOK_SETTLE_OUT = 35, // this account sent a cross transfer.
+  // guardrail not worth the settlement path (SETTLE_OUT).
+  INVOKE_HOOK_SETTLE_IN  = 34, // an open transfer landed on this account (a
+                               // cross transfer, or one of this server).
+  INVOKE_HOOK_SETTLE_OUT = 35, // this account sent a cross transfer (not with
+                               // SYS_CROSS_TRANSFER of a program).
 };
 
 // Opcode numbers (one byte each). Exposed here as the single source of
@@ -953,8 +956,8 @@ public:
   //
   // A future caller that runs bytecode the named account did NOT consent
   // to (e.g. an account-attached hook pointing at a stranger's program)
-  // MUST leave this empty; a zero prefix finds no account, so every
-  // allowance-exempt syscall no-ops and the run can only spend the
+  // MUST leave this empty; a zero prefix finds no account, so each
+  // call that spends or pays it fails and the run can only spend the
   // caller via the allowance-bounded path.
   HashPrefix programOwner{};
   ces::Bytes input;

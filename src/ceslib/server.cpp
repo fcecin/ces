@@ -1014,11 +1014,11 @@ public:
   // Patch an alias's value image as the programOwner principal. Same rules
   // as the wire CES_SET_ALIAS minus create-on-first-use (a VM run cannot
   // mint cells; it patches cells that exist). A principal-less run (empty
-  // programOwner: every gate, foreign-code hooks, bare CES_RUN_ASSET) gets
-  // NOT_OWNER — no consenting principal means no write authority, and the
-  // same emptiness keeps gates pure. Undo-log tracked; the wire path's
-  // hook-target validation runs against the resulting image with the
-  // principal as setter.
+  // programOwner: every gate, foreign-code hooks, an asset that its owner did
+  // not write) gets NOT_OWNER: no consenting principal means no write
+  // authority, and the same emptiness keeps gates pure. Undo-log tracked; the
+  // wire path's hook-target validation runs against the resulting image with
+  // the principal as setter.
   uint8_t writeAlias(uint32_t id, uint32_t offset, const uint8_t* src,
                      uint32_t len) override {
     if (programOwnerPrefix_ == HashPrefix{}) return CES_ERROR_NOT_OWNER;
@@ -3532,10 +3532,9 @@ uint8_t CesServer::setAlias(const minx::Hash& originKey, uint32_t aliasId,
   // Hook sidecars point at a trigger program that runs with unbounded gas
   // headroom relative to the account's own money; if the target could change
   // after this check, a stranger could swap in draining bytecode. Require the
-  // trigger asset to be IMMUTABLE or owned by the setter, so the code the
-  // account committed to can never change under it. Checked on every patch
-  // that leaves a hook op in place (the setter here is the signer, owner or
-  // editor).
+  // trigger asset to be IMMUTABLE or owned by the setter. Checked on every
+  // patch that leaves a hook op in place. The setter is the signer, so an
+  // editor can name a program of their own (docs/aliases.md section 9).
   if (aliasOpIsHook(next.getOp())) {
     minx::Hash triggerKey{};
     std::memcpy(triggerKey.data(), next.getContent().data(), KEY_SIZE);

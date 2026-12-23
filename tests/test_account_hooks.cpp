@@ -292,6 +292,34 @@ BOOST_AUTO_TEST_CASE(SetTimeRejectsForeignMutableTarget) {
   BOOST_CHECK_EQUAL(arc, static_cast<int>(CES_ERROR_HOOK_TARGET));
 }
 
+// The trigger key and the refill ceiling are content. So the editor of a hook can
+// name a program of their own, and the account pays its gas (docs/aliases.md,
+// section 9).
+BOOST_AUTO_TEST_CASE(AnEditorOfAHookSpendsTheGasOfTheAccount) {
+  installGate(gateAccept(), ALIAS_OP_HOOK_WATCH);   // it ends at once, with no refill
+  const minx::Hash editor = send.getPublicKeyAsHash();
+  const HashPrefix editorPfx = Account::getMapKey(editor);
+  uint32_t id = 0;
+  CES_REQUIRE_OK(server->setAlias(recv.getPublicKeyAsHash(), 0, ALIAS_OFF_EDITOR,
+                                  ces::Bytes(editorPfx.begin(), editorPfx.end()), 0, id));
+
+  minx::Hash program;
+  program.fill(0x63);
+  CES_REQUIRE_OK(server->createAsset(
+    editor, editorPfx, program,
+    burnHook(/*iters=*/2000, /*refillReq=*/10'000'000, /*crash=*/false), /*days=*/2, 0));
+  ces::Bytes patch(program.begin(), program.end());
+  patch.resize(KEY_SIZE + sizeof(uint64_t));
+  ces::Buffer::pokeLE<uint64_t>(patch.data() + KEY_SIZE, 20'000'000);
+  uint32_t patched = 0;
+  CES_REQUIRE_OK(server->setAlias(editor, id, ALIAS_OFF_CONTENT, patch, 0, patched));
+  server->_drainLogic();
+
+  const int64_t before = bal(recv);
+  BOOST_REQUIRE_EQUAL(sendToRecv(kAbove), static_cast<int>(CES_OK));
+  BOOST_CHECK_LT(bal(recv), before + static_cast<int64_t>(kAbove) - 100'000);
+}
+
 // A WATCH runs after the credit and never blocks delivery: even a trigger that
 // aborts leaves the deposit standing (fail-open).
 BOOST_AUTO_TEST_CASE(WatchNeverBlocksDelivery) {
