@@ -28,6 +28,8 @@
 #include <boost/test/unit_test.hpp>
 
 #include <atomic>
+#include <cstdio>
+#include <fstream>
 #include <future>
 #include <chrono>
 #include <mutex>
@@ -48,7 +50,7 @@ struct ScriptBackend : ThinkBackend {
   ThinkOutcome::Billing billing = ThinkOutcome::kUsage;
   uint8_t status = CES_OK;
   bool block = false;              // wait for `stop` or `release`
-  int gapMs = 0;                   // silence after the first piece
+  bool pause = false;              // the same after the first piece
   bool throwOdd = false;           // throw a value that is no std::exception
   uint64_t outBytes = 0;           // ThinkOutcome::outBytes to report
   std::atomic<bool> release{false};
@@ -78,9 +80,11 @@ struct ScriptBackend : ThinkBackend {
     if (throwOdd) throw 42;
     ThinkOutcome o;
     o.outBytes = outBytes;
+    const auto wait = [&] {
+      waitUntil([&] { return stop.load() || release.load(); });
+    };
     if (block) {
-      while (!stop.load() && !release.load())
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      wait();
       if (stop.load()) {
         o.status = CES_ERROR_INTERNAL;
         o.billing = ThinkOutcome::kNone;
@@ -93,12 +97,7 @@ struct ScriptBackend : ThinkBackend {
         o.billing = ThinkOutcome::kEstimate;
         return o;
       }
-      if (i == 0 && gapMs > 0) {
-        auto end = std::chrono::steady_clock::now() +
-                   std::chrono::milliseconds(gapMs);
-        while (!stop.load() && std::chrono::steady_clock::now() < end)
-          std::this_thread::sleep_for(std::chrono::milliseconds(5));
-      }
+      if (i == 0 && pause) wait();
     }
     o.status = status;
     o.billing = billing;
@@ -894,18 +893,20 @@ BOOST_AUTO_TEST_CASE(Think_StopWithCallInFlight) {
 // A timed-out driveStreamVerb closes its channel immediately (HS_CLOSE) so
 // the server stops metering/billing instead of waiting for idle GC.
 BOOST_AUTO_TEST_CASE(Think_TimeoutClosesStream) {
-  backend->block = true;
+  backend->pause = true;
   CesPlexClient plex;
   plex.setServerPubkey(server->_serverKeyPair().getPublicKeyAsHash());
   CES_REQUIRE_OK(plex.connect("localhost", rpcPort, "/ces/think/1", ownerKey));
-  plex.channel()->setDeadline(
-      std::chrono::steady_clock::now() + std::chrono::milliseconds(300));
   CesThinkClient tc;
   tc.attach(*plex.channel());
   std::string reply;
   uint64_t charged = 0;
-  const uint8_t rc = tc.think("slow", nullptr, reply, charged);
+  // The time is over when the first piece is there, and the others wait.
+  const uint8_t rc = tc.think("slow", [&](std::string_view) {
+    plex.channel()->setDeadline(std::chrono::steady_clock::now());
+  }, reply, charged);
   BOOST_CHECK_EQUAL(rc, CES_ERROR_TIMEOUT);
+  BOOST_CHECK_EQUAL(reply, "Hel");
 
   // Even while plex is still alive (not disconnected yet), the server saw
   // HS_CLOSE and removed the channel from the meter.
@@ -1063,15 +1064,24 @@ BOOST_FIXTURE_TEST_SUITE(ThinkShortIdleTests, ThinkShortIdleFixture)
 // A gap between pieces that is longer than the channel idle time does not
 // drop the channel: the server sends keepalive frames while the call runs.
 BOOST_AUTO_TEST_CASE(Think_LongGapKeepsTheChannel) {
-  backend->gapMs = 2500;
-  CesThinkClient tc;
+  backend->pause = true;
+  CesThinkClient tc, quiet;
   open(tc);
   std::string reply;
   uint64_t charged = 0;
   std::vector<std::string> got;
-  CES_REQUIRE_OK(tc.think("hi",
-                          [&](std::string_view t) { got.emplace_back(t); },
-                          reply, charged));
+  auto call = std::async(std::launch::async, [&] {
+    return tc.think("hi", [&](std::string_view t) { got.emplace_back(t); },
+                    reply, charged);
+  });
+  BOOST_REQUIRE(waitUntil([&] { return backend->entered.load(); }));
+  // The server drops a quiet channel that came later, so the gap is long enough.
+  open(quiet);
+  const auto channels = [&] { return server->_channelMeter()->snapshot().size(); };
+  BOOST_REQUIRE_EQUAL(channels(), 2u);
+  BOOST_REQUIRE(waitUntil([&] { return channels() < 2; }));
+  backend->release = true;
+  CES_REQUIRE_OK(call.get());
   BOOST_CHECK_EQUAL(reply, "Hello, world.");
   BOOST_CHECK_EQUAL(got.size(), 3u);   // keepalives are not pieces
   BOOST_CHECK_EQUAL(charged, thinkCost(fees(), backend->usage));
@@ -1174,16 +1184,15 @@ BOOST_AUTO_TEST_SUITE_END()
 
 namespace {
 
-// Accepts connections on loopback. For each one it reads one request, counts
-// it, and sends a 200 event-stream reply as chunks, one per entry of
-// `parts`, with `gapMs` between them.
+// Accepts connections on loopback, one after the other. For each one it reads
+// one request, counts it, and sends a 200 event-stream reply as chunks, one
+// per entry of `parts`.
 struct FakeChatServer {
   boost::asio::io_context ioc;
   boost::asio::ip::tcp::acceptor acc{
       ioc, boost::asio::ip::tcp::endpoint(
                boost::asio::ip::address_v4::loopback(), 0)};
   std::vector<std::string> parts;
-  int gapMs = 0;
   std::function<void(size_t)> beforePart;   // runs before part i goes out
   bool cutEnd = false;   // close with no last chunk, as a broken connection
   std::atomic<int> requests{0};
@@ -1233,8 +1242,6 @@ struct FakeChatServer {
       for (size_t i = 0; i < parts.size(); ++i) {
         const std::string& p = parts[i];
         if (beforePart) beforePart(i);
-        if (gapMs > 0)
-          std::this_thread::sleep_for(std::chrono::milliseconds(gapMs));
         char hex[16];
         std::snprintf(hex, sizeof(hex), "%zx\r\n", p.size());
         std::string chunk = hex + p + "\r\n";
@@ -1337,18 +1344,21 @@ BOOST_AUTO_TEST_CASE(Https_NoDoneIsNotSuccess) {
 // When the reader stops taking text (its client left), the backend still
 // reads to the usage report, so the call is billed by usage.
 BOOST_AUTO_TEST_CASE(Https_ClosedSinkStillReadsUsage) {
+  std::atomic<int> n{0};
   FakeChatServer srv;
   srv.parts = sseEvents(kSse);
-  srv.gapMs = 20;
+  // The usage report goes out after the reader stopped.
+  srv.beforePart = [&](size_t i) {
+    if (i + 2 == srv.parts.size()) waitUntil([&] { return n.load() > 0; });
+  };
   srv.start();
   auto b = makeBackend(srv);
   std::atomic<bool> stop{false};
-  int n = 0;
   ThinkOutcome o = b.run({"hi"}, 10, stop, [&](std::string_view) {
     ++n;
     return false;
   });
-  BOOST_CHECK_EQUAL(n, 1);
+  BOOST_CHECK_EQUAL(n.load(), 1);
   BOOST_CHECK_NE(o.status, CES_OK);
   BOOST_CHECK_EQUAL(o.billing, ThinkOutcome::kUsage);
   BOOST_CHECK_EQUAL(o.usage.promptTokens, 36u);
@@ -1365,27 +1375,36 @@ BOOST_AUTO_TEST_CASE(Https_StopBeforeStartSendsNothing) {
                          [](std::string_view) { return true; });
   BOOST_CHECK_NE(o.status, CES_OK);
   BOOST_CHECK_EQUAL(o.billing, ThinkOutcome::kNone);
-  std::this_thread::sleep_for(std::chrono::milliseconds(200));
-  BOOST_CHECK_EQUAL(srv.requests.load(), 0);
+  // The server takes one connection after the other, so the request of a second
+  // call comes after all that the first one sent.
+  stop = false;
+  CES_CHECK_OK(b.run({"hi"}, 10, stop, [](std::string_view) { return true; }).status);
+  BOOST_CHECK_EQUAL(srv.requests.load(), 1);
 }
 
-// A stop while the reply streams ends the call soon, with no use of the
-// finished stream.
+// A stop while the call waits for the rest of the reply ends it soon. The server
+// sends the rest only after the call, or after 10 s.
 BOOST_AUTO_TEST_CASE(Https_StopWhileStreaming) {
+  std::atomic<bool> stop{false}, got{false}, ended{false};
   FakeChatServer srv;
   srv.parts = sseEvents(kSse);
-  srv.gapMs = 300;
+  srv.beforePart = [&](size_t i) {
+    if (i + 2 != srv.parts.size()) return;
+    waitUntil([&] { return got.load(); });
+    stop = true;
+    waitUntil([&] { return ended.load(); }, std::chrono::seconds(10));
+  };
   srv.start();
   auto b = makeBackend(srv);
-  std::atomic<bool> stop{false};
   const auto t0 = std::chrono::steady_clock::now();
   ThinkOutcome o = b.run({"hi"}, 10, stop, [&](std::string_view) {
-    stop = true;
+    got = true;
     return true;
   });
   const auto took = std::chrono::steady_clock::now() - t0;
+  ended = true;
   BOOST_CHECK_NE(o.status, CES_OK);
-  BOOST_CHECK(took < std::chrono::seconds(3));
+  BOOST_CHECK(took < std::chrono::seconds(5));
 }
 
 // A piece of the reply reaches the reader when it comes. The server holds its
@@ -1433,31 +1452,40 @@ BOOST_AUTO_TEST_CASE(Https_ABrokenStreamCountsItsReasoning) {
 // An API with a queue answers 200 at once and sends comments until the model
 // starts. A call that ends before the first chunk is no work.
 BOOST_AUTO_TEST_CASE(Https_AQueueIsNoWork) {
-  auto run = [](std::vector<std::string> parts, int gapMs, int timeoutSecs) {
+  // With `hold`, the API sends its first part, and the others after the call.
+  auto run = [](std::vector<std::string> parts, bool hold,
+                std::chrono::milliseconds timeout) {
+    std::atomic<bool> ended{false};
     FakeChatServer srv;
     srv.parts = std::move(parts);
-    srv.gapMs = gapMs;
+    if (hold) {
+      srv.beforePart = [&](size_t i) {
+        if (i > 0) waitUntil([&] { return ended.load(); });
+      };
+    }
     srv.start();
     ThinkHttpsConfig c;
     c.baseUrl = srv.url();
     c.model = "m";
-    c.timeout = std::chrono::seconds(timeoutSecs);
+    c.timeout = timeout;
     ThinkHttpsBackend b(c);
     std::atomic<bool> stop{false};
-    return b.run({"hi"}, 10, stop, [](std::string_view) { return true; });
+    ThinkOutcome o = b.run({"hi"}, 10, stop, [](std::string_view) { return true; });
+    ended = true;
+    return o;
   };
   const std::string wait = ": keep-alive\n\n";
 
   // The API closes the stream, or the time is over, while the call waits.
-  ThinkOutcome o = run({wait, wait}, 0, 20);
+  ThinkOutcome o = run({wait, wait}, false, std::chrono::seconds(20));
   BOOST_CHECK_NE(o.status, CES_OK);
   BOOST_CHECK_EQUAL(o.billing, ThinkOutcome::kNone);
-  o = run(std::vector<std::string>(10, wait), 200, 1);
+  o = run({wait, wait}, true, std::chrono::milliseconds(100));
   BOOST_CHECK_EQUAL(o.status, CES_ERROR_TIMEOUT);
   BOOST_CHECK_EQUAL(o.billing, ThinkOutcome::kNone);
 
   // The first chunk of a reply is work.
-  o = run({wait, sseEvents(kSse)[0]}, 0, 20);
+  o = run({wait, sseEvents(kSse)[0]}, false, std::chrono::seconds(20));
   BOOST_CHECK_NE(o.status, CES_OK);
   BOOST_CHECK_EQUAL(o.billing, ThinkOutcome::kEstimate);
 }
@@ -1498,8 +1526,20 @@ BOOST_AUTO_TEST_CASE(Https_StopEndsAConnectWithTwoAddresses) {
   c.timeout = std::chrono::seconds(15);
   ThinkHttpsBackend b(c);
   std::atomic<bool> stop{false};
+  // A connection to that port that waits for its answer, in the table of Linux.
+  char synSent[16];
+  std::snprintf(synSent, sizeof(synSent), ":%04X 02 ",
+                static_cast<unsigned>(a4.local_endpoint().port()));
+  const auto connecting = [&] {
+    for (const char* table : {"/proc/net/tcp", "/proc/net/tcp6"}) {
+      std::ifstream f(table);
+      for (std::string l; std::getline(f, l);)
+        if (l.find(synSent) != std::string::npos) return true;
+    }
+    return false;
+  };
   std::thread stopper([&] {
-    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    waitUntil(connecting, std::chrono::seconds(5));
     stop = true;
   });
   const auto t0 = std::chrono::steady_clock::now();

@@ -1632,6 +1632,9 @@ AuditDslRunResult AuditHandler::runScript(const minx::Hash& payer,
     AuditCapabilities capabilities() const override { return h_.capabilities(); }
     AuditRates rates() const override { return h_.rates(); }
     AuditLimits limits() const override { return h_.limits(); }
+    std::chrono::steady_clock::time_point now() const override {
+      return AuditDslHost::now() + std::chrono::milliseconds(h_.testClockMs_.load());
+    }
     int64_t callerBalance() override {
       return h_.server_->auditBalanceSync(payer_);
     }

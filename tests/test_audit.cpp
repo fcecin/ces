@@ -2090,14 +2090,13 @@ BOOST_AUTO_TEST_CASE(Hardening_R3_C2_ShiftRemovedAndZeroedFileXorBlocked) {
 BOOST_AUTO_TEST_CASE(Hardening_R3_H3_H4_DeinterleaveSliceCapAndLlmDeadlinePause) {
   AuditFixture fx([](CesConfig& cfg) {
     cfg.audit.maxSlices = 3;
-    cfg.audit.timeoutMs = 100;
   });
 
   fx.server->auditHandler()->_testSetLlmFn(
-      [](const AuditLlmRequest&) -> AuditLlmResult {
-        // Sleep longer than audit.timeoutMs (100ms) to verify Lua script
-        // deadline pauses during remote LLM inference.
-        std::this_thread::sleep_for(std::chrono::milliseconds(160));
+      [&](const AuditLlmRequest&) -> AuditLlmResult {
+        // The answer takes longer than audit.timeoutMs. The deadline of the
+        // Lua script pauses during remote LLM inference.
+        fx.server->auditHandler()->_testAdvanceClock(std::chrono::minutes(1));
         AuditLlmResult r;
         r.ok = true;
         r.score = 10;
@@ -2597,9 +2596,7 @@ BOOST_AUTO_TEST_CASE(Hardening_R5_L1_QueueFullDoesNotBurnFeeQuery) {
   fx.server->auditHandler()->_testSetLlmFn(
       [&](const AuditLlmRequest&) -> AuditLlmResult {
         entered.store(true);
-        while (!release.load()) {
-          std::this_thread::sleep_for(std::chrono::milliseconds(5));
-        }
+        waitUntil([&] { return release.load(); });
         AuditLlmResult r;
         r.ok = true;
         r.score = 10;
@@ -2614,10 +2611,7 @@ BOOST_AUTO_TEST_CASE(Hardening_R5_L1_QueueFullDoesNotBurnFeeQuery) {
     (void)fx.runViaWire(fx.hetznerKey,
                         "audit.submit(audit.read('/p/qfull.txt'))");
   });
-  for (int i = 0; i < 400 && !entered.load(); ++i) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(5));
-  }
-  BOOST_REQUIRE(entered.load());
+  BOOST_REQUIRE(waitUntil([&] { return entered.load(); }));
 
   KeyPair secondCaller;
   fx.server->_brr(secondCaller.getPublicKeyAsHash(), 1'000'000ULL);
@@ -4862,22 +4856,13 @@ BOOST_AUTO_TEST_CASE(AnAuditLeavesThePathsThatTheOperatorAllows) {
 #endif
 
 // A payment into a file is no change of its bytes, so it does not stop the
-// action of a verdict. The deposits come while the server computes the hash.
+// action of a verdict. This one comes after the server computed the hash.
 BOOST_AUTO_TEST_CASE(APaymentDoesNotStopAQuarantine) {
   AuditFixture fx;
-  const std::string path = "/p/popular.bin";
-  constexpr size_t kSize = 8 * 1024 * 1024;   // some milliseconds to hash
-  {
-    CesFileClient fc;
-    fc.setServerPubkey(fx.server->_serverKeyPair().getPublicKeyAsHash());
-    CES_REQUIRE_OK(fc.connect("localhost", fx.rpcPort, fx.bobKey));
-    uint64_t balance = 0, cost = 0;
-    CES_REQUIRE_OK(fc.create(path, kSize, 0, 1'000'000'000ULL, balance, cost));
-    fc.disconnect();
-  }
-  // CREATE makes a file of zero bytes. Their hash is the one of the verdict.
-  const ces::Bytes zeros(kSize, 0);
-  const minx::Hash sha = ces::sha256(zeros.data(), zeros.size());
+  const std::string path = "/p/popular.bin", data = "a file that gets a payment";
+  fx.putFile(fx.bobKey, path, data);
+  const minx::Hash sha = ces::sha256(
+      reinterpret_cast<const uint8_t*>(data.data()), data.size());
 
   FileExecReq pay;
   pay.verb = 0x05;   // DEPOSIT
@@ -4897,16 +4882,12 @@ BOOST_AUTO_TEST_CASE(APaymentDoesNotStopAQuarantine) {
     });
     return fut.get();
   };
-  CES_REQUIRE_OK(deposit());
-
-  std::atomic<bool> stop{false};
-  std::thread friends([&] { while (!stop) deposit(); });
-  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  uint8_t paid = CES_ERROR_INTERNAL;
+  fx.server->fileHandler()->_testAfterHash = [&] { paid = deposit(); };
   const bool hidden = fx.server->fileHandler()->quarantineFileIfMatch(
       path, fx.bobKey.getPublicKeyHexStr(), toHex(sha.data(), sha.size()),
       "forbidden", "policy");
-  stop = true;
-  friends.join();
+  CES_CHECK_OK(paid);
   BOOST_CHECK(hidden);
   BOOST_CHECK(fx.isQuarantined(path));
 }
@@ -4958,13 +4939,11 @@ BOOST_AUTO_TEST_CASE(AReportIsInTheLogOfTheOperator) {
 // whole price back, also when the model had started to answer.
 BOOST_AUTO_TEST_CASE(AStopRefundsTheAuditThatItEnds) {
   AuditFixture fx;
-  std::promise<void> entered;
-  std::atomic<bool> go{false};
+  std::promise<void> entered, go;
   fx.server->auditHandler()->_testSetLlmFn(
       [&](const AuditLlmRequest&) -> AuditLlmResult {
         entered.set_value();
-        while (!go.load())
-          std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        go.get_future().wait();
         AuditLlmResult r;
         r.ok = false;
         r.workDone = true;   // the head of the answer was there
@@ -4983,7 +4962,7 @@ BOOST_AUTO_TEST_CASE(AStopRefundsTheAuditThatItEnds) {
   entered.get_future().wait();
   BOOST_CHECK_LT(fx.server->auditBalanceSync(payer), before);
   fx.server->auditHandler()->stop();   // this run is not a job, so it returns
-  go.store(true);
+  go.set_value();
   run.join();
 
   BOOST_CHECK_EQUAL(res.totalCharged, 0u);

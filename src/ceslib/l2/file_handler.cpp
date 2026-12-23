@@ -6027,6 +6027,7 @@ bool FileHandler::quarantineFileIfMatch(const std::string& name,
   const std::array<uint8_t, 32> expProg = snap->programPubkey;
   const bool isKv = snap->isKv;
   const uint8_t expType = snap->origType;
+  if (_testAfterHash) _testAfterHash();
   return runSerializedOnRpcTask(
       server_, stopped_,
       [this, dir, name, expectedOwnerHex, expectedSha256Hex, reason, category,

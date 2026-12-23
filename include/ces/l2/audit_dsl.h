@@ -26,6 +26,7 @@
 #include <ces/types.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -119,6 +120,10 @@ class AuditDslHost {
                               std::string& outSha256Hex,
                               std::string& outOwnerHex) = 0;
   virtual AuditVerdict evaluateSubmission(const AuditSubmission& sub) = 0;
+  // The clock of the time limit of a script.
+  virtual std::chrono::steady_clock::time_point now() const {
+    return std::chrono::steady_clock::now();
+  }
 };
 
 struct AuditDslRunResult {

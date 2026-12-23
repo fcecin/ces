@@ -1188,6 +1188,10 @@ public:
   // replacement for a timed settle. Caller MUST NOT run on logicStrand_.
   void _drainLogic();
 
+  // Test hook: the clock that dates the transfers of the ledger, in seconds. It
+  // runs on logicStrand_.
+  void _testSetXferClock(std::function<uint32_t()> clock);
+
   // Test hooks: the record of the CES_NONCELESS signatures that the server
   // saw, at a time that the test gives, so a test can walk the clock through
   // its rotation.

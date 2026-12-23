@@ -504,6 +504,8 @@ public:
   // Test hook: make rentBp return `bp` (0 = follow the gauge again). For
   // tests that check rent at the base price. The index follows the pin.
   void _testPinRentBp(uint16_t bp);
+  // Test hook: runs in quarantineFileIfMatch between the hash and the action.
+  std::function<void()> _testAfterHash;
 
   // In-process verb execution. See FileExecReq / FileExecResp above.
   void exec(const FileExecReq& req,

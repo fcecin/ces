@@ -173,10 +173,13 @@ void Accounts::ActiveAccount::debitTransfer(uint64_t totalAmount,
     data().setNonce(nonce() + 1);
     data().setLastXferDest(destId);
     data().setLastXferAmount(xferAmount);
-    data().setLastXferTime(static_cast<uint32_t>(
-        std::chrono::duration_cast<std::chrono::seconds>(
-            std::chrono::system_clock::now().time_since_epoch())
-            .count()));
+    data().setLastXferTime(
+        parent.xferClock_
+          ? parent.xferClock_()
+          : static_cast<uint32_t>(
+              std::chrono::duration_cast<std::chrono::seconds>(
+                  std::chrono::system_clock::now().time_since_epoch())
+                  .count()));
     Account::SerModeGuard guard(Account::SerMode::Transfer);
     parent.store_.persist(it);
     LOGTRACE << "debitTransfer" << VAR(id) << VAR(newBal) << VAR(destId)

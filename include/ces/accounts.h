@@ -5,6 +5,7 @@
 #include <ces/types.h>
 #include <logkv/store.h>
 
+#include <functional>
 #include <string>
 
 #include <boost/unordered/unordered_flat_map.hpp>
@@ -64,12 +65,18 @@ public:
   int64_t getTotalCredits() const { return totalCredits_; }
   void adjustTotalCredits(int64_t delta) { totalCredits_ += delta; }
 
+  // Test hook: the clock that dates the transfers, in seconds.
+  void _testSetXferClock(std::function<uint32_t()> clock) {
+    xferClock_ = std::move(clock);
+  }
+
 private:
   friend struct ActiveAccount;
 
   AccountStore store_;
   TableLog log_;
   int64_t totalCredits_ = 0;
+  std::function<uint32_t()> xferClock_;   // _testSetXferClock, else the system clock
 };
 
 } // namespace ces

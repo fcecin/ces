@@ -28,6 +28,7 @@
 #include <boost/asio/executor_work_guard.hpp>
 
 #include <cctype>
+#include <cstdio>
 #include <fstream>
 #include <future>
 #include <sstream>
@@ -61,17 +62,6 @@ minx::Hash hexToHash(const std::string& hex) {
 bool sendCmd(PlexLuaPeer& peer, const std::string& s) {
   ces::Bytes b(s.begin(), s.end());
   return peerWrite(peer, b);
-}
-
-// Consume every byte currently pending until the program goes quiet — used to
-// swallow the multi-line greeting without parsing its exact shape.
-void drainQuiet(PlexLuaPeer& peer, PlexLineReader& rd) {
-  for (;;) {
-    ces::Bytes chunk;
-    if (peerReadSome(peer, chunk, 4096, std::chrono::milliseconds(300)) == 0)
-      break;
-  }
-  rd.buf.clear();
 }
 
 // `balance` → the integer after "available to play:" (the contract balance).
@@ -136,27 +126,53 @@ struct ServerOps {
   }
 };
 
+// The time of the ledger and of the program is the balance of the account `clock`, in
+// milliseconds. It moves when the program sleeps, which takes no real time, and when the
+// test moves it.
+struct DiceFixture : LuaConnFixture {
+  const minx::Hash clock = KeyPair().getPublicKeyAsHash();
+
+  uint64_t clockMs() {
+    return static_cast<uint64_t>(server->_l2ProgramAccountBalanceSync(clock));
+  }
+  // Moves the clock on to `ms`.
+  void setClock(uint64_t ms) {
+    server->_l2CreditProgramAccountSync(clock, static_cast<int64_t>(ms - clockMs()));
+  }
+  // The lines that give the clock to a program.
+  std::string clockLua() const {
+    std::string lua = "local CLOCK = '";
+    for (uint8_t b : clock) {
+      char buf[8];
+      std::snprintf(buf, sizeof(buf), "\\%03u", static_cast<unsigned>(b));
+      lua += buf;
+    }
+    lua += "'\n"
+      "function ces.now() return ces.account_read(CLOCK).balance * 1000 end\n"
+      "function ces.sleep(ms) ces.transfer(CLOCK, ms) end\n";
+    return lua;
+  }
+};
+
 // Upload + launch the real dice.lua at a /h/ path (owner-deployed; the house
 // is the per-source program account either way), attach `peer`, read the
 // house pubkey out of the greeting, and bankroll the house so heads payouts
 // (2N) can clear. Returns the house key.
-minx::Hash diceSetup(LuaConnFixture& fx, PlexLuaPeer& peer,
-                     PlexLineReader& rd,
+minx::Hash diceSetup(DiceFixture& fx, PlexLuaPeer& peer,
                      const std::string& source = readDiceSource()) {
   const std::string path =
     "/h/" + fx.ownerKey.getPublicKeyHexStr() + "/dice.lua";
-  fx.uploadScript(path, source);
+  fx.uploadScript(path, fx.clockLua() + source);
   uint64_t instId = fx.launchScript(path);
   BOOST_REQUIRE(instId > 0);
-  // Wait for (a) set_listener arming the accept gate and (b) the dice's
-  // START_S floor: a deposit whose whole-second timestamp == the instance's
-  // start second is rejected as "predates this dice instance". The instance
-  // started before its gate opened, so its start second is at most the
-  // second in which the gate is seen open; wait for the next one.
   BOOST_REQUIRE(waitInstanceListening(*fx.server, instId));
-  const uint64_t openSec = getMicrosSinceEpoch() / 1'000'000;
-  BOOST_REQUIRE(waitUntil(
-      [&] { return getMicrosSinceEpoch() / 1'000'000 > openSec; }));
+  // The dice's START_S floor: a deposit whose whole-second timestamp == the
+  // instance's start second is rejected as "predates this dice instance". The
+  // instance started before its gate opened, so the clock starts in the next second.
+  fx.setClock((getMicrosSinceEpoch() / 1'000'000 + 1) * 1000);
+  fx.server->_testSetXferClock([s = fx.server.get(), clock = fx.clock] {
+    return static_cast<uint32_t>(s->_balanceOf(clock) / 1000);
+  });
 
   BOOST_REQUIRE(peer.start() != 0);
   ces::BindDigest st{};
@@ -179,17 +195,14 @@ minx::Hash diceSetup(LuaConnFixture& fx, PlexLuaPeer& peer,
   }
   minx::Hash house = hexToHash(hex);
 
-  drainQuiet(peer, rd);                       // no greeting streams now; clears rd
-  fx.server->_brr(house, 1'000'000'000);      // bankroll for heads payouts
-  BOOST_REQUIRE(waitUntil([&] {               // _brr lands on the logic strand
-    return fx.server->_l2ProgramAccountBalanceSync(house) >= 1'000'000'000;
-  }));
+  // Bankroll for heads payouts.
+  fx.server->_l2CreditProgramAccountSync(house, 1'000'000'000);
   return house;
 }
 
 }  // namespace
 
-BOOST_FIXTURE_TEST_SUITE(DiceLuaTests, LuaConnFixture)
+BOOST_FIXTURE_TEST_SUITE(DiceLuaTests, DiceFixture)
 
 // The core contract cycle: balance 0 → deposit 100 → balance 100 → play →
 // balance 0, plus the payout direction for whichever way the single coin
@@ -198,7 +211,7 @@ BOOST_AUTO_TEST_CASE(DepositBalancePlayCycle) {
   ServerOps ops(*server);
   PlexLuaPeer peer;
   PlexLineReader rd(peer);
-  const minx::Hash house = diceSetup(*this, peer, rd);
+  const minx::Hash house = diceSetup(*this, peer);
   const minx::Hash userPub = userKey.getPublicKeyAsHash();
 
   // Nothing deposited yet → no chips on the table.
@@ -245,21 +258,13 @@ BOOST_AUTO_TEST_CASE(HeadsPaysTwoNFromHouse) {
   ServerOps ops(*server);
   PlexLuaPeer peer;
   PlexLineReader rd(peer);
-  const minx::Hash house = diceSetup(*this, peer, rd);
+  const minx::Hash house = diceSetup(*this, peer);
   const minx::Hash userPub = userKey.getPublicKeyAsHash();
 
   bool sawHeads = false;
   const int kMaxRounds = 16;
-  uint64_t lastSec = 0;
   for (int i = 0; i < kMaxRounds && !sawHeads; ++i) {
-    // Each bet must land in a NEW whole second: the ledger stamps
-    // last_xfer_time in seconds, and the dice's replay guard keys on it, so
-    // two same-second deposits would collide. The last deposit's stamp is at
-    // most the second read after it returned; wait for a later one.
-    BOOST_REQUIRE(waitUntil(
-        [&] { return getMicrosSinceEpoch() / 1'000'000 > lastSec; }));
     CES_REQUIRE_OK(ops.deposit(userPub, house, kBet));
-    lastSec = getMicrosSinceEpoch() / 1'000'000;
     BOOST_REQUIRE_EQUAL(readAvailable(peer, rd), static_cast<int64_t>(kBet));
 
     const int64_t pre = ops.balance(userPub);
@@ -284,45 +289,44 @@ BOOST_AUTO_TEST_CASE(HeadsPaysTwoNFromHouse) {
   peer.closeStream();
 }
 
-// The cache must know a played deposit for as long as the deposit is playable. The
-// window is 2 s here. The first lookup after a pause of two periods starts a new
-// period, so the test chooses where the period starts.
+// The cache must know a played deposit for as long as the deposit is playable. The cache
+// here forgets a key at the first moment that the promise of ces.bucket_new allows.
 BOOST_AUTO_TEST_CASE(APlayedDepositStaysPlayedForItsWholeWindow) {
-  std::string src = readDiceSource();
-  const std::string window = "BUCKET_TTL_S = 7200";
-  const size_t at = src.find(window);
-  BOOST_REQUIRE(at != std::string::npos);
-  src.replace(at, window.size(), "BUCKET_TTL_S = 2");
+  const std::string src = readDiceSource();
+  constexpr uint64_t kWindowSecs = 7200;
+  BOOST_REQUIRE(src.find("BUCKET_TTL_S = 7200 ") != std::string::npos);
+  const std::string forgetful =
+    "function ces.bucket_new(ttl_s)\n"
+    "  local put_at = {}\n"
+    "  return {\n"
+    "    put = function(_, k) put_at[k] = ces.now() return true end,\n"
+    "    get = function(_, k)\n"
+    "      if put_at[k] and ces.now() - put_at[k] <= ttl_s * 1000000 then return '1' end\n"
+    "    end,\n"
+    "  }\n"
+    "end\n";
 
   ServerOps ops(*server);
   PlexLuaPeer peer;
   PlexLineReader rd(peer);
-  const minx::Hash house = diceSetup(*this, peer, rd, src);
+  const minx::Hash house = diceSetup(*this, peer, forgetful + src);
   const minx::Hash userPub = userKey.getPublicKeyAsHash();
-  auto sleepTo = [](uint64_t us) {
-    BOOST_REQUIRE(waitUntil([&] { return getMicrosSinceEpoch() >= us; },
-                            kTestWaitLimit, std::chrono::milliseconds(1)));
-  };
 
-  // S is a whole second, more than two periods after the last lookup.
-  const uint64_t S = (getMicrosSinceEpoch() / 1'000'000 + 5) * 1'000'000;
-  sleepTo(S + 300'000);
-  CES_REQUIRE_OK(ops.deposit(userPub, house, 1));
-  sleepTo(S + 600'000);
-  BOOST_REQUIRE_EQUAL(readAvailable(peer, rd), 1);      // a period starts here
-
-  sleepTo(S + 2'100'000);                               // it ends at S + 2.6 s
+  const uint64_t depositSec = clockMs() / 1000;
   CES_REQUIRE_OK(ops.deposit(userPub, house, kBet));
   const std::string first = playOnce(peer, rd);
   BOOST_REQUIRE_MESSAGE(first.find("heads") != std::string::npos ||
                         first.find("tails") != std::string::npos, first);
 
-  // The mark goes at S + 4.6 s. The age of the deposit is 2 whole seconds until S + 5 s.
-  sleepTo(S + 4'750'000);
+  // The last millisecond of the window, and the first one after it.
+  const uint64_t endMs = (depositSec + kWindowSecs + 1) * 1000;
+  setClock(endMs - 1);
   const std::string again = playOnce(peer, rd);
-  BOOST_CHECK_MESSAGE(again.find("heads") == std::string::npos &&
-                      again.find("tails") == std::string::npos,
+  BOOST_CHECK_MESSAGE(again.find("already played") != std::string::npos,
                       "a played deposit was played again: " + again);
+  setClock(endMs);
+  const std::string late = playOnce(peer, rd);
+  BOOST_CHECK_MESSAGE(late.find("too old") != std::string::npos, late);
   peer.closeStream();
 }
 
@@ -333,7 +337,7 @@ BOOST_AUTO_TEST_CASE(ABetThatTheHouseCannotPayGoesBack) {
   ServerOps ops(*server);
   PlexLuaPeer peer;
   PlexLineReader rd(peer);
-  const minx::Hash house = diceSetup(*this, peer, rd);
+  const minx::Hash house = diceSetup(*this, peer);
   const minx::Hash userPub = userKey.getPublicKeyAsHash();
 
   const int64_t before = ops.balance(userPub);
@@ -350,18 +354,15 @@ BOOST_AUTO_TEST_CASE(ABetThatTheHouseCannotPayGoesBack) {
 }
 
 // A player who bets again as soon as the result is there loses no bet. The ledger
-// dates a transfer in whole seconds, so two deposits can have the same time.
+// dates a transfer in whole seconds, so two deposits can have the same time. The clock
+// moves only when dice waits, so bets that it plays at once are all in one second.
 BOOST_AUTO_TEST_CASE(BetsInTheSameSecondAllPlay) {
   ServerOps ops(*server);
   PlexLuaPeer peer;
   PlexLineReader rd(peer);
-  const minx::Hash house = diceSetup(*this, peer, rd);
+  const minx::Hash house = diceSetup(*this, peer);
   const minx::Hash userPub = userKey.getPublicKeyAsHash();
 
-  // Begin at the start of a second, so that the bets fall into one second.
-  const uint64_t sec = getMicrosSinceEpoch() / 1'000'000;
-  BOOST_REQUIRE(waitUntil([&] { return getMicrosSinceEpoch() / 1'000'000 > sec; },
-                          kTestWaitLimit, std::chrono::milliseconds(1)));
   for (int i = 0; i < 3; ++i) {
     CES_REQUIRE_OK(ops.deposit(userPub, house, kBet));
     const std::string r = playOnce(peer, rd);
@@ -377,7 +378,7 @@ BOOST_AUTO_TEST_CASE(TheResultComesBeforeTheQuit) {
   ServerOps ops(*server);
   PlexLuaPeer peer;
   PlexLineReader rd(peer);
-  const minx::Hash house = diceSetup(*this, peer, rd);
+  const minx::Hash house = diceSetup(*this, peer);
   CES_REQUIRE_OK(ops.deposit(userKey.getPublicKeyAsHash(), house, kBet));
 
   BOOST_REQUIRE(sendCmd(peer, "play\nquit\n"));
@@ -393,7 +394,7 @@ BOOST_AUTO_TEST_CASE(TheResultComesBeforeTheQuit) {
 BOOST_AUTO_TEST_CASE(ALineWithNoEndClosesTheDial) {
   PlexLuaPeer peer;
   PlexLineReader rd(peer);
-  diceSetup(*this, peer, rd);
+  diceSetup(*this, peer);
   BOOST_REQUIRE(peerWrite(peer, ces::Bytes(8192, 'x')));
   BOOST_CHECK_EQUAL(rd.nextLine(), "line too long");
   peer.closeStream();
@@ -407,7 +408,7 @@ BOOST_AUTO_TEST_CASE(ABetOfTheFullBalanceIsExplained) {
   ServerOps ops(*server);
   PlexLuaPeer peer;
   PlexLineReader rd(peer);
-  const minx::Hash house = diceSetup(*this, peer, rd);
+  const minx::Hash house = diceSetup(*this, peer);
   const minx::Hash userPub = userKey.getPublicKeyAsHash();
   // The bill of the dial can move the balance one time in a minute, so read it again
   // when the transfer does not fit.

@@ -311,7 +311,7 @@ void hookBudget(lua_State* L, lua_Debug* /*ar*/) {
     reason = "server stopping";
   } else if (ctx->luaInstructions > ctx->lim.maxLuaInstructions) {
     reason = "max_lua_instructions exceeded";
-  } else if (std::chrono::steady_clock::now() > ctx->deadline) {
+  } else if (ctx->host->now() > ctx->deadline) {
     reason = "timeout_ms exceeded";
   }
   if (reason) {
@@ -382,7 +382,7 @@ bool checkOpBudget(DslCtx* ctx) {
     ctx->pendingFatal = true;
     return false;
   }
-  if (std::chrono::steady_clock::now() > ctx->deadline) {
+  if (ctx->host->now() > ctx->deadline) {
     ctx->pendingErr = "timeout_ms exceeded";
     ctx->pendingFatal = true;
     return false;
@@ -2266,9 +2266,9 @@ int l_submit(lua_State* L) {
                     in.needsUnifyingMultiSourceTransform;
                 // Exclude remote LLM inference latency from Lua script CPU
                 // timeout; backend HTTP timeouts and stopFlag bound host calls.
-                const auto evalStart = std::chrono::steady_clock::now();
+                const auto evalStart = ctx->host->now();
                 v = ctx->host->evaluateSubmission(sub);
-                ctx->deadline += (std::chrono::steady_clock::now() - evalStart);
+                ctx->deadline += (ctx->host->now() - evalStart);
               }
               ctx->submitted = true;
               ctx->lastVerdict = v;
@@ -2440,8 +2440,7 @@ AuditDslRunResult runAuditDsl(const std::string& script, AuditDslHost& host,
   ctx.lim = host.limits();
   ctx.caps = host.capabilities();
   ctx.rates = host.rates();
-  ctx.deadline = std::chrono::steady_clock::now() +
-                 std::chrono::milliseconds(ctx.lim.timeoutMs);
+  ctx.deadline = host.now() + std::chrono::milliseconds(ctx.lim.timeoutMs);
 
   lua_pushlightuserdata(L, const_cast<char*>(&kCtxKey));
   lua_pushlightuserdata(L, &ctx);

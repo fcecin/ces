@@ -8392,6 +8392,10 @@ void CesServer::_drainLogic() {
   logicSync([]() {});
 }
 
+void CesServer::_testSetXferClock(std::function<uint32_t()> clock) {
+  logicSync([this, &clock]() { accounts_._testSetXferClock(std::move(clock)); });
+}
+
 bool CesServer::_executeScheduledRunSync(const HashPrefix& callerPrefix,
                                          const minx::Hash& assetId,
                                          uint64_t budget, uint64_t allowance,

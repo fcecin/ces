@@ -117,6 +117,8 @@ class AuditHandler : public CesPlexHandler {
   void _testSetLlmFn(AuditLlmFn fn);
   // Test hook: clear the in-memory review cache.
   void _testClearCache();
+  // Test hook: move the clock of the time limit of the scripts on.
+  void _testAdvanceClock(std::chrono::milliseconds by) { testClockMs_ += by.count(); }
 
  private:
   struct Job {
@@ -167,6 +169,7 @@ class AuditHandler : public CesPlexHandler {
   std::deque<std::string> releasedSha256Order_;
   std::unordered_set<std::string> releasedSha256Allow_;
   AuditLlmFn testLlmFn_;
+  std::atomic<int64_t> testClockMs_{0};   // _testAdvanceClock
 
   std::mutex cacheMu_;
   std::list<CacheEntry> cacheLru_;

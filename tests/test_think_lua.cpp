@@ -61,8 +61,7 @@ struct LuaScriptBackend : ThinkBackend {
       override {
     ++calls;
     entered = true;
-    while (block.load() && !release.load() && !stop.load())
-      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    if (block.load()) waitUntil([&] { return release.load() || stop.load(); });
     ThinkOutcome o;
     for (const char* p : {"Hel", "lo, ", "world."}) {
       if (!onText(p)) {
@@ -444,16 +443,18 @@ BOOST_FIXTURE_TEST_CASE(HostThink_CorrIdWrapKeepsTheCall, ThinkLuaFixture) {
     "  if r == 'Hello, world.' then ces.transfer(B, 77)\n"
     "  else ces.transfer(B, 2) end\n"
     "end)\n"
-    "ces.spawn(function()\n"
-    "  for i = 1, 66000 do ces.random_bytes(1) end\n"
-    "  ces.transfer(B2, 5)\n"
-    "end)\n"
+    "local left = 64\n"
+    "for t = 1, left do ces.spawn(function()\n"
+    "  for i = 1, 1040 do ces.random_bytes(1) end\n"
+    "  left = left - 1\n"
+    "  if left == 0 then ces.transfer(B2, 5) end\n"
+    "end) end\n"
     "ces.run()\n";
   const std::string p = path("t11.lua");
   deploy(p, src);
   launch(p);
   BOOST_REQUIRE(waitEntered());
-  // 66000 host calls: allow a slow machine plenty of time.
+  // 66560 host calls: allow a slow machine plenty of time.
   BOOST_REQUIRE_EQUAL(beaconCode(loopBeacon, std::chrono::minutes(5)), 5);
   backend->release = true;
   BOOST_CHECK_EQUAL(beaconCode(), 77);

@@ -32,7 +32,7 @@ struct ThinkHttpsConfig {
   std::string model;
   bool reasoning = false;
   std::string reasoningEffort;  // optional OpenAI/Gemini reasoning_effort
-  std::chrono::seconds timeout{300};
+  std::chrono::milliseconds timeout{300'000};
 };
 
 class ThinkHttpsBackend : public ThinkBackend {

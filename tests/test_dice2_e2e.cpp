@@ -20,6 +20,7 @@
 #include <ces/ramfilestore.h>          // ces::sha256
 #include <ces/server.h>
 #include <ces/l2/compute_client.h>
+#include <ces/l2/compute_handler.h>
 #include <ces/l2/file_client.h>
 #include <ces/l2/file_handler.h>       // FileHandler::readProgramPubkey
 #include <ces/util/vmprogram.h>
@@ -27,13 +28,11 @@
 #include <boost/test/unit_test.hpp>
 
 #include <array>
-#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <sstream>
 #include <string>
-#include <thread>
 
 using namespace ces;
 
@@ -87,9 +86,9 @@ AssetData buildDiceGateway(uint64_t value) {
 struct Dice2Fixture {
   fs::path dir;
   std::unique_ptr<CesServer> server;
-  std::unique_ptr<CesClient> client;
+  std::unique_ptr<CesClient> client;   // of the better, who has no other cost
   uint16_t mainPort = 0, rpcPort = 0;
-  KeyPair ownerKey;
+  KeyPair ownerKey, betterKey;
 
   Dice2Fixture() {
     blog::init();
@@ -117,13 +116,14 @@ struct Dice2Fixture {
     mainPort = server->start(0);
     rpcPort = server->_rpcBoundPort();
     server->_brr(ownerKey.getPublicKeyAsHash(), 100'000'000'000);
+    server->_brr(betterKey.getPublicKeyAsHash(), 100'000'000'000);
+    server->_drainLogic();
     boost::asio::ip::udp::endpoint ep(
       boost::asio::ip::address_v6::loopback(), mainPort);
     client = std::make_unique<CesClient>(ep, false);
     client->start(0);
-    client->setKey(ownerKey);
-    client->connect();
-    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    client->setKey(betterKey);
+    BOOST_REQUIRE(client->connect());
   }
   ~Dice2Fixture() {
     if (client) client->stop();
@@ -157,10 +157,32 @@ struct Dice2Fixture {
     return id;
   }
   int64_t balanceOf(const minx::Hash& h) {
-    int64_t bal = 0;
-    uint32_t nonce = 0;
-    client->queryAccount(Account::getMapKey(h), bal, nonce);
-    return bal;
+    return server->_l2ProgramAccountBalanceSync(h);
+  }
+  // The balance of `h` when each paid call is settled.
+  int64_t settledBalanceOf(const minx::Hash& h) {
+    BOOST_REQUIRE(waitUntil([&] { return server->computeHandler()->testOpenCalls() == 0; }));
+    return balanceOf(h);
+  }
+  // An asset of the better that pays `value` to the program that its input names.
+  minx::Hash gateway(uint8_t id, uint64_t value) {
+    minx::Hash key{};
+    key[0] = 0xD2;
+    key[1] = id;
+    CES_REQUIRE_OK(client->createAsset(key, buildDiceGateway(value), 1));
+    return key;
+  }
+  // Fires the paid call of a gateway at `pid`. Returns the gas that the better paid.
+  int64_t placeBet(const minx::Hash& gw, uint64_t pid) {
+    ces::Bytes input(8, 0);   // blob = [u64 pid BE]
+    for (int i = 0; i < 8; ++i) input[i] = uint8_t((pid >> (56 - 8 * i)) & 0xFF);
+    uint64_t vmErr = 0, used = 0;
+    ces::Bytes out;
+    CES_REQUIRE_OK(client->runAsset(gw, 10'000'000, input, vmErr, used, out));
+    BOOST_REQUIRE_EQUAL(vmErr, CESVM_OK);
+    BOOST_REQUIRE(!out.empty());
+    CES_REQUIRE_OK(out[0]);   // accepted synchronously => burned
+    return static_cast<int64_t>(used);
   }
 };
 
@@ -174,63 +196,39 @@ BOOST_AUTO_TEST_CASE(PaysBothOutcomesAndConserves) {
   std::string path = "/h/" + hexOf(ownerKey.getPublicKeyAsHash()) + "/dice2.lua";
   auto housePk = deploy(path, slurpDice2());
   uint64_t pid = launch(path);
-  std::this_thread::sleep_for(std::chrono::milliseconds(1000));  // child boot
 
   minx::Hash houseH;
   std::memcpy(houseH.data(), housePk.data(), 32);
-  minx::Hash betterH = ownerKey.getPublicKeyAsHash();
+  const minx::Hash betterH = betterKey.getPublicKeyAsHash();
+  const int64_t bet = (int64_t)BET, fee = (int64_t)server->_config().feeTx;
+  const int N = 24;
 
-  const int64_t bankroll = 500 * (int64_t)BET;
-  server->_brr(houseH, bankroll);   // cover 2x the bet many times over
-
-  // One gateway asset fires the paid call; the [mode][pid] blob rides the input.
-  minx::Hash gwKey;
-  gwKey.fill(0);
-  gwKey[0] = 0xD2;
-  gwKey[1] = 0xCE;
-  CES_REQUIRE_OK(client->createAsset(gwKey, buildDiceGateway(BET), 1));
-
-  ces::Bytes input(8, 0);   // blob = [u64 pid BE]
-  for (int i = 0; i < 8; ++i) input[i] = uint8_t((pid >> (56 - 8 * i)) & 0xFF);
+  server->_brr(houseH, 500 * bet);   // cover 2x the bet many times over
+  int64_t housePrev = balanceOf(houseH);
+  // The house plays the bets in their order, and pays back one that it cannot cover. So
+  // each round ends with such a bet: when it is back, the one before it is played and
+  // paid.
+  const int64_t tooMuch = housePrev + (N + 1) * bet;
+  const minx::Hash betGw = gateway(1, BET), tooMuchGw = gateway(2, (uint64_t)tooMuch);
 
   int heads = 0, tails = 0;
-  int64_t housePrev = balanceOf(houseH);
-  int64_t betterStart = balanceOf(betterH);
-
-  const int N = 24;
+  int64_t gas = 0;
+  const int64_t betterStart = balanceOf(betterH);
   for (int r = 0; r < N; ++r) {
-    uint64_t vmErr = 0, used = 0;
-    ces::Bytes out;
-    uint8_t rc = client->runAsset(gwKey, 10'000'000, input, vmErr, used, out);
-    BOOST_REQUIRE_EQUAL(rc, CES_OK);
-    BOOST_REQUIRE_EQUAL(vmErr, CESVM_OK);
-    BOOST_REQUIRE(!out.empty());
-    BOOST_REQUIRE_EQUAL(out[0], CES_OK);   // accepted synchronously => burned
+    const int64_t before = balanceOf(betterH);
+    gas += placeBet(betGw, pid);
+    gas += placeBet(tooMuchGw, pid);
+    BOOST_REQUIRE(waitUntil([&] { return balanceOf(betterH) > before - tooMuch / 2; }));
 
-    // Delivery always mints +bet into the house. A tails ends there; a heads
-    // then pays 2*bet + feeTx back out, so it transiently visits +bet before
-    // settling below the start. Wait for the balance to stop moving, then
-    // classify by direction so a pending payout is not mistaken for a tails.
-    bool ok = false, moved = false;
-    int64_t settled = housePrev, last = housePrev, stable = 0;
-    for (int i = 0; i < 200; ++i) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(50));
-      int64_t cur = balanceOf(houseH);
-      if (cur != housePrev) moved = true;
-      if (cur == last) ++stable; else { stable = 0; last = cur; }
-      if (moved && stable >= 10) { settled = cur; ok = true; break; }
-    }
-    BOOST_REQUIRE_MESSAGE(ok, "round " << r << ": house did not settle"
-                              << " (prev=" << housePrev << " last=" << last << ")");
-    int64_t d = settled - housePrev;
-    if (d > 0) {
-      BOOST_CHECK_EQUAL(d, (int64_t)BET);   // tails: exactly the bet, minted in
-      ++tails;
+    const int64_t house = settledBalanceOf(houseH);
+    const int64_t d = house - housePrev + fee;   // the house paid the fee of the refund
+    if (d == bet) {
+      ++tails;                                   // exactly the bet, minted in
     } else {
-      BOOST_CHECK_LT(d, 0);                 // heads: 2x paid out -> net down
+      BOOST_REQUIRE_EQUAL(d, -bet - fee);        // heads: 2x paid out, with its fee
       ++heads;
     }
-    housePrev = settled;
+    housePrev = house;
   }
 
   BOOST_TEST_MESSAGE("dice2 over " << N << " rounds: heads=" << heads
@@ -240,49 +238,27 @@ BOOST_AUTO_TEST_CASE(PaysBothOutcomesAndConserves) {
   BOOST_CHECK_GT(heads, 0);
   BOOST_CHECK_GT(tails, 0);
 
-  // The winnings reached the better: had every round lost, the better would be
-  // down N*bet; heads payouts put money back, so the net loss is strictly less.
-  int64_t betterNet = balanceOf(betterH) - betterStart;
-  BOOST_CHECK_GT(betterNet, -(int64_t)N * (int64_t)BET);
+  // The winnings reached the better, who paid the bets and the gas.
+  BOOST_CHECK_EQUAL(balanceOf(betterH), betterStart - gas - (N - 2 * heads) * bet);
 }
 
 BOOST_AUTO_TEST_CASE(RefusedBetIsRefunded) {
   std::string path = "/h/" + hexOf(ownerKey.getPublicKeyAsHash()) + "/dice2.lua";
   auto housePk = deploy(path, slurpDice2(), BET / 2);
   uint64_t pid = launch(path);
-  std::this_thread::sleep_for(std::chrono::milliseconds(1000));
 
   minx::Hash houseH;
   std::memcpy(houseH.data(), housePk.data(), 32);
+  const minx::Hash betterH = betterKey.getPublicKeyAsHash();
   const int64_t houseStart = balanceOf(houseH);
   BOOST_REQUIRE_LT(houseStart, (int64_t)BET);
 
-  minx::Hash gwKey;
-  gwKey.fill(0);
-  gwKey[0] = 0xD2;
-  gwKey[1] = 0xCF;
-  CES_REQUIRE_OK(client->createAsset(gwKey, buildDiceGateway(BET), 1));
-  ces::Bytes input(8, 0);
-  for (int i = 0; i < 8; ++i) input[i] = uint8_t((pid >> (56 - 8 * i)) & 0xFF);
-
-  uint64_t vmErr = 0, used = 0;
-  ces::Bytes out;
-  BOOST_REQUIRE_EQUAL(client->runAsset(gwKey, 10'000'000, input, vmErr, used, out), CES_OK);
-  BOOST_REQUIRE_EQUAL(vmErr, CESVM_OK);
-  BOOST_REQUIRE(!out.empty());
-  BOOST_REQUIRE_EQUAL(out[0], CES_OK);
-
-  int64_t last = houseStart, stable = 0;
-  bool moved = false;
-  for (int i = 0; i < 200; ++i) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    int64_t cur = balanceOf(houseH);
-    if (cur != houseStart) moved = true;
-    if (cur == last) ++stable; else { stable = 0; last = cur; }
-    if (moved && stable >= 40) break;
-  }
-  BOOST_REQUIRE(moved);
-  BOOST_CHECK_LE(last, houseStart);
+  const minx::Hash gw = gateway(1, BET);
+  const int64_t before = balanceOf(betterH);
+  const int64_t gas = placeBet(gw, pid);
+  // The whole bet comes back to the better, and the house keeps nothing of it.
+  BOOST_REQUIRE(waitUntil([&] { return balanceOf(betterH) == before - gas; }));
+  BOOST_CHECK_LE(settledBalanceOf(houseH), houseStart);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

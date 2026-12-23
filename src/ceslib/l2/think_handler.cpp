@@ -513,6 +513,7 @@ void ThinkHandler::run(Job& job, ThinkBackend& backend,
   } onExit{unlock};
   if (!file.path.empty()) {
     FileExecResp st = fileOp(server, file, kFileVerbStat);
+    if (_testAfterStat) _testAfterStat();
     uint8_t rc = st.status;
     if (rc == CES_OK && st.ownerPubkey == file.caller) {
       {

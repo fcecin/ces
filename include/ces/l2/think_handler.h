@@ -69,6 +69,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <list>
 #include <memory>
 #include <mutex>
@@ -194,6 +195,8 @@ class ThinkHandler : public CesPlexHandler {
 
   // Test hook: replace the backend.
   void _testSetBackend(std::shared_ptr<ThinkBackend> backend);
+  // Test hook: runs after a call took the size of its file, before it locks the file.
+  std::function<void()> _testAfterStat;
   // Accessor for in-process callers (e.g. builtin:audit fallback).
   std::shared_ptr<ThinkBackend> backend() const;
 

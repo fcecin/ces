@@ -11,6 +11,7 @@
 
 #include <ces/account.h>
 #include <ces/buffer.h>
+#include <ces/cesplex/meter.h>
 #include <ces/client.h>
 #include <ces/keys.h>
 #include <ces/server.h>
@@ -89,8 +90,8 @@ struct MailFixture {
     client = std::make_unique<CesClient>(ep, false);
     client->start(0);
     client->setKey(ownerKey);
-    client->connect();
-    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    BOOST_REQUIRE(client->connect());
+    server->_drainLogic();
   }
   ~MailFixture() {
     if (client) client->stop();
@@ -108,6 +109,9 @@ struct MailFixture {
     ces::Bytes content(data.begin(), data.end());
     CES_REQUIRE_OK(fc.write(path, 0, content, fb));
     fc.disconnect();
+    // The server bills the connection when it ends.
+    BOOST_REQUIRE(waitUntil([&] { return server->_channelMeter()->snapshot().empty(); }));
+    server->_drainLogic();
   }
   int64_t balance() {
     int64_t bal = 0;
@@ -237,13 +241,14 @@ struct BusyRelay {
   using tcp = boost::asio::ip::tcp;
   boost::asio::io_context io;
   tcp::acceptor acc{io, tcp::endpoint(boost::asio::ip::address_v4::loopback(), 0)};
-  std::atomic<int> now{0}, most{0}, mails{0};
-  std::atomic<bool> stop{false};
+  std::atomic<int> now{0}, most{0}, held{0}, mails{0};
+  std::atomic<bool> go{false}, stop{false};   // it holds each mail until `go`
   std::vector<std::thread> sessions;
   std::thread th{[this] { serve(); }};
 
   uint16_t port() const { return acc.local_endpoint().port(); }
   ~BusyRelay() {
+    go = true;
     stop = true;
     boost::system::error_code ec;
     tcp::socket poke(io);
@@ -280,7 +285,8 @@ struct BusyRelay {
         if (l == "DATA") {
           say("354 go");
           while (line() != ".") {}
-          std::this_thread::sleep_for(std::chrono::milliseconds(50));
+          ++held;
+          waitUntil([&] { return go.load(); });
           ++mails;
           say("250 queued");
         } else if (l == "QUIT") {
@@ -321,6 +327,13 @@ BOOST_AUTO_TEST_CASE(ABurstUsesFewConnections) {
     m.subject = "News";
     m.body = "Body";
     for (int i = 0; i < 20; ++i) server.mailDeliver(m);
+    // The relay holds each mail. Two come, and the other 18 wait in the server.
+    auto atMostWait = [&](size_t n) {
+      return server.mailHasRoom((64u << 20) - n * m.body.size());
+    };
+    BOOST_CHECK(waitUntil([&] { return relay.held.load() == 2 && atMostWait(18); }));
+    BOOST_CHECK(!atMostWait(17));
+    relay.go = true;
     BOOST_CHECK(waitUntil([&] { return relay.mails.load() == 20; }));
     server.stop();
   }
@@ -361,8 +374,7 @@ BOOST_AUTO_TEST_CASE(ABurstUsesFewThreadsAndLittleMemory) {
     m.to = "u@example.com";
     m.subject = "News";
     m.body = "Body";
-    for (int i = 0; i < 50; ++i) server.mailDeliver(m);
-    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    for (int i = 0; i < 50; ++i) server.mailDeliver(m);   // it makes the threads itself
     BOOST_CHECK_LE(threads() - before, 10);   // two deliveries, each with its watchdog
 
     BOOST_CHECK(server.mailHasRoom(17u << 20));
