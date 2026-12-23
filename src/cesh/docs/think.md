@@ -71,7 +71,11 @@ cesh think --chat --in 'text:{"messages":[
 - After the call, the server keeps the real cost of the tokens and gives the
   rest back. If the server crashes during the call, the credits that it took
   do not come back.
-- A call that fails before the model does work costs nothing.
+- A call that fails before the model does work costs nothing. The same is true
+  for a call that a restart of the server cuts.
+- When the connection to the model breaks, or the call takes too long, the
+  server does not learn the real cost. Then it takes one token for each byte of
+  the prompt.
 - A server without think answers `CES_ERROR_DISABLED`.
 - A second call on the same conversation file, while one runs, gets
   `CES_ERROR_QUEUE_FULL`.

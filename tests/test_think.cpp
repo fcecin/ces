@@ -50,6 +50,7 @@ struct ScriptBackend : ThinkBackend {
   ThinkOutcome::Billing billing = ThinkOutcome::kUsage;
   uint8_t status = CES_OK;
   bool block = false;              // wait for `stop` or `release`
+  ThinkOutcome::Billing stopBilling = ThinkOutcome::kNone;   // at a stop
   bool pause = false;              // the same after the first piece
   bool throwOdd = false;           // throw a value that is no std::exception
   uint64_t outBytes = 0;           // ThinkOutcome::outBytes to report
@@ -87,7 +88,7 @@ struct ScriptBackend : ThinkBackend {
       wait();
       if (stop.load()) {
         o.status = CES_ERROR_INTERNAL;
-        o.billing = ThinkOutcome::kNone;
+        o.billing = stopBilling;
         return o;
       }
     }
@@ -888,6 +889,27 @@ BOOST_AUTO_TEST_CASE(Think_StopWithCallInFlight) {
   caller.join();
   BOOST_CHECK_EQUAL(rc, CES_ERROR_INTERNAL);
   BOOST_CHECK(waitBalance(before));
+}
+
+// A call that the stop of the server cuts costs nothing, also when the model had
+// started to answer.
+BOOST_AUTO_TEST_CASE(Think_StopRefundsAStartedCall) {
+  backend->block = true;
+  backend->stopBilling = ThinkOutcome::kEstimate;
+  CesThinkClient tc;
+  open(tc);
+  const int64_t before = balance();
+  uint8_t rc = CES_OK;
+  std::thread caller([&] {
+    std::string reply;
+    uint64_t charged = 0;
+    rc = tc.think("wait", nullptr, reply, charged);
+  });
+  BOOST_REQUIRE(waitUntil([&] { return backend->entered.load(); }));
+  server->thinkHandler()->stop();
+  caller.join();
+  BOOST_CHECK_EQUAL(rc, CES_ERROR_INTERNAL);
+  BOOST_CHECK_EQUAL(balance(), before);
 }
 
 // A timed-out driveStreamVerb closes its channel immediately (HS_CLOSE) so

@@ -635,10 +635,13 @@ ThinkOutcome ThinkHandler::callAndSettle(Job& job, ThinkBackend& backend,
   // The full cost of what was used, then the subsidy's share at the
   // reserved multiplier, never above what was reserved. full <= fullHold,
   // and the charge is <= hold (thinkExpected <= fullHold).
+  // A call that the stop of this server cut costs nothing with no usage report.
+  // The estimate is for a caller who could gain from having none.
+  const bool cutByStop = job.stop.load() && o.status != CES_OK;
   uint64_t full = 0;
   if (o.billing == ThinkOutcome::kUsage) {
     full = thinkCost(fees, o.usage);
-  } else if (o.billing == ThinkOutcome::kEstimate) {
+  } else if (o.billing == ThinkOutcome::kEstimate && !cutByStop) {
     full = thinkEstimate(fees, inBytes,
                          std::max<uint64_t>(o.outBytes, text.size()));
   }
