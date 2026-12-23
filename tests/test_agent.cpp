@@ -1751,6 +1751,28 @@ BOOST_AUTO_TEST_CASE(AnAnimatedGifIsCounted) {
   BOOST_CHECK_EQUAL(count("GIF"), 0);
 }
 
+// The sheet of an animation of a tenth of a second has six pictures too, so it shows a
+// bad picture that comes after a good one.
+BOOST_AUTO_TEST_CASE(AShortAnimationIsSeenInFull) {
+  using namespace ces::agent;
+  // They stand for ffprobe and ffmpeg. The sheet is the command line.
+  const auto dir = makeUniqueTempDir("ces_agent_short_");
+  const auto script = [&](const char* name, const char* text) {
+    const auto p = dir / name;
+    std::ofstream(p) << "#!/bin/sh\n" << text << "\n";
+    fs::permissions(p, fs::owner_all);
+    return p.string();
+  };
+  ToolCapabilities tools;
+  tools.ffprobe = script("ffprobe", "echo 0.100000");
+  tools.ffmpeg = script("ffmpeg", "for out; do :; done; echo \"$*\" > \"$out\"");
+  const auto sheet = extractVideoContactSheet(tools, ces::Bytes(1), "gif");
+  BOOST_REQUIRE(sheet.ok);
+  const std::string line(sheet.contactSheetJpeg.begin(), sheet.contactSheetJpeg.end());
+  BOOST_CHECK_MESSAGE(line.find("fps=60,") != std::string::npos, line);
+  fs::remove_all(dir);
+}
+
 // A path rests after its check, and longer before its next call of the model. The
 // other paths do not wait for it.
 BOOST_AUTO_TEST_CASE(ABusyPathRests) {

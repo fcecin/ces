@@ -470,9 +470,10 @@ VideoExtractResult extractVideoContactSheet(const ToolCapabilities& tools,
   }
   out.durationSec = dur;
 
-  double fps = dur > 1.5 ? (6.0 / dur) : 2.0;
+  // Six pictures over the whole length, also of a clip that is shorter than a second.
+  double fps = dur > 0.0 ? (6.0 / dur) : 2.0;
   if (fps < 0.005) fps = 0.005;
-  if (fps > 6.0) fps = 6.0;
+  if (fps > 1000.0) fps = 1000.0;
   std::ostringstream vf;
   vf << "fps=" << fps
      << ",scale=512:340:force_original_aspect_ratio=decrease,"
