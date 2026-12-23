@@ -55,9 +55,10 @@ void Assets::convertOldOwnerIds() {
     LOGINFO << "managed assets got the new id of their program" << VAR(converted);
     log_.write(store_, true);
   }
-  if (closed > 0)
+  if (closed > 0) {
     LOGWARNING << "managed assets stay closed: more than one asset has the "
                   "first 8 bytes of their program" << VAR(closed);
+  }
 }
 
 Assets::ActiveAsset Assets::get(const minx::Hash& assetId) {
