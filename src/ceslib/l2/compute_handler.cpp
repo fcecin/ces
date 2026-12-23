@@ -7,8 +7,9 @@
 // Unix domain socket. The supervisor ticks periodically, samples the child's
 // /proc CPU + RSS, debits slot/cpu/rss/bucket fees from the source file's
 // file_balance via the file handler's debitBalance, and SIGKILLs the instance when a
-// debit would delete the source file. A 15-minute upfront slot+rss fee is
-// debited at LAUNCH to prevent create-and-abandon on the scheduler.
+// debit would delete the source file. The end of an instance bills the time
+// since its last tick. A 15-minute upfront slot fee is debited at LAUNCH to
+// prevent create-and-abandon on the scheduler.
 //
 // Verbs (wire format mirrors builtin:file — preamble-first, signed
 // envelope binding to sha256(verb || preamble), server-signed
@@ -642,6 +643,7 @@ std::shared_ptr<ces::Bytes> makeWorkerFrame(uint64_t instId, uint8_t tag,
                                             uint16_t corrId,
                                             const uint8_t* body, size_t bodyLen);
 void refreshPoolMemUsedBytes(ComputeHandler& H);
+bool accrueFees(const CesServer& server, Instance& inst, uint64_t now);
 void applyChildProcessContainment(const ComputeHandler& H, pid_t ospid);
 
 // USER launch slots spoken for = user instances + in-flight launches. The LAUNCH cap is
@@ -811,6 +813,16 @@ struct ProcSample {
   uint64_t rssBytes = 0;
 };
 
+bool readRssBytes(pid_t pid, uint64_t& out) {
+  std::ifstream f("/proc/" + std::to_string(pid) + "/statm");
+  uint64_t sizePages = 0, residentPages = 0;
+  if (!(f >> sizePages >> residentPages)) return false;
+  long ps = ::sysconf(_SC_PAGESIZE);
+  if (ps <= 0) ps = 4096;
+  out = residentPages * static_cast<uint64_t>(ps);
+  return true;
+}
+
 bool readProcSample(pid_t pid, ProcSample& out) {
   {
     std::string path = "/proc/" + std::to_string(pid) + "/stat";
@@ -835,17 +847,7 @@ bool readProcSample(pid_t pid, ProcSample& out) {
     }
     out.ticks = utime + stime;
   }
-  {
-    std::string path = "/proc/" + std::to_string(pid) + "/statm";
-    std::ifstream f(path);
-    if (!f) return false;
-    uint64_t sizePages = 0, residentPages = 0;
-    if (!(f >> sizePages >> residentPages)) return false;
-    long ps = ::sysconf(_SC_PAGESIZE);
-    if (ps <= 0) ps = 4096;
-    out.rssBytes = residentPages * static_cast<uint64_t>(ps);
-  }
-  return true;
+  return readRssBytes(pid, out.rssBytes);
 }
 
 // Monotonic microseconds, for the time that the supervisor bills. A step of the
@@ -1032,6 +1034,15 @@ void killByPid(ComputeHandler& H, uint64_t pid) {
   if (inst->hibernateTimer) {
     inst->hibernateTimer->cancel();
     inst->hibernateTimer.reset();
+  }
+  // Bill the time since the last tick, or a program that ends before each tick
+  // runs for nothing.
+  if (!H.stopped_.load() && !isServerZone(inst->sourceName)) {
+    const uint64_t now = monoMicros();
+    const uint64_t lastRss = inst->rssBytes;
+    if (!inst->worker) sampleInstanceProc(*inst, now);
+    if (inst->rssBytes == 0) inst->rssBytes = lastRss;   // it ended, its pages are gone
+    accrueFees(*H.server_, *inst, now);
   }
   // Flush any coalesced pending debit before teardown (unless handler stopping).
   if (!H.stopped_.load() && inst->pendingDebit > 0) {
@@ -4748,6 +4759,10 @@ void idleCheckTick(ComputeHandler& H) {
   std::vector<std::shared_ptr<Instance>> lruCandidates;
 
   for (auto& [pid, inst] : H.instances_) {
+    // For the last bill of a child that ends by itself: its pages are gone then.
+    if (uint64_t rss = 0; !inst->worker && !isServerZone(inst->sourceName) &&
+                          readRssBytes(inst->ospid, rss) && rss > 0)
+      inst->rssBytes = rss;
     if (!inst->isService || inst->hibernating) continue;
     if (inst->wakePolicy != static_cast<uint8_t>(ServiceWakePolicy::WakeOnCall)) continue;
     if (!inst->activeConns.empty() || inst->directConns > 0 ||
@@ -4823,6 +4838,40 @@ void onFileBlocked(ComputeHandler& H, const std::string& name) {
   });
 }
 
+// Add the fees of an instance since its last bill to its pending debit, at the
+// prices of now. False when they are less than one unit: then the time stays open.
+bool accrueFees(const CesServer& server, Instance& inst, uint64_t now) {
+  if (now <= inst.lastTickUs) return false;
+  // The metrics pulse refreshes the FeeKind multipliers from l2cpu (slot/cpu)
+  // and l2mem (rss/bucket).
+  const auto& cfg = server._config();
+  const auto rate = [&](FeeKind kind, int64_t fee) -> __uint128_t {
+    return server.discountFee(kind, static_cast<uint64_t>(std::max<int64_t>(fee, 0)));
+  };
+  const __uint128_t slotRate = server.discountFee(FeeKind::ComputeSlot, slotFeePerSec(cfg));
+  const __uint128_t rssRate = rate(FeeKind::ComputeRss, cfg.feeComputeRssByteDay);
+  const __uint128_t cpuRate = rate(FeeKind::ComputeCpu, cfg.feeComputeCpuSec);
+  const __uint128_t bucketRate = rate(FeeKind::BucketByteSec, cfg.feeBucketByteSec);
+
+  const uint64_t elapsedUs = now - inst.lastTickUs;
+  uint64_t bucketBytes = 0;
+  for (const auto& [_bid, lb] : inst.buckets) bucketBytes += lb.committedBytes;
+  const __uint128_t cpuDebit = inst.worker
+    ? std::min<uint64_t>(inst.cpuNsUnbilled, elapsedUs * 1000) * cpuRate / 1'000'000'000
+    : inst.cpuBasisPoints * cpuRate * elapsedUs / (10000ull * 1'000'000);
+  const __uint128_t total =
+    slotRate * elapsedUs / 1'000'000 +
+    inst.rssBytes * rssRate * elapsedUs / (86400ull * 1'000'000) +
+    cpuDebit +
+    bucketBytes * bucketRate * elapsedUs / 1'000'000;
+  if (total == 0) return false;
+  inst.pendingDebit = static_cast<uint64_t>(
+    std::min<__uint128_t>(inst.pendingDebit + total, UINT64_MAX));
+  inst.lastTickUs = now;
+  inst.cpuNsUnbilled = 0;
+  return true;
+}
+
 void supervisorTick(ComputeHandler& H, bool forceFlush = false) {
   CesServer* server = H.server_;
   if (!server) return;
@@ -4830,21 +4879,7 @@ void supervisorTick(ComputeHandler& H, bool forceFlush = false) {
   uint64_t now = monoMicros();
   checkWorkerWatchdog(H);
 
-  // Discounted rates for this tick. The metrics pulse refreshes the
-  // FeeKind multipliers from l2cpu (slot/cpu) and l2mem (rss/bucket),
-  // so the supervisor pays "today's price" — no lock-in across ticks.
-  uint64_t slot       = server->discountFee(FeeKind::ComputeSlot,
-                                            slotFeePerSec(cfg));
-  uint64_t rssRate    = server->discountFee(FeeKind::ComputeRss,
-    static_cast<uint64_t>(cfg.feeComputeRssByteDay > 0
-                            ? cfg.feeComputeRssByteDay : 0));
-  uint64_t cpuRate    = server->discountFee(FeeKind::ComputeCpu,
-    static_cast<uint64_t>(cfg.feeComputeCpuSec > 0
-                            ? cfg.feeComputeCpuSec : 0));
-  uint64_t bucketRate = server->discountFee(FeeKind::BucketByteSec,
-    static_cast<uint64_t>(cfg.feeBucketByteSec > 0
-                            ? cfg.feeBucketByteSec : 0));
-
+  const uint64_t slot = server->discountFee(FeeKind::ComputeSlot, slotFeePerSec(cfg));
   const uint64_t flushThreshold = std::max<uint64_t>(100'000ULL, slot * 600ULL);
   constexpr uint64_t kDebitCoalesceMaxUs = 600'000'000ULL;  // 10 minutes
 
@@ -4853,73 +4888,26 @@ void supervisorTick(ComputeHandler& H, bool forceFlush = false) {
     // Worker-hosted isolates get O(1) batched RAM + CPU samples from
     // TAG_WORKER_STATS instead of per-isolate /proc reads.
     if (!inst->worker) sampleInstanceProc(*inst, now);
-    if (now > inst->lastTickUs) {
-      uint64_t elapsedUs = now - inst->lastTickUs;
-
-      __uint128_t slotDebit =
-        static_cast<__uint128_t>(slot) * elapsedUs / 1'000'000ull;
-
-      __uint128_t rssDebit = 0;
-      if (rssRate > 0 && inst->rssBytes > 0) {
-        rssDebit = static_cast<__uint128_t>(inst->rssBytes)
-                 * static_cast<__uint128_t>(rssRate)
-                 * static_cast<__uint128_t>(elapsedUs)
-                 / (static_cast<__uint128_t>(86400ull) * 1'000'000ull);
-      }
-
-      __uint128_t cpuDebit = 0;
-      if (inst->worker) {
-        const uint64_t cpuNs =
-          std::min<uint64_t>(inst->cpuNsUnbilled, elapsedUs * 1000);
-        cpuDebit = static_cast<__uint128_t>(cpuNs) * cpuRate / 1'000'000'000ull;
-      } else if (cpuRate > 0 && inst->cpuBasisPoints > 0) {
-        cpuDebit = static_cast<__uint128_t>(inst->cpuBasisPoints)
-                 * static_cast<__uint128_t>(cpuRate)
-                 * static_cast<__uint128_t>(elapsedUs)
-                 / (static_cast<__uint128_t>(10000ull) * 1'000'000ull);
-      }
-
-      __uint128_t bucketDebit = 0;
-      if (bucketRate > 0 && !inst->buckets.empty()) {
-        uint64_t totalBytes = 0;
-        for (auto& [_bid, lb] : inst->buckets) totalBytes += lb.committedBytes;
-        if (totalBytes > 0) {
-          bucketDebit = static_cast<__uint128_t>(totalBytes)
-                      * static_cast<__uint128_t>(bucketRate)
-                      * static_cast<__uint128_t>(elapsedUs)
-                      / 1'000'000ull;
-        }
-      }
-
-      __uint128_t total = slotDebit + rssDebit + cpuDebit + bucketDebit;
-      uint64_t debit = (total > static_cast<__uint128_t>(UINT64_MAX))
-        ? UINT64_MAX : static_cast<uint64_t>(total);
-      if (debit > 0) {
-        inst->pendingDebit = (UINT64_MAX - inst->pendingDebit < debit)
-                                 ? UINT64_MAX
-                                 : (inst->pendingDebit + debit);
-        inst->lastTickUs = now;
-        inst->cpuNsUnbilled = 0;
-        // Coalesce small ticks into periodic sidecar writes to avoid 1K/min
-        // disk IOPS, while bounding unflushed debt by the upfront commitment
-        // and flushing immediately when balance is low, threshold is reached,
-        // tick interval is fast (tests), or forceFlush is requested.
-        const uint64_t instThreshold =
-            (inst->upfrontDeposit > 0)
-                ? std::min(flushThreshold, inst->upfrontDeposit)
-                : flushThreshold;
-        const bool shouldFlush =
-            forceFlush ||
-            cfg.computeTickIntervalMs < 10000 ||
-            inst->pendingDebit >= instThreshold ||
-            (inst->lastDebitFlushUs == 0) ||
-            (now >= inst->lastDebitFlushUs + kDebitCoalesceMaxUs) ||
-            (inst->lastKnownBalance == 0) ||
-            (inst->pendingDebit >= inst->lastKnownBalance / 4);
-        if (shouldFlush) {
-          if (!flushInstanceDebit(H, *inst, now)) {
-            toKill.push_back(pid);
-          }
+    if (accrueFees(*server, *inst, now)) {
+      // Coalesce small ticks into periodic sidecar writes to avoid 1K/min
+      // disk IOPS, while bounding unflushed debt by the upfront commitment
+      // and flushing immediately when balance is low, threshold is reached,
+      // tick interval is fast (tests), or forceFlush is requested.
+      const uint64_t instThreshold =
+          (inst->upfrontDeposit > 0)
+              ? std::min(flushThreshold, inst->upfrontDeposit)
+              : flushThreshold;
+      const bool shouldFlush =
+          forceFlush ||
+          cfg.computeTickIntervalMs < 10000 ||
+          inst->pendingDebit >= instThreshold ||
+          (inst->lastDebitFlushUs == 0) ||
+          (now >= inst->lastDebitFlushUs + kDebitCoalesceMaxUs) ||
+          (inst->lastKnownBalance == 0) ||
+          (inst->pendingDebit >= inst->lastKnownBalance / 4);
+      if (shouldFlush) {
+        if (!flushInstanceDebit(H, *inst, now)) {
+          toKill.push_back(pid);
         }
       }
     }

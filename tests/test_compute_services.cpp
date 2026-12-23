@@ -258,6 +258,16 @@ struct ServiceBillFixture : ServiceFixture {
   }
 };
 
+// A server where 1 MB of a program costs 10 raw units each microsecond, and its
+// slot and its CPU cost almost nothing.
+struct ServiceMemoryBillFixture : ServiceFixture {
+  ServiceMemoryBillFixture()
+      : ServiceFixture([](CesConfig& c) {
+          c.feeComputeRssByteDay = 864'000;
+          c.feeComputeCpuSec = 0;
+        }) {}
+};
+
 struct ServiceRentFixture : ServiceFixture {
   ServiceRentFixture()
       : ServiceFixture([](CesConfig& c) {
@@ -1623,6 +1633,55 @@ BOOST_FIXTURE_TEST_CASE(AStopBillLeavesTheReserve, ServiceBillFixture) {
   BOOST_CHECK(ri.exists);
   BOOST_CHECK_EQUAL(wallet(cr.programPubkey), reserve());
   cc.disconnect();
+}
+
+// The time since the last tick is not free when an Activation ends.
+BOOST_FIXTURE_TEST_CASE(AStopBillsTheTimeSinceTheLastTick, ServiceBillFixture) {
+  uploadFile(alice, "/p/noop.lua",
+             "function on_l2call() return 'ok' end\nces.run()\n");
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", rpcPort, alice));
+  CesComputeClient::ServiceCreateParams p;
+  p.path = "brief@alice";
+  p.codePath = "/p/noop.lua";
+  p.initialDeposit = 500'000'000;
+  p.autoStart = true;
+  CesComputeClient::ServiceCreateResult cr;
+  CES_REQUIRE_OK(cc.serviceCreate(p, cr));
+  const uint64_t start = wallet(cr.programPubkey);
+  const uint64_t from = getMicrosSinceEpoch();
+  ces::Bytes rep;
+  CES_REQUIRE_OK(cc.callByName(p.path, 0, {}, rep));
+  const uint64_t ran = getMicrosSinceEpoch() - from;
+  stopService(cc, p.path);
+  BOOST_CHECK_GE(start - wallet(cr.programPubkey), ran * kSlotFee / kSecUs);
+  cc.disconnect();
+}
+
+// A program that ends by itself pays its last stretch too. Its memory is gone when the
+// server makes the bill, so the last sample counts.
+BOOST_FIXTURE_TEST_CASE(AProgramThatExitsPaysForItsMemory, ServiceMemoryBillFixture) {
+  const std::string path = home(alice) + "brief.lua";
+  uploadFile(alice, path, "function on_l2call() ces.exit() end\nces.run()\n",
+             5'000'000'000);
+  CesFileClient fc;
+  CES_REQUIRE_OK(fc.connect("127.0.0.1", rpcPort, alice));
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", rpcPort, alice));
+  uint64_t pid = 0, at = 0;
+  CES_REQUIRE_OK(cc.launch(path, pid, at));
+  CesFileClient::StatInfo before{}, after{};
+  CES_REQUIRE_OK(fc.stat(path, before));
+  const uint64_t from = getMicrosSinceEpoch();
+  server->computeHandler()->testForceIdleCheck();
+  const uint64_t ran = getMicrosSinceEpoch() - from;
+  ces::Bytes rep;
+  cc.call(pid, 0, {}, rep);
+  BOOST_REQUIRE(waitInstanceGone(*server, pid));
+  CES_REQUIRE_OK(fc.stat(path, after));
+  BOOST_CHECK_GE(before.fileBalance - after.fileBalance, 10 * ran);
+  cc.disconnect();
+  fc.disconnect();
 }
 
 // The JIT GC of a full store removes a service that cannot pay its shell
