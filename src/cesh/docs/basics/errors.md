@@ -14,7 +14,7 @@ These are the common codes.
 | `CES_ERROR_ORIGIN_NOT_FOUND` | The signing key has no account on this server | Get credits sent to that key, with `--open` |
 | `CES_ERROR_INSUFFICIENT_BALANCE` | The payer has too few credits for the amount plus the fee | Send less, or add credits |
 | `CES_ERROR_INSUFFICIENT_BALANCE_WITH_CREATE` | The payer cannot pay the amount plus the cost to open the destination | Send less, or add credits |
-| `CES_ERROR_TARGET_NOT_FOUND` | The destination account does not exist. For `cesh asset buy`, the seller has no account, so nobody could get the price | Add `--open` to a transfer. The asset can be bought when the seller has an account again |
+| `CES_ERROR_TARGET_NOT_FOUND` | The destination account does not exist. For `cesh asset buy`, the seller has no account, so nobody could get the price. For `cesh compute call`, no service has that name | Add `--open` to a transfer. The asset can be bought when the seller has an account again. Look a service up with `cesh compute service resolve <name>` |
 | `CES_ERROR_WRONG_NONCE` | The replay counter did not match. It costs nothing | Run the command again |
 | `CES_ERROR_WRONG_PAYMENT_AMOUNT` | A transfer to a payment account must be its exact amount | Send the exact amount |
 | `CES_ERROR_BALANCE_OVERFLOW` | The result is too large | Send less |
@@ -32,7 +32,7 @@ These are the common codes.
 | `CES_ERROR_PRICE_TOO_HIGH` | The file's price per KB is above your limit (`--max-price`, or `max_price_per_kb` in a request), or the owner raised it during the download | Look at the price with `cesh file stat`. Raise the limit, or skip the file |
 | `CES_ERROR_COMPUTE_FUND_TOO_LOW` | The source file cannot pay 15 minutes of compute in advance | Deposit into the source file |
 | `CES_ERROR_COMPUTE_MAX_INSTANCES` | The server runs all the programs it allows | Try later |
-| `CES_ERROR_COMPUTE_INSTANCE_NOT_FOUND` | No running program with that pid | Check with `cesh compute ps` |
+| `CES_ERROR_COMPUTE_INSTANCE_NOT_FOUND` | No running program with that pid. A pid is good for one run only | Check with `cesh compute ps`. A service has a name that lasts (see [Compute](../compute.md)) |
 | `CES_ERROR_COMPUTE_DISABLED` | This server has no compute | Use another server |
 
 ## Service and network

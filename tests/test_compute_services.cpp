@@ -287,6 +287,15 @@ struct FreeBucketFixture : ServiceFixture {
   FreeBucketFixture() : ServiceFixture([](CesConfig& c) { c.feeBucketByteSec = 0; }) {}
 };
 
+// A server that gives its programs UDP ports, which ces.compute_client needs.
+struct ServicePortsFixture : ServiceFixture {
+  ServicePortsFixture()
+      : ServiceFixture([](CesConfig& c) {
+          c.computePortCount = 16;
+          c.computePortBase = findFreeUdpPortRange(c.computePortCount);
+        }) {}
+};
+
 // A server with room for two programs.
 struct TwoPlacesFixture : ServiceFixture {
   TwoPlacesFixture()
@@ -3661,6 +3670,195 @@ BOOST_FIXTURE_TEST_CASE(ALargeBillDoesNotWaitForTheTick, CostlyMemoryFixture) {
   }, std::chrono::seconds(10)));
   cc.disconnect();
   fc.disconnect();
+}
+
+// ces.key_of gives the key of a key name, and ces.keyname gives the name back, on both
+// tiers.
+BOOST_AUTO_TEST_CASE(AProgramFindsTheKeyOfAName) {
+  const std::string longest(32, 'n');
+  BOOST_REQUIRE(server->_registerKeyName(visitor.getPublicKeyAsHash(), "Ada Lovelace"));
+  BOOST_REQUIRE(server->_registerKeyName(KeyPair().getPublicKeyAsHash(), longest));
+  uploadFile(alice, "/p/whois.lua", R"lua(
+local function hex(s)
+  return (s:gsub(".", function(c) return string.format("%02x", c:byte()) end))
+end
+function on_l2call(name)
+  local key, err = ces.key_of(name)
+  if not key then return "nobody, " .. tostring(err) end
+  return hex(key) .. " is " .. ces.keyname(key)
+end
+ces.run()
+)lua");
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", rpcPort, alice));
+  for (const ServiceTier tier : {ServiceTier::Micro, ServiceTier::Dedicated}) {
+    BOOST_TEST_CONTEXT("tier " << int(tier)) {
+      CesComputeClient::ServiceCreateParams p;
+      p.path = "whois" + std::to_string(int(tier)) + "@alice";
+      p.codePath = "/p/whois.lua";
+      p.initialDeposit = 1'000'000'000;
+      p.tier = static_cast<uint8_t>(tier);
+      CesComputeClient::ServiceCreateResult cr;
+      CES_REQUIRE_OK(cc.serviceCreate(p, cr));
+      auto ask = [&](const std::string& name) {
+        ces::Bytes rep;
+        CES_CHECK_OK(cc.callByName(p.path, 0, bytesOf(name), rep));
+        return strOf(rep);
+      };
+      BOOST_CHECK_EQUAL(ask("bob"), hex32(bob.getPublicKeyAsHash()) + " is bob");
+      // A space and an underscore are the same in a key name.
+      const std::string ada = hex32(visitor.getPublicKeyAsHash()) + " is Ada_Lovelace";
+      BOOST_CHECK_EQUAL(ask("Ada Lovelace"), ada);
+      BOOST_CHECK_EQUAL(ask("Ada_Lovelace"), ada);
+      BOOST_CHECK_EQUAL(ask("carol"), "nobody, nil");
+      BOOST_CHECK_EQUAL(ask(""), "nobody, nil");
+      // A name that is too long is not cut to one that a key has.
+      BOOST_CHECK_EQUAL(ask(longest + "n"), "nobody, nil");
+      CesComputeClient::ServiceResolveInfo ri;
+      CES_REQUIRE_OK(cc.resolve(p.path, ri));
+      BOOST_CHECK_EQUAL(ri.tier, static_cast<uint8_t>(tier));
+    }
+  }
+  cc.disconnect();
+}
+
+// A program calls a service by its name and looks the name up. The name stays when the
+// service gets another pid, and the old pid leads to nothing.
+BOOST_FIXTURE_TEST_CASE(AProgramCallsAServiceByItsName, ServicePortsFixture) {
+  uploadFile(alice, "/p/jar.lua", R"lua(
+local total = 0
+function on_l2call(memo, info)
+  total = total + info.value
+  return memo .. ", " .. total .. " in all"
+end
+ces.run()
+)lua");
+  CesComputeClient ac, bc;
+  CES_REQUIRE_OK(ac.connect("127.0.0.1", rpcPort, alice));
+  CES_REQUIRE_OK(bc.connect("127.0.0.1", rpcPort, bob));
+  CesComputeClient::ServiceCreateParams p;
+  p.path = "tips@alice";
+  p.codePath = "/p/jar.lua";
+  p.initialDeposit = 1'000'000'000;
+  CesComputeClient::ServiceCreateResult jar;
+  CES_REQUIRE_OK(ac.serviceCreate(p, jar));
+  minx::Hash jarKey{};
+  std::memcpy(jarKey.data(), jar.programPubkey.data(), 32);
+  BOOST_REQUIRE(server->_registerKeyName(jarKey, "tipjar"));
+  const std::string jarPath = home(alice) + "tips";
+
+  // The program of bob: "tip <target>" pays 5000, and "find <target>" looks it up.
+  const std::string fan = home(bob) + "fan.lua";
+  uploadFile(bob, fan,
+             "local ADDR = '127.0.0.1:" + std::to_string(rpcPort) + "'\n" + R"lua(
+local function hex(s)
+  return (s:gsub(".", function(c) return string.format("%02x", c:byte()) end))
+end
+function on_l2call(memo)
+  local what, target = memo:match("^(%S+) (%S+)$")
+  local cc, why = ces.compute_client(ADDR)
+  if not cc then return "no client: " .. tostring(why) end
+  local r, code
+  if what == "tip" then
+    r, code = cc:call(target, 5000, "thanks")
+  else
+    r, code = cc:resolve(target)
+    if r then
+      r = table.concat({r.path, r.is_service and "service" or "flat", r.state, r.pid, r.rpc_port,
+                        r.plex_port, r.program_pubkey and hex(r.program_pubkey) or "no key"}, " ")
+    end
+  end
+  cc:close()
+  if r then return r end
+  for k, v in pairs(ces.err) do if v == code then code = k end end
+  return "error " .. tostring(code)
+end
+ces.run()
+)lua", 10'000'000'000);
+  uint64_t fanPid = 0, at = 0;
+  CES_REQUIRE_OK(bc.launch(fan, fanPid, at));
+  auto ask = [&](const std::string& what, const std::string& target) {
+    ces::Bytes rep;
+    CES_CHECK_OK(bc.call(fanPid, 0, bytesOf(what + " " + target), rep));
+    return strOf(rep);
+  };
+  const std::string plex = " " + std::to_string(rpcPort) + " ";
+
+  // The service sleeps, and a lookup does not wake it.
+  const std::string asleep = jarPath + " service hibernated 0 0" + plex + hex32(jarKey);
+  BOOST_CHECK_EQUAL(ask("find", "tips@alice"), asleep);
+  BOOST_CHECK_EQUAL(ask("find", "tipjar"), asleep);
+
+  // Each form of the name leads to the same service. The first call wakes it.
+  uint64_t total = 0;
+  for (const std::string& name :
+       std::vector<std::string>{"tips@alice", "@alice/tips", jarPath, "tipjar"}) {
+    total += 5000;
+    BOOST_CHECK_EQUAL(ask("tip", name), "thanks, " + std::to_string(total) + " in all");
+  }
+  CesComputeClient::ServiceResolveInfo ri;
+  CES_REQUIRE_OK(ac.resolve("tips@alice", ri));
+  BOOST_REQUIRE_GT(ri.pid, 0u);
+  const std::string oldPid = std::to_string(ri.pid);
+  BOOST_CHECK_EQUAL(ask("find", "tips@alice"),
+                    jarPath + " service online " + oldPid + " 0" + plex + hex32(jarKey));
+  // The digits of a pid are a pid.
+  BOOST_CHECK_EQUAL(ask("tip", oldPid), "thanks, 25000 in all");
+
+  stopService(ac, "tips@alice");
+  BOOST_CHECK_EQUAL(ask("tip", oldPid), "error COMPUTE_INSTANCE_NOT_FOUND");
+  BOOST_CHECK_EQUAL(ask("tip", "tips@alice"), "thanks, 5000 in all");
+
+  BOOST_CHECK_EQUAL(ask("tip", "nobody@alice"), "error TARGET_NOT_FOUND");
+  BOOST_CHECK_EQUAL(ask("find", "nobody@alice"), "error TARGET_NOT_FOUND");
+  // A program that somebody launched has no key here.
+  const uint16_t fanPort = server->computeHandler()->testInstanceRpcPort(fanPid);
+  BOOST_CHECK_EQUAL(ask("find", fan), fan + " flat online " + std::to_string(fanPid) + " " +
+                                          std::to_string(fanPort) + plex + "no key");
+  ac.disconnect();
+  bc.disconnect();
+}
+
+// The first program of `cesh man servers` asks a shop by its name. The test runs the
+// lines of the page.
+BOOST_FIXTURE_TEST_CASE(TheShopExampleOfTheManualAsksByName, ServicePortsFixture) {
+  std::ifstream f(std::string(CES_SOURCE_DIR) + "/src/cesh/docs/lua/servers.md");
+  const std::string page((std::istreambuf_iterator<char>(f)), {});
+  const std::string open = "```lua\n";
+  const size_t from = page.find(open);
+  BOOST_REQUIRE(from != std::string::npos);
+  const std::string example =
+      page.substr(from + open.size(), page.find("```", from + open.size()) - from - open.size());
+  BOOST_REQUIRE(example.find("cc:call(shop") != std::string::npos);
+
+  uploadFile(bob, "/p/shop.lua",
+             "function on_l2call(memo) return memo == 'price rye bread' and '7' or '?' end\n"
+             "ces.run()\n");
+  CesComputeClient bc;
+  CES_REQUIRE_OK(bc.connect("127.0.0.1", rpcPort, bob));
+  CesComputeClient::ServiceCreateParams p;
+  p.path = "shop@bob";
+  p.codePath = "/p/shop.lua";
+  p.initialDeposit = 1'000'000'000;
+  CesComputeClient::ServiceCreateResult cr;
+  CES_REQUIRE_OK(bc.serviceCreate(p, cr));
+  bc.disconnect();
+
+  const std::string buyer = home(alice) + "buyer.lua";
+  uploadFile(alice, buyer, example, 10'000'000'000);
+  CesComputeClient ac;
+  CES_REQUIRE_OK(ac.connect("127.0.0.1", rpcPort, alice));
+  uint64_t pid = 0, at = 0;
+  CES_REQUIRE_OK(ac.launch(buyer, pid, at));
+  auto ask = [&](const std::string& shop) {
+    ces::Bytes rep;
+    CES_CHECK_OK(ac.call(pid, 0, bytesOf("price 127.0.0.1:" + std::to_string(serverPort) + " " +
+                                         shop + " rye bread"), rep));
+    return strOf(rep);
+  };
+  BOOST_CHECK_EQUAL(ask("shop@bob"), "7");
+  BOOST_CHECK_EQUAL(ask("cafe@bob"), "there is no cafe@bob");
+  ac.disconnect();
 }
 
 // A service that becomes manual while it falls asleep does not run, so the next start of

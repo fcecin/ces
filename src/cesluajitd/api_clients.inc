@@ -644,22 +644,79 @@ int lua_cc_instances(lua_State* L) {
   });
 }
 
-// cc:call(pid, raw [, memo]) -> reply | nil, code. A paid call to a program: its
+void push_resolve_info(lua_State* L,
+                       const ces::CesComputeClient::ServiceResolveInfo& info) {
+  lua_newtable(L);
+  lua_pushlstring(L, info.path.data(), info.path.size());
+  lua_setfield(L, -2, "path");
+  lua_pushboolean(L, info.isService ? 1 : 0);
+  lua_setfield(L, -2, "is_service");
+  lua_pushstring(L, info.state == 2 ? "online" : info.state == 1 ? "hibernated" : "offline");
+  lua_setfield(L, -2, "state");
+  lua_pushnumber(L, static_cast<lua_Number>(info.pid));
+  lua_setfield(L, -2, "pid");
+  lua_pushnumber(L, static_cast<lua_Number>(info.rpcPort));
+  lua_setfield(L, -2, "rpc_port");
+  lua_pushnumber(L, static_cast<lua_Number>(info.plexPort));
+  lua_setfield(L, -2, "plex_port");
+  // A flat program comes with no key. Zeros would look like a key to pay.
+  if (info.programPubkey != std::array<uint8_t, 32>{}) {
+    lua_pushlstring(L, reinterpret_cast<const char*>(info.programPubkey.data()),
+                    info.programPubkey.size());
+    lua_setfield(L, -2, "program_pubkey");
+  }
+  if (!info.redirect.empty()) {
+    lua_pushlstring(L, info.redirect.data(), info.redirect.size());
+    lua_setfield(L, -2, "redirect");
+  }
+}
+
+// cc:resolve(target) -> table | nil, code. What the name leads to now. It starts
+// nothing.
+int lua_cc_resolve(lua_State* L) {
+  auto* e = compute_entry(client_handle_id(L, 1));
+  if (!e) return client_push_closed(L);
+  size_t tlen = 0; const char* target = luaL_checklstring(L, 2, &tlen);
+  ces::CesComputeClient* cc = e->cc.get();
+  return client_call(L, g_compute_clients, [cc, t = std::string(target, tlen)]() -> OffloadDeliver {
+    ces::CesComputeClient::ServiceResolveInfo info;
+    uint8_t rc = cc->resolve(t, info);
+    if (rc == ces::CES_OK && !info.exists) rc = ces::CES_ERROR_TARGET_NOT_FOUND;
+    if (rc != ces::CES_OK)
+      return [rc](lua_State* L) { return client_push_err(L, rc); };
+    return [info](lua_State* L) -> int { push_resolve_info(L, info); return 1; };
+  });
+}
+
+// The target of a call: a pid as a number or as its digits, which it returns, or
+// a name, which goes to `name`. cesh reads a target in the same way.
+uint64_t client_arg_target(lua_State* L, int idx, std::string& name) {
+  size_t n = 0;
+  const char* s = lua_type(L, idx) == LUA_TSTRING ? lua_tolstring(L, idx, &n) : nullptr;
+  if (!s || std::strspn(s, "0123456789") == n) return client_arg_u64(L, idx);
+  name.assign(s, n);
+  return 0;
+}
+
+// cc:call(target, raw [, memo]) -> reply | nil, code. A paid call to a program: its
 // on_l2call gets the memo, the program key as info.payer, and `raw` from the
-// program key's account on that server.
+// program key's account on that server. A name starts a service that sleeps.
 int lua_cc_call(lua_State* L) {
   auto* e = compute_entry(client_handle_id(L, 1));
   if (!e) return client_push_closed(L);
-  uint64_t pid = client_arg_u64(L, 2);
+  std::string name;   // empty for a pid
+  uint64_t pid = client_arg_target(L, 2, name);
   uint64_t raw = client_arg_u64(L, 3);
   size_t mlen = 0; const char* m = luaL_optlstring(L, 4, "", &mlen);
   if (mlen > ces::CES_L2_CALL_MAX_MEMO) return client_push_err(L, ces::CES_ERROR_BAD_INPUT);
   ces::Bytes memo(reinterpret_cast<const uint8_t*>(m),
                   reinterpret_cast<const uint8_t*>(m) + mlen);
   ces::CesComputeClient* cc = e->cc.get();
-  return client_call(L, g_compute_clients, [cc, pid, raw, memo = std::move(memo)]() -> OffloadDeliver {
+  return client_call(L, g_compute_clients, [cc, pid, name = std::move(name), raw,
+                                            memo = std::move(memo)]() -> OffloadDeliver {
     ces::Bytes reply;
-    uint8_t rc = cc->call(pid, raw, memo, reply);
+    uint8_t rc = name.empty() ? cc->call(pid, raw, memo, reply)
+                              : cc->callByName(name, raw, memo, reply);
     if (rc != ces::CES_OK)
       return [rc](lua_State* L) { return client_push_err(L, rc); };
     return [reply](lua_State* L) -> int {
@@ -690,6 +747,7 @@ void push_compute_handle(lua_State* L, uint64_t id) {
   lua_pushcfunction(L, guarded<lua_cc_stat>);      lua_setfield(L, -2, "stat");
   lua_pushcfunction(L, guarded<lua_cc_list>);      lua_setfield(L, -2, "list");
   lua_pushcfunction(L, guarded<lua_cc_instances>); lua_setfield(L, -2, "instances");
+  lua_pushcfunction(L, guarded<lua_cc_resolve>);   lua_setfield(L, -2, "resolve");
   lua_pushcfunction(L, guarded<lua_cc_call>);      lua_setfield(L, -2, "call");
   lua_pushcfunction(L, guarded<lua_cc_close>);     lua_setfield(L, -2, "close");
 }
@@ -909,6 +967,7 @@ void install_ces_api(lua_State* L) {
   lua_pushcfunction(L, guarded<lua_ces_random_bytes>);  lua_setfield(L, -2, "random_bytes");
   lua_pushcfunction(L, guarded<lua_ces_account_read>);  lua_setfield(L, -2, "account_read");
   lua_pushcfunction(L, guarded<lua_ces_keyname>);       lua_setfield(L, -2, "keyname");
+  lua_pushcfunction(L, guarded<lua_ces_key_of>);        lua_setfield(L, -2, "key_of");
   lua_pushcfunction(L, guarded<lua_ces_peers>);         lua_setfield(L, -2, "peers");
   lua_pushcfunction(L, guarded<lua_ces_server_info>);   lua_setfield(L, -2, "server_info");
   // Peering CONTROL and the server's signature are operator-only: present solely

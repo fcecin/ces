@@ -6,7 +6,8 @@ order: 4
 
 A person dials a program with `cesh dial <pid>`, or with a window of a
 site, and uses it as a terminal. Another program can dial it too. Each dial
-is a connection.
+is a connection. A pid is good for one run only. A service has a name that
+lasts, and `cesh dial` takes it too (see [Compute](../compute.md)).
 
 ```lua
 ces.conn.set_listener({
@@ -112,7 +113,8 @@ ws.onmessage = (e) => draw(new Uint8Array(e.data));
 `ces.conn.connect(addr, key [, timeout_ms])` dials another program, on
 this server or on another one. `addr` is `host:port` of that program's own
 rpc port, and `key` is that program's key (`ces.program_pubkey()` there).
-`compute_client:stat(pid)` gives both (see [Other servers](servers.md)).
+`compute_client:stat(pid)` gives both (see [Other servers](servers.md)), and so
+does `compute_client:resolve(name)` for a `dedicated` service that runs.
 It returns a connection, or nil and an error. The replies come to the
 program's own `on_data`, so the program needs a listener. The key of the
 program pays on the other program's server for the connection, so it needs

@@ -257,6 +257,7 @@ constexpr uint16_t kApiMethodCrossTransfer = 0x0201;
 constexpr uint16_t kApiMethodRandomBytes  = 0x0202;
 constexpr uint16_t kApiMethodAccountRead  = 0x0203;
 constexpr uint16_t kApiMethodKeyName      = 0x0204;
+constexpr uint16_t kApiMethodKeyOf        = 0x0205;
 // Per-instance rotating bucket cache (minx::BucketCache wrapper):
 //   BUCKET_NEW — allocate a bucket with TTL + size cap; returns u32 id
 //   BUCKET_PUT — set k → v in the bucket
@@ -454,8 +455,9 @@ struct Instance : std::enable_shared_from_this<Instance> {
   // Owning handler (per-server). Set at creation; the supervisor state the
   // free helpers touch hangs off here.
   ComputeHandler* owner = nullptr;
-  // CES process id -- the computing-layer "pid" (1, 2, 3, ...). Server-assigned,
-  // monotonic, never reused. This is what Lua, the protocol, and the UI speak.
+  // CES process id -- the computing-layer "pid" (1, 2, 3, ...). It names one
+  // instance during one run of the server, and the next run starts at 1 again. The
+  // address of a program that lasts is its name (resolveTarget).
   uint64_t pid = 0;
   std::string sourceName;
   std::string codePath;                 // equals sourceName for flat files; service_code_path for services
@@ -1549,7 +1551,7 @@ void startIpcReader(std::shared_ptr<Instance> inst) {
 // Emit a privileged (/s/) program's ces.log line under the "compute" module --
 // the deployed program talking, hosted by builtin:compute. Tagged with the
 // readable source path and the CES pid (the instance id: the computing-layer
-// process id, server-assigned and never reused -- NOT the internal ospid). The
+// process id, server-assigned -- NOT the internal ospid). The
 // program chooses the level (0=trace 1=debug 2=info 3=warn 4=error; unknown ->
 // info); the operator chooses what's visible via blog's "compute" level.
 void emitProgramLog(uint64_t pid, const std::string& source,
@@ -2453,6 +2455,21 @@ void handleChildApiCall(std::shared_ptr<Instance> inst,
         sendApiReplyWithBody(inst_cap, corr_id, kApiStatusOk, tail);
       },
       instExecutor(*inst));
+    return;
+  }
+
+  // ---- ces.key_of(name): the key that has this key_name on THIS server. Args:
+  // [name bytes]. Reply: [u8 status][32B key], or the status alone when no key has
+  // it. Read-only, no fee.
+  if (method == kApiMethodKeyOf) {
+    CesServer* server = inst->owner->server_;
+    if (!server) { sendApiReply(inst, corr_id, kApiStatusInternal); return; }
+    minx::Hash key{};
+    ces::Bytes tail;
+    if (server->_l2QueryKeyNameByNameSync(
+            std::string(reinterpret_cast<const char*>(mbody), mlen), key))
+      tail.assign(key.begin(), key.end());
+    sendApiReplyWithBody(inst, corr_id, kApiStatusOk, tail);
     return;
   }
 
@@ -7103,12 +7120,9 @@ uint8_t ComputeHandler::cesplexL2Call(const L2CallRequest& req,
   // Blob (provider-ABI): [u64 pid BE][payload...]. Paid RPC to a specific live
   // instance, addressed by pid. The pid is ephemeral (per launch); a caller
   // learns it from compute STAT / INSTANCES (a VM caller gets it from its own
-  // run input). pid is deliberately the ONLY address: the source file is a
-  // factory, not an addressable service, and whether instance identity (pid)
-  // or file identity (shared program account) wins is an open design question.
-  // Do not add a stable-address mode without resolving it; the bare layout
-  // means any second mode is a breaking blob change. A refusal here surfaces
-  // upstream as a refund.
+  // run input). The address of a program that lasts is its name, and
+  // dispatchCallByName finds the pid of a name before this. A refusal here
+  // surfaces upstream as a refund.
   if (req.blob.size() < sizeof(uint64_t)) return CES_ERROR_BAD_INPUT;
   uint64_t pid = ces::Buffer::peek<uint64_t>(req.blob.data());
   const uint8_t* payload = req.blob.data() + sizeof(uint64_t);

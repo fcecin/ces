@@ -29,3 +29,7 @@ belongs to one key, and each key has at most one name.
   and another key takes it, your files and services in that zone end, with
   their data. The credits in them go back to you.
 - A name taken by another key gives `CES_ERROR_KEYNAME_TAKEN`.
+- The name is in the address of your services: `tips@olga` is the service
+  `tips` of `olga` (see [Compute](../compute.md)).
+- A Lua program uses `ces.keyname(key)` and `ces.key_of(name)` (see
+  [Keys and server facts](../lua/info.md)).

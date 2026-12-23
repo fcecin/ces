@@ -36,6 +36,9 @@ cesh compute kill <pid>
 The deposit (50 credits here) is the program's balance. It pays for each
 second that the program runs, and for what the program does.
 
+The pid is good for this run only. A program that other people call needs a
+name that lasts (see [Compute](../compute.md)).
+
 ## Facts for every page
 
 - A key is 32 raw bytes, such as `ces.program_pubkey()`. To show a key or

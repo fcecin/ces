@@ -845,7 +845,9 @@ int ceshRun(int argc, char* argv[]) {
     "call",
     "Paid call into a running instance or named Compute Service's on_l2call. "
     "Accepts either a numeric pid or a service target (e.g. lobby@alice, "
-    "@alice/lobby, coolchat, /h/.../lobby). Auto-wakes wake_on_call services.");
+    "@alice/lobby, coolchat, /h/.../lobby). Auto-wakes wake_on_call services. "
+    "A pid is good for one run only: after a restart of the server it can name "
+    "another program, which keeps the payment.");
   std::string compute_call_target_arg;
   cmd_ccall->add_option("target", compute_call_target_arg,
                         "Numeric pid or service target (e.g. lobby@alice)")->required();

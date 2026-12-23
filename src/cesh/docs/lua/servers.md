@@ -71,14 +71,25 @@ The compute handle:
 | `cc:stat(pid)` | A table: `pid`, `source_name`, `started_at_us`, `file_balance`, `cpu_basis_points`, `rss_bytes`, `client_port`, `rpc_port`, `program_pubkey` |
 | `cc:list()` | An array of the program key's instances, as `stat` |
 | `cc:instances(path)` | An array of the instances of a source file, as `stat` with no `file_balance` |
-| `cc:call(pid, raw [, memo])` | The reply of the program's `on_l2call` (see [Paid calls](calls.md)), as a string. Pays `raw` to the program |
+| `cc:call(target, raw [, memo])` | The reply of the program's `on_l2call` (see [Paid calls](calls.md)), as a string. Pays `raw` to the program. `target` is a name or a pid |
+| `cc:resolve(target)` | Where a name leads now. A table: `path`, `is_service`, `state` (`"online"`, `"hibernated"` or `"offline"`), `pid` (0 when it does not run), `rpc_port` (its own port, or 0), `plex_port` (the rpc port of the server), and for a service `program_pubkey`. When the name leads to another server, `redirect` has the address. It starts nothing |
+
+In a service, the calls of this page need the tier `dedicated` (see
+[Compute](../compute.md)).
 
 ## Call another program
 
-`cc:call` calls a program of any owner. The program gets `memo`, the
-caller's program key as `info.payer`, and `raw` as `info.value`. The
-caller's account on that server pays `raw`, and a fee that does not come
-back. The memo and the reply have at most 64 KB each.
+`cc:call` calls a program of any owner. The `target` is the name of a service
+(`shop@bob`, `@bob/shop` or its path), or the path of a program that runs. A
+call starts a service that sleeps.
+
+A pid works too, but it is good for one run only. After a restart of the server
+the same pid can name the program of somebody else, and that program keeps
+`raw`. So let a program keep names, and not pids.
+
+The program gets `memo`, the caller's program key as `info.payer`, and `raw`
+as `info.value`. The caller's account on that server pays `raw`, and a fee that
+does not come back. The memo and the reply have at most 64 KB each.
 
 The reply comes when `on_l2call` returns. A call has no time limit. A program
 that starts the call and then ends gives an empty reply and keeps `raw`. So an
@@ -93,6 +104,8 @@ A call that fails gives `nil` and a code of `ces.err`:
 
 | Code | Meaning |
 | --- | --- |
+| `TARGET_NOT_FOUND` | No service on that server has the name, and no program runs with that path. `raw` did not go |
+| `COMPUTE_SERVICE_OFFLINE`, `COMPUTE_FUND_TOO_LOW`, `COMPUTE_CODE_MISMATCH`, `FILE_NOT_FOUND`, `COMPUTE_MAX_INSTANCES` | The service does not run and cannot start now: only its owner starts it, its wallet is too low, its code changed or is gone, or the server is full. `raw` did not go |
 | `COMPUTE_INSTANCE_NOT_FOUND` | No program runs with that pid. `raw` did not go, or came back |
 | `UNSUPPORTED` | The program has no `on_l2call`. `raw` came back |
 | `BALANCE_OVERFLOW` | The program's account is full. `raw` came back |
@@ -102,34 +115,21 @@ A call that fails gives `nil` and a code of `ces.err`:
 | `TIMEOUT` | The program ended before it started the call, and `raw` came back. A server that stops in the middle of its answer gives the same code, and then `raw` does not come back |
 | `CONNECTION_LOST`, `INTERNAL` | No sure result came. The program can have the call and `raw`, and a second call can pay twice |
 
-A pid changes with each launch. A source path stays, so find the program by
-its path. This program asks a shop program for a price, on any server.
+This program asks a shop program for a price, on any server.
 
 ```lua
--- "price <host:port> <path> <item>" asks the shop program at <path>.
-local function newest(cc, path)
-  local best
-  for _, i in ipairs(cc:instances(path) or {}) do
-    if not best or i.started_at_us > best.started_at_us then best = i end
-  end
-  return best
-end
-
+-- "price <host:port> <shop> <item>" asks the program <shop>, for example shop@bob.
 function on_l2call(memo)
-  local server, path, item = memo:match("^price (%S+) (%S+) (.+)$")
-  if not server then return "price <host:port> <path> <item>" end
+  local server, shop, item = memo:match("^price (%S+) (%S+) (.+)$")
+  if not server then return "price <host:port> <shop> <item>" end
   local info, err = ces.ping(server)
   if not info then return "no server: " .. err end
   local host = server:match("^(.*):%d+$")
   local cc, why = ces.compute_client(host .. ":" .. info.rpc_port, info.pubkey)
   if not cc then return "no programs there: " .. tostring(why) end
-  local shop = newest(cc, path)
-  local reply, code
-  if shop then
-    reply, code = cc:call(shop.pid, 0, "price " .. item)   -- 0: the call pays only the fee
-  end
+  local reply, code = cc:call(shop, 0, "price " .. item)   -- 0: the call pays only the fee
   cc:close()
-  if not shop then return "the shop does not run" end
+  if code == ces.err.TARGET_NOT_FOUND then return "there is no " .. shop end
   if not reply then return "error " .. tostring(code) end
   return reply
 end

@@ -158,6 +158,7 @@ constexpr uint16_t METHOD_CROSS_TRANSFER         = 0x0201;
 constexpr uint16_t METHOD_RANDOM_BYTES           = 0x0202;
 constexpr uint16_t METHOD_ACCOUNT_READ           = 0x0203;
 constexpr uint16_t METHOD_KEYNAME                = 0x0204;
+constexpr uint16_t METHOD_KEY_OF                 = 0x0205;
 constexpr uint16_t METHOD_BUCKET_NEW             = 0x0210;
 constexpr uint16_t METHOD_BUCKET_PUT             = 0x0211;
 constexpr uint16_t METHOD_BUCKET_GET             = 0x0212;
@@ -1862,6 +1863,24 @@ int lua_ces_keyname(lua_State* L) {
   });
 }
 
+int lua_ces_key_of(lua_State* L) {
+  size_t n = 0;
+  const char* name = luaL_checklstring(L, 1, &n);
+  std::vector<uint8_t> args;
+  put_bytes(args, name, n);
+  return io_call(L, METHOD_KEY_OF, args, [](lua_State* L, const Frame& reply) -> int {
+    uint8_t st = reply.body[0];
+    if (st != STATUS_OK) return push_file_err(L, st);
+    if (reply.body.size() < 1 + WIRE_KEY_LEN) {
+      lua_pushnil(L);
+      return 1;
+    }
+    lua_pushlstring(L, reinterpret_cast<const char*>(reply.body.data() + 1),
+                    WIRE_KEY_LEN);
+    return 1;
+  });
+}
+
 int lua_ces_authentic_asset_create(lua_State* L) {
   size_t aid_len = 0, rcpt_len = 0, pl_len = 0;
   const char* aid = luaL_checklstring(L, 1, &aid_len);
@@ -3187,6 +3206,7 @@ void install_ces_api(Isolate* iso) {
   lua_pushcfunction(L, guarded<lua_ces_random_bytes>);  lua_setfield(L, -2, "random_bytes");
   lua_pushcfunction(L, guarded<lua_ces_account_read>);  lua_setfield(L, -2, "account_read");
   lua_pushcfunction(L, guarded<lua_ces_keyname>);       lua_setfield(L, -2, "keyname");
+  lua_pushcfunction(L, guarded<lua_ces_key_of>);        lua_setfield(L, -2, "key_of");
   lua_pushcfunction(L, guarded<lua_ces_peers>);         lua_setfield(L, -2, "peers");
   lua_pushcfunction(L, guarded<lua_ces_server_info>);   lua_setfield(L, -2, "server_info");
   lua_pushcfunction(L, guarded<lua_ces_authentic_asset_create>);

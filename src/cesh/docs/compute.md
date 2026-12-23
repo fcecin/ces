@@ -1,6 +1,6 @@
 ---
 title: Compute
-summary: How to launch, list, inspect and stop a Lua program, what it costs, and the program account
+summary: How to launch, list, inspect and stop a Lua program, how to give it a name that lasts, what it costs, and the program account
 order: 4
 ---
 
@@ -28,9 +28,40 @@ takes a path on the server.
 | `cesh compute stat <pid>` | Uptime, CPU, memory, ports, source path and program key of an instance | Anyone |
 | `cesh compute instances <path>` | The pids that run a source file | Anyone |
 | `cesh compute kill <pid>` | Stop an instance | Owner |
+| `cesh compute call <name or pid> <raw>` | A paid call to a program (see [Paid calls](lua/calls.md)) | Anyone |
+| `cesh compute service ...` | Make and run programs with a name that lasts | Owner |
 
 Programs are public: everyone can see the path of a program that runs, and
 read its source. Put no password into it.
+
+## Give a program a name that lasts
+
+A pid is good for one run only. After a restart of the server the pids start
+at 1 again, and the same pid can name the program of somebody else. That
+program keeps what people pay to it. So give people a name, and not a pid.
+
+A service is a program with a name, a wallet and a key-value store of its own.
+Its name has your key name in it (see [Key names](names/keynames.md)):
+
+```
+cesh keyname register olga
+cesh file put tips.lua tips.lua --deposit 100000000
+cesh compute service create tips@olga --code @olga/tips.lua --deposit 1000000000
+cesh compute call tips@olga 5000 --in "text:tip"
+```
+
+- `tips@olga`, `@olga/tips` and the path `/h/<key of olga>/tips` are the same
+  service. `cesh compute call` and `cesh dial` take each of them, and so does
+  `cc:call` in a program (see [Other servers](lua/servers.md)).
+- The key name is yours while your account pays its rent. After that another key
+  can take it. The path is always yours.
+- A call or a dial starts the service. After 10 minutes with no call and no
+  connection it sleeps, and the next call starts it from its first line.
+- The deposit is the wallet of the service, which pays for each second that it
+  runs. Add credits with `cesh file deposit tips <raw>`.
+- `cesh compute service resolve tips@olga` shows where the name leads now.
+- A service that uses other servers or calls other programs needs
+  `--tier dedicated`.
 
 ## What it costs
 

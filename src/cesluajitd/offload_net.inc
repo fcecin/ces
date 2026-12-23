@@ -869,6 +869,24 @@ int lua_ces_keyname(lua_State* L) {
   });
 }
 
+// ces.key_of(name:string) -> pubkey:string(32) | nil
+//   The key that has this key_name on THIS server, or nil when no key has it. The
+//   other way of ces.keyname. Read-only, no fee.
+int lua_ces_key_of(lua_State* L) {
+  size_t n = 0;
+  const char* name = luaL_checklstring(L, 1, &n);
+  std::vector<uint8_t> args;
+  put_bytes(args, name, n);
+  return io_call(L, METHOD_KEY_OF, args, [](lua_State* L, const Frame& reply) -> int {
+    uint8_t st = reply.body[0];
+    if (st != STATUS_OK) return push_file_err(L, st);
+    if (reply.body.size() < 1 + WIRE_KEY_LEN) { lua_pushnil(L); return 1; }  // no key
+    lua_pushlstring(L, reinterpret_cast<const char*>(reply.body.data() + 1),
+                    WIRE_KEY_LEN);
+    return 1;
+  });
+}
+
 // ces.peers() → array of {pubkey(32), address, reachable, verified,
 //   outbound, inbound}. The local server's peer table snapshot (the same
 //   data the public CES_QUERY_PEER_INFO opcode exposes). This is the P2P

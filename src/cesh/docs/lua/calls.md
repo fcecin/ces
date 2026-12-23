@@ -5,9 +5,14 @@ order: 1
 ---
 
 A paid call sends a memo to the program and gets a reply. It comes from
-`cesh compute call <pid> <raw> --in "text:<memo>"`, from a site, or from
+`cesh compute call <name> <raw> --in "text:<memo>"`, from a site, or from
 another program (`cc:call`, see [Other servers](servers.md)). The caller
 pays `<raw>` credits with the call, and 0 is a valid amount.
+
+`<name>` is a service, such as `tips@olga`, or the pid of a program. A pid is
+good for one run only. After a restart of the server it can name the program of
+somebody else, and that program keeps the payment. So give people a name (see
+[Compute](../compute.md)).
 
 ```lua
 function on_l2call(memo, info)
@@ -67,9 +72,11 @@ end
 ces.run()
 ```
 
+As the service `tips@olga` (see [Compute](../compute.md)):
+
 ```
-cesh compute call <pid> 0 --in "text:state"       # 0 tips, 0 raw in all
-cesh compute call <pid> 5000 --in "text:tip"      # thank you for 5000 raw
+cesh compute call tips@olga 0 --in "text:state"       # 0 tips, 0 raw in all
+cesh compute call tips@olga 5000 --in "text:tip"      # thank you for 5000 raw
 ```
 
 ## Arguments in the memo
@@ -84,6 +91,6 @@ function on_l2call(memo)
 end
 ```
 
-A variable in Lua keeps its value only while the program runs. To keep
-data after the program stops, use [Files](files.md) or
-[the key-value store](store.md).
+A variable in Lua keeps its value only while the program runs. A service that
+sleeps does not run, so the tip jar above counts from 0 again when it wakes.
+To keep data, use [Files](files.md) or [the key-value store](store.md).
