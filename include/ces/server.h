@@ -2753,18 +2753,23 @@ private:
 
   // This server's account at a peer pays the settlements that go there. Its
   // value is the last reading of the peer miner, moved by the settlements since
-  // then. False when it cannot pay `amount`. No reading (-1) refuses nothing.
-  static bool reserveCovers(const PeerEntry& p, uint64_t amount) {
+  // then. False when it cannot pay `amount` and what the peer can take for it, after
+  // `before` more is gone. No reading (-1) refuses nothing.
+  bool reserveCovers(const PeerEntry& p, uint64_t amount, uint64_t before) const {
     return p.ourBalanceThere == -1 ||
            (p.ourBalanceThere >= 0 &&
-            static_cast<uint64_t>(p.ourBalanceThere) >= amount);
+            static_cast<uint64_t>(p.ourBalanceThere) >=
+              static_cast<__uint128_t>(amount) + crossPeerCost() + before);
   }
   void moveReserve(const minx::Hash& peerKey, int64_t delta);
   // The key of the reachable peer at `address` that takes a settlement of `amount`.
   // CES_ERROR_UNKNOWN_PEER when no peer is there, and CES_ERROR_QUEUE_FULL when it
   // would refuse the settlement. A peer of the operator goes before other claims.
+  // `taken` is what the caller already takes from the reserve at each peer, and the
+  // server did not count yet.
   uint8_t findSettlementPeer(const std::string& address, uint64_t amount,
-                             minx::Hash& outKey);
+                             minx::Hash& outKey,
+                             const std::map<minx::Hash, uint64_t>& taken = {});
 
   std::mutex peerTableMutex_;
   std::vector<PeerEntry> peerTable_;

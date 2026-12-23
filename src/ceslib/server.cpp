@@ -954,7 +954,7 @@ public:
                         const std::string& server) override {
     if (!crossSink_) return CES_ERROR_DISABLED;
     minx::Hash peerKey{};
-    if (uint8_t rc = server_.findSettlementPeer(server, amount, peerKey);
+    if (uint8_t rc = server_.findSettlementPeer(server, amount, peerKey, crossSent_);
         rc != CES_OK) {
       LOGDEBUG << "VM cross-transfer: no peer takes it" << SVAR(server)
                << VAR(int(rc));
@@ -983,6 +983,7 @@ public:
       server_.accounts_->getObjects().emplace(peerPrefix, newAcc);
     }
     crossSink_(dest, amount, server, peerKey);
+    crossSent_[peerKey] += amount + this->feePeerCost;
     return CES_OK;
   }
 
@@ -1144,6 +1145,9 @@ private:
   std::function<void(const HashPrefix&, const minx::Hash&,
                      uint64_t)>                          creditHookSink_;
   bool enableVerifySig_;
+  // What the cross-transfers of this run take from the reserve at each peer. The
+  // server counts it when the run ends.
+  std::map<minx::Hash, uint64_t> crossSent_;
 
   // A run for later takes its budget from the account of the caller when it
   // starts. Nobody signs a hook run, so there it needs the consent of the
@@ -2987,7 +2991,7 @@ uint8_t CesServer::crossTransfer(const minx::Hash& originKey,
   // before it restarted and the reply was lost, the settlement stands and the
   // give-up is not true. Log every detail at INFO. The local debit + vostro
   // credit already stand: on a give-up, the amount stays in the vostro.
-  moveReserve(peerKey, -static_cast<int64_t>(amount));
+  moveReserve(peerKey, -static_cast<int64_t>(amount + crossPeerCost()));
   settlementClient->openTransfer(destKey, amount,
     [originKey, destKey, peerKey, destServer, amount](uint8_t rc) {
       if (rc != CES_OK) {
@@ -4924,7 +4928,7 @@ CesServer::VmRunResult CesServer::executeVmRun(const VmRunRequest& req) {
         // Terminal-failure callback (see crossTransfer): a non-OK rc means
         // the peer refused the settlement or did not confirm it. That is
         // expected after a peer restart; log it all at INFO.
-        moveReserve(cx.peerKey, -static_cast<int64_t>(cx.amount));
+        moveReserve(cx.peerKey, -static_cast<int64_t>(cx.amount + crossPeerCost()));
         client->openTransfer(cx.dest, cx.amount,
           [server = cx.server, peerKey = cx.peerKey,
            dest = cx.dest, amount = cx.amount](uint8_t rc) {
@@ -7668,7 +7672,8 @@ void CesServer::moveReserve(const minx::Hash& peerKey, int64_t delta) {
 }
 
 uint8_t CesServer::findSettlementPeer(const std::string& address, uint64_t amount,
-                                      minx::Hash& outKey) {
+                                      minx::Hash& outKey,
+                                      const std::map<minx::Hash, uint64_t>& taken) {
   std::lock_guard lock(peerTableMutex_);
   const PeerEntry* peer = nullptr;
   for (const auto& p : peerTable_)
@@ -7677,10 +7682,12 @@ uint8_t CesServer::findSettlementPeer(const std::string& address, uint64_t amoun
       peer = &p;
   if (!peer) return CES_ERROR_UNKNOWN_PEER;
   outKey = peer->ckey;
+  const auto it = taken.find(peer->ckey);
   // Else the peer would refuse the settlement, and the credits would stay in its
   // vostro here.
-  return peer->settles && reserveCovers(*peer, amount) ? CES_OK
-                                                       : CES_ERROR_QUEUE_FULL;
+  return peer->settles && reserveCovers(*peer, amount, it == taken.end() ? 0 : it->second)
+           ? CES_OK
+           : CES_ERROR_QUEUE_FULL;
 }
 
 bool CesServer::_isPeerByKey(const minx::Hash& ckey) {

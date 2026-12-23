@@ -26,8 +26,8 @@ the origin server for it: one more transfer fee and three days of the account
 fee, in case the key is new there. With the default fees this is about 0.02
 credits, and there is no discount on it.
 
-The origin server pays from its own account on the other server. When that
-account has less than the amount, the transfer fails with
+The origin server pays from its own account on the other server. That account
+must have the amount and these fees. Else the transfer fails with
 `CES_ERROR_QUEUE_FULL`, and you keep the credits. Send less, or try later.
 `cesh query <key of the origin server>`, with `--server` set to the
 destination server, shows what it has there.

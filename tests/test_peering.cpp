@@ -2998,6 +2998,100 @@ BOOST_AUTO_TEST_CASE(ARemovedPeerStaysRefused) {
   bfs::remove_all(dir, ec);
 }
 
+// The reserve pays the amount and what the peer takes for it. Else the sender pays, and
+// the peer refuses.
+BOOST_AUTO_TEST_CASE(TheReserveAlsoPaysTheFeesOfThePeer) {
+  bfs::path dir = makeUniqueTempDir("ces_cross_fees");
+  minx::Hash priv;
+  priv.fill(0xA6);
+  CesConfig cfg = makePeeringConfig(dir, priv);
+  cfg.feeTx = BASE_FEE_TRANSACTION;
+  cfg.feeAccount = BASE_FEE_ACCOUNT;
+  cfg.feeDiscountEnabled = false;
+  auto srv = std::make_unique<CesServer>(cfg);
+  BOOST_REQUIRE(srv->start(0) > 0);
+  ces::KeyPair alice, bob, peer;
+  const minx::Hash ak = alice.getPublicKeyAsHash();
+  const minx::Hash bk = bob.getPublicKeyAsHash();
+  const minx::Hash pk = peer.getPublicKeyAsHash();
+  const std::string addr = "127.0.0.1:9";
+  const uint64_t fees = BASE_FEE_TRANSACTION + 3 * BASE_FEE_ACCOUNT;
+  srv->_brr(ak, 1'000'000'000);
+  srv->_drainLogic();
+  srv->_markPeerReachable(pk, addr);
+  srv->_testCompletePeering(pk, 100'000'000, 1);   // the reserve at the peer
+
+  int64_t left = 0;
+  CES_CHECK_RC_EQ(srv->crossTransfer(ak, bk, 100'000'000 - fees + 1, addr, 0, left),
+                  CES_ERROR_QUEUE_FULL);
+  BOOST_CHECK_EQUAL(srv->_balanceOf(pk), 0);
+
+  // A settlement takes the amount and the fees from the reserve.
+  CES_CHECK_OK(srv->crossTransfer(ak, bk, 40'000'000, addr, 0, left));
+  const uint64_t rest = 60'000'000 - 2 * fees;
+  CES_CHECK_RC_EQ(srv->crossTransfer(ak, bk, rest + 1, addr, 0, left),
+                  CES_ERROR_QUEUE_FULL);
+  CES_CHECK_OK(srv->crossTransfer(ak, bk, rest, addr, 0, left));
+  srv->stop();
+  srv.reset();
+  boost::system::error_code ec;
+  bfs::remove_all(dir, ec);
+}
+
+// The cross-transfers of one run share the reserve.
+BOOST_AUTO_TEST_CASE(TheCrossTransfersOfARunShareTheReserve) {
+  bfs::path dir = makeUniqueTempDir("ces_cross_run");
+  minx::Hash priv;
+  priv.fill(0xA8);
+  CesConfig cfg = makePeeringConfig(dir, priv);
+  cfg.minAsset = 100;
+  cfg.maxAsset = 10000;
+  cfg.feeAsset = 0;
+  cfg.feeVmMult = 1;
+  auto srv = std::make_unique<CesServer>(cfg);
+  const uint16_t port = srv->start(0);
+  BOOST_REQUIRE(port > 0);
+  ces::KeyPair alice, bob, peer;
+  const minx::Hash pk = peer.getPublicKeyAsHash();
+  const std::string addr = "127.0.0.1:9";
+  srv->_brr(alice.getPublicKeyAsHash(), 50'000);
+  srv->_drainLogic();
+  srv->_markPeerReachable(pk, addr);
+  srv->_testCompletePeering(pk, 70, 1);
+
+  // Two times 50 to the key in the input. The address of the peer comes after the key.
+  ces::VmProgram p;
+  for (int i = 0; i < 2; ++i)
+    p.sysCrossTransfer({.destKeyPtr = ces::Imm(CESVM_IO_INPUT),
+                        .amount = ces::Imm(50),
+                        .serverPtr = ces::Imm(CESVM_IO_INPUT + 4)});
+  p.term();
+  const minx::Hash bk = bob.getPublicKeyAsHash();
+  ces::Bytes input(bk.begin(), bk.end());
+  input.insert(input.end(), addr.begin(), addr.end());
+  input.resize(32 + 64);
+
+  CesClient client(boost::asio::ip::udp::endpoint(
+                     boost::asio::ip::address_v6::loopback(), port), false);
+  client.setKey(alice);
+  client.start(0);
+  BOOST_REQUIRE(client.connect());
+  minx::Hash program{};
+  program[0] = 'X';
+  CES_REQUIRE_OK(client.createAsset(program, p.buildBootBlock(), 30));
+  uint64_t vmError = 0, used = 0;
+  ces::Bytes output;
+  client.runAsset(program, 10'000, input, vmError, used, output);
+  BOOST_CHECK_EQUAL(vmError, CESVM_ABORT);     // the peer cannot pay the second one
+  BOOST_CHECK_EQUAL(srv->_balanceOf(pk), 0);   // so the run takes nothing
+  client.disconnect();
+  client.stop();
+  srv->stop();
+  srv.reset();
+  boost::system::error_code ec;
+  bfs::remove_all(dir, ec);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 // Resolver::fillHost — give an advertised peer address a routable host from the
