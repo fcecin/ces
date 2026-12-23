@@ -2556,6 +2556,7 @@ private:
     if (!wholePart.isEmpty() && !ok1) return false;
     uint64_t frac = fracPart.toULongLong(&ok2);
     if (!ok2) return false;
+    if (whole > (UINT64_MAX - frac) / ces::PRICE_UNIT) return false; // overflow
     out = whole * ces::PRICE_UNIT + frac;
     return true;
   }
@@ -4642,13 +4643,12 @@ void ConsoleWidget::execCommand(const QString& cmd) {
     }
     // Parse amount (decimal → internal units)
     QString amtStr = parts[1];
-    double amtDbl = amtStr.toDouble(&ok);
-    if (!ok || amtDbl <= 0) {
+    const double units = amtStr.toDouble(&ok) * static_cast<double>(ces::PRICE_UNIT) + 0.5;
+    if (!ok || !(units >= 1 && units < 18446744073709551616.0)) {
       appendError("Invalid amount: " + amtStr);
       return;
     }
-    uint64_t amount = static_cast<uint64_t>(
-      amtDbl * static_cast<double>(ces::PRICE_UNIT) + 0.5);
+    uint64_t amount = static_cast<uint64_t>(units);
 
     // Resolve destination
     QString destStr = parts[2];
