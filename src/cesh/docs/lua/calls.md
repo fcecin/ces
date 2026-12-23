@@ -21,7 +21,8 @@ ces.run()
 - `info.value` is what the caller paid, in raw.
 - `info.callid` is the number of the call.
 - The value that `on_l2call` returns is the reply: a string, or a number as
-  text. `nil` gives an empty reply.
+  text. `nil` gives an empty reply. Of more than one value, the first string or
+  number is the reply.
 - The payment goes into the program's balance after `on_l2call` returns.
 - The caller pays also when `on_l2call` fails with an error, and gets an
   empty reply. With no error handler (see [Errors](errors.md)), the error

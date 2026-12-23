@@ -2438,6 +2438,41 @@ ces.run()
   cc.disconnect();
 }
 
+// The reply is the first string or number that on_l2call returns, on both tiers.
+BOOST_AUTO_TEST_CASE(TheReplyIsTheFirstValue) {
+  uploadFile(alice, "/p/values.lua", R"lua(
+function on_l2call(m)
+  if m == "gsub" then return ("a  b  c"):gsub("%s+", " ") end
+  if m == "pcall" then return pcall(function() return "from pcall" end) end
+  if m == "number" then return 7, "text" end
+end
+ces.run()
+)lua");
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", rpcPort, alice));
+  for (const ServiceTier tier : {ServiceTier::Micro, ServiceTier::Dedicated}) {
+    CesComputeClient::ServiceCreateParams p;
+    p.path = tier == ServiceTier::Micro ? "valuesm@alice" : "valuesd@alice";
+    p.codePath = "/p/values.lua";
+    p.initialDeposit = 20'000'000;
+    p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::Manual);
+    p.tier = static_cast<uint8_t>(tier);
+    p.autoStart = true;
+    CesComputeClient::ServiceCreateResult cr;
+    CES_REQUIRE_OK(cc.serviceCreate(p, cr));
+    auto ask = [&](const std::string& memo) {
+      ces::Bytes rep;
+      CES_CHECK_OK(cc.callByName(p.path, 0, bytesOf(memo), rep));
+      return strOf(rep);
+    };
+    BOOST_CHECK_EQUAL(ask("gsub"), "a b c");
+    BOOST_CHECK_EQUAL(ask("pcall"), "from pcall");
+    BOOST_CHECK_EQUAL(ask("number"), "7");
+    BOOST_CHECK_EQUAL(ask("nil"), "");
+  }
+  cc.disconnect();
+}
+
 // A datagram from a stranger does not keep a service awake.
 BOOST_AUTO_TEST_CASE(ADatagramIsNoActivity) {
   uploadFile(alice, "/p/sleepy.lua", "function on_l2call() return 'ok' end\nces.run()\n");

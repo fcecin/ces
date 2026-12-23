@@ -334,15 +334,18 @@ static void resume_coro(lua_State* mainL, lua_State* co, int nargs) {
     }
   }
 
-  // An on_l2call coroutine that just finished: ship its return value (a string,
-  // or empty on nil / error) back as the L2 reply for this callId.
+  // An on_l2call coroutine that just finished: ship its return value (the first
+  // string or number, or empty on nil / error) back as the L2 reply for this
+  // callId. So `return memo:gsub(a, b)` replies with the text, not the count.
   auto l2 = g_l2call_co.find(co);
   if (l2 != g_l2call_co.end()) {
     std::vector<uint8_t> rb;
     put_u64(rb, l2->second);
-    if (r == 0 && lua_gettop(co) > 0) {
+    int ret = 1;
+    while (ret <= lua_gettop(co) && !lua_isstring(co, ret)) ++ret;
+    if (r == 0 && ret <= lua_gettop(co)) {
       size_t rl = 0;
-      const char* rs = lua_tolstring(co, -1, &rl);
+      const char* rs = lua_tolstring(co, ret, &rl);
       // Reply ceiling: the host truncates further for a VM caller; a channel
       // caller gets up to this many bytes.
       if (rs) {

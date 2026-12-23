@@ -3337,22 +3337,24 @@ void resume_coro(Isolate* iso, lua_State* co, int nargs, uint64_t budget_ns) {
     }
   }
 
-  // on_l2call completion -> send TAG_L2_CALL_REPLY (read return string safely)
+  // on_l2call completion -> send TAG_L2_CALL_REPLY (read return string safely).
+  // The reply is the first string or number, as in cesluajitd.
   auto l2 = iso->l2call_co.find(co);
   if (l2 != iso->l2call_co.end()) {
     std::vector<uint8_t> rb;
     put_u64(rb, l2->second.call_id);
-    if (r == 0 && lua_gettop(co) > 0) {
-      int t = lua_type(co, -1);
-      if (t == LUA_TSTRING) {
+    int ret = 1;
+    while (ret <= lua_gettop(co) && !lua_isstring(co, ret)) ++ret;
+    if (r == 0 && ret <= lua_gettop(co)) {
+      if (lua_type(co, ret) == LUA_TSTRING) {
         size_t rl = 0;
-        const char* rs = lua_tolstring(co, -1, &rl);
+        const char* rs = lua_tolstring(co, ret, &rl);
         if (rs) {
           if (rl > ces::CES_L2_CALL_MAX_REPLY) rl = ces::CES_L2_CALL_MAX_REPLY;
           rb.insert(rb.end(), rs, rs + rl);
         }
-      } else if (t == LUA_TNUMBER) {
-        const std::string ns = number_text(lua_tonumber(co, -1));
+      } else {
+        const std::string ns = number_text(lua_tonumber(co, ret));
         rb.insert(rb.end(), ns.begin(), ns.end());
       }
     }
