@@ -71,6 +71,8 @@ After `git pull`, build clean with `./build.sh release --rm`. A build in an exis
 
 `CES_CLIENT_ONLY=ON` (the default on non-Linux hosts) builds `ceslib`, `cesh`, and the portable `ceshtests` unit suite without LuaJIT, Qt, or server dependencies:
 
+Install Ninja and Boost first, for example `ninja-build libboost-log-dev` on Ubuntu, or `brew install ninja boost` on macOS.
+
 ```bash
 cmake -S . -B build/client -G Ninja -DCMAKE_BUILD_TYPE=Release -DCES_CLIENT_ONLY=ON
 cmake --build build/client --parallel
