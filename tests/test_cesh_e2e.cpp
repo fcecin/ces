@@ -1015,6 +1015,27 @@ BOOST_AUTO_TEST_CASE(TransferUpdatesLastXfer) {
   assertContains(r2.out, "7777");
 }
 
+// A zero in front does not make a number octal.
+BOOST_AUTO_TEST_CASE(NumbersWithLeadingZerosAreDecimal) {
+  auto dest = makeUnfunded();
+  auto r = run(cmd("transfer --open " + dest.pubHex + " 0000500000"));
+  BOOST_CHECK_EQUAL(r.exitCode, 0);
+  BOOST_CHECK_MESSAGE(std::regex_search(r.out, std::regex("Amount: +500000\n")), r.out);
+
+  // 8 and 9 are digits too.
+  auto nine = run(cmd("transfer " + dest.pubHex + " 0980"));
+  BOOST_CHECK_EQUAL(nine.exitCode, 0);
+  BOOST_CHECK_MESSAGE(std::regex_search(nine.out, std::regex("Amount: +980\n")), nine.out);
+
+  auto made = run(cmd("asset create zeros --content x --days 010"));
+  BOOST_CHECK_EQUAL(made.exitCode, 0);
+  BOOST_CHECK_MESSAGE(std::regex_search(made.out, std::regex("Days: +10\n")), made.out);
+
+  // Hex still works.
+  auto hex = run(cmd("transfer " + dest.pubHex + " 0x10"));
+  BOOST_CHECK_MESSAGE(std::regex_search(hex.out, std::regex("Amount: +16\n")), hex.out);
+}
+
 BOOST_AUTO_TEST_CASE(SequentialOperationsMixedTypes) {
   auto dest = makeUnfunded();
   // Transfer, query, server-info — tests nonce tracking across different ops

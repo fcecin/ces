@@ -206,6 +206,25 @@ static void setup_logger(const std::string& logLevel) {
   try { ces::setupLogger(logLevel); } catch (...) { /* tolerate */ }
 }
 
+// CLI11 reads a number as C does, so a zero in front makes it octal, and
+// `transfer bob 0100` pays 64. A number of cesh is decimal, or hex with 0x. So
+// each number option of `app` and of its subcommands drops these zeros first.
+static void readNumbersAsDecimal(CLI::App& app) {
+  for (CLI::Option* o : app.get_options()) {
+    const std::string type = o->get_type_name();
+    if (type.rfind("UINT", 0) != 0 && type.rfind("INT", 0) != 0) continue;
+    o->transform(
+      [](std::string s) {
+        if (!s.empty() && s.find_first_not_of("0123456789") == std::string::npos)
+          s.erase(0, std::min(s.find_first_not_of('0'), s.size() - 1));
+        return s;
+      },
+      "", "");
+  }
+  for (CLI::App* sub : app.get_subcommands([](CLI::App*) { return true; }))
+    readNumbersAsDecimal(*sub);
+}
+
 // =============================================================================
 // ceshRun: one cesh command. main() (cesh_main.cpp) calls it once; cesh chat
 // calls it again for each command (cesh_run.h).
@@ -1104,6 +1123,8 @@ int ceshRun(int argc, char* argv[]) {
   cmd_axi->add_option("--input", autoexec_input_arg,
     "Input data (hex string; <= ~40 bytes - must fit in the autoexec asset cell)");
   cmd_axi->add_option("--days", autoexec_days_arg, "Days to fund autoexec asset (default 30)");
+
+  readNumbersAsDecimal(app);
 
   // ---- Parse ----
 
