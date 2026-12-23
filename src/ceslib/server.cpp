@@ -8724,6 +8724,10 @@ void CesServer::peerMinerLoop() {
     }
   };
 
+  // After a try that gave no credits the peers in need take turns, and these had theirs.
+  // So a peer that never pays does not get the work of all cycles.
+  std::set<minx::Hash> hadTurn;
+
   // A signal ends the miner too. After one, no wait and no sleep takes time, so
   // a new round would find no peer.
   while (peerMinerRunning_ && ces::notInterrupted()) {
@@ -8838,8 +8842,9 @@ void CesServer::peerMinerLoop() {
     };
 
     // Pick the neediest reachable peer: largest positive gap (target - progress).
+    // The ones in `hadTurn` come after all the others.
     int bestIdx = -1;
-    int64_t bestGap = 0;
+    std::pair<bool, int64_t> best{false, 0};   // {not in `hadTurn`, gap}
     // A peer with a higher minimum difficulty gets no work from us.
     const uint8_t maxDiff = std::max<uint8_t>(
       cfg_.minDiff + PEER_MINER_DIFF_MARGIN, PEER_MINER_DIFF_MAX);
@@ -8974,8 +8979,9 @@ void CesServer::peerMinerLoop() {
       if (!peer.pinned && gap > 0 &&
           powReward(peerDiff) > static_cast<uint64_t>(gap))
         continue;
-      if (gap > bestGap) {
-        bestGap = gap;
+      const std::pair<bool, int64_t> need{hadTurn.count(peer.ckey) == 0, gap};
+      if (gap > 0 && need > best) {
+        best = need;
         bestIdx = i;
       }
     }
@@ -8987,6 +8993,8 @@ void CesServer::peerMinerLoop() {
       LOGDEBUG << "peer miner: mining on " << peer.declaredAddress
                << " (" << (peer.outbound ? "outbound R=" : "inbound Hout=")
                << mineProgress(peer) << " target=" << mineTarget(peer) << ")";
+      if (!best.first) hadTurn.clear();   // each one had its turn
+      bool paid = false;
 
       try {
         auto ep = Resolver::resolveUdp(peer.declaredAddress);
@@ -9100,6 +9108,7 @@ void CesServer::peerMinerLoop() {
                 std::min(result.credit, powReward(result.difficulty));
               LOGDEBUG << "peer miner: mined " << credit
                        << " credits on " << peer.declaredAddress;
+              paid = credit > 0;
               if (peer.pinned) peer.totalOutboundPoW += credit;
               moveReserve(peer.ckey, static_cast<int64_t>(credit));
             } else {
@@ -9118,6 +9127,7 @@ void CesServer::peerMinerLoop() {
         LOGDEBUG << "peer miner: mining error " << peer.declaredAddress
                  << " " << e.what();
       }
+      if (!paid || !hadTurn.empty()) hadTurn.insert(peer.ckey);
     } else {
       LOGTRACE << "peer miner: all peers at target or unreachable";
     }

@@ -2198,6 +2198,50 @@ BOOST_AUTO_TEST_CASE(APeerThatTakesNoWorkDoesNotBlockTheOthers) {
   bfs::remove_all(dir, ec);
 }
 
+// A peer that gives no credits for a try gets the next one after the other peers had
+// theirs. While each try is paid, the first peer in need goes on.
+BOOST_AUTO_TEST_CASE(APeerThatDoesNotPayTakesTurnsWithTheOthers) {
+  bfs::path dir = makeUniqueTempDir("ces_unpaid");
+  minx::Hash priv; priv.fill(0xD9);
+  CesConfig cfg = makePeeringConfig(dir, priv);
+  cfg.peerTarget = 1'000'000;
+  cfg.peerMinerIntervalSecs = 0;
+  constexpr int kAlways = 1'000'000;
+  MinedPeer first(1, kAlways), second(1, kAlways);   // each one says that it has an engine
+  const std::string atFirst = "127.0.0.1:" + std::to_string(first.port);
+  const std::string atSecond = "127.0.0.1:" + std::to_string(second.port);
+  std::string tries;   // the miner writes it: f = first, s = second
+  auto srv = std::make_unique<CesServer>(cfg);
+  srv->_testSetPeerMine([&](const std::string& at, int difficulty,
+                            const std::map<std::string, std::string>&) {
+    tries += at == atFirst ? 'f' : 's';
+    // The first peer pays for two tries. Then it refuses one, as a peer with a wrong clock
+    // does, and takes the later ones for nothing, as one with a full account table does.
+    if (tries == "fff")
+      return MineResult{false, 0, minx::MINX_SOLUTION_UNTIMELY, difficulty};
+    if (at == atFirst && tries.size() > 3)
+      return MineResult{true, 0, minx::MINX_SOLUTION_SPENT, difficulty};
+    return MineResult{true, 1000ull << (difficulty - 1), minx::MINX_SOLUTION_SPENT,
+                      difficulty};
+  });
+  // More inbound work puts the first peer at the top of the table.
+  const auto add = [&](const MinedPeer& p, const std::string& at, uint64_t inbound) {
+    srv->_upsertPeerForTest(p.kp.getPublicKeyAsHash(), at, inbound);
+    srv->_addOutboundPeer(p.kp.getPublicKeyAsHash(), at);
+  };
+  add(first, atFirst, 2000);
+  add(second, atSecond, 1000);
+  BOOST_REQUIRE(srv->start(0) > 0);
+  srv->startPeerMiner();
+  // Both have the same gap in each cycle, because a mock shows no reserve.
+  BOOST_REQUIRE(waitUntil([&] { return srv->_peerMinerCycles() >= 6; }));
+  srv->stop();
+  BOOST_CHECK_EQUAL(tries.substr(0, 6), "fffsfs");
+  srv.reset();
+  boost::system::error_code ec;
+  bfs::remove_all(dir, ec);
+}
+
 // A peer that is reachable after a restart has its endpoint, so the ledger never
 // looks up a host name.
 BOOST_AUTO_TEST_CASE(AReachablePeerKeepsItsEndpointInTheFile) {
