@@ -366,6 +366,12 @@ grant only (no `refill`). A **watch** (`ALIAS_OP_HOOK_WATCH`) runs after the
 transfer commits, purely to observe/record, and may `refill` to spend past the
 grant, capped by the sidecar's refill ceiling.
 
+A hook program must fit one asset (210 bytes), or the alias cell itself (994
+bytes: `cesc --alias`, and one of the `ALIAS_OP_INLINE_HOOK_*` ops, see
+`docs/aliases.md`). A bundle cannot be a hook. Its loader needs more gas than
+the free grant, so a watch never starts, and a gate rejects every transfer of
+the account, in and out.
+
 Read `invoke_kind` to see which event fired, and the event descriptor from the
 `input` region:
 
@@ -447,7 +453,8 @@ re-deploying the same bundle reuses the blocks already on the ledger
 not immutable stops the deploy, because that account can change it later.
 Another `--salt` gives you blocks of your own. `lang/run.sh` automates compile
 plus deploy. Each run of a bundled program pays a query fee per table
-read and per chunk load on top of gas.
+read and per chunk load on top of gas. A bundle cannot be an account
+hook (section 10a).
 
 ## 13. casm - the assembler
 

@@ -11,6 +11,7 @@
 #include <ces/alias.h>
 #include <ces/buffer.h>
 #include <ces/cesvm.h>
+#include <ces/lang/bundle.h>
 #include <ces/util/vmprogram.h>
 
 #include <array>
@@ -759,6 +760,20 @@ BOOST_AUTO_TEST_CASE(ForeignHookCannotGiveAwayAssets) {
 
   BOOST_REQUIRE_EQUAL(sendToRecv(kAbove), static_cast<int>(CES_OK));
   BOOST_CHECK(server->_adminQueryAsset(mine).owner == recvPfx);
+}
+
+// The loader of a bundle needs more gas than a hook gets for free, so a bundle
+// cannot be a gate. Its body here is a program that accepts all.
+BOOST_AUTO_TEST_CASE(ABundleIsNoHook) {
+  const CesBundle b = bundleProgram(ces::Bytes(211, OP_NOP));
+  const minx::Hash rk = recv.getPublicKeyAsHash();
+  const HashPrefix pfx = Account::getMapKey(rk);
+  for (size_t i = 0; i < b.chunks.size(); ++i)
+    CES_REQUIRE_OK(server->createAsset(rk, pfx, b.chunkKeys[i], b.chunks[i], /*days=*/2, 0));
+  for (size_t i = 0; i < b.tables.size(); ++i)
+    CES_REQUIRE_OK(server->createAsset(rk, pfx, b.tableKeys[i], b.tables[i], /*days=*/2, 0));
+  installGate(b.boot);
+  CES_CHECK_RC_EQ(sendToRecv(kAbove), CES_ERROR_HOOK_REJECTED);
 }
 
 BOOST_AUTO_TEST_SUITE_END()
