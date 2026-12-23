@@ -108,6 +108,7 @@ public:
 
   /**
    * Create payment account — creates dest with negative balance (amount owed).
+   * It costs the fees only: the payer brings the amount.
    * Fails if destination already exists.
    * @return CES_OK on success, CES_ERROR_INVALID_TARGET_ACCOUNT if exists.
    */

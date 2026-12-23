@@ -361,7 +361,9 @@ int ceshRun(int argc, char* argv[]) {
   uint64_t payment_amount_arg = 0;
   int payment_days_arg = 1;
   std::string payment_dest_arg;
-  auto* cmd_payment = app.add_subcommand("payment", "Create payment account");
+  auto* cmd_payment = app.add_subcommand("payment",
+    "Open a bill: a payment account that waits for one transfer of the exact"
+    " amount (you pay the fees, the payer brings the amount)");
   cmd_payment->add_option("dest", payment_dest_arg, "Destination key or @index")
     ->required();
   cmd_payment->add_option("amount", payment_amount_arg,

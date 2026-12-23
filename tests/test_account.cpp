@@ -639,11 +639,11 @@ BOOST_AUTO_TEST_CASE(TotalCredits_Tracking) {
   rc = server->transfer(clientKey.getPublicKeyAsHash(), payee.getPublicKeyAsHash(), 50000,
                         CesServer::TransferMode::Payment, 1, 0, newBal);
   CES_CHECK_OK(rc);
-  // Origin debited (amount + txFee + creationCost), payment marker adds 0
-  expected -= (50000 + TX + CREATE3);
+  // Origin debited (txFee + creationCost), payment marker adds 0
+  expected -= (TX + CREATE3);
   BOOST_CHECK_EQUAL(server->_getTotalCredits(), expected);
 
-  // Fund payer, then settle: settlePayment restores the marker amount
+  // Fund payer, then settle: the amount moves from the payer to the payee
   KeyPair payer;
   int64_t payerFund = RENT * 2 + TX + 50000;
   server->_brr(payer.getPublicKeyAsHash(), payerFund);
@@ -654,7 +654,6 @@ BOOST_AUTO_TEST_CASE(TotalCredits_Tracking) {
                         CesServer::TransferMode::Safe, 0, 0, newBal);
   CES_CHECK_OK(rc);
   // settlePayment(+50000) + debitTransfer(-(50000 + TX)) = net -TX
-  // The 50000 locked in the marker is restored, only txFee burned
   expected += 50000 - (50000 + TX);
   BOOST_CHECK_EQUAL(server->_getTotalCredits(), expected);
 

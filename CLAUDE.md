@@ -343,7 +343,7 @@ Client: `cesh hyle` (`src/cesh/cesh_hyle.inc`, `--hyle` build only) drives a cha
 
 ## Payment accounts
 
-Created via `CES_CREATE_PAYMENT`. Cost = `(2 + days) * feeAccount`. New account: `balance = -amount`, `nonce = 1 + days` (expiry countdown). Daily maintenance decrements the nonce; the account is deleted at nonce <= 1. `settlePayment`: an incoming transfer must match the exact `|balance|`; on match, balance is set to amount and nonce cleared.
+Created via `CES_CREATE_PAYMENT`. Cost = `feeTx + (2 + days) * feeAccount`; the creator does not pay the amount. New account: `balance = -amount`, `nonce = 1 + days` (expiry countdown). Daily maintenance decrements the nonce; the account is deleted at nonce <= 1. `settlePayment`: an incoming transfer must match the exact `|balance|`; on match, balance is set to amount and nonce cleared.
 
 ## Daily maintenance
 

@@ -2382,7 +2382,10 @@ uint8_t CesServer::transfer(const minx::Hash& originKey,
   // cost below routes through attenuatedFundCost.
   rentFee = resolveFee(rentFee, cfg_.feeAccount);
   errFee = discountedFlatFee(errFee, cfg_.getFeeError(), FeeKind::Query);
-  uint64_t totalDeduction = amount + txFee;
+  // A payment account starts with a debt. Its creator pays the fees only, and the
+  // payer brings the amount.
+  const uint64_t moved = mode == TransferMode::Payment ? 0 : amount;
+  uint64_t totalDeduction = moved + txFee;
 
   // GATE hooks, before any state change. Safe mode only: an incoming cross
   // settlement (TransferMode::Open) and a payment-account settle
@@ -2414,7 +2417,7 @@ uint8_t CesServer::transfer(const minx::Hash& originKey,
   }
 
   ActiveAccount origin = accounts_.get(Account::getMapKey(originKey));
-  uint8_t rc = origin.validateSpend(amount, txFee, providedNonce, errFee);
+  uint8_t rc = origin.validateSpend(moved, txFee, providedNonce, errFee);
   if (rc != CES_OK) {
     outOriginBalance = origin.balance();
     LOGDEBUG << "transfer: validateSpend failed" << VAR(rc);
@@ -2512,7 +2515,7 @@ uint8_t CesServer::transfer(const minx::Hash& originKey,
     }
   }
 
-  origin.debitTransfer(totalDeduction, destId, amount);
+  origin.debitTransfer(totalDeduction, destId, moved);
   outOriginBalance = origin.balance();
   accounts_.checkFlush();
   checkAutoSnapshot();

@@ -96,4 +96,27 @@ BOOST_AUTO_TEST_CASE(SignedOpOnUnsettledPaymentAccountDoesNotDeleteIt) {
   BOOST_CHECK_EQUAL(n, 6);      // pre-fix: 0
 }
 
+// The creator of a bill pays the fees, and not the amount. The settlement moves the
+// amount from the payer to the bill, and no credits vanish.
+BOOST_AUTO_TEST_CASE(TheCreatorPaysOnlyTheFees) {
+  KeyPair shop, bill, buyer;
+  server->_brr(shop.getPublicKeyAsHash(), 100'000'000);
+  server->_brr(buyer.getPublicKeyAsHash(), 1'000'000'000);
+  server->_drainLogic();
+  const int64_t before = server->_getTotalCredits();
+  const int64_t fees = 7 * BASE_FEE_ACCOUNT + BASE_FEE_TRANSACTION;   // (2 + 5) days
+
+  int64_t bal = 0;
+  CES_REQUIRE_OK(server->transfer(shop.getPublicKeyAsHash(), bill.getPublicKeyAsHash(),
+                                  500'000'000, CesServer::TransferMode::Payment, 5, 0, bal));
+  server->_drainLogic();
+  BOOST_CHECK_EQUAL(bal, 100'000'000 - fees);
+
+  CES_REQUIRE_OK(server->transfer(buyer.getPublicKeyAsHash(), bill.getPublicKeyAsHash(),
+                                  500'000'000, CesServer::TransferMode::Safe, 0, 0, bal));
+  server->_drainLogic();
+  BOOST_CHECK_EQUAL(server->_balanceOf(bill.getPublicKeyAsHash()), 500'000'000);
+  BOOST_CHECK_EQUAL(server->_getTotalCredits(), before - fees - BASE_FEE_TRANSACTION);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
