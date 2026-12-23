@@ -31,7 +31,7 @@ A definition of public computing, and more on the rationale behind the design of
 
 * `ces` is the server.
 * `cesh` is the command-line client.
-* `cesqt` is a graphical client (Qt6, cross-platform).
+* `cesqt` is a graphical client (Qt6, Linux).
 * `cesproxy` is a TCP-to-UDP proxy for firewalled clients.
 * `cesbench` is a benchmark tool.
 * `cesnet` / `cesnetbot` are network simulation and testing tools.
@@ -132,7 +132,7 @@ The `ces` server is written primarily for and tested on Linux.
 
 The `cesh` command-line client and the client subset of `ceslib` (`-DCES_CLIENT_ONLY=ON`) are portable across Linux (GCC/Clang, glibc/musl), macOS (Apple Silicon / Intel), FreeBSD/Unix, and Windows (MSVC and MSYS2/UCRT64), and are continuously built and tested on all of them in CI.
 
-The graphical client (`cesqt`) is written using Qt and should work on Windows, Mac and Linux.
+The graphical client (`cesqt`) is written using Qt. It is part of the full build, so it builds on Linux only. On other systems, use `cesh`.
 
 All portability-related contributions are welcome.
 
