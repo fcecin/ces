@@ -10,7 +10,7 @@ BOOST_FIXTURE_TEST_SUITE(AccountTests, CesFixture)
 BOOST_AUTO_TEST_CASE(NoncelessDroppedOnNonOpenTransfer) {
   KeyPair dest(KeyAlgo::ED25519);
   server->_brr(dest.getPublicKeyAsHash(), 1'000'000);  // create destination
-  std::this_thread::sleep_for(std::chrono::milliseconds(150));
+  server->_drainLogic();
 
   CesTransfer req;
   req.originId = clientKey.getPublicKeyAsHash();
@@ -22,7 +22,7 @@ BOOST_AUTO_TEST_CASE(NoncelessDroppedOnNonOpenTransfer) {
 
   minx::SockAddr addr(boost::asio::ip::address_v6::loopback(), 40000);
   server->incomingMessage(addr, minx::MinxMessage{0, 0, 0, signedBytes});
-  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  server->_drainLogic();
 
   // The NONCELESS transfer must have been dropped — destination unchanged.
   int64_t destBal = 0; uint32_t n = 0;
@@ -42,7 +42,7 @@ BOOST_AUTO_TEST_CASE(NoncelessFailedOpRetriesNotMasked) {
   KeyPair dest(KeyAlgo::ED25519);
   server->_brr(poor.getPublicKeyAsHash(), 1000);    // too poor for the transfer
   server->_brr(dest.getPublicKeyAsHash(), 5000);    // pre-existing destination
-  std::this_thread::sleep_for(std::chrono::milliseconds(150));
+  server->_drainLogic();
 
   const uint64_t amount = 1'000'000;
   CesOpenTransfer req;
@@ -58,15 +58,15 @@ BOOST_AUTO_TEST_CASE(NoncelessFailedOpRetriesNotMasked) {
 
   // 1. First attempt fails — poor can't afford amount + fee.
   server->incomingMessage(addr, minx::MinxMessage{0, 0, 0, signedBytes});
-  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  server->_drainLogic();
 
   // 2. Fund the origin so the identical transfer would now succeed.
   server->_brr(poor.getPublicKeyAsHash(), 10'000'000);
-  std::this_thread::sleep_for(std::chrono::milliseconds(150));
+  server->_drainLogic();
 
   // 3. Replay the identical signed payload (the settlement-style retry).
   server->incomingMessage(addr, minx::MinxMessage{0, 0, 0, signedBytes});
-  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  server->_drainLogic();
 
   // 4. The replay must have re-executed and landed. BUG: the failed first
   //    attempt poisoned the dedup, the replay was a masked dup-OK, and the
@@ -86,7 +86,7 @@ BOOST_AUTO_TEST_CASE(NoncelessSucceededOpNotReapplied) {
   KeyPair dest(KeyAlgo::ED25519);
   server->_brr(rich.getPublicKeyAsHash(), 10'000'000);
   server->_brr(dest.getPublicKeyAsHash(), 5000);
-  std::this_thread::sleep_for(std::chrono::milliseconds(150));
+  server->_drainLogic();
 
   const uint64_t amount = 1'000'000;
   CesOpenTransfer req;
@@ -102,9 +102,9 @@ BOOST_AUTO_TEST_CASE(NoncelessSucceededOpNotReapplied) {
 
   // First attempt succeeds; the replay must be deduped (no second credit).
   server->incomingMessage(addr, minx::MinxMessage{0, 0, 0, signedBytes});
-  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  server->_drainLogic();
   server->incomingMessage(addr, minx::MinxMessage{0, 0, 0, signedBytes});
-  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  server->_drainLogic();
 
   int64_t destBal = 0; uint32_t n = 0;
   HashPrefix xd{}; uint64_t xa = 0; uint32_t xt = 0;
