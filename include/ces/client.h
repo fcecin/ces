@@ -202,7 +202,8 @@ public:
                      std::numeric_limits<uint64_t>::max());
 
   // Allowance consumed by the most recent runAsset() reply. Always
-  // 0 when the call used the unlimited-allowance sentinel.
+  // 0 when the call used the unlimited-allowance sentinel, or when
+  // the run failed.
   uint64_t getLastRunAssetAllowanceUsed() const {
     return runAssetResultAllowanceUsed_;
   }

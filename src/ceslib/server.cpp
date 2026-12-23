@@ -4837,7 +4837,9 @@ CesServer::VmRunResult CesServer::executeVmRun(const VmRunRequest& req) {
   out.budgetUsed = vmResult.budgetUsed;
   // Allowance consumed = initial cap minus what's left. The unlimited
   // sentinel skips decrement entirely (see debitCaller), so it reports 0.
-  if (req.allowance != std::numeric_limits<uint64_t>::max() &&
+  // So does a failed run: the revert below gives the caller all of it back.
+  if (vmResult.error == CESVM_OK &&
+      req.allowance != std::numeric_limits<uint64_t>::max() &&
       vmHost.allowance <= req.allowance) {
     out.allowanceUsed = req.allowance - vmHost.allowance;
   } else {

@@ -3182,6 +3182,34 @@ BOOST_FIXTURE_TEST_CASE(AllowanceDefaultNoEnforcement, CesFixture) {
   BOOST_CHECK_EQUAL(destBalAfter, destBalBefore + 50);
 }
 
+// A failed run gives the credits of its caller back, so it reports no allowance as
+// used. A good run reports what it spent.
+BOOST_FIXTURE_TEST_CASE(AFailedRunUsesNoAllowance, CesFixture) {
+  const minx::Hash dest = KeyPair().getPublicKeyAsHash();
+  server->_brr(dest, 1'000'000);
+  server->_drainLogic();
+  const ces::Bytes input(dest.begin(), dest.end());
+
+  for (const bool fail : {false, true}) {
+    VmProgram p;
+    p.sysTransfer({.destKeyPtr = Imm(CESVM_IO_INPUT), .amount = Imm(1000)});
+    if (fail) p.abort();
+    p.term();
+    minx::Hash prog;
+    prog.fill(fail ? 0x76 : 0x75);
+    CES_REQUIRE_OK(client->createAsset(prog, p.buildBootBlock(), 5));
+
+    uint64_t vmError = 0, budgetUsed = 0;
+    ces::Bytes output;
+    CES_CHECK_RC_EQ(client->runAsset(prog, 100'000'000, input, vmError, budgetUsed,
+                                     output, /*nonceless=*/false, /*allowance=*/5000),
+                    fail ? CES_ERROR_VM_FAILED : CES_OK);
+    BOOST_CHECK_EQUAL(client->getLastRunAssetAllowanceUsed(), fail ? 0u : 1000u);
+    server->_drainLogic();
+    BOOST_CHECK_EQUAL(server->_balanceOf(dest), 1'001'000);   // from the good run
+  }
+}
+
 // Phase-2 carry-over: a parent program that calls SYS_SCHEDULE forwards its
 // remaining allowance to the scheduled child run. The child sees the same
 // cap and aborts on syscalls that would exceed it.

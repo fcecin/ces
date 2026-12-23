@@ -366,8 +366,8 @@ struct CesRunAssetResult {
   uint64_t budgetUsed;
   // Allowance consumed by caller-side spending (transfer amounts,
   // purchase prices). Always 0 when allowance was set to the
-  // unlimited sentinel. Distinct from budgetUsed, which covers gas
-  // and protocol fees.
+  // unlimited sentinel, and for a failed run, which spends nothing.
+  // Distinct from budgetUsed, which covers gas and protocol fees.
   uint64_t allowanceUsed;
   ces::Bytes output; // up to 1024 bytes
   Signature sig{};
