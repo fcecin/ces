@@ -165,26 +165,15 @@ void CesPlexRequest::respond(uint8_t status, ces::Bytes preamble,
   auto bnd = bound;
   auto h = host;
   auto prt = proto;
-  auto env = std::make_shared<ces::Bytes>(
+  auto out = std::make_shared<ces::Bytes>(
     buildPerOpResponse(h->cesplexSigningKey(), verb, status,
                        preamble, reqSigHash));
-  auto body = std::make_shared<ces::Bytes>(std::move(extraBody));
+  out->insert(out->end(), extraBody.begin(), extraBody.end());
   boost::asio::async_write(
-    *str, boost::asio::buffer(*env),
-    [str, env, body, bnd, h, prt]
+    *str, boost::asio::buffer(*out),
+    [str, out, bnd, h, prt]
     (const boost::system::error_code& ec, std::size_t) mutable {
-      if (ec) return;
-      if (!body->empty()) {
-        boost::asio::async_write(
-          *str, boost::asio::buffer(*body),
-          [str, body, bnd, h, prt]
-          (const boost::system::error_code& ec2, std::size_t) mutable {
-            if (ec2) return;
-            plexReadVerb(str, std::move(bnd), h, prt);
-          });
-      } else {
-        plexReadVerb(str, std::move(bnd), h, prt);
-      }
+      if (!ec) plexReadVerb(str, std::move(bnd), h, prt);
     });
 }
 
@@ -574,13 +563,15 @@ public:
     return ioFailed(CES_ERROR_INTERNAL);
   }
 
-  // Blocking write posted on taskIO_. Two overloads: minx::Bytes for the
-  // bind-bounded envelopes (≤1280), ces::Bytes for larger payloads.
-  bool writeAll(const minx::Bytes& bytes) {
-    return writeAllImpl(std::make_shared<minx::Bytes>(bytes));
-  }
-  bool writeAll(const ces::Bytes& bytes) {
-    return writeAllImpl(std::make_shared<ces::Bytes>(bytes));
+  // One write for the verb, its envelope and its body. A second one would wait for
+  // the ACK of the first.
+  bool sendVerb(uint8_t verb, const minx::Bytes& envelope, const ces::Bytes& body) {
+    auto out = std::make_shared<ces::Bytes>();
+    out->reserve(1 + envelope.size() + body.size());
+    out->push_back(verb);
+    out->insert(out->end(), envelope.begin(), envelope.end());
+    out->insert(out->end(), body.begin(), body.end());
+    return writeAll(std::move(out));
   }
 
   bool readExact(ces::Bytes& out, size_t n) {
@@ -648,7 +639,7 @@ public:
         return ioFailed(CES_ERROR_TIMEOUT);
       }
       if (now < nextNop) continue;
-      if (!writeAll(ces::Bytes{CES_PLEX_VERB_NOP})) return false;
+      if (!writeAll(std::make_shared<ces::Bytes>(1, CES_PLEX_VERB_NOP))) return false;
       nextNop = now + nopEvery_;
     }
     if (!fut.get()) return ioFailed(CES_ERROR_CONNECTION_LOST);
@@ -710,11 +701,7 @@ public:
       return rc;
     };
 
-    ces::Bytes verbByte{verb};
-    if (!writeAll(verbByte)) return fail(stepRc());
-    if (!writeAll(envelope)) return fail(stepRc());
-    if (!extraBodyToSend.empty() && !writeAll(extraBodyToSend))
-      return fail(stepRc());
+    if (!sendVerb(verb, envelope, extraBodyToSend)) return fail(stepRc());
 
     ces::Bytes statusBuf;
     if (!(untilClosed ? awaitAnswer(statusBuf)
@@ -764,11 +751,7 @@ public:
       markDirty();
       return rc;
     };
-    ces::Bytes verbByte{verb};
-    if (!writeAll(verbByte)) return fail(stepRc());
-    if (!writeAll(envelope)) return fail(stepRc());
-    if (!extraBodyToSend.empty() && !writeAll(extraBodyToSend))
-      return fail(stepRc());
+    if (!sendVerb(verb, envelope, extraBodyToSend)) return fail(stepRc());
 
     const auto end = std::chrono::steady_clock::now() + totalTimeout;
     auto wait = [&]() {
@@ -807,23 +790,8 @@ public:
   }
 
 private:
-  bool writeAllImpl(std::shared_ptr<minx::Bytes> buf) {
-    if (!stream_) return ioFailed(CES_ERROR_CONNECTION_LOST);
-    auto run = std::make_shared<std::promise<bool>>();
-    auto fut = run->get_future();
-    auto strm = stream_;
-    boost::asio::post(taskIO_, [strm, buf, run]() mutable {
-      boost::asio::async_write(
-        *strm, boost::asio::buffer(*buf),
-        [run, buf](const boost::system::error_code& ec, std::size_t) {
-          run->set_value(!ec);
-        });
-    });
-    if (fut.wait_for(stepLimit(verbTimeout_)) != std::future_status::ready)
-      return ioFailed(CES_ERROR_TIMEOUT);
-    return fut.get() || ioFailed(CES_ERROR_CONNECTION_LOST);
-  }
-  bool writeAllImpl(std::shared_ptr<ces::Bytes> buf) {
+  // Blocking write posted on taskIO_.
+  bool writeAll(std::shared_ptr<ces::Bytes> buf) {
     if (!stream_) return ioFailed(CES_ERROR_CONNECTION_LOST);
     auto run = std::make_shared<std::promise<bool>>();
     auto fut = run->get_future();
