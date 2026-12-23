@@ -6991,6 +6991,8 @@ void FileHandler::startupReconcile() {
                   s.program_hash = diskHash;
                   s.head_seq_ms = dSeq;
                   s.head_sha256 = shaH;
+                  // A cache that has the old text looks at the size and the time.
+                  s.modified_us = std::max(s.modified_us + 1, getMicrosSinceEpoch());
                   writeSidecar(sp, s);
                 }
               }

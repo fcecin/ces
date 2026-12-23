@@ -1225,6 +1225,60 @@ BOOST_AUTO_TEST_CASE(ACrashInASealOrAHeadLeavesTheNameFree) {
   BOOST_CHECK(updated);
 }
 
+// A crash between the new text of a signed head and its sidecar. The next boot
+// takes the new text and gives it a new time, so a cache asks for it.
+BOOST_AUTO_TEST_CASE(ARepairedHeadHasANewTime) {
+  const std::string pub = toHex(ownerKey.getPublicKeyAsHash());
+  const std::string head = "/p/key/" + pub + "/site";
+  uint64_t seq = getMicrosSinceEpoch() / 1000;
+  auto client = [&] {
+    auto fc = std::make_unique<CesFileClient>();
+    fc->setServerPubkey(server->_serverKeyPair().getPublicKeyAsHash());
+    CES_REQUIRE_OK(fc->connect("localhost", rpcPort, ownerKey));
+    return fc;
+  };
+  auto publish = [&](CesFileClient& fc, const std::string& text) {
+    const ces::Bytes payload = b_(text);
+    const std::string canon = "CESH1|" + pub + "|site|" + std::to_string(++seq) + "|" +
+        toHex(ces::sha256(payload.data(), payload.size()));
+    bool updated = false;
+    uint64_t gotSeq = 0, bal = 0;
+    CES_REQUIRE_OK(fc.headPut(head, seq, 20'000'000'000'000ull, 0,
+                              ownerKey.signData(canon.data(), canon.size()), payload,
+                              updated, gotSeq, bal));
+    BOOST_REQUIRE(updated);
+  };
+  auto text = [&](CesFileClient& fc, CesFileClient::StatInfo& si) {
+    ces::Bytes out;
+    minx::Hash h;
+    CES_REQUIRE_OK(fc.stat(head, si));
+    CES_REQUIRE_OK(fc.read(head, 0, static_cast<uint32_t>(si.size), out, h));
+    return s_(out);
+  };
+  server->_brr(ownerKey.getPublicKeyAsHash(), 100'000'000'000'000ull);
+  server->_drainLogic();
+  const fs::path sidecar = sidecarPath(head), old = tempDir / "old.toml";
+  CesFileClient::StatInfo first{}, second{}, now{};
+  {
+    auto fc = client();
+    publish(*fc, "version 1");
+    text(*fc, first);
+    fs::copy_file(sidecar, old);
+    publish(*fc, "version 2");
+  }
+  auto fc = client();
+  const std::string want = text(*fc, second);
+  fc.reset();
+  server->stop();
+  fs::remove(sidecar);
+  fs::copy_file(old, sidecar);   // as if the server stopped before it wrote this one
+  restartServer();
+  fc = client();
+  BOOST_CHECK(text(*fc, now) == want);
+  BOOST_CHECK_EQUAL(now.size, first.size);
+  BOOST_CHECK_GT(now.modifiedUs, first.modifiedUs);
+}
+
 // The files of a store in /s/ are its data. The public list does not name them,
 // nobody reads them, and none gets an account of its own, before a restart and
 // after it. A directory that took the place of a flat file is no store.
