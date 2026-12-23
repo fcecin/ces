@@ -40,11 +40,13 @@ public:
   Mode mode = Mode::Deliver;
   minx::Hash payee{};                 // credited on Deliver
   std::atomic<int> calls{0};
+  std::atomic<uint64_t> lastCallId{0};
   std::vector<L2CallReport> held;     // the calls of Mode::Hold, not answered
 
   void serve(std::shared_ptr<minx::RudpStream>, BoundChannelContext) override {}
 
   uint8_t cesplexL2Call(const L2CallRequest& req, L2CallReport report) override {
+    lastCallId.store(req.callId);
     calls.fetch_add(1);
     if (mode == Mode::SyncRefuse)
       return CES_ERROR_UNSUPPORTED;   // synchronous refuse -> host refunds
@@ -281,6 +283,32 @@ BOOST_AUTO_TEST_CASE(AForeignGateCannotStartARunForLater) {
   BOOST_CHECK_EQUAL(server->_testCronTick(getMicrosSinceEpoch()), 0u);
   BOOST_CHECK_EQUAL(mock.calls.load(), 0);
   BOOST_CHECK_EQUAL(bal(payee()), before + static_cast<int64_t>(V));
+}
+
+// A program can keep records under the numbers of its calls, so a restart does not
+// give an old number again.
+BOOST_AUTO_TEST_CASE(ARestartDoesNotRepeatTheNumberOfACall) {
+  const auto numberOfACall = [&] {
+    BOOST_REQUIRE_EQUAL(
+      int(server->enqueueChannelL2Call(&mock, me(), 0, {}, nullptr)), int(CES_OK));
+    server->_drainLogic();   // it gets its number there, and goes to the rpc thread
+    settleCalls();
+    return mock.lastCallId.load();
+  };
+  const uint64_t first = numberOfACall();
+  const uint64_t second = numberOfACall();
+  BOOST_CHECK_GT(second, first);
+
+  const CesConfig cfg = server->_config();
+  client->stop();
+  client.reset();
+  server->stop();
+  server.reset();
+  // The first number of a run is the time in ms.
+  BOOST_REQUIRE(waitUntil([&] { return getMicrosSinceEpoch() / 1000 > second; }));
+  server = std::make_unique<CesServer>(cfg);
+  BOOST_REQUIRE(server->start(0) > 0);
+  BOOST_CHECK_GT(numberOfACall(), second);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

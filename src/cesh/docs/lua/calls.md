@@ -19,7 +19,8 @@ ces.run()
 - `memo` is the bytes that the caller sent, at most 64 KB.
 - `info.payer` is the caller's key (32 raw bytes).
 - `info.value` is what the caller paid, in raw.
-- `info.callid` is the number of the call.
+- `info.callid` is the number of the call. The server gives each number to one
+  call only, also after a restart, so you can keep a record under it.
 - The value that `on_l2call` returns is the reply: a string, or a number as
   text. `nil` gives an empty reply. Of more than one value, the first string or
   number is the reply.

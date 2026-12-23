@@ -2281,7 +2281,9 @@ private:
   std::map<std::string, MountedBuiltin> builtins_;
   std::atomic<size_t> l2PendingCount_{0};   // the calls over connections
   std::atomic<size_t> l2PendingVm_{0};      // the calls of VM runs
-  uint64_t l2NextCallId_ = 1;            // logic strand only
+  // Logic strand only. Programs keep records under these numbers, so a run starts
+  // at the time in ms, above the last run. Lua writes up to 14 digits in full.
+  uint64_t l2NextCallId_ = getMicrosSinceEpoch() / 1000;
 #ifdef CES_MAIL
   std::function<void(const MailMessage&)> mailSink_;   // relay / test override
 #endif
