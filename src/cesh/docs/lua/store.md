@@ -44,7 +44,8 @@ stops.
   `put` on the same key. Look at `ttl_s` first, and pay when the key has not
   much time left, as in the examples below.
 - Each `put` pays a small write fee from the program's balance, for each KB of
-  the value. A `deposit` pays the same fee, because it writes the value again.
+  the value: `fee_file_write` in `ces.server_info()`. A `deposit` pays the same
+  fee, because it writes the value again.
   A `deposit` that does not cover the rent that the key owes already fails with
   `INSUFFICIENT_BALANCE` and takes nothing.
 - A `put` on a key that is there, and an `erase`, take the rent of the old value

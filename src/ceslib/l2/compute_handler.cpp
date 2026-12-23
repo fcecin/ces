@@ -2608,6 +2608,7 @@ void handleChildApiCall(std::shared_ptr<Instance> inst,
       {"fee_tx", c.feeTx}, {"fee_query", c.feeQuery}, {"fee_account", c.feeAccount},
       {"fee_file_rent", static_cast<uint64_t>(c.feeFileRent)},
       {"file_rent_bp", server->fileHandler() ? server->fileHandler()->rentBp() : 0u},
+      {"fee_file_write", static_cast<uint64_t>(c.feeFileWrite)},
       {"rpc_port", static_cast<uint64_t>(server->_rpcBoundPort())},
     };
     const std::pair<std::string, const std::string*> strs[] = {

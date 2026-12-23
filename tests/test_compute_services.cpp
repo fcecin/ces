@@ -1369,7 +1369,7 @@ local function handle(memo)
   if op == "other" then return show(ces.store("/p/nothere"):stat(key)) end
   if op == "price" then
     local s = ces.server_info()
-    return string.format("%.0f,%.0f", s.fee_file_rent, s.file_rent_bp)
+    return string.format("%.0f,%.0f,%.0f", s.fee_file_rent, s.file_rent_bp, s.fee_file_write)
   end
   if op == "nan" then return tostring((select(2, ces.kv:deposit(key, 0/0)))) end
   if op == "fcreate" then
@@ -1434,7 +1434,8 @@ ces.run()
       BOOST_CHECK_EQUAL(ask("other k"), lua(CES_ERROR_FILE_NOT_FOUND));
       BOOST_CHECK_EQUAL(ask("deposit k 100"), lua(CES_ERROR_FILE_NOT_FOUND));
 
-      BOOST_CHECK_EQUAL(ask("price k"), "1," + std::to_string(kBp));
+      BOOST_CHECK_EQUAL(ask("price k"), "1," + std::to_string(kBp) + "," +
+                                            std::to_string(server->_config().feeFileWrite));
       BOOST_CHECK_EQUAL(ask("put k 0"), "true");
       BOOST_CHECK_EQUAL(ask("stat k"), "5,0,0," + owner);   // the next sweep erases it
       BOOST_CHECK_EQUAL(ask("put k 1000"), "true");
