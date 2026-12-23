@@ -1077,4 +1077,47 @@ BOOST_AUTO_TEST_CASE(AClosedDirectoryHidesNoFile) {
   BOOST_CHECK_EQUAL(bytes2, bytes);
 }
 
+// An erase adds only some bytes to the log, and the snapshot still has the old
+// value. The files of a store follow its data down, when a program erases it and
+// when its rent runs out, so the cap counts what is on the disk.
+BOOST_AUTO_TEST_CASE(TheFilesOfAStoreFollowItsDataDown) {
+  const std::string big(300 * 1024, 'x');
+  auto disk = [&](const std::string& name) {
+    uint64_t total = 0;
+    for (fs::directory_iterator it(contentPath(name)), end; it != end; ++it)
+      total += fs::file_size(it->path());
+    return total;
+  };
+  auto erase = [&](const std::string& name, int i) {
+    auto r = req(KV_ERASE, name);
+    r.key = b_("k" + std::to_string(i));
+    CES_REQUIRE_OK(exec(r).status);
+  };
+  auto fill = [&](const std::string& name) {
+    createStore(name);
+    for (int i = 0; i < 10; ++i)
+      CES_REQUIRE_OK(put(name, "k" + std::to_string(i), big, 1));
+    erase(name, 9);
+  };
+
+  const std::string erased = home() + "erased.kv";
+  fill(erased);
+  for (int i = 0; i < 9; ++i) erase(erased, i);
+  CES_REQUIRE_OK(put(erased, "small", "v", 1'000'000'000'000ull));
+  BOOST_CHECK_LT(disk(erased), 80u * 1024);
+  BOOST_CHECK_GE(sidecarSize(erased) + 4u * 1024, disk(erased));
+
+  const std::string expired = home() + "expired.kv";
+  fill(expired);
+  server->fileHandler()->sweepKvRent();
+  BOOST_CHECK_LT(disk(expired), 80u * 1024);
+  BOOST_CHECK_GE(sidecarSize(expired) + 4u * 1024, disk(expired));
+
+  // The new snapshot has the rest of the data.
+  restartServer();
+  auto r = req(KV_GET, erased);
+  r.key = b_("small");
+  BOOST_CHECK_EQUAL(s_(exec(r).value), "v");
+}
+
 BOOST_AUTO_TEST_SUITE_END()

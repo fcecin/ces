@@ -518,7 +518,7 @@ struct FileKvCache {
 
 namespace {
 
-// Compact a kv store's append-only events log once it outgrows the live data by
+// Compact a kv store when its files hold more dead bytes than live ones, and
 // more than this floor (so a small store does not snapshot on every write).
 constexpr uint64_t kKvCompactFloorBytes = 64 * 1024;
 
@@ -3236,8 +3236,9 @@ struct KvRangeOutcome   { uint8_t status; ces::Bytes effectiveHi;
                           std::vector<ces::Bytes> keys;
                           std::vector<ces::Bytes> values; };
 
-// Update a kv store's sidecar `size` -- its estimated disk use (live bytes +
-// current events log, floored at kStoreBaseBytes) -- and the matching global
+// Update a kv store's sidecar `size` -- its estimated disk use (live bytes or
+// snapshot, whichever is larger, + current events log, floored at
+// kStoreBaseBytes) -- and the matching global
 // store meta, but only when that estimate has moved by at least
 // kStoreBaseBytes since the last write, so ordinary ops write no sidecar.
 // reservedBytes caches the last-written size (seeded from the sidecar on first
@@ -3264,8 +3265,9 @@ void kvRefreshQuotaLocked(CesServer* server, const std::string& dir,
   }
 
   uint64_t live = cache.liveBytes[key];
-  uint64_t estDisk =
-      std::max<uint64_t>(kStoreBaseBytes, live + st->getEventsFileSize());
+  uint64_t estDisk = std::max<uint64_t>(
+      kStoreBaseBytes,
+      std::max(live, st->getSnapshotFileSize()) + st->getEventsFileSize());
   uint64_t diff = estDisk > reserved ? estDisk - reserved : reserved - estDisk;
   if (diff < kStoreBaseBytes) return;                      // immaterial: no write
 
@@ -3281,12 +3283,13 @@ void kvRefreshQuotaLocked(CesServer* server, const std::string& dir,
   cache.reservedBytes[key] = estDisk;
 }
 
-// Fold the events log of a store into a snapshot once it outgrew the `live`
-// bytes. The log has every change already, so a save that fails (a full disk)
-// fails no verb.
+// Write the live data of a store into a new snapshot once its files, the log and
+// the old snapshot, hold too many dead bytes. The log has every change already, so
+// a save that fails (a full disk) fails no verb.
 void kvCompact(KvStore* st, uint64_t live) {
-  const uint64_t logSize = st->getEventsFileSize();
-  if (logSize <= kKvCompactFloorBytes || logSize <= live) return;
+  if (st->getSnapshotFileSize() + st->getEventsFileSize() <=
+      live + std::max(live, kKvCompactFloorBytes))
+    return;
   try {
     st->save(logkv::StoreSaveMode::syncSave);
   } catch (const std::exception& e) {
