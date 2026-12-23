@@ -163,8 +163,9 @@ max_assets = )" << DEFAULT_MAX_ASSET << R"(
 min_aliases = )" << DEFAULT_MIN_ALIAS << R"(
 max_aliases = )" << DEFAULT_MAX_ALIAS << R"(
 
-# Minimum value delta before flushing to OS buffers. 0 = flush every change
-# (max durability); a larger batch cuts write syscalls under load.
+# Credits that accounts can move before their log goes to the OS buffers. 0 =
+# flush every change (max durability); a larger batch cuts write syscalls under
+# load. The logs of assets, aliases and names are flushed at each change.
 flush_value = )" << DEFAULT_FLUSH_VALUE << R"(
 
 # Max events log (WAL) size in GB before an auto-snapshot compacts it

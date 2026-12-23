@@ -2345,4 +2345,48 @@ BOOST_AUTO_TEST_CASE(AStopGivesTheBudgetOfAWaitingRunBack) {
   fs::remove_all(pDir, ec);
 }
 
+// flush_value batches the credits of the accounts. The owner and the price of an
+// asset, and an alias, are on the disk when the server confirms them, also when the
+// change was free.
+BOOST_AUTO_TEST_CASE(AFreeChangeSurvivesACrashWithALargeFlushValue) {
+  fs::path pDir = makeUniqueTempDir("ces_free_change");
+  minx::Hash sPriv;
+  sPriv.fill(0xEE);
+  KeyPair a, b;
+  const minx::Hash ka = a.getPublicKeyAsHash();
+  const HashPrefix pa = Account::getMapKey(ka);
+  const HashPrefix pb = Account::getMapKey(b.getPublicKeyAsHash());
+  const minx::Hash given = makeHash("FC_GIVEN"), unlisted = makeHash("FC_UNLISTED");
+  uint32_t aliasId = 0;
+  {
+    CesServer srv(makeTestConfig(pDir, sPriv, /*flushVal=*/10000));
+    BOOST_REQUIRE(srv.start(0) > 0);
+    srv._brr(ka, 10'000'000'000);
+    srv._drainLogic();
+    for (const minx::Hash& k : {given, unlisted})
+      CES_REQUIRE_OK(srv.createAsset(ka, pa, k, AssetData{}, 10, 0));
+    CES_REQUIRE_OK(srv.updateAssetMeta(ka, unlisted, pa, /*price=*/7, 0));
+    srv._drainLogic();
+
+    CES_REQUIRE_OK(srv.giveAsset(ka, given, pb, 0, /*giveFee=*/0));
+    CES_REQUIRE_OK(srv.updateAssetMeta(ka, unlisted, pa, /*price=*/0, 0, /*updateFee=*/0));
+    CES_REQUIRE_OK(srv.setAlias(ka, 0, ALIAS_OFF_CONTENT, ces::Bytes(1, 'x'), 0, aliasId,
+                                /*fee=*/0));
+    srv._drainLogic();
+  }   // crash
+  {
+    CesServer srv(makeTestConfig(pDir, sPriv, /*flushVal=*/10000));
+    BOOST_REQUIRE(srv.start(0) > 0);
+    srv._drainLogic();
+    BOOST_CHECK(srv._adminQueryAsset(given).owner == pb);
+    BOOST_CHECK_EQUAL(srv._adminQueryAsset(unlisted).price, 0u);
+    ces::Alias cell;
+    BOOST_CHECK(srv.queryAlias(aliasId, cell));
+    BOOST_CHECK_EQUAL(srv._aliasIdOf(ka), aliasId);
+    srv.stop();
+  }
+  boost::system::error_code ec;
+  fs::remove_all(pDir, ec);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

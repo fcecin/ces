@@ -2509,14 +2509,15 @@ private:
   void logicSyncOnTaskThread() noexcept;
 
   // Every logicStrand_ task ends with this, so that no path can leave its
-  // changes only in memory.
+  // changes only in memory. flush_value batches the credits of the accounts. An
+  // owner, a price, a cell or a name is worth more than the fee of its change.
   struct FlushAtEnd {
     CesServer& server;
     ~FlushAtEnd() {
       server.accounts_.checkFlush();
-      server.assets_.checkFlush(0);
-      server.aliases_.checkFlush(0);
-      server.keyNames_.checkFlush(0);
+      server.assets_.flushLog();
+      server.aliases_.flushLog();
+      server.keyNames_.flushLog();
     }
   };
 

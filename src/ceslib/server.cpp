@@ -3585,7 +3585,7 @@ uint8_t CesServer::setAlias(const minx::Hash& originKey, uint32_t aliasId,
   // Charge the day (debit persists BalanceNonce, advancing the nonce and
   // preserving aliasId).
   origin.debit(static_cast<uint64_t>(fee));
-  accounts_.checkFlush();
+  accounts_.flushLog();   // the account has the link to its cell
   aliases_.checkFlush(static_cast<uint64_t>(fee));
   checkAutoSnapshot();
   LOGTRACE << "setAlias ok" << VAR(outAliasId) << VAR(offset)
@@ -3624,7 +3624,7 @@ uint8_t CesServer::deleteAlias(const minx::Hash& originKey,
   }
   origin.debit(static_cast<uint64_t>(fee));
 
-  accounts_.checkFlush();
+  accounts_.flushLog();
   aliases_.checkFlush(static_cast<uint64_t>(fee));
   checkAutoSnapshot();
   LOGTRACE << "deleteAlias ok" << VAR(id);
