@@ -60,7 +60,8 @@ void plexReadVerb(std::shared_ptr<minx::RudpStream> stream,
 
 // Read [u32 preamble_len][preamble][65 sig], verify, peel reqNonce,
 // dispatch. On any wire error the chain just stops (the channel closes
-// when its captured stream refs release).
+// when its captured stream refs release). A request that no client makes
+// ends the channel, because its answer is signed and costs no fee.
 void plexReadEnvelope(std::shared_ptr<CesPlexRequest> req) {
   auto self = req;
   auto lenBuf = std::make_shared<std::array<uint8_t, 4>>();
@@ -71,7 +72,7 @@ void plexReadEnvelope(std::shared_ptr<CesPlexRequest> req) {
       uint32_t preLen = ces::Buffer::peek<uint32_t>(lenBuf->data());
       if (preLen == 0 || preLen > kMaxPreamble) {
         // Envelope length out of bounds — caller wire bug, BAD_INPUT.
-        self->error(CES_ERROR_BAD_INPUT);
+        self->errorAndClose(CES_ERROR_BAD_INPUT);
         return;
       }
       auto preBuf = std::make_shared<ces::Bytes>(preLen);
@@ -93,13 +94,13 @@ void plexReadEnvelope(std::shared_ptr<CesPlexRequest> req) {
                     std::span<const uint8_t>(preBuf->data(), preBuf->size()),
                     self->sig)) {
                 // Per-op sig didn't verify against the bound pubkey.
-                self->error(CES_ERROR_BAD_INPUT);
+                self->errorAndClose(CES_ERROR_BAD_INPUT);
                 return;
               }
               // Preamble = [8B per-op salt][4B reqNonce][verb args]. The
               // salt is in the sig, so a repeated op doesn't collide in dedup.
               if (preBuf->size() < sizeof(uint64_t) + sizeof(uint32_t)) {
-                self->error(CES_ERROR_BAD_INPUT);
+                self->errorAndClose(CES_ERROR_BAD_INPUT);
                 return;
               }
               self->salt = ces::Buffer::peek<uint64_t>(preBuf->data());

@@ -1357,6 +1357,42 @@ BOOST_AUTO_TEST_CASE(AVerbSignedForAnotherServerIsRejected) {
   BOOST_CHECK_EQUAL(int(status), int(CES_ERROR_BAD_INPUT));
 }
 
+// The answer to a broken request is signed and costs no fee. So the channel ends with
+// the first one, and a packet full of them gets one answer.
+BOOST_AUTO_TEST_CASE(ABrokenRequestEndsItsChannel) {
+  CesPlexFixture fx({ {"/ces/file/1", "builtin:file"} });
+  ces::KeyPair signer;
+  fx.server->_brr(signer.getPublicKeyAsHash(), 10'000'000'000);
+  fx.server->_drainLogic();
+  PlexTestPeer peer;
+  BOOST_REQUIRE(peer.start() != 0);
+  const auto at = peer.select(fx.rpcPort, "/ces/file/1", signer);
+  BOOST_REQUIRE_EQUAL(int(at.status), 0x01);
+
+  constexpr uint8_t kVerbStat = 0x04;
+  constexpr size_t kAnswer = 1 + ces::CES_PLEX_RESP_TRAILER_SIZE;
+  auto wire = std::make_shared<ces::Bytes>();
+  for (int i = 0; i < 50; ++i) {
+    wire->push_back(kVerbStat);
+    ces::Buffer::put<uint32_t>(*wire, 0);   // a request with no bytes
+  }
+  auto got = std::make_shared<std::array<uint8_t, 2 * kAnswer>>();
+  auto done = std::make_shared<std::promise<size_t>>();
+  auto fut = done->get_future();
+  boost::asio::post(peer.taskIO(), [stream = at.stream, wire, got, done] {
+    boost::asio::async_write(*stream, boost::asio::buffer(*wire),
+      [stream, wire, got, done](const boost::system::error_code&, std::size_t) {
+        boost::asio::async_read(*stream, boost::asio::buffer(*got),
+          [stream, got, done](const boost::system::error_code&, std::size_t n) {
+            done->set_value(n);
+          });
+      });
+  });
+  BOOST_REQUIRE(fut.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+  BOOST_CHECK_EQUAL(fut.get(), kAnswer);
+  BOOST_CHECK_EQUAL(int((*got)[0]), int(CES_ERROR_BAD_INPUT));
+}
+
 // Two binds that differ only in the server key give two digests, and a
 // per-op sig for one fails on the other.
 BOOST_AUTO_TEST_CASE(APerOpSigNamesTheServerKey) {
