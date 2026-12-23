@@ -54,6 +54,11 @@ The program keeps at most 32 sessions. An idle one closes its connections after
 a minute, and the next request opens them again. After a restart of the server,
 the next request connects again.
 
+`close_sessions` closes all of them. It waits until the requests before it are
+done, and until then no later request starts. So a `mine` with a long
+`timeout_ms` holds all the others up. `shutdown` ends a running `mine`, and then
+waits for the other requests too.
+
 ## Methods
 
 | Method | Signs | Params | Result |
