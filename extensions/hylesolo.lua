@@ -102,6 +102,7 @@ local function do_start()
     rent_rate    = num("rent_rate", 1),
     rip_bounty   = num("rip_bounty", 10),
     sudo_ttl_secs = num("sudo_ttl_secs", 0),
+    max_state_bytes   = num("max_state_bytes", 33554432),
     block_retention   = num("block_retention", 1024),
     snapshot_interval = num("snapshot_interval", 0),
   }
@@ -168,9 +169,9 @@ function cmds.config()
   if not c then return "err no_chain" end
   return string.format(
     "ok fee_transfer=%d fee_entry=%d fee_sudo=%d rent_rate=%d rip_bounty=%d " ..
-    "sudo_ttl_secs=%d member_cap=%d member_floor=%d max_value_bytes=%d",
+    "sudo_ttl_secs=%d member_cap=%d member_floor=%d max_value_bytes=%d max_state_bytes=%d",
     c.fee_transfer, c.fee_entry, c.fee_sudo, c.rent_rate, c.rip_bounty,
-    c.sudo_ttl_secs, c.member_cap, c.member_floor, c.max_value_bytes)
+    c.sudo_ttl_secs, c.member_cap, c.member_floor, c.max_value_bytes, c.max_state_bytes)
 end
 
 cmds["self"] = function()
@@ -381,6 +382,8 @@ local function build_panel()
                          label = "rip bounty", value = num("rip_bounty", 10) }),
             mene.field({ name = "sudo_ttl_secs", kind = "number",
                          label = "sudo timeout secs (0=never)", value = num("sudo_ttl_secs", 0) }),
+            mene.field({ name = "max_state_bytes", kind = "number",
+                         label = "max state bytes (0=off)", value = num("max_state_bytes", 33554432) }),
             mene.field({ name = "snapshot_interval", kind = "number",
                          label = "snapshot every N blocks (0=off)", value = num("snapshot_interval", 0) }),
             mene.field({ name = "block_retention", kind = "number",
@@ -406,7 +409,8 @@ local function build_panel()
       elseif ev.on == "cfg" and type(ev.value) == "table" then
         local keys = { "chain_id", "block_pace_ms", "alloc", "fee_transfer", "fee_entry",
                        "fee_sudo", "rent_rate", "rip_bounty",
-                       "sudo_ttl_secs", "snapshot_interval", "block_retention", "autostart" }
+                       "sudo_ttl_secs", "max_state_bytes", "snapshot_interval", "block_retention",
+                       "autostart" }
         local c, lines = {}, {}
         for _, k in ipairs(keys) do
           c[k] = tostring(ev.value[k] or "")
@@ -495,6 +499,9 @@ local spec = {
     "rip_bounty = 10",
     "# a pending sudo proposal past this age cannot execute and is cleared. 0 = never.",
     "sudo_ttl_secs = 0",
+    "# the most bytes of entries and accounts; 0 = no limit. A full chain refuses new ones. The",
+    "# chain is in the memory of one process, and one that runs out of memory stops for good.",
+    "max_state_bytes = 33554432",
     "# snapshot every N blocks and drop older ones; 0 = keep a rolling block_retention window",
     "snapshot_interval = 0",
     "# blocks kept in RAM when snapshot_interval = 0",

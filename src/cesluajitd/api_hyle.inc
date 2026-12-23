@@ -211,8 +211,10 @@ static void hyle_fill_config(lua_State* L, hyle::services::Config& c) {
   c.member_cap      = static_cast<unsigned>(hyle_cfg_u64(L, "member_cap", 21));
   c.member_floor    = static_cast<unsigned>(hyle_cfg_u64(L, "member_floor", 1));
   c.max_value_bytes = hyle_cfg_u64(L, "max_value_bytes", 4u << 20);
-  // Hard cap on total state RAM in bytes (0 = unbounded).
-  c.max_state_bytes = hyle_cfg_u64(L, "max_state_bytes", 0);
+  // Cap on the state in bytes (0 = unbounded). The process has compute_process_mem_max of memory
+  // (256 MB), for the state, two snapshots of it, 32 MB of blocks and 32 MB of values and ops. A
+  // chain that runs out of memory in a block stops for good.
+  c.max_state_bytes = hyle_cfg_u64(L, "max_state_bytes", 32u << 20);
   // Per-block credit autofill: tops each validator toward the ceiling (0 = off).
   c.credit_autofill_ceiling = hyle_cfg_u64(L, "credit_autofill_ceiling", 0);
   c.refill_rate             = hyle_cfg_u64(L, "refill_rate", 0);
@@ -249,8 +251,7 @@ int lua_ces_hyle_start(lua_State* L) {
   }
 
   // Node operational config (pacing, RAM history policy): distinct from the genesis above, which
-  // is the chain's consensus definition. snapshot_interval > 0 snapshots every N blocks and
-  // drops older ones; else a rolling block_retention window bounds RAM.
+  // is the chain's consensus definition. No peer asks a solo chain for a block or a snapshot.
   hyle::services::NodeOptions opts;
   opts.block_pace_ms     = hyle_cfg_u64(L, "block_pace_ms", 1000);  // Lua drives ticks; advisory
   opts.block_retention   = hyle_cfg_u64(L, "block_retention", 1024);
@@ -686,6 +687,7 @@ int lua_ces_hyle_config(lua_State* L) {
   hyle_set_u64(L, "member_cap", c.member_cap);
   hyle_set_u64(L, "member_floor", c.member_floor);
   hyle_set_u64(L, "max_value_bytes", c.max_value_bytes);
+  hyle_set_u64(L, "max_state_bytes", c.max_state_bytes);
   return 1;
 }
 

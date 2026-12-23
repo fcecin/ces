@@ -120,7 +120,7 @@ local function do_start()
     sudo_ttl_secs = num("sudo_ttl_secs", 0),
     member_cap   = num("member_cap", 21),
     member_floor = num("member_floor", 1),
-    max_state_bytes = num("max_state_bytes", 0),
+    max_state_bytes = num("max_state_bytes", 33554432),
     credit_autofill_ceiling = num("credit_autofill_ceiling", 0),
     refill_rate  = num("refill_rate", 0),
     block_retention   = num("block_retention", 1024),
@@ -194,9 +194,9 @@ function cmds.config()
   if not c then return "err no_chain" end
   return string.format(
     "ok fee_transfer=%d fee_entry=%d fee_sudo=%d rent_rate=%d rip_bounty=%d " ..
-    "sudo_ttl_secs=%d member_cap=%d member_floor=%d max_value_bytes=%d",
+    "sudo_ttl_secs=%d member_cap=%d member_floor=%d max_value_bytes=%d max_state_bytes=%d",
     c.fee_transfer, c.fee_entry, c.fee_sudo, c.rent_rate, c.rip_bounty,
-    c.sudo_ttl_secs, c.member_cap, c.member_floor, c.max_value_bytes)
+    c.sudo_ttl_secs, c.member_cap, c.member_floor, c.max_value_bytes, c.max_state_bytes)
 end
 
 -- The validator is this CES server. ces.hyle.self() knows it only while the chain runs, and the
@@ -421,7 +421,7 @@ local function build_panel()
             mene.field({ name = "member_floor", kind = "number",
                          label = "min validators (same on all nodes)", value = num("member_floor", 1) }),
             mene.field({ name = "max_state_bytes", kind = "number",
-                         label = "max state bytes (same on all nodes, 0=off)", value = num("max_state_bytes", 0) }),
+                         label = "max state bytes (same on all nodes, 0=off)", value = num("max_state_bytes", 33554432) }),
             mene.field({ name = "snapshot_interval", kind = "number",
                          label = "snapshot every N blocks (0=off: a restarted node cannot come back)",
                          value = num("snapshot_interval", 256) }),
@@ -550,9 +550,10 @@ local spec = {
     "# validator-set bounds -- consensus rules, all nodes must agree.",
     "member_cap = 21",
     "member_floor = 1",
-    "# hard ceiling on total state RAM in bytes; 0 = unbounded. A full chain refuses new",
-    "# entries and new accounts (existing entries still update; rip frees space).",
-    "max_state_bytes = 0",
+    "# the most bytes of entries and accounts, the same on all nodes; 0 = no limit. A full chain",
+    "# refuses new ones (existing entries still update; rip frees space). The chain is in the",
+    "# memory of one process, and one that runs out of memory stops for good.",
+    "max_state_bytes = 33554432",
     "# a pending sudo proposal past this age cannot execute and is cleared. 0 = never.",
     "sudo_ttl_secs = 0",
     "# a snapshot of the state every N blocks. A node that restarts, or that is voted in, starts",

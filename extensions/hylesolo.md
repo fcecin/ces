@@ -208,6 +208,7 @@ fee_sudo = 1                  # per-op fee for a sudo propose/approve
 rent_rate = 1                 # per byte-second of entry footprint
 rip_bounty = 10               # paid to whoever reaps a starved entry
 sudo_ttl_secs = 0             # a pending proposal past this age is dead; 0 = never
+max_state_bytes = 33554432    # the most bytes of entries and accounts; 0 = no limit
 ```
 
 One economic invariant the chain enforces at genesis, and refuses to boot
@@ -222,6 +223,12 @@ A refused genesis is reported on the panel and by every protocol command
 
 `rent_rate = 0` is legal but hollows the model out: entries become immortal,
 funding buys nothing, and nothing can ever be culled.
+
+A chain that holds `max_state_bytes` refuses a new entry, a new account, and an
+update that makes an entry larger. All else goes on, and a deleted or culled
+entry makes room. The chain is in the memory of one process, and a chain that
+runs out of memory stops for good. So for a larger chain, also raise
+`compute_process_mem_max` of the server (256 MB, for all programs).
 
 ---
 

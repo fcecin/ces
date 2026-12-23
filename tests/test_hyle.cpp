@@ -133,10 +133,10 @@ struct HyleFixture {
   std::unique_ptr<PlexLuaPeer> peer;
   std::unique_ptr<PlexLineReader> lines;
 
-  explicit HyleFixture(uint64_t rentRate = 0, int paceMs = 5)
+  explicit HyleFixture(uint64_t rentRate = 0, int paceMs = 5, const std::string& extraConf = "")
       : user(hyleKeyOf(userKey)) {
     const std::string bin = ces::e2e::findBinary("cesluajitd");
-    startExtNode(node, 0, bin, "hylesolo", confFor(rentRate, paceMs));
+    startExtNode(node, 0, bin, "hylesolo", confFor(rentRate, paceMs) + extraConf);
     node.server->_brr(userKey.getPublicKeyAsHash(), 10'000'000'000);
     node.server->_drainLogic();
 
@@ -1087,6 +1087,30 @@ BOOST_AUTO_TEST_CASE(ALargeEntryReadsBack) {
   const std::string e = f.cmd("entry photo");
   BOOST_TEST(e.rfind("ok ", 0) == 0u, e.substr(0, 80));
   BOOST_TEST((HyleFixture::field(e, "payload") == hexOf(blob)));
+}
+
+// The chain is in the memory of one process. It takes entries up to max_state_bytes, refuses a new
+// one after that, and goes on.
+BOOST_AUTO_TEST_CASE(AFullChainRefusesAndGoesOn) {
+  HyleFixture f(0, 5, "max_state_bytes = 1000000\n");
+  BOOST_TEST(HyleFixture::numField(f.cmd("config"), "max_state_bytes") == 1'000'000u);
+  BOOST_REQUIRE(f.faucet(100'000));
+  uint64_t seq = f.seqOf(f.user.pub);
+  const auto put = [&](const std::string& name, const std::string& value) {
+    const bool applied = f.submitApplied(
+        encEntry(hyle::services::make_entry_put(f.user, sv(name), seq, 0, sv(value), sv(f.chain))));
+    seq += applied;
+    return applied;
+  };
+  const std::string photo(300'000, 'x');
+  int held = 0;
+  while (held < 12 && put("photo" + std::to_string(held), photo)) ++held;
+  BOOST_TEST(held == 4);
+  BOOST_TEST(!put("note", "hello"));
+  BOOST_TEST(put("photo1", "smaller"));
+  BOOST_TEST(f.submitApplied(encEntry(
+      hyle::services::make_entry_del(f.user, sv("photo0"), seq++, sv(f.chain)))));
+  BOOST_TEST(put("note", "hello"));
 }
 
 // A chain id can have a space, and cesh signs for the full name.

@@ -224,6 +224,8 @@ rip_bounty = 10
 member_cap = 21               # consensus rule: max validators (all nodes must agree)
 member_floor = 1              # consensus rule: min validators
 sudo_ttl_secs = 0
+max_state_bytes = 33554432    # consensus rule: the most bytes of entries and accounts (0 = no
+                              # limit). A full chain refuses new ones and goes on
 snapshot_interval = 256       # a snapshot of the state every N blocks. A node that restarts needs
                               # one from its peers. 0 = off: then it can come back only while the
                               # chain has fewer blocks than block_retention
