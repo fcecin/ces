@@ -229,7 +229,7 @@ std::string mene_panel_event(lua_State* L, int panelRef,
                              const uint8_t* ev, size_t evLen) {
   int base = lua_gettop(L);
   // mene.decode_event(evJson) -> {on, value}
-  lua_getglobal(L, "mene");
+  rawget_global(L, "mene");
   if (!lua_istable(L, -1)) {
     lua_settop(L, base);
     return mene_toast_frame("mene library not installed");

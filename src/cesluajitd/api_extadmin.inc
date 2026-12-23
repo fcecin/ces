@@ -74,7 +74,7 @@ void ext_serialize_status(lua_State* L, int tbl, std::vector<uint8_t>& out) {
 // report it to the host. Called once when the program enters its run loop. It's
 // data, not a call, so `--manifest` can harvest it without running the program.
 void send_manifest_from_global(lua_State* L) {
-  lua_getglobal(L, "CES_MANIFEST");
+  rawget_global(L, "CES_MANIFEST");
   if (lua_istable(L, -1)) {
     int t = lua_gettop(L);
     std::string name    = ext_str_field(L, t, "name");
@@ -418,7 +418,7 @@ static void drain_gossip(lua_State* mainL) {
     uint32_t mlen = get_u32(f.body.data() + 3 * WIRE_KEY_LEN);
     if (f.body.size() < H + mlen) continue;
 
-    lua_getglobal(mainL, "on_gossip");
+    rawget_global(mainL, "on_gossip");
     if (!lua_isfunction(mainL, -1)) { lua_pop(mainL, 1); continue; }
 
     lua_State* co = lua_newthread(mainL);            // mainL: [handler, co]
@@ -452,7 +452,7 @@ static void start_l2call(lua_State* mainL, const Frame& f) {
   const uint8_t* payer = b + 16;                     // 32-byte account key
   const uint32_t mlen = get_u32(b + 48);
   const uint8_t* memo = b + sizeof(uint64_t) * 2 + 32 + sizeof(uint32_t);
-  lua_getglobal(mainL, "on_l2call");
+  rawget_global(mainL, "on_l2call");
   if (!lua_isfunction(mainL, -1)) {                  // it went away meanwhile
     lua_pop(mainL, 1);
     std::vector<uint8_t> rb;
@@ -492,7 +492,7 @@ static void drain_l2call(lua_State* mainL) {
     const uint64_t callId = get_u64(f.body.data());
     if (f.body.size() < H + get_u32(f.body.data() + 48)) continue;
 
-    lua_getglobal(mainL, "on_l2call");
+    rawget_global(mainL, "on_l2call");
     const bool haveHandler = lua_isfunction(mainL, -1);
     lua_pop(mainL, 1);
 

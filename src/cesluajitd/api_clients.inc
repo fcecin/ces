@@ -1132,7 +1132,7 @@ int probe_manifest(const char* path) {
   if (luaL_loadbufferx(L, src.data(), src.size(), "=probe", "t") == 0)
     lua_pcall(L, 0, 0, 0);                          // errors ignored; CES_MANIFEST set first
   lua_sethook(L, nullptr, 0, 0);
-  lua_getglobal(L, "CES_MANIFEST");
+  rawget_global(L, "CES_MANIFEST");
   if (lua_istable(L, -1)) {
     int t = lua_gettop(L);
     name    = ext_str_field(L, t, "name");

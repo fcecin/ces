@@ -632,6 +632,26 @@ BOOST_FIXTURE_TEST_CASE(GossipMetadataDelivered, LuaRpcFixture) {
   BOOST_CHECK_EQUAL(bal, 8);
 }
 
+// A program can make an unknown global an error. The host still looks for the globals
+// that a program can leave out: CES_MANIFEST, on_gossip and on_l2call.
+BOOST_FIXTURE_TEST_CASE(AProgramWithStrictGlobalsGoesOn, LuaRpcFixture) {
+  const std::string path = "/h/" + ownerKey.getPublicKeyHexStr() + "/strict.bin";
+  deploy(path,
+    "setmetatable(_G, { __index = function(_, name)\n"
+    "  error('undefined variable ' .. name, 2)\n"
+    "end })\n"
+    "ces.run()\n");
+  const uint64_t pid = launch(path);
+  // The program takes the gossip before the call.
+  server->originateGossip(ces::Bytes{'h', 'i'}, 1'000'000, Hash{});
+  CesComputeClient cc;
+  cc.setServerPubkey(server->_serverKeyPair().getPublicKeyAsHash());
+  CES_REQUIRE_OK(cc.connect("localhost", rpcPort, ownerKey));
+  ces::Bytes reply;
+  CES_CHECK_RC_EQ(cc.call(pid, 0, ces::Bytes{}, reply), CES_ERROR_UNSUPPORTED);
+  cc.disconnect();
+}
+
 // A launched program's pubkey becomes a gossip sink target, so a gossip with
 // dest == ces.program_pubkey() is flushed into the program's account. The
 // fixture's connected client originates it (ticketless). Exercises the

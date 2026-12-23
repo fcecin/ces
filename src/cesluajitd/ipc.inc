@@ -320,6 +320,13 @@ std::string lua_err_str(lua_State* s) {
   return m ? std::string(m) : std::string("(non-string error)");
 }
 
+// Push the global `name`, or nil. No metamethod runs: a program can make an
+// unknown global an error, and the host only asks if the global is there.
+void rawget_global(lua_State* L, const char* name) {
+  lua_pushstring(L, name);
+  lua_rawget(L, LUA_GLOBALSINDEX);
+}
+
 // Exception firewall wrapped around EVERY native function exposed to Lua. A
 // std::exception thrown inside a native -- std::bad_alloc under the child's
 // RLIMIT_AS, a CryptoPP/Boost.System throw, a length_error from a bad size --
