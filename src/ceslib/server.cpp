@@ -1702,6 +1702,14 @@ uint16_t CesServer::start(uint16_t serverPort) {
     minx::RudpConfig rudpCfg{};
     rudpCfg.perChannelBytesPerSecond = cfg_.rpcRudpBytesPerSecond;
     rudpCfg.perChannelBurstBytes     = cfg_.rpcRudpBurstBytes;
+    // RUDP limits a channel only when the rate and the burst both have a
+    // limit. A rate with no burst gets a burst of one second, and at least
+    // 64 KiB.
+    constexpr uint32_t kNoLimit = minx::RudpConfig::PER_CHANNEL_UNLIMITED;
+    if (rudpCfg.perChannelBytesPerSecond != kNoLimit &&
+        rudpCfg.perChannelBurstBytes == kNoLimit)
+      rudpCfg.perChannelBurstBytes =
+        std::max<uint32_t>(rudpCfg.perChannelBytesPerSecond, 64 * 1024);
     rudpCfg.maxChannelsPerPeer       = cfg_.rpcRudpMaxChannelsPerPeer;
     if (cfg_.rpcRudpMaxReorderBytesPerChannel >= 0)
       rudpCfg.maxReorderBytesPerChannel =

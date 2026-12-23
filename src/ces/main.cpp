@@ -266,8 +266,10 @@ rpc_port = 0
 #   that ends with the status CES_ERROR_QUEUE_FULL.
 # - rpc_max_request_bytes / rpc_max_response_bytes: size caps per call.
 # - rpc_response_timeout_ms: per-call asio timer firing CES_ERROR_TIMEOUT.
-# - rpc_rudp_bytes_per_second / rpc_rudp_burst_bytes: per-channel RUDP
-#   pacing advertised in the handshake. 4294967295 = unlimited.
+# - rpc_rudp_bytes_per_second / rpc_rudp_burst_bytes: the most that one
+#   connection of the rpc port sends in each direction, and how much of it can
+#   go at once. 4294967295 = unlimited. A rate with no burst gets a burst of
+#   one second.
 rpc_max_pending = )" << DEFAULT_RPC_MAX_PENDING << R"(
 rpc_max_request_bytes = )" << DEFAULT_RPC_MAX_REQUEST_BYTES << R"(
 rpc_max_response_bytes = )" << DEFAULT_RPC_MAX_RESPONSE_BYTES << R"(

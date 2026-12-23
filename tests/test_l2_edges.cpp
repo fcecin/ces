@@ -456,4 +456,40 @@ BOOST_FIXTURE_TEST_CASE(ARefusedWriteKeepsTheChannel, L2EdgeFixture) {
   fc.disconnect();
 }
 
+// A rate limit of the rpc port works with no burst limit beside it.
+BOOST_AUTO_TEST_CASE(ARateAloneLimitsAConnection) {
+  const fs::path dir = makeUniqueTempDir("plex_rate");
+  minx::Hash priv;
+  priv.fill(0xCF);
+  CesConfig cfg = makeTestConfig(dir, priv, std::numeric_limits<uint64_t>::max());
+  cfg.rpcAutoPort = true;
+  cfg.cesplexMounts = {{"/ces/file/1", "builtin:file"}};
+  cfg.cesFileStoreMaxBytes = 1ull << 30;
+  cfg.feeFileRent = 1;
+  cfg.rpcRudpBytesPerSecond = 200'000;
+  {
+    CesServer server(cfg);
+    server.start(0);
+    BOOST_REQUIRE(server._rpcBoundPort() != 0);
+    KeyPair owner;
+    server._brr(owner.getPublicKeyAsHash(), 10'000'000'000);
+    server._drainLogic();
+
+    CesFileClient fc;
+    CES_REQUIRE_OK(fc.connect("localhost", server._rpcBoundPort(), owner));
+    const std::string path = "/h/" + owner.getPublicKeyHexStr() + "/rate.bin";
+    const ces::Bytes data(260'000, 0x61);
+    uint64_t fb = 0, cost = 0;
+    CES_REQUIRE_OK(fc.create(path, data.size(), 0, 1'000'000'000, fb, cost));
+    const auto t0 = std::chrono::steady_clock::now();
+    CES_REQUIRE_OK(fc.write(path, 0, data, fb));
+    // 200,000 bytes go at once, and the other 60,000 need about 300 ms.
+    BOOST_CHECK(std::chrono::steady_clock::now() - t0 >= std::chrono::milliseconds(200));
+    fc.disconnect();
+    server.stop(false);
+  }
+  boost::system::error_code ec;
+  fs::remove_all(dir, ec);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
