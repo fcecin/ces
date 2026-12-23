@@ -10,6 +10,7 @@
 // test observes the beacon balance, which proves the whole symmetric path:
 // connect (dial out) + serve (accept) + conn:write + on_data, both ways.
 
+#include "man/manual.h"
 #include "test_common.h"
 #include "test_compute_wait.h"   // waitUntil
 #include "test_e2e_common.h"   // ces::e2e::findBinary
@@ -1654,6 +1655,26 @@ BOOST_FIXTURE_TEST_CASE(ALongPathDoesNotJamTheHandle, LuaRpcFixture) {
   int64_t bal = 1;
   waitUntil([&] { bal = balanceOf(beaconPk); return bal != 1; });
   BOOST_CHECK_EQUAL(bal, 45);
+}
+
+// The example of the manual that dials another program works on a server with no
+// server_name.
+BOOST_FIXTURE_TEST_CASE(TheDialExampleOfTheManualWorks, LuaRpcFixture) {
+  const ces::man::Page* page = ces::man::Manual::builtin().find("lua/connections");
+  BOOST_REQUIRE(page);
+  const size_t from = page->body.find("-- Dials another program");
+  BOOST_REQUIRE(from != std::string::npos);
+  const std::string example =
+    page->body.substr(from, page->body.find("\n```", from) - from + 1);
+
+  const std::string home = "/h/" + ownerKey.getPublicKeyHexStr();
+  deploy(home + "/echo.lua",
+         "ces.conn.set_listener({ on_data = function(c, b) c:write('echo ' .. b) end })\n"
+         "ces.run()\n");
+  const uint64_t echo = launch(home + "/echo.lua");
+  BOOST_REQUIRE(waitInstanceListening(*server, echo));
+  deploy(home + "/dial.lua", example);
+  BOOST_CHECK_EQUAL(callText(launch(home + "/dial.lua"), std::to_string(echo)), "echo hi\n");
 }
 
 BOOST_AUTO_TEST_SUITE_END()

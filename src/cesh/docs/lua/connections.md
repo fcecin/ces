@@ -136,14 +136,13 @@ ces.conn.set_listener({
 function on_l2call(memo)
   local pid = tonumber(memo)
   if not pid then return "give the pid of a program" end
-  local info = ces.server_info()
-  local host = info.server_name:match("^(.*):%d+$")
-  local cc, err = ces.compute_client(host .. ":" .. info.rpc_port)
+  local here = "127.0.0.1:"      -- the program runs on the machine of its server
+  local cc, err = ces.compute_client(here .. ces.server_info().rpc_port)
   if not cc then return "no compute: " .. tostring(err) end
   local st, e = cc:stat(pid)
   cc:close()
   if not st then return "no program " .. memo .. ": error " .. tostring(e) end
-  local conn, why = ces.conn.connect(host .. ":" .. st.rpc_port, st.program_pubkey)
+  local conn, why = ces.conn.connect(here .. st.rpc_port, st.program_pubkey)
   if not conn then return "cannot dial: " .. why end
   local answer = ces.chan()
   replies[conn.id] = answer
