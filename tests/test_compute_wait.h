@@ -8,6 +8,8 @@
 #include <ces/l2/compute_handler.h>
 #include <ces/util/sync_call.h>
 
+#include <string>
+
 namespace ces {
 
 // The child of `pid` has connected its IPC socket, so a deliver to it is no
@@ -25,6 +27,18 @@ inline bool waitInstanceListening(CesServer& s, uint64_t pid) {
       return s.computeHandler()->instanceAcceptsConnections(pid);
     });
   });
+}
+
+// Lua code of gate(n), which waits until the account `key` on the server has n credits.
+// It asks over the network and blocks the whole program, so what the server sends to the
+// program meanwhile stays unread. The program needs a compute port.
+inline std::string luaGate(uint16_t serverPort, const minx::Hash& key) {
+  std::string k;
+  for (uint8_t b : key) k += "\\" + std::to_string(static_cast<int>(b));
+  return "local function gate(n) coroutine.wrap(function()\n"
+         "  while ces.remote_account_read('::1:" + std::to_string(serverPort) +
+         "', '" + k + "') ~= n do end\n"
+         "end)() end\n";
 }
 
 // The instance `pid` is gone from the supervisor.

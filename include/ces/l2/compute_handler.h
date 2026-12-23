@@ -315,6 +315,8 @@ public:
   void testForceTick();
   void testForceIdleCheck();
   std::size_t testFloodDeliver(uint64_t pid, std::size_t count);
+  // The process of the dedicated child of `pid`, 0 = none. Any thread.
+  int testInstanceOsPid(uint64_t pid);
   // Bytes that wait for the dedicated child of `pid`. Any thread.
   std::size_t testOutboxBytes(uint64_t pid);
   uint16_t testInstanceClientPort(uint64_t pid);

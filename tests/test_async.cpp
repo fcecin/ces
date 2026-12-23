@@ -390,6 +390,16 @@ BOOST_AUTO_TEST_SUITE_END()
 // frames for one conn stay strictly ordered behind a parked handler.
 // ===========================================================================
 
+namespace {
+// Its program has a port to ask other servers.
+struct LuaConnNetFixture : LuaConnFixture {
+  LuaConnNetFixture() : LuaConnFixture([](CesConfig& cfg) {
+    cfg.computePortCount = 1;
+    cfg.computePortBase = findFreeUdpPortRange(cfg.computePortCount);
+  }) {}
+};
+}  // namespace
+
 BOOST_FIXTURE_TEST_SUITE(AsyncConnTests, LuaConnFixture)
 
 // on_data calls ces.sleep AND a host I/O verb, then replies. ces.sleep yields
@@ -402,7 +412,7 @@ BOOST_AUTO_TEST_CASE(OnDataIsAYieldingCoroutine) {
   const std::string src =
     "ces.conn.set_listener({\n"
     "  on_data = function(conn, data)\n"
-    "    ces.sleep(5)\n"
+    "    ces.sleep(0)\n"
     "    local a = ces.account_read(string.rep('\\0', 32))\n"
     "    conn:write('ok:' .. tostring(a.balance))\n"
     "  end,\n"
@@ -438,20 +448,24 @@ BOOST_AUTO_TEST_CASE(OnDataIsAYieldingCoroutine) {
 //     long park proves skip-if-busy (a long tick never laps itself).
 // The first tick parks until probe 'b' releases it, so each probe sees a known
 // state however slow the machine is. The program replies [entered][exited] as
-// two ascii digits to each conn write.
+// two ascii digits to each conn write. To probe 'n' it replies after 5 more
+// beats of a second timer with the same interval, so re-fires came due.
 BOOST_AUTO_TEST_CASE(TimerBodyIsCoroutineYieldsAndSkipsIfBusy) {
   const std::string scriptPath =
     "/h/" + ownerKey.getPublicKeyHexStr() + "/h_timer.lua";
   const std::string src =
-    "local entered, exited, released = 0, 0, false\n"
-    "ces.every(20, function()\n"
+    "local entered, exited, beats, released = 0, 0, 0, false\n"
+    "ces.every(1, function()\n"
     "  entered = entered + 1\n"
-    "  while not released do ces.sleep(10) end\n"   // park until probe 'b'
+    "  while not released do ces.sleep(1) end\n"   // park until probe 'b'
     "  exited = exited + 1\n"
     "end)\n"
+    "ces.every(1, function() beats = beats + 1 end)\n"
     "ces.conn.set_listener({\n"
     "  on_data = function(conn, data)\n"
     "    if data == 'b' then released = true end\n"
+    "    local upto = beats + 5\n"
+    "    while data == 'n' and beats < upto do ces.sleep(1) end\n"
     "    local e = entered > 9 and 9 or entered\n"
     "    local x = exited  > 9 and 9 or exited\n"
     "    conn:write(tostring(e) .. tostring(x))\n"
@@ -477,16 +491,11 @@ BOOST_AUTO_TEST_CASE(TimerBodyIsCoroutineYieldsAndSkipsIfBusy) {
     return std::string(g.begin(), g.end());
   };
 
-  // Wait for the first tick to start. While it parks, on_data still answers
-  // (the VM is not frozen), and however many re-fires come due, exactly one
-  // tick has started (skip-if-busy) and none has finished.
+  // While the first tick parks, on_data still answers (the VM is not frozen),
+  // and however many re-fires come due, exactly one tick has started
+  // (skip-if-busy) and none has finished.
   std::string st;
-  BOOST_REQUIRE(waitUntil([&] { st = probe('a'); return st != "00"; }));
-  BOOST_CHECK_EQUAL(st, "10");
-  for (int i = 0; i < 5; ++i) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    BOOST_CHECK_EQUAL(probe('a'), "10");
-  }
+  BOOST_CHECK_EQUAL(probe('n'), "10");
 
   // Release the tick. It resumes past ces.sleep (a real coroutine) and the
   // timer keeps ticking after it.
@@ -499,18 +508,18 @@ BOOST_AUTO_TEST_CASE(TimerBodyIsCoroutineYieldsAndSkipsIfBusy) {
 }
 
 // The data of a connection keeps its order when a call blocks between two frames.
-BOOST_AUTO_TEST_CASE(ABlockingCallKeepsTheOrderOfTheData) {
+BOOST_FIXTURE_TEST_CASE(ABlockingCallKeepsTheOrderOfTheData, LuaConnNetFixture) {
   const std::string scriptPath =
     "/h/" + ownerKey.getPublicKeyHexStr() + "/h_order.lua";
-  const std::string src =
+  const minx::Hash goOn = KeyPair().getPublicKeyAsHash();
+  const std::string src = luaGate(serverPort, goOn) +
     "local got = ''\n"
-    "local function spin(ms) local t = ces.now() while ces.now() - t < ms * 1000 do end end\n"
     "ces.conn.set_listener({ on_data = function(conn, data)\n"
     "  if data == 'go' then\n"
     "    ces.spawn(function()\n"
-    "      conn:write('1') spin(700)\n"          // 'A' comes now and stays in the pipe
+    "      conn:write('1') gate(1)\n"            // 'A' comes now and stays in the pipe
     "      pcall(ces.load, 't/none.lua')\n"      // reads 'A'
-    "      conn:write('2') spin(700)\n"          // 'B' comes now and stays in the pipe
+    "      conn:write('2') gate(2)\n"            // 'B' comes now and stays in the pipe
     "    end)\n"
     "    return\n"
     "  end\n"
@@ -530,12 +539,20 @@ BOOST_AUTO_TEST_CASE(ABlockingCallKeepsTheOrderOfTheData) {
   auto r = peer.attach(userKey, bindDigest, instId);
   CES_REQUIRE_RC_EQ(r.status, CES_OK);
 
+  // Puts a byte of the user into the pipe of the program, and lets the program go on.
+  ComputeHandler* h = server->computeHandler();
+  const auto userSends = [&](uint8_t byte) {
+    runSync(server->_rpcTaskIOExecutor(),
+            [&] { h->sendConnDataIn(instId, r.connId, &byte, 1); });
+    BOOST_REQUIRE(waitUntil([&] { return h->testOutboxBytes(instId) == 0; }));
+    server->_brr(goOn, 1);
+  };
   ces::Bytes got;
   BOOST_REQUIRE(peerWrite(peer, ces::Bytes{'g', 'o'}));
   BOOST_REQUIRE(peerReadExact(peer, got, 1, kTestWaitLimit));   // "1"
-  BOOST_REQUIRE(peerWrite(peer, ces::Bytes{'A'}));
+  userSends('A');
   BOOST_REQUIRE(peerReadExact(peer, got, 1, kTestWaitLimit));   // "2"
-  BOOST_REQUIRE(peerWrite(peer, ces::Bytes{'B'}));
+  userSends('B');
   BOOST_REQUIRE(peerReadExact(peer, got, 2, kTestWaitLimit));
   BOOST_CHECK_EQUAL(std::string(got.begin(), got.end()), "AB");
   peer.closeStream();
@@ -582,7 +599,7 @@ BOOST_AUTO_TEST_CASE(RecvTimesOut) {
     local pfx = ces.client_recv()
     ces.spawn(function()
       local ch = ces.chan()
-      local v, err = ch:recv(30)
+      local v, err = ch:recv(1)
       ces.client_send(pfx, "to:" .. tostring(v) .. "," .. tostring(err))
     end)
     ces.run()
@@ -594,12 +611,16 @@ BOOST_AUTO_TEST_CASE(RecvTimesOut) {
 BOOST_AUTO_TEST_CASE(CloseWakesRecver) {
   const std::string src = R"LUA(
     local pfx = ces.client_recv()
-    local ch = ces.chan()
+    local ch, waits = ces.chan(), false
     ces.spawn(function()
+      waits = true
       local v, err = ch:recv(5000)
       ces.client_send(pfx, "cl:" .. tostring(v) .. "," .. tostring(err))
     end)
-    ces.spawn(function() ces.sleep(20); ch:close() end)
+    ces.spawn(function()
+      while not waits do ces.sleep(0) end
+      ch:close()
+    end)
     ces.run()
   )LUA";
   BOOST_CHECK_EQUAL(runAndCollect("close", src), "cl:nil,closed");
@@ -652,7 +673,7 @@ BOOST_AUTO_TEST_CASE(OverRecvTimesOutNotHangs) {
       local ch = ces.chan()
       ch:send(1)
       local a = ch:recv(100)          -- 1
-      local b, e = ch:recv(100)       -- nothing left -> nil,"timeout"
+      local b, e = ch:recv(1)         -- nothing left -> nil,"timeout"
       ces.client_send(pfx, "ovr:" .. tostring(a) .. "," ..
                            tostring(b) .. "," .. tostring(e))
     end)
@@ -671,13 +692,16 @@ BOOST_AUTO_TEST_CASE(AWaitKeepsItsChannel) {
       weak[1]:recv(20000)              -- only this wait refers to the channel
     end)
     ces.spawn(function()
-      ces.sleep(1)
-      for i = 1, 300 do                -- garbage, so that the collector runs
+      weak[2] = ces.chan()             -- nothing refers to this one
+      local rounds = 0
+      while weak[2] and rounds < 300 do   -- garbage, until the collector took it
+        rounds = rounds + 1
         local t = {}
         for j = 1, 2000 do t[j] = {j} end
         ces.sleep(0)
       end
-      ces.client_send(pfx, weak[1] and "kept" or "freed")
+      ces.client_send(pfx, weak[2] and "no collection" or
+                           weak[1] and "kept" or "freed")
     end)
     ces.run()
   )LUA";
@@ -709,7 +733,10 @@ BOOST_AUTO_TEST_CASE(AWaitWithNoLimitWaits) {
     end)
     ces.spawn(function() while true do ces.sleep(math.huge) naps = naps + 1 end end)
     ces.every(math.huge, function() ticks = ticks + 1 end)
-    ces.spawn(function() ces.sleep(50) ch:send("job") end)
+    ces.spawn(function()
+      for _ = 1, 20 do ces.sleep(0) end   -- rounds of the loop for the other tasks
+      ch:send("job")
+    end)
     ces.run()
   )LUA";
   BOOST_CHECK_EQUAL(runAndCollect("forever", src), "job:0:0");

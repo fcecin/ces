@@ -16,6 +16,7 @@
 
 #define BOOST_TEST_DYN_LINK
 #include "test_common.h"
+#include "test_compute_wait.h"
 #include "test_e2e_common.h"
 
 #include <ces/l2/compute_client.h>
@@ -27,10 +28,15 @@
 
 #include <minx/minx.h>
 
+#include <boost/asio/io_context.hpp>
+#include <boost/asio/ip/udp.hpp>
+
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
+#include <deque>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -55,6 +61,54 @@ struct CaptureListener : public minx::MinxListener {
     std::unique_lock lk(m);
     return cv.wait_for(lk, timeout,
                        [&] { return messages.size() >= minCount; });
+  }
+};
+
+// A UDP relay in front of a server. Before each answer it sends the last answers again,
+// so a repeat comes between each question and its answer.
+struct RepeatingRelay {
+  using Endpoint = boost::asio::ip::udp::endpoint;
+  boost::asio::io_context io;
+  boost::asio::ip::udp::socket sock{io, testServerEp(0)};
+  const uint16_t port = sock.local_endpoint().port();
+  const Endpoint server;
+  Endpoint from, client;
+  std::array<char, 2048> buf{};
+  std::deque<std::string> answers;
+  std::atomic<size_t> repeats{0};
+  std::thread thread;
+
+  explicit RepeatingRelay(uint16_t serverPort) : server(testServerEp(serverPort)) {
+    receive();
+    thread = std::thread([this] { io.run(); });
+  }
+  ~RepeatingRelay() {
+    io.stop();
+    thread.join();
+  }
+
+  void receive() {
+    sock.async_receive_from(boost::asio::buffer(buf), from,
+      [this](const boost::system::error_code& ec, size_t n) {
+        if (!ec) pass(std::string(buf.data(), n));
+        receive();
+      });
+  }
+  void pass(const std::string& packet) {
+    if (from != server) {
+      client = from;
+      send(packet, server);
+      return;
+    }
+    for (const auto& old : answers) send(old, client);
+    repeats += answers.size();
+    send(packet, client);
+    answers.push_back(packet);
+    if (answers.size() > 8) answers.pop_front();
+  }
+  void send(const std::string& packet, const Endpoint& to) {
+    boost::system::error_code ec;
+    sock.send_to(boost::asio::buffer(packet), to, 0, ec);
   }
 };
 
@@ -190,6 +244,7 @@ struct ComputeRemoteFixture {
     uint64_t instId = 0, startedAt = 0;
     CES_REQUIRE_OK(cc.launch(path, instId, startedAt));
     cc.disconnect();
+    BOOST_REQUIRE(waitInstanceConnected(*serverA, instId));
     return instId;
   }
 
@@ -217,7 +272,7 @@ struct ComputeRemoteFixture {
     size_t before;
     { std::lock_guard lk(listener->m); before = listener->messages.size(); }
     sendApp(prog, body);
-    BOOST_REQUIRE_MESSAGE(listener->wait_for(before + 1, std::chrono::seconds(8)),
+    BOOST_REQUIRE_MESSAGE(listener->wait_for(before + 1, kTestWaitLimit),
                           "timed out waiting for program reply");
     std::pair<uint8_t, minx::Bytes> got;
     { std::lock_guard lk(listener->m); got = listener->messages.back(); }
@@ -244,17 +299,11 @@ struct ComputeRemoteFixture {
     serverA->_brr(bkey, 1'000'000'000); // B's reserve on A
   }
 
-  // Poll an account on `srv` until its balance reaches `want` (cross-transfer
-  // settlement is async) or a timeout; returns the last-read balance.
-  int64_t pollBalance(CesServer* srv, const minx::Hash& pk, int64_t want) {
-    int64_t bal = 0;
-    for (int i = 0; i < 120; ++i) {
-      uint32_t n = 0; HashPrefix d{}; uint64_t a = 0; uint32_t t = 0;
-      srv->unsignedQueryAccount(Account::getMapKey(pk), bal, n, d, a, t);
-      if (bal >= want) return bal;
-      std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    }
-    return bal;
+  // The balance of an account on `srv` after the end of each settlement in flight.
+  int64_t settledBalance(CesServer* srv, const minx::Hash& pk) {
+    BOOST_REQUIRE(waitUntilSettled(std::array{serverA.get(), serverB.get()}));
+    srv->_drainLogic();
+    return srv->_balanceOf(pk);
   }
 };
 
@@ -339,7 +388,6 @@ BOOST_AUTO_TEST_CASE(RemoteAccountReadSuccess) {
   uploadScript(path, kDriver);
   BOOST_REQUIRE(launchScript(path) > 0);
   auto prog = progPrefixOf(path);
-  std::this_thread::sleep_for(std::chrono::milliseconds(250));
 
   // Fund a known account X on server B.
   KeyPair x;
@@ -362,7 +410,6 @@ BOOST_AUTO_TEST_CASE(RemoteAccountReadUnknownIsZero) {
   uploadScript(path, kDriver);
   BOOST_REQUIRE(launchScript(path) > 0);
   auto prog = progPrefixOf(path);
-  std::this_thread::sleep_for(std::chrono::milliseconds(250));
 
   KeyPair ghost; // never funded on B
   ces::Bytes c; c.push_back(1);
@@ -381,18 +428,15 @@ BOOST_AUTO_TEST_CASE(RemoteAccountReadBadAddress) {
   uploadScript(path, kDriver);
   BOOST_REQUIRE(launchScript(path) > 0);
   auto prog = progPrefixOf(path);
-  std::this_thread::sleep_for(std::chrono::milliseconds(250));
 
   KeyPair x;
   ces::Bytes c; c.push_back(1);
   auto xpk = x.getPublicKeyAsHash();
   c.insert(c.end(), xpk.data(), xpk.data() + 32);
-  std::string addr = "no.such.host.invalid:53999";
+  std::string addr = "::1:nowhere";   // no such port, so no DNS server is asked
   c.insert(c.end(), addr.begin(), addr.end());
 
-  std::string r = cmd(prog, c);
-  BOOST_CHECK_MESSAGE(r.rfind("ERR", 0) == 0,
-                      "expected ERR for bad address, got '" << r << "'");
+  BOOST_CHECK_EQUAL(cmd(prog, c), "ERR address resolve failed");
 }
 
 BOOST_AUTO_TEST_CASE(RemoteTransferSuccess) {
@@ -400,7 +444,6 @@ BOOST_AUTO_TEST_CASE(RemoteTransferSuccess) {
   uploadScript(path, kDriver);
   BOOST_REQUIRE(launchScript(path) > 0);
   auto prog = progPrefixOf(path);
-  std::this_thread::sleep_for(std::chrono::milliseconds(250));
 
   // op 0: learn the program's pubkey, fund that account on B.
   ces::Bytes probe; probe.push_back(0);
@@ -447,7 +490,6 @@ BOOST_AUTO_TEST_CASE(RemoteTransferCreatesDest) {
   uploadScript(path, kDriver);
   BOOST_REQUIRE(launchScript(path) > 0);
   auto prog = progPrefixOf(path);
-  std::this_thread::sleep_for(std::chrono::milliseconds(250));
 
   // Fund the program account on B generously: an open transfer that CREATES the
   // dest also pays the account-creation cost (a few days of feeAccount), so the
@@ -488,7 +530,6 @@ BOOST_AUTO_TEST_CASE(RemoteTransferInsufficient) {
   uploadScript(path, kDriver);
   BOOST_REQUIRE(launchScript(path) > 0);
   auto prog = progPrefixOf(path);
-  std::this_thread::sleep_for(std::chrono::milliseconds(250));
 
   ces::Bytes probe; probe.push_back(0);
   std::string ppkStr = cmd(prog, probe);
@@ -509,9 +550,8 @@ BOOST_AUTO_TEST_CASE(RemoteTransferInsufficient) {
   std::string addr = bAddr();
   c.insert(c.end(), addr.begin(), addr.end());
 
-  std::string r = cmd(prog, c);
-  BOOST_CHECK_MESSAGE(r.rfind("ERR", 0) == 0,
-                      "expected ERR for insufficient balance, got '" << r << "'");
+  BOOST_CHECK_EQUAL(cmd(prog, c),
+                    "ERR " + std::to_string(int(CES_ERROR_INSUFFICIENT_BALANCE)));
 }
 
 BOOST_AUTO_TEST_CASE(CrossTransferUnknownPeer) {
@@ -519,7 +559,6 @@ BOOST_AUTO_TEST_CASE(CrossTransferUnknownPeer) {
   uploadScript(path, kDriver);
   BOOST_REQUIRE(launchScript(path) > 0);
   auto prog = progPrefixOf(path);
-  std::this_thread::sleep_for(std::chrono::milliseconds(250));
 
   // op 3: cross_transfer to a server A has no peering with → UNKNOWN_PEER.
   ces::Bytes c; c.push_back(3);
@@ -531,9 +570,7 @@ BOOST_AUTO_TEST_CASE(CrossTransferUnknownPeer) {
   std::string dsrv = bAddr(); // B is not a configured peer of A
   c.insert(c.end(), dsrv.begin(), dsrv.end());
 
-  std::string r = cmd(prog, c);
-  BOOST_CHECK_MESSAGE(r.rfind("ERR", 0) == 0,
-                      "expected ERR for unknown peer, got '" << r << "'");
+  BOOST_CHECK_EQUAL(cmd(prog, c), "ERR " + std::to_string(int(CES_ERROR_UNKNOWN_PEER)));
 }
 
 BOOST_AUTO_TEST_CASE(CrossTransferSuccess) {
@@ -542,7 +579,6 @@ BOOST_AUTO_TEST_CASE(CrossTransferSuccess) {
   uploadScript(path, kDriver);
   BOOST_REQUIRE(launchScript(path) > 0);
   auto prog = progPrefixOf(path);
-  std::this_thread::sleep_for(std::chrono::milliseconds(250));
 
   // Fund the program's home account on A — cross_transfer spends from it.
   ces::Bytes probe; probe.push_back(0);
@@ -565,9 +601,7 @@ BOOST_AUTO_TEST_CASE(CrossTransferSuccess) {
   std::string r = cmd(prog, c);
   BOOST_CHECK_MESSAGE(r.rfind("OK", 0) == 0,
                       "expected OK for cross_transfer, got '" << r << "'");
-  // Async settlement — poll the dest account on B for the credit.
-  int64_t db = pollBalance(serverB.get(), dest.getPublicKeyAsHash(), 3000);
-  BOOST_CHECK_EQUAL(db, 3000);
+  BOOST_CHECK_EQUAL(settledBalance(serverB.get(), dest.getPublicKeyAsHash()), 3000);
 }
 
 BOOST_AUTO_TEST_CASE(RemoteCrossTransferSuccess) {
@@ -576,7 +610,6 @@ BOOST_AUTO_TEST_CASE(RemoteCrossTransferSuccess) {
   uploadScript(path, kDriver);
   BOOST_REQUIRE(launchScript(path) > 0);
   auto prog = progPrefixOf(path);
-  std::this_thread::sleep_for(std::chrono::milliseconds(250));
 
   // Fund the program's account on B — it signs the cross op there.
   ces::Bytes probe; probe.push_back(0);
@@ -602,8 +635,7 @@ BOOST_AUTO_TEST_CASE(RemoteCrossTransferSuccess) {
   std::string r = cmd(prog, c);
   BOOST_CHECK_MESSAGE(r.rfind("OK", 0) == 0,
                       "expected OK for remote_cross_transfer, got '" << r << "'");
-  int64_t da = pollBalance(serverA.get(), dest.getPublicKeyAsHash(), 3000);
-  BOOST_CHECK_EQUAL(da, 3000);
+  BOOST_CHECK_EQUAL(settledBalance(serverA.get(), dest.getPublicKeyAsHash()), 3000);
 }
 
 BOOST_AUTO_TEST_CASE(PeerInfoReadsRemotePeerTable) {
@@ -612,7 +644,6 @@ BOOST_AUTO_TEST_CASE(PeerInfoReadsRemotePeerTable) {
   uploadScript(path, kDriver);
   BOOST_REQUIRE(launchScript(path) > 0);
   auto prog = progPrefixOf(path);
-  std::this_thread::sleep_for(std::chrono::milliseconds(250));
 
   std::string addr = bAddr();
 
@@ -630,10 +661,9 @@ BOOST_AUTO_TEST_CASE(PeerInfoReadsRemotePeerTable) {
   BOOST_CHECK_MESSAGE(r2 == "OK 1 false ", "expected 'OK 1 false ', got '" << r2 << "'");
 }
 
-// Payments one after the other on a server of the same host. The server repeats
-// each answer after 0.25 s and 2 s, and a repeat is not the answer to a later
-// question, so each payment has its own nonce. The waits between the payments
-// differ, so a repeat comes at each point of a payment.
+// Payments one after the other on a server of the same host. A server repeats its
+// answers, and a repeat is not the answer to a later question, so each payment has
+// its own nonce.
 BOOST_AUTO_TEST_CASE(RemoteTransfersInARowAllWork) {
   const std::string path = "/h/" + ownerKey.getPublicKeyHexStr() + "/many.lua";
   uploadScript(path,
@@ -645,9 +675,7 @@ BOOST_AUTO_TEST_CASE(RemoteTransfersInARowAllWork) {
     "  else\n"
     "    local dest, addr = string.sub(msg, 1, 32), string.sub(msg, 33)\n"
     "    local made, err = 0, 'none'\n"
-    "    for i = 1, 30 do\n"
-    "      local till = ces.now() + (i % 8) * 9000\n"
-    "      while ces.now() < till do end\n"
+    "    for i = 1, 10 do\n"
     "      local ok, e = ces.remote_transfer(addr, dest, 10)\n"
     "      if ok then made = made + 1 else err = tostring(e) end\n"
     "    end\n"
@@ -656,7 +684,6 @@ BOOST_AUTO_TEST_CASE(RemoteTransfersInARowAllWork) {
     "end\n");
   BOOST_REQUIRE(launchScript(path) > 0);
   auto prog = progPrefixOf(path);
-  std::this_thread::sleep_for(std::chrono::milliseconds(250));
 
   const std::string ppk = cmd(prog, ces::Bytes{0});
   BOOST_REQUIRE_EQUAL(ppk.size(), 32u);
@@ -667,11 +694,13 @@ BOOST_AUTO_TEST_CASE(RemoteTransfersInARowAllWork) {
   serverB->_brr(y.getPublicKeyAsHash(), 1);
   serverB->_drainLogic();
 
+  RepeatingRelay relay(portB);
   const auto ypk = y.getPublicKeyAsHash();
-  const std::string addr = bAddr();
+  const std::string addr = "::1:" + std::to_string(relay.port);
   ces::Bytes c(ypk.begin(), ypk.end());
   c.insert(c.end(), addr.begin(), addr.end());
-  BOOST_CHECK_EQUAL(cmd(prog, c), "30 last error none");
+  BOOST_CHECK_EQUAL(cmd(prog, c), "10 last error none");
+  BOOST_CHECK_GT(relay.repeats.load(), 0u);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

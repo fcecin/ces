@@ -6096,6 +6096,13 @@ size_t ComputeHandler::testOutboxBytes(uint64_t pid) {
   });
 }
 
+int ComputeHandler::testInstanceOsPid(uint64_t pid) {
+  return runSync(server_->_rpcTaskIOExecutor(), [&]() -> int {
+    auto it = instances_.find(pid);
+    return it == instances_.end() || it->second->ospid <= 0 ? 0 : it->second->ospid;
+  });
+}
+
 uint16_t ComputeHandler::testInstanceClientPort(uint64_t pid) {
   CesServer* server = server_;
   if (!server) return 0;

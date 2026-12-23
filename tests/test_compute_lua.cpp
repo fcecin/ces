@@ -86,7 +86,8 @@ struct LuaComputeFixture {
   std::thread clientNetThread, clientTaskThread;
   uint16_t clientPort = 0;
 
-  LuaComputeFixture() {
+  // With `ports`, the programs can ask other servers.
+  explicit LuaComputeFixture(uint16_t ports = 0) {
     blog::init();
     blog::set_level(blog::fatal);
     blog::set_level("plex", blog::fatal);
@@ -110,6 +111,10 @@ struct LuaComputeFixture {
 
     cfg.computeMaxInstances = 4;
     cfg.feeComputeSlotSec = 1;
+    if (ports > 0) {
+      cfg.computePortCount = ports;
+      cfg.computePortBase = findFreeUdpPortRange(ports);
+    }
     // Leave at production default (60 s). Tests that care about tick
     // side-effects drive them synchronously via
     // ces::_computeTestForceTick() rather than waiting on the timer.
@@ -204,6 +209,15 @@ struct LuaComputeFixture {
     return instId;
   }
 
+  // The memory that the program `pid` has now.
+  uint64_t rssOf(uint64_t pid) {
+    ComputeHandler* h = server->computeHandler();
+    h->testForceTick();
+    for (const auto& s : h->snapshot())
+      if (s.pid == pid) return s.rssBytes;
+    return 0;
+  }
+
   // Compute the 8-byte prog prefix used both to address outbound
   // CES_APP_COMPUTE_MSG packets and as the "from" ID on replies.
   std::array<uint8_t, 8> progPrefixOf(const std::string& path) {
@@ -229,6 +243,10 @@ struct LuaComputeFixture {
       boost::asio::ip::make_address("::1"), serverPort);
     clientMinx->sendApplication(srv, pkt, CES_APP_COMPUTE_MSG);
   }
+};
+
+struct LuaComputeNetFixture : LuaComputeFixture {
+  LuaComputeNetFixture() : LuaComputeFixture(1) {}
 };
 
 } // namespace
@@ -418,11 +436,7 @@ BOOST_AUTO_TEST_CASE(FileApiFeesDrainSource) {
     listener->wait_for(1, kTestWaitLimit),
     "timed out waiting for program to reply");
 
-  // Give the handler's delete-refund credit a moment to settle onto
-  // source file_balance (execDelete refunds the target's remaining
-  // file_balance into source).
-  std::this_thread::sleep_for(std::chrono::milliseconds(100));
-
+  // The answer of file_delete comes after its refund to the source.
   uint64_t after = readSourceBalance();
 
   // The program did: CREATE + APPEND + APPEND + READ + DELETE = 5 ops
@@ -469,21 +483,23 @@ BOOST_AUTO_TEST_CASE(ReadProcSampleOfSelf) {
 }
 
 // ---------------------------------------------------------------------------
-// Integration: a Lua program that allocates ~8 MB and busy-loops gets
+// Integration: a Lua program that allocates ~32 MB and busy-loops gets
 // non-zero CPU basis points (ideally near 10000 — 100% of one core)
-// and its RSS exceeds the allocated buffer. We wait >2 supervisor
-// ticks so the delta-based CPU measurement has two samples.
+// and its RSS exceeds the allocated buffer. The test reads the process
+// too, so it knows the least that the supervisor must find between two
+// ticks, also on a loaded machine.
 // ---------------------------------------------------------------------------
 
 BOOST_AUTO_TEST_CASE(CpuAndRssReportedForBusyLuaProgram) {
   const std::string ownerHex = ownerKey.getPublicKeyHexStr();
   const std::string scriptPath = "/h/" + ownerHex + "/burner.lua";
 
-  // Allocate ~8 MB (string.rep), anchor it to a table so the GC
+  constexpr uint64_t kHeld = 32ull * 1024 * 1024;
+  // Allocate ~32 MB (string.rep), anchor it to a table so the GC
   // doesn't collect. Then busy-loop summing integers forever —
   // single-threaded LuaJIT will saturate one core.
   const std::string src =
-    "local big = string.rep('X', 8 * 1024 * 1024)\n"
+    "local big = string.rep(string.rep('X', 1024), 32 * 1024)\n"
     "_G.__anchor = big\n"
     "local x = 0\n"
     "while true do\n"
@@ -494,13 +510,25 @@ BOOST_AUTO_TEST_CASE(CpuAndRssReportedForBusyLuaProgram) {
   uint64_t instId = launchScript(scriptPath);
   BOOST_REQUIRE(instId > 0);
 
-  // The busy loop starts as soon as the child runs the program.
-  BOOST_REQUIRE(waitInstanceConnected(*server, instId));
-  // First tick: baseline sample (sets lastCpuTicks / lastSampleUs).
-  server->computeHandler()->testForceTick();
-  // Give the child measurable CPU between samples, then sample again.
-  std::this_thread::sleep_for(std::chrono::milliseconds(500));
-  server->computeHandler()->testForceTick();
+  ComputeHandler* h = server->computeHandler();
+  const int osPid = h->testInstanceOsPid(instId);
+  BOOST_REQUIRE_GT(osPid, 0);
+  uint64_t ticks = 0, rss = 0;
+  const auto look = [&] { return ces::_computeTestReadProcSample(osPid, ticks, rss); };
+  // The busy loop comes right after the allocation.
+  BOOST_REQUIRE(waitUntil([&] { return look() && rss >= kHeld; }));
+
+  // Two samples of the supervisor, with 3 clock ticks of CPU or more between them.
+  const auto t0 = std::chrono::steady_clock::now();
+  h->testForceTick();
+  BOOST_REQUIRE(look());
+  const uint64_t first = ticks;
+  BOOST_REQUIRE(waitUntil([&] { return look() && ticks >= first + 3; }));
+  const uint64_t used = ticks - first;
+  h->testForceTick();
+  const auto us = static_cast<uint64_t>(
+    std::chrono::duration_cast<std::chrono::microseconds>(
+      std::chrono::steady_clock::now() - t0).count());
 
   CesComputeClient cc;
   cc.setServerPubkey(server->_serverKeyPair().getPublicKeyAsHash());
@@ -513,15 +541,11 @@ BOOST_AUTO_TEST_CASE(CpuAndRssReportedForBusyLuaProgram) {
   cc.disconnect();
 
   BOOST_CHECK_EQUAL(info.pid, instId);
-  // The program is pegging one core. We've seen CI noise dropping
-  // samples, so check a conservative floor (20%).
-  BOOST_CHECK_MESSAGE(info.cpuBasisPoints >= 2000,
-    "expected busy-loop CPU ≥ 2000 bp (20% of one core), got "
-    << info.cpuBasisPoints);
-  // RSS must at least cover the 8 MB string we allocated. LuaJIT
-  // itself uses a few more MB on top.
-  BOOST_CHECK_MESSAGE(info.rssBytes >= uint64_t(8) * 1024 * 1024,
-    "expected RSS ≥ 8 MB, got " << info.rssBytes);
+  // The supervisor saw `used` ticks or more, in `us` or less.
+  const auto perSec = static_cast<uint64_t>(::sysconf(_SC_CLK_TCK));
+  BOOST_CHECK_GE(info.cpuBasisPoints,
+                 std::min<uint64_t>(10000, used * 10'000'000'000ull / (perSec * us)));
+  BOOST_CHECK_GE(info.rssBytes, kHeld);
 }
 
 // ---------------------------------------------------------------------------
@@ -1090,7 +1114,6 @@ BOOST_FIXTURE_TEST_CASE(ExecTargetInsufficientKeepsSource, LuaComputeFixture) {
   // The SOURCE script file must still exist after the target-side failure.
   std::array<uint8_t, 32> srcOwner;
   uint64_t srcBal = 0;
-  std::this_thread::sleep_for(std::chrono::milliseconds(100));
   BOOST_CHECK_MESSAGE(
     server->fileHandler()->readOwnerAndBalance(scriptPath, srcOwner, srcBal),
     "source file was wrongly deleted by a target-side INSUFFICIENT");
@@ -1125,52 +1148,55 @@ BOOST_AUTO_TEST_CASE(GossipFloodIsBounded) {
 
 // The replies that a program does not read stay below a bound in the server,
 // and the program gets all of them later, also when it writes much meanwhile.
-BOOST_AUTO_TEST_CASE(RepliesThatWaitAreBounded) {
+BOOST_FIXTURE_TEST_CASE(RepliesThatWaitAreBounded, LuaComputeNetFixture) {
   const std::string path =
     "/h/" + ownerKey.getPublicKeyHexStr() + "/greedy.lua";
-  uploadScript(path, R"LUA(
+  const minx::Hash goOn = KeyPair().getPublicKeyAsHash();
+  uploadScript(path, luaGate(serverPort, goOn) + R"LUA(
 local function hex(s)
   return (s:gsub(".", function(c) return string.format("%02x", c:byte()) end))
 end
 local db = ces.store("/h/" .. hex(ces.owner_pubkey()) .. "/big.kv")
 db:create()
 db:put("k", string.rep("x", 1024 * 1024), 1000000)
-local got = 0
+local whole = ces.chan()
 for _ = 1, 100 do
-  ces.spawn(function() if #(db:get("k") or "") == 1048576 then got = got + 1 end end)
+  ces.spawn(function() whole:send(#(db:get("k") or "") == 1048576) end)
 end
 ces.spawn(function()
-  local t0 = ces.now()
-  while ces.now() - t0 < 3000000 do end
+  gate(1)                              -- the replies stay unread
   for _ = 1, 1000 do
     ces.spawn(function() ces.client_send(string.rep("z", 8), "to nobody") end)
   end
 end)
-function on_l2call() return tostring(got) end
+function on_l2call()
+  local got = 0
+  for _ = 1, 100 do
+    local ok, err = whole:recv(60000)
+    if err then break end
+    if ok then got = got + 1 end
+  end
+  return tostring(got)
+end
 ces.run()
 )LUA");
   const uint64_t pid = launchScript(path);
   BOOST_REQUIRE(pid > 0);
-  BOOST_REQUIRE(waitInstanceConnected(*server, pid));
 
   ComputeHandler* h = server->computeHandler();
+  BOOST_REQUIRE(waitUntil([&] { return h->testOutboxBytes(pid) > (size_t{64} << 20); }));
+  // A server with no bound takes the other requests in these rounds of its loop.
   size_t peak = 0;
-  const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(2500);
-  while (std::chrono::steady_clock::now() < end) {
-    peak = std::max(peak, h->testOutboxBytes(pid));
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-  }
-  BOOST_CHECK_GT(peak, size_t{32} << 20);
+  for (int i = 0; i < 500; ++i) peak = std::max(peak, h->testOutboxBytes(pid));
   BOOST_CHECK_LE(peak, size_t{70} << 20);
+  server->_brr(goOn, 1);
 
   CesComputeClient cc;
   cc.setServerPubkey(server->_serverKeyPair().getPublicKeyAsHash());
   CES_REQUIRE_OK(cc.connect("localhost", rpcPort, ownerKey));
-  BOOST_CHECK(waitUntil([&] {
-    ces::Bytes rep;
-    return cc.call(pid, 0, {}, rep) == CES_OK &&
-           std::string(rep.begin(), rep.end()) == "100";
-  }));
+  ces::Bytes rep;   // the server refuses calls while so much waits for the program
+  BOOST_REQUIRE(waitUntil([&] { return cc.call(pid, 0, {}, rep) == CES_OK; }));
+  BOOST_CHECK_EQUAL(std::string(rep.begin(), rep.end()), "100");
   cc.disconnect();
 }
 
@@ -1178,28 +1204,40 @@ ces.run()
 // send them for free, and the owner pays for the memory.
 BOOST_AUTO_TEST_CASE(UnreadMessagesDoNotGrowTheProgram) {
   const std::string path = "/h/" + ownerKey.getPublicKeyHexStr() + "/deaf.lua";
-  uploadScript(path, "ces.run()\n", 5'000'000'000ULL);
+  uploadScript(path, "function on_l2call() return '' end\nces.run()\n",
+               5'000'000'000ULL);
   const uint64_t instId = launchScript(path);
   BOOST_REQUIRE(instId > 0);
-  BOOST_REQUIRE(waitInstanceConnected(*server, instId));
   auto* h = server->computeHandler();
-  auto rss = [&]() -> uint64_t {
-    h->testForceTick();
-    for (const auto& s : h->snapshot())
-      if (s.pid == instId) return s.rssBytes;
-    return 0;
+  CesComputeClient cc;
+  cc.setServerPubkey(server->_serverKeyPair().getPublicKeyAsHash());
+  CES_REQUIRE_OK(cc.connect("localhost", rpcPort, ownerKey));
+  // The program answers the call after it took all that came before it.
+  const auto rss = [&] {
+    ces::Bytes rep;
+    CES_REQUIRE_OK(cc.call(instId, 0, {}, rep));
+    return rssOf(instId);
   };
-  std::this_thread::sleep_for(std::chrono::milliseconds(500));
   const uint64_t before = rss();
   BOOST_REQUIRE_GT(before, 0u);
-  for (int i = 0; i < 400; ++i) {     // the pause lets the program read each batch
-    h->testFloodDeliver(instId, 1000);
-    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+
+  const auto pfx = progPrefixOf(path);
+  ces::Bytes pkt;                     // the same form as in sendAppToProgram
+  ces::Buffer::put<uint8_t>(pkt, 0);
+  pkt.insert(pkt.end(), pfx.begin(), pfx.end());
+  ces::Buffer::put<uint16_t>(pkt, 1024);
+  pkt.resize(pkt.size() + 1024, 'x');
+  for (int i = 0; i < 15; ++i) {      // 15 MB
+    runSync(server->_rpcTaskIOExecutor(), [&] {
+      for (int j = 0; j < 1000; ++j) h->onApplicationMsg(pkt.data(), pkt.size(), {});
+    });
+    // The server sheds nothing when each batch finds an empty queue.
+    BOOST_REQUIRE(waitUntil([&] { return h->testOutboxBytes(instId) == 0; }));
   }
-  std::this_thread::sleep_for(std::chrono::milliseconds(500));
   const uint64_t after = rss();
   BOOST_REQUIRE_GT(after, 0u);        // it still runs
   BOOST_CHECK_LT(after, before + 8u * 1024 * 1024);
+  cc.disconnect();
 }
 
 // The same limit in a dedicated program.
@@ -1290,31 +1328,36 @@ BOOST_AUTO_TEST_CASE(AuthenticAssetHashIsTheCodeThatRuns) {
 BOOST_AUTO_TEST_CASE(UnreadGossipDoesNotGrowTheProgram) {
   const std::string path =
     "/h/" + ownerKey.getPublicKeyHexStr() + "/no_loop.lua";
-  uploadScript(path, "while true do ces.client_recv() end\n", 5'000'000'000ULL);
+  uploadScript(path,
+    "while true do\n"
+    "  local pfx, msg = ces.client_recv()\n"
+    "  if not pfx then break end\n"
+    "  ces.client_send(pfx, msg)\n"
+    "end\n", 5'000'000'000ULL);
   const uint64_t instId = launchScript(path);
   BOOST_REQUIRE(instId > 0);
   BOOST_REQUIRE(waitInstanceConnected(*server, instId));
   auto* h = server->computeHandler();
-  const auto rss = [&]() -> uint64_t {
-    h->testForceTick();
-    for (const auto& s : h->snapshot())
-      if (s.pid == instId) return s.rssBytes;
-    return 0;
+  size_t asked = 0;
+  // The program answers the message after it took all that came before it.
+  const auto rss = [&] {
+    sendAppToProgram(progPrefixOf(path), "x");
+    BOOST_REQUIRE(listener->wait_for(++asked, kTestWaitLimit));
+    return rssOf(instId);
   };
-  std::this_thread::sleep_for(std::chrono::milliseconds(500));
   const uint64_t before = rss();
   BOOST_REQUIRE_GT(before, 0u);
 
   const minx::Hash key{};
   const ces::Bytes msg(1024, 'x');
-  for (int i = 0; i < 100; ++i) {     // the pause lets the program read each batch
+  for (int i = 0; i < 15; ++i) {      // 15 MB
     runSync(server->_rpcTaskIOExecutor(), [&] {
-      for (int j = 0; j < 500; ++j)
+      for (int j = 0; j < 1000; ++j)
         h->deliverGossip(key, key, key, key, msg.data(), msg.size());
     });
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    // The server sheds nothing when each batch finds an empty queue.
+    BOOST_REQUIRE(waitUntil([&] { return h->testOutboxBytes(instId) == 0; }));
   }
-  std::this_thread::sleep_for(std::chrono::milliseconds(500));
   const uint64_t after = rss();
   BOOST_REQUIRE_GT(after, 0u);        // it still runs
   BOOST_CHECK_LT(after, before + 8u * 1024 * 1024);
