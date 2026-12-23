@@ -5,7 +5,9 @@
 #include <ces/cesvm.h>
 #include <ces/l2/file_client.h>
 #include <ces/util/vmprogram.h>
+#include <fstream>
 #include <functional>
+#include <iterator>
 
 BOOST_AUTO_TEST_SUITE(PersistenceTests)
 
@@ -2426,6 +2428,37 @@ BOOST_AUTO_TEST_CASE(ANameThatEndedStaysGoneAfterAFailedSnapshot) {
     BOOST_CHECK(holder == next);
     srv.stop();
   }
+  boost::system::error_code ec;
+  fs::remove_all(pDir, ec);
+}
+
+// tools/backup.sh copies the snapshot of each table that a server writes. A restore
+// with no names lets a stranger take a name and its files.
+BOOST_AUTO_TEST_CASE(TheBackupScriptCopiesEachTable) {
+  fs::path pDir = makeUniqueTempDir("ces_backup");
+  minx::Hash sPriv;
+  sPriv.fill(0xEE);
+  {
+    CesServer srv(makeTestConfig(pDir, sPriv, 0));
+    srv._save();
+  }
+  std::ifstream f(std::string(CES_SOURCE_DIR) + "/tools/backup.sh");
+  const std::string script((std::istreambuf_iterator<char>(f)),
+                           std::istreambuf_iterator<char>());
+  const size_t at = script.find("for store in ");
+  BOOST_REQUIRE(at != std::string::npos);
+  // The list of the loop, with a space on both sides of each name.
+  const std::string loop = script.substr(at, script.find(';', at) - at) + " ";
+
+  int tables = 0;
+  for (fs::recursive_directory_iterator it(pDir), end; it != end; ++it) {
+    if (it->path().extension() != ".snapshot") continue;
+    ++tables;
+    const std::string table = it->path().parent_path().filename().string();
+    BOOST_CHECK_MESSAGE(loop.find(" " + table + " ") != std::string::npos, table);
+  }
+  BOOST_CHECK_EQUAL(tables, 4);
+
   boost::system::error_code ec;
   fs::remove_all(pDir, ec);
 }

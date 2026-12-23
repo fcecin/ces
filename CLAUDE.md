@@ -406,7 +406,7 @@ Backpressure: `rpcMaxPending` / `rpcMaxRequestBytes` / `rpcMaxResponseBytes` / `
 
 ## Persistence (logkv)
 
-Two stores: `accountStore_`, `assetStore_` (`Store<unordered_flat_map, K, V>`). Both accessed only on `logicStrand_`; no internal locking.
+Four stores, one for each ledger table: `accounts_`, `assets_`, `aliases_`, `keyNames_` (each on a `Store<unordered_flat_map, K, V>`). Each has its own directory under the data directory (`accounts`, `assets`, `aliases`, `keynames`), and `tools/backup.sh` copies the latest snapshot of all four. All accessed only on `logicStrand_`; no internal locking.
 
 Serialization modes are thread-local, set before each `store.update()`: a `Full` mode (creation/snapshot) plus narrower modes for hot paths (balance+nonce, transfer, content, meta, balance-only) and `None` for deletion. `updateAssetFast` skips the WAL; content survives via snapshot only.
 

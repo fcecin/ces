@@ -15,12 +15,12 @@ mkdir -p "$LOCAL_BACKUP"
 
 TIMESTAMP=$(date -u +%Y%m%d_%H%M%S)
 DEST="$LOCAL_BACKUP/$TIMESTAMP"
-mkdir -p "$DEST/accounts" "$DEST/assets"
 
 echo "Backing up CES snapshots to $DEST ..."
 
-# Copy latest snapshot from each store
-for store in accounts assets; do
+# Copy the latest snapshot of each table of the ledger
+for store in accounts assets aliases keynames; do
+  mkdir -p "$DEST/$store"
   # Find the latest .snapshot file (by name, they're timestamp-ordered)
   LATEST=$(ssh "$SERVER" "ls -1 $REMOTE_DATA/$store/*.snapshot 2>/dev/null | tail -1")
   if [ -z "$LATEST" ]; then
