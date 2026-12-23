@@ -410,6 +410,26 @@ BOOST_FIXTURE_TEST_CASE(ACrashOfTheRuntimeIsCounted, LuaRpcFixture) {
   BOOST_CHECK_EQUAL(server->computeHandler()->crashedCount(), 1u);
 }
 
+// A program with no listener learns from a write that the other side is gone.
+BOOST_FIXTURE_TEST_CASE(AWriteWithNoListenerTellsThatTheOtherSideIsGone, LuaRpcFixture) {
+  const std::string home = "/h/" + ownerKey.getPublicKeyHexStr();
+  const auto serverPk = deploy(home + "/brief.bin",
+    "ces.conn.set_listener({ on_data = function(c) c:close() end })\n"
+    "ces.run()\n");
+  const std::string addr = "127.0.0.1:" + std::to_string(launchListener(home + "/brief.bin"));
+  deploy(home + "/sender.bin",
+    "local c\n"
+    "function on_l2call()\n"
+    "  c = c or ces.conn.connect('" + addr + "', '" + luaBytes(serverPk.data(), 32) + "')\n"
+    "  if not c then return 'no connection' end\n"
+    "  return c:write('x') and 'there' or 'gone'\n"
+    "end\n"
+    "ces.run()\n");
+  const uint64_t sender = launch(home + "/sender.bin");
+  BOOST_REQUIRE_EQUAL(callText(sender, ""), "there");
+  BOOST_CHECK(waitUntil([&] { return callText(sender, "") == "gone"; }));
+}
+
 BOOST_FIXTURE_TEST_CASE(PeerMeshDeniedForUserProgram, LuaRpcFixture) {
   KeyPair beacon;
   const auto beaconPk = beacon.getPublicKeyAsHash();

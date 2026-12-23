@@ -21,7 +21,8 @@ ces.run()
 
 - `ces.conn.set_listener(t)` lets people dial the program.
   `ces.conn.set_listener(nil)` stops new dials. The connections that are
-  open stay.
+  open stay, but no callback runs for them. What they send is lost, and
+  `conn:write` tells when the other side is gone.
 - `t.hello` is the first text that each connection gets. Keep it small
   (less than 1 KB), and write a bigger first screen in `on_open`.
 - A script talks to a program with `cesh dial <pid> --line <text>`. It

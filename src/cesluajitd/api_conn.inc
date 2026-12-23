@@ -256,8 +256,15 @@ void make_and_register_conn(lua_State* L, uint64_t conn_id,
 }
 
 // Drop a relay conn from the live-conns registry (after on_close completes, or
-// when a CLOSED frame has no handler to run).
+// when a CLOSED frame has no handler to run). With no listener nothing else
+// marks it closed, and a write must fail from now on.
 void remove_conn(lua_State* L, uint64_t id) {
+  push_conn_table(L, id);
+  if (lua_istable(L, -1)) {
+    lua_pushboolean(L, 1);
+    lua_setfield(L, -2, "closed");
+  }
+  lua_pop(L, 1);
   lua_getfield(L, LUA_REGISTRYINDEX, kRegConnsTable);
   if (lua_istable(L, -1)) {
     lua_pushnumber(L, static_cast<lua_Number>(id));

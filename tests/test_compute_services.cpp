@@ -4208,4 +4208,42 @@ BOOST_AUTO_TEST_CASE(AServiceThatFallsAsleepDoesNotCountAsStarted) {
   cc.disconnect();
 }
 
+// After set_listener(nil) no callback runs, and a write still tells that the visitor left.
+BOOST_AUTO_TEST_CASE(AWriteWithNoListenerTellsThatTheVisitorLeft) {
+  uploadFile(alice, "/p/full.lua", R"lua(
+local c
+ces.conn.set_listener({ on_data = function(conn)
+  c = conn
+  ces.conn.set_listener(nil)
+  conn:write("bye")
+end })
+function on_l2call() return c:write("x") and "there" or "gone" end
+ces.run()
+)lua");
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", rpcPort, alice));
+  for (const ServiceTier tier : {ServiceTier::Micro, ServiceTier::Dedicated}) {
+    BOOST_TEST_CONTEXT("tier " << int(tier)) {
+      CesComputeClient::ServiceCreateParams p;
+      p.path = "full" + std::to_string(int(tier)) + "@alice";
+      p.codePath = "/p/full.lua";
+      p.initialDeposit = 20'000'000;
+      p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::Manual);
+      p.tier = static_cast<uint8_t>(tier);
+      p.autoStart = true;
+      CesComputeClient::ServiceCreateResult cr;
+      CES_REQUIRE_OK(cc.serviceCreate(p, cr));
+      std::string greeting, got;
+      CES_REQUIRE_OK(attachByNameExchange(visitor, p.path, "hi", greeting, got));
+      BOOST_CHECK_EQUAL(got, "bye");
+      BOOST_CHECK(waitUntil([&] {
+        ces::Bytes rep;
+        CES_REQUIRE_OK(cc.callByName(p.path, 0, {}, rep));
+        return strOf(rep) == "gone";
+      }));
+    }
+  }
+  cc.disconnect();
+}
+
 BOOST_AUTO_TEST_SUITE_END()

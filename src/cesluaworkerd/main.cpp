@@ -2687,7 +2687,15 @@ void push_conn_table(lua_State* L, uint64_t conn_id) {
   lua_remove(L, -2);
 }
 
+// With no listener nothing else marks the connection closed, and a write must fail
+// from now on.
 void remove_conn(lua_State* L, uint64_t id) {
+  push_conn_table(L, id);
+  if (lua_istable(L, -1)) {
+    lua_pushboolean(L, 1);
+    lua_setfield(L, -2, "closed");
+  }
+  lua_pop(L, 1);
   lua_getfield(L, LUA_REGISTRYINDEX, kRegConnsTable);
   if (lua_istable(L, -1)) {
     lua_pushnumber(L, static_cast<lua_Number>(id));

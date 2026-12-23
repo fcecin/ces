@@ -95,8 +95,14 @@ void push_luarpc_conn(lua_State* L, uint64_t id) {
 }
 
 // Drop a direct conn from the live-conns registry (after on_close, or when a
-// close event has no handler to run).
+// close event has no handler to run), and mark it closed as remove_conn does.
 void remove_luarpc_conn(lua_State* L, uint64_t id) {
+  push_luarpc_conn(L, id);
+  if (lua_istable(L, -1)) {
+    lua_pushboolean(L, 1);
+    lua_setfield(L, -2, "closed");
+  }
+  lua_pop(L, 1);
   lua_getfield(L, LUA_REGISTRYINDEX, kRegLuaRpcConns);
   if (lua_istable(L, -1)) {
     lua_pushnumber(L, static_cast<lua_Number>(id));
