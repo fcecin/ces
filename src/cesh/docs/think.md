@@ -69,7 +69,8 @@ cesh think --chat --in 'text:{"messages":[
   must have that much, else the call fails with
   `CES_ERROR_INSUFFICIENT_BALANCE`.
 - After the call, the server keeps the real cost of the tokens and gives the
-  rest back.
+  rest back. If the server crashes during the call, the credits that it took
+  do not come back.
 - A call that fails before the model does work costs nothing.
 - A server without think answers `CES_ERROR_DISABLED`.
 - A second call on the same conversation file, while one runs, gets
