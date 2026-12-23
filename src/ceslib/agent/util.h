@@ -17,6 +17,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <random>
 #include <string>
 #include <string_view>
@@ -123,6 +124,20 @@ inline std::string base64Encode(const uint8_t* data, size_t len) {
   if (len > 0) enc.Put(data, len);
   enc.MessageEnd();
   return out;
+}
+
+// The text of a signed head (/k/). Its file is a JSON object that holds it in base64.
+inline std::optional<ces::Bytes> headText(const ces::Bytes& file) {
+  boost::system::error_code ec;
+  const auto head = boost::json::parse(
+      std::string_view(reinterpret_cast<const char*>(file.data()), file.size()), ec);
+  const auto* o = ec ? nullptr : head.if_object();
+  const auto* text = o ? o->if_contains("payload_b64") : nullptr;
+  if (!text || !text->is_string()) return std::nullopt;
+  std::string out;
+  CryptoPP::StringSource(std::string(text->get_string()), /*pumpAll=*/true,
+                         new CryptoPP::Base64Decoder(new CryptoPP::StringSink(out)));
+  return ces::Bytes(out.begin(), out.end());
 }
 
 inline std::string randomNonceHex() {

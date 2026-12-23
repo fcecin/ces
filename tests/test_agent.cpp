@@ -2814,8 +2814,9 @@ BOOST_AUTO_TEST_CASE(InProcessContentMonitorEndToEndWithWebAdmin) {
 }
 
 // A seal moves the bytes to /c/<sha256>. The monitor must check them there,
-// because the staging path is gone.
-BOOST_AUTO_TEST_CASE(ASealedFileIsChecked) {
+// because the staging path is gone. It also reads the text of a signed head, which
+// is base64 in the file.
+BOOST_AUTO_TEST_CASE(SealedFilesAndHeadsAreChecked) {
   auto dir = makeUniqueTempDir("ces_agent_seal_");
   CesConfig cfg;
   cfg.dataDir = dir;
@@ -2857,13 +2858,22 @@ BOOST_AUTO_TEST_CASE(ASealedFileIsChecked) {
     uint64_t bal = 0;
     bool dedup = false;
     CES_REQUIRE_OK(fc.sealCas(stage, casPath, sha, bal, dedup));
+    const std::string pub = user.getPublicKeyHexStr(), headPath = "/k/" + pub + "/news";
+    const std::string news = "PHISHING_BAIT in a head";
+    const std::string canon = "CESH1|" + pub + "|news|1|" + ces::bytesToHex(ces::sha256(
+        reinterpret_cast<const uint8_t*>(news.data()), news.size()));
+    uint64_t seq = 0;
+    CES_REQUIRE_OK(fc.headPut(headPath, 1, 100'000'000, 0,
+                              user.signData(canon.data(), canon.size()),
+                              ces::Bytes(news.begin(), news.end()), dedup, seq, bal));
     fc.disconnect();
 
     monitor.handleCommand("resume", "");
     BOOST_CHECK(waitUntil([&] {
+      std::set<std::string> hidden;
       for (const auto& f : srv.fileHandler()->listFiles({}, /*onlyQuarantined=*/true))
-        if (f.name == casPath) return true;
-      return false;
+        hidden.insert(f.name);
+      return hidden.count(casPath) && hidden.count(headPath);
     }));
 
     monitor.stop();

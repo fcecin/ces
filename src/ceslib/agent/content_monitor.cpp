@@ -2045,6 +2045,12 @@ ScanRecord ContentMonitor::scanFileNow(const std::string& path) {
     return finishScan(std::move(rec));
   }
   rec.sha256 = ctx.sha;
+  if (path.rfind("/k/", 0) == 0) {
+    if (auto text = detail::headText(data)) {
+      data = std::move(*text);
+      ctx.totalSize = data.size();
+    }
+  }
   ctx.flat = (fileType == kFileTypeFlat);
   // After the bytes, so that an old release does not count for new bytes.
   ctx.released = backend_->fileReleased(path);
