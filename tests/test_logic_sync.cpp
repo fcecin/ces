@@ -19,11 +19,17 @@
 
 #include <atomic>
 #include <chrono>
+#include <csignal>
 #include <future>
+#include <iostream>
 #include <memory>
 #include <stdexcept>
+#include <streambuf>
 #include <string>
 #include <thread>
+
+#include <sys/wait.h>
+#include <unistd.h>
 
 using namespace ces;
 
@@ -193,3 +199,41 @@ BOOST_AUTO_TEST_CASE(AWaitWithNoEventEndsAtItsTime) {
 }
 
 BOOST_AUTO_TEST_SUITE_END()
+
+#if defined(CES_HAVE_STACKTRACE)
+namespace ces { extern "C" void abrt_handler(int); }
+
+namespace {
+// A trace that waits for ever, as after a crash inside malloc.
+struct StuckTrace : std::streambuf {
+  std::streamsize xsputn(const char*, std::streamsize) override {
+    if (::alarm(1) == 0) ::_exit(77);   // nobody ends this wait
+    for (;;) ::pause();
+  }
+};
+}  // namespace
+
+BOOST_AUTO_TEST_SUITE(CrashHandlerTests)
+
+BOOST_AUTO_TEST_CASE(ACrashEndsTheProcessWhenItsTraceHangs) {
+  const pid_t pid = ::fork();
+  BOOST_REQUIRE_GE(pid, 0);
+  if (pid == 0) {
+    StuckTrace stuck;
+    std::cerr.rdbuf(&stuck);
+    std::signal(SIGABRT, ces::abrt_handler);   // Boost.Test has its own
+    std::abort();
+  }
+  int status = 0;
+  const bool ended =
+    ces::waitUntil([&] { return ::waitpid(pid, &status, WNOHANG) == pid; });
+  if (!ended) {
+    ::kill(pid, SIGKILL);
+    ::waitpid(pid, &status, 0);
+  }
+  BOOST_CHECK(ended);
+  BOOST_CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGALRM);
+}
+
+BOOST_AUTO_TEST_SUITE_END()
+#endif
