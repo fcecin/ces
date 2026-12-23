@@ -2438,6 +2438,38 @@ ces.run()
   cc.disconnect();
 }
 
+// A datagram from a stranger does not keep a service awake.
+BOOST_AUTO_TEST_CASE(ADatagramIsNoActivity) {
+  uploadFile(alice, "/p/sleepy.lua", "function on_l2call() return 'ok' end\nces.run()\n");
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", rpcPort, alice));
+  CesComputeClient::ServiceCreateParams p;
+  p.path = "sleepy@alice";
+  p.codePath = "/p/sleepy.lua";
+  p.initialDeposit = 20'000'000;
+  p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::WakeOnCall);
+  p.autoStart = true;
+  CesComputeClient::ServiceCreateResult cr;
+  CES_REQUIRE_OK(cc.serviceCreate(p, cr));
+  BOOST_REQUIRE_GT(cr.pid, 0u);
+  CesComputeClient::ServiceResolveInfo ri;
+  CES_REQUIRE_OK(cc.resolve(p.path, ri));
+
+  // [flags 0][8B sha256(path)][u16 len 0], as it comes from the wire.
+  const minx::Hash h = ces::sha256(
+    reinterpret_cast<const uint8_t*>(ri.path.data()), ri.path.size());
+  std::array<uint8_t, 11> pkt{};
+  std::memcpy(pkt.data() + 1, h.data(), 8);
+  ComputeHandler* compute = server->computeHandler();
+  compute->testMakeIdle(cr.pid, /*check=*/false);
+  runSync(server->_rpcTaskIOExecutor(), [&] {
+    compute->onApplicationMsg(pkt.data(), pkt.size(), {});
+  });
+  compute->testForceIdleCheck();
+  BOOST_CHECK(waitInstanceGone(*server, cr.pid));
+  cc.disconnect();
+}
+
 // A program that reads slowly makes the sender wait. No byte is lost, on
 // both tiers.
 BOOST_AUTO_TEST_CASE(ASlowProgramGetsAllOfAnUpload) {

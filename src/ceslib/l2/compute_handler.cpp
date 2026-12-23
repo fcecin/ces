@@ -6037,7 +6037,8 @@ void ComputeHandler::onApplicationMsg(
   for (uint64_t pid : it->second) {
     auto inst = instances_.find(pid);
     if (inst == instances_.end()) continue;
-    inst->second->lastActiveUs = getMicrosSinceEpoch();
+    // No activity for the idle sleep: anybody sends this for free, and the
+    // owner would pay for a service that never sleeps.
     sendDeliverFrame(inst->second, senderPfx, data + 11, payloadLen);
   }
 }
