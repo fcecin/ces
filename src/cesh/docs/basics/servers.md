@@ -27,6 +27,23 @@ Example for the public server:
 cesh --server ces.pubcom.org:53830 think hello
 ```
 
+## Be sure of the server
+
+The first answer of a server gives its key, and that answer has no signature.
+So somebody on your network path can answer with another key. cesh then signs
+for that other server, and can print `Success.` for a payment that the right
+server never got. Your credits on the right server do not move.
+
+When you know the key of the server, give it:
+
+```
+cesh --server-key <key> transfer <dest> 500000000
+```
+
+If the server has another key, cesh stops and signs nothing. Ask the operator
+for the key. `cesh ping` shows the key of the server that answers now, and that
+is no proof.
+
 ## Server info
 
 - `cesh ping`: free. The handshake, the server key and the rpc port.
