@@ -1294,3 +1294,22 @@ test('an address with no last slash keeps the method and the data of a form', as
     cleanup();
   }
 });
+
+test('the log gives the reason when a page says that the node did not respond', async () => {
+  const { cfg, cleanup } = makeTempConfig();
+  const lines = [];
+  const fail = async () => { throw new RpcError('BAD_WALLET', 'cannot read the wallet /x/wallet.txt', true); };
+  const fakeRpc = { serviceResolve: fail, fileStat: fail, async close() {} };
+  const gw = createGateway(cfg, { rpc: fakeRpc, log: (...a) => lines.push(a.join(' ')) });
+  const { port } = await gw.listen();
+  try {
+    assert.equal((await rawHttpRequest(port, { path: '/service/blog/' })).status, 502);
+    assert.equal((await rawHttpRequest(port, { path: '/p/a.txt' })).status, 502);
+    const about = lines.filter((l) => l.includes('BAD_WALLET'));
+    assert.equal(about.length, 1, 'one line for each kind of failure in 10 s');
+    assert.match(about[0], /cannot read the wallet/);
+  } finally {
+    await gw.close();
+    cleanup();
+  }
+});

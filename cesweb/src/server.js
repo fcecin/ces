@@ -176,6 +176,7 @@ export function createGateway(config, deps = {}) {
   const resolver = deps.resolver || new NodeResolver({
     node: config.node,
     rpc,
+    log,
   });
   const missLimiter = deps.missLimiter !== undefined
     ? deps.missLimiter

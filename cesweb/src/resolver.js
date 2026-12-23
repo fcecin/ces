@@ -88,6 +88,8 @@ export class NodeResolver {
 
     this.rpc = opts.rpc;
     this.now = opts.now || (() => Date.now());
+    this.log = opts.log || (() => {});
+    this.loggedAt = new Map(); // error code -> time of its last line
     this.serviceTtlMs = opts.serviceTtlMs ?? 30000;
     this.negTtlMs = opts.negTtlMs ?? 5000;
     this.handleTtlMs = opts.handleTtlMs ?? 30000;
@@ -120,6 +122,16 @@ export class NodeResolver {
     this.pulseCache = null;
     this.pulseExpiresAt = 0;
     this.pulseInflight = null;
+  }
+
+  // A visitor reads only "did not respond". The operator needs the reason, for example a
+  // wallet file that is not there. One line for each kind in 10 s.
+  _logFailure(err) {
+    const code = err?.code || 'RPC_ERROR';
+    const nowMs = this.now();
+    if (nowMs - (this.loggedAt.get(code) ?? -Infinity) < 10_000) return;
+    this.loggedAt.set(code, nowMs);
+    this.log(`[resolver] ${this.node}: ${code}: ${String(err?.message || '').replace(/[\x00-\x1f\x7f]/g, ' ')}`);
   }
 
   _singleflight(map, key, fn) {
@@ -212,6 +224,7 @@ export class NodeResolver {
         }
         return result;
       } catch (err) {
+        this._logFailure(err);
         const busy = Boolean(err && err.code === 'RPC_BUSY');
         // The server answered, and the key of the gateway cannot pay the lookup.
         const poor = Boolean(err && err.code === 'INSUFFICIENT_BALANCE');
@@ -243,6 +256,7 @@ export class NodeResolver {
         this.handleNegCache.set(user, out, this.negTtlMs, this.now());
         return out;
       } catch (err) {
+        this._logFailure(err);
         const busy = Boolean(err && err.code === 'RPC_BUSY');
         const out = { found: false, pubkey: '', node: this.node, nodeDown: true, busy };
         if (!busy) {
@@ -281,6 +295,7 @@ export class NodeResolver {
           if (code === 'BAD_NAME') this.fileNegCache.set(cesPath, out, this.negTtlMs, this.now());
           return out;
         }
+        this._logFailure(err);
         const out = { found: false, code: 'UNREACHABLE', node: this.node, nodeDown: true, busy: false };
         this.fileNegCache.set(cesPath, out, this.negTtlMs, this.now());
         return out;
@@ -308,6 +323,7 @@ export class NodeResolver {
       } catch (err) {
         const busy = Boolean(err && err.code === 'RPC_BUSY');
         const gone = Boolean(err && err.code === 'COMPUTE_INSTANCE_NOT_FOUND');
+        if (!gone) this._logFailure(err);
         const out = { found: false, node: this.node, nodeDown: !gone, busy };
         if (!busy) {
           this.pidNegCache.set(pidStr, out, this.negTtlMs, this.now());
