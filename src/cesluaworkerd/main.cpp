@@ -2075,6 +2075,11 @@ int lua_ces_file_read(lua_State* L) {
   put_u64(args, uint64_t(off_n));
   put_u32(args, uint32_t(len_n));
   put_name(args, name, nlen);
+  if (!lua_isnoneornil(L, 4)) {   // the most that it pays per KB
+    const lua_Number most = luaL_checknumber(L, 4);
+    if (!(most >= 0)) { lua_pushnil(L); lua_pushstring(L, "bad args"); return 2; }
+    put_u64(args, most < 18446744073709551616.0 ? uint64_t(most) : UINT64_MAX);
+  }
   return io_call(L, METHOD_FILE_READ, args, [](lua_State* L, const Frame& reply) -> int {
     uint8_t st = reply.body[0];
     if (st != STATUS_OK) return push_file_err(L, st);

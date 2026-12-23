@@ -2725,6 +2725,8 @@ void handleChildApiCall(std::shared_ptr<Instance> inst,
       if (!parseName(mbody, mlen, off, req.name)) {
         sendApiReply(inst, corr_id, kApiStatusInternal); return;
       }
+      if (mlen - off >= sizeof(uint64_t))
+        req.maxPricePerKb = ces::Buffer::peek<uint64_t>(mbody + off);
       req.verb = kFileVerbRead;
       break;
     }

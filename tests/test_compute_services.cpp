@@ -2566,6 +2566,50 @@ ces.run()
   cc.disconnect();
 }
 
+// A program can say the most that it pays for a KB of a file. Above that, the read
+// fails and costs nothing.
+BOOST_AUTO_TEST_CASE(AProgramNamesTheMostThatItPays) {
+  uploadFile(bob, "/p/news.txt", "news");
+  CesFileClient fc;
+  CES_REQUIRE_OK(fc.connect("127.0.0.1", rpcPort, bob));
+  uint64_t price = 0;
+  CES_REQUIRE_OK(fc.setPrice("/p/news.txt", 49, price));
+  fc.disconnect();
+  uploadFile(alice, "/p/reads.lua",
+             "function on_l2call(memo)\n"
+             "  local data, err = ces.file_read('/p/news.txt', 0, 4, tonumber(memo))\n"
+             "  return data or tostring(err == ces.err.PRICE_TOO_HIGH)\n"
+             "end\n"
+             "ces.run()\n");
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", rpcPort, alice));
+  for (const ServiceTier tier : {ServiceTier::Micro, ServiceTier::Dedicated}) {
+    CesComputeClient::ServiceCreateParams p;
+    p.path = tier == ServiceTier::Micro ? "readsm@alice" : "readsd@alice";
+    p.codePath = "/p/reads.lua";
+    p.initialDeposit = 20'000'000;
+    p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::Manual);
+    p.tier = static_cast<uint8_t>(tier);
+    p.autoStart = true;
+    CesComputeClient::ServiceCreateResult cr;
+    CES_REQUIRE_OK(cc.serviceCreate(p, cr));
+    std::array<uint8_t, 32> sold{};
+    BOOST_REQUIRE(server->fileHandler()->readProgramPubkey("/p/news.txt", sold));
+    auto ask = [&](const std::string& memo) {
+      ces::Bytes rep;
+      CES_CHECK_OK(cc.callByName(p.path, 0, bytesOf(memo), rep));
+      return strOf(rep);
+    };
+    const uint64_t before = wallet(sold);
+    BOOST_CHECK_EQUAL(ask("48"), "true");
+    BOOST_CHECK_EQUAL(wallet(sold), before);
+    BOOST_CHECK_EQUAL(ask("49"), "news");
+    BOOST_CHECK_EQUAL(ask(""), "news");
+    BOOST_CHECK_EQUAL(wallet(sold), before + 2 * 49);
+  }
+  cc.disconnect();
+}
+
 // A datagram from a stranger does not keep a service awake.
 BOOST_AUTO_TEST_CASE(ADatagramIsNoActivity) {
   uploadFile(alice, "/p/sleepy.lua", "function on_l2call() return 'ok' end\nces.run()\n");

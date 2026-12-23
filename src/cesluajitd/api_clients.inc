@@ -276,12 +276,14 @@ int lua_fc_read(lua_State* L) {
     lua_pushnil(L); lua_pushstring(L, "length must be 1..1048576 bytes"); return 2;
   }
   uint32_t length = static_cast<uint32_t>(length64);
+  std::optional<uint64_t> most;   // the most that it pays per KB
+  if (!lua_isnoneornil(L, 5)) most = client_arg_u64(L, 5);
   ces::CesFileClient* fc = e->fc.get();
   return client_call(L, g_file_clients, [fc, nm = std::string(name, nlen), offset,
-                         length]() -> OffloadDeliver {
+                         length, most]() -> OffloadDeliver {
     ces::Bytes content;
     minx::Hash rangeHash{};
-    uint8_t rc = fc->read(nm, offset, length, content, rangeHash);
+    uint8_t rc = fc->read(nm, offset, length, content, rangeHash, most);
     if (rc != ces::CES_OK)
       return [rc](lua_State* L) { return client_push_err(L, rc); };
     return [content, rangeHash](lua_State* L) -> int {

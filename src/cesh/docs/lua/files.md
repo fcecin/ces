@@ -22,7 +22,7 @@ pays the write fee.
 | `ces.file_create(path, size, price_per_kb, deposit)` | `true, file_balance`. A new file of `size` zero bytes, with `deposit` raw in its balance |
 | `ces.file_write(path, offset, data)` | `true, file_balance` |
 | `ces.file_append(path, data)` | `true, file_balance, new_size`. The data goes after the last byte |
-| `ces.file_read(path, offset, length)` | The bytes |
+| `ces.file_read(path, offset, length [, max_price_per_kb])` | The bytes. When the file costs more per KB, it fails with `ces.err.PRICE_TOO_HIGH` and costs nothing |
 | `ces.file_stat(path)` | A table: `size`, `file_balance`, `price_per_kb`, `owner_pubkey`, `created_us`, `modified_us` |
 | `ces.file_resize(path, size)` | `true, file_balance, new_size` |
 | `ces.file_deposit(path, raw)` | `true, file_balance`. Anyone can pay into any file |

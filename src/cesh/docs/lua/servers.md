@@ -54,7 +54,7 @@ with no `true` first:
 | `fc:create(path, size, price_per_kb, deposit)` | `file_balance, cost` |
 | `fc:write(path, offset, data)` | `file_balance` |
 | `fc:append(path, data)` | `file_balance, new_size` |
-| `fc:read(path, offset, length)` | `data, range_hash` |
+| `fc:read(path, offset, length [, max_price_per_kb])` | `data, range_hash` |
 | `fc:stat(path)` | A table, as `ces.file_stat` |
 | `fc:resize(path, size)`, `fc:deposit(path, raw)`, `fc:withdraw(path, raw)`, `fc:set_price(path, price)`, `fc:delete(path)` | The new size, balance, price or refund |
 

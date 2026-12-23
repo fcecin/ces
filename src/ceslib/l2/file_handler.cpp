@@ -4056,7 +4056,8 @@ void execRead(CesServer* server, FileExecReq req,
               boost::asio::any_io_executor cbEx) {
   execWithSource(server, req, cb, cbEx, [&](L2Billing bill, minx::Hash, bool) -> FileExecResp {
     ReadOutcome out = readCore(server, req.name, req.offset, req.length,
-                               hashOf(req.ownerPubkey), bill, req.ownPrivate);
+                               hashOf(req.ownerPubkey), bill, req.ownPrivate,
+                               req.maxPricePerKb);
     FileExecResp r; r.status = out.status;
     if (out.status == CES_OK) r.data = std::move(out.data);
     return r;

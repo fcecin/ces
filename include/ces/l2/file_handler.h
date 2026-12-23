@@ -27,6 +27,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -152,6 +153,7 @@ struct FileExecReq {
   uint32_t length = 0;            // READ
   uint64_t size = 0;              // CREATE, RESIZE
   uint64_t pricePerKb = 0;        // CREATE, SET_PRICE
+  std::optional<uint64_t> maxPricePerKb;  // READ: a higher price fails, at no cost
   uint64_t initialDeposit = 0;    // CREATE
   uint64_t amount = 0;            // DEPOSIT, WITHDRAW, KV_DEPOSIT, byte budget of KV_RANGE and KV_ITER
   uint32_t maxEntries = 0;        // KV_RANGE: at most this many entries (0 = no limit)
