@@ -394,6 +394,7 @@ int main(int argc, char* argv[]) {
                                recvNonce, xd, xa, xt, xal); }
 
   // +1: the receiver was seeded with 1 credit so the account exists.
+  const uint64_t received = recvBal > 1 ? static_cast<uint64_t>(recvBal) - 1 : 0;
   bool recvOk = (recvBal == static_cast<int64_t>(totalVolumeExpected) + 1);
   std::cout << (recvOk ? " OK" : " FAIL") << std::endl;
   if (!recvOk) {
@@ -417,8 +418,8 @@ int main(int argc, char* argv[]) {
                  " time per transfer)\n";
   std::cout << " Server Txs  : " << server->getTxCount() << "\n";
   std::cout << " Sent        : " << optTxCount << "\n";
-  std::cout << " Verified    : " << totalVolumeExpected << "\n";
-  std::cout << " Missing     : " << (optTxCount - totalVolumeExpected) << "\n";
+  std::cout << " Verified    : " << received << "\n";
+  std::cout << " Missing     : " << (optTxCount - received) << "\n";
   std::cout << "--------------------------------------------------------\n";
   std::cout << " Senders     : " << validAccounts << " / " << optPoolSize
             << " OK\n";
