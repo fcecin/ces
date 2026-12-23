@@ -207,9 +207,9 @@ fee_discount_enabled = )" << (DEFAULT_FEE_DISCOUNT_ENABLED ? "true" : "false") <
 # (see compute_payout_factor).
 # gateway_keys = []
 
-# Peering: target credit balance to maintain on each peer server. The server
-# mines for it, with ~2.5 GB more RAM while it does (see cache_only_pow).
-# 0 = no mining for a target.
+# Peering: the reserve to maintain on each peer server, in raw credit units
+# (1 credit = 100000000). The server mines for it, with ~2.5 GB more RAM while
+# it does (see cache_only_pow). 0 = no mining for a target.
 peer_target = )" << DEFAULT_PEER_TARGET << R"(
 
 # Seconds between two cycles of the peer miner.
@@ -555,6 +555,8 @@ channel_idle_secs = )" << DEFAULT_RPC_RUDP_CHANNEL_IDLE_SECS << R"(
 # It checks a file with the rules and the model of the [agent] moderator (in an
 # --agent build), or with the model of a mounted builtin:think (in a --think build).
 # With neither, the server refuses each audit, and the caller pays nothing.
+# The fees are in raw credit units (1 credit = 100000000): for each audit, for each
+# byte that it submits, and when it asks the model.
 # [audit]
 # flat_fee = 1000000
 # byte_fee = 100
@@ -831,7 +833,7 @@ int main(int argc, char* argv[]) {
       "Public key (64 hex characters) of a web gateway. It pays the network price "
       "only, with no payout to a program (repeatable)");
     app.add_option("--peertarget", optPeerTarget,
-      "Credit target on each peer server")
+      "Reserve to maintain on each peer server, raw units (1 credit = 100000000)")
       ->default_val(std::to_string(DEFAULT_PEER_TARGET));
     app.add_option("--peerpowinboundreciprocationbps",
       optPeerPowInboundReciprocationBps,
@@ -1086,15 +1088,15 @@ int main(int argc, char* argv[]) {
     // -- Subcommands (mutually exclusive with running the server) --
     cmd_credit = app.add_subcommand("credit",
       "Credit an account and exit (the server of this ledger must be stopped)");
-    cmd_credit->add_option("amount", optCreditAmount, "Amount to credit")
-      ->required();
+    cmd_credit->add_option("amount", optCreditAmount,
+      "Amount to credit, raw units (1 credit = 100000000)")->required();
     cmd_credit->add_option("account", optCreditAccount,
       "Full public key hex (64 chars)")->required();
 
     cmd_debit = app.add_subcommand("debit",
       "Debit an account and exit (the server of this ledger must be stopped)");
-    cmd_debit->add_option("amount", optDebitAmount, "Amount to debit")
-      ->required();
+    cmd_debit->add_option("amount", optDebitAmount,
+      "Amount to debit, raw units (1 credit = 100000000)")->required();
     cmd_debit->add_option("account", optDebitAccount,
       "Full public key hex (64 chars)")->required();
 

@@ -186,6 +186,7 @@ std::string CescoSession::dispatchCommand(const std::string& line) {
       "  q, quit, exit               Close this session\n"
       "  Ctrl+C                      Close this session\n"
       "\n"
+      "amount is in raw units: 1 credit is 100000000.\n"
       "pubkey is 64 lowercase hex chars (the account's full public key).\n"
       "\n";
   }

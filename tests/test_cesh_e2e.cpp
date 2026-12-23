@@ -2642,6 +2642,19 @@ static std::string withCommentedKeysLive(const std::string& tmpl) {
   return out.str();
 }
 
+// Each text for the operator that takes an amount gives its unit.
+BOOST_AUTO_TEST_CASE(TheOperatorTextsGiveTheUnitOfAnAmount) {
+  const std::string ces = "\"" + findCesBinary() + "\" ";
+  for (const char* command : {"credit", "debit"})
+    assertContains(runShell(ces + command + " --help").out, "100000000");
+  const std::string dump = runShell(ces + "--config").out;
+  const size_t target = dump.find("\npeer_target = "), fee = dump.find("\n# flat_fee = ");
+  BOOST_REQUIRE(target != std::string::npos && fee != std::string::npos);
+  for (const size_t at : {target, fee})
+    assertContains(dump.substr(dump.rfind("\n\n", at), at - dump.rfind("\n\n", at)),
+                   "1 credit = 100000000");
+}
+
 // The loader reports each top-level key that it does not read, and each key of
 // [rpc_rudp], so a misspelled or retired key does not pass unseen. The template
 // that ces prints and the shipped config of the main server have no such key.
