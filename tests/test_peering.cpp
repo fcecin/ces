@@ -1652,6 +1652,38 @@ BOOST_AUTO_TEST_CASE(APeerInItsPowDelayIsLeftAlone) {
   bfs::remove_all(dir, ec);
 }
 
+// A server whose name has no port tells its peers the name with its own port. They
+// refuse an address that has none.
+BOOST_AUTO_TEST_CASE(AServerNameWithNoPortIsToldWithThePort) {
+  bfs::path dir = makeUniqueTempDir("ces_name_port");
+  minx::Hash priv; priv.fill(0xD9);
+  CesConfig cfg = makePeeringConfig(dir, priv);
+  cfg.serverName = "ces.example.org";
+  cfg.peerTarget = 1'000'000;
+  cfg.peerMinerIntervalSecs = 0;   // after a round with no answer comes the next one
+  MinedPeer peer(1, std::numeric_limits<int>::max());
+  std::string told;
+  std::atomic<bool> mined{false};
+  auto srv = std::make_unique<CesServer>(cfg);
+  srv->_addOutboundPeer(peer.kp.getPublicKeyAsHash(),
+                        "127.0.0.1:" + std::to_string(peer.port));
+  srv->_testSetPeerMine([&](const std::string&, int,
+                            const std::map<std::string, std::string>& appData) {
+    told = appData.at("server");
+    mined = true;
+    return MineResult{};
+  });
+  const uint16_t port = srv->start(0);
+  BOOST_REQUIRE(port > 0);
+  srv->startPeerMiner();
+  BOOST_REQUIRE(waitUntil([&] { return mined.load(); }));
+  srv->stop();   // the miner ended, so nobody writes `told`
+  BOOST_CHECK_EQUAL(told, "ces.example.org:" + std::to_string(port));
+  srv.reset();
+  boost::system::error_code ec;
+  bfs::remove_all(dir, ec);
+}
+
 // A proof of work that names the server's own key makes it no peer of itself. The
 // operator can still add it, and then a proof of work adds no debt.
 BOOST_AUTO_TEST_CASE(AProofOfWorkForOurOwnKeyMakesNoPeer) {
@@ -2951,6 +2983,20 @@ BOOST_AUTO_TEST_CASE(LeavesMalformedUntouched) {
   BOOST_CHECK_EQUAL(
     ces::Resolver::fillHost("41001", boost::asio::ip::make_address("203.0.113.7")),
     "41001");
+}
+
+// Only an address with no port gets one, and each result is one that a peer table takes.
+BOOST_AUTO_TEST_CASE(FillPortAddsAMissingPort) {
+  for (const auto& [address, want] : std::map<std::string, std::string>{
+         {"ces.example.org", "ces.example.org:53830"},
+         {"198.51.100.4", "198.51.100.4:53830"},
+         {"[2001:db8::99]", "[2001:db8::99]:53830"},
+         {"ces.example.org:4000", "ces.example.org:4000"},
+         {"[2001:db8::99]:4000", "[2001:db8::99]:4000"}}) {
+    BOOST_CHECK_EQUAL(ces::Resolver::fillPort(address, 53830), want);
+    BOOST_CHECK_MESSAGE(ces::Resolver::isHostPort(want), want);
+  }
+  BOOST_CHECK_EQUAL(ces::Resolver::fillPort("", 53830), ":53830");   // for fillHost
 }
 
 // The address that fillHost makes for an IPv6 peer resolves.

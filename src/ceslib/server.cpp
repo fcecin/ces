@@ -8112,8 +8112,7 @@ CesServer::RemoteMineResult CesServer::_mineRemoteServer(
       return r;
     }
     std::map<std::string, std::string> appData;
-    appData["server"] = cfg_.serverName.empty()
-      ? (":" + std::to_string(boundPort_)) : cfg_.serverName;
+    appData["server"] = Resolver::fillPort(cfg_.serverName, boundPort_);
     for (int i = 0; i < count && ces::notInterrupted(); ++i) {
       // In windows, so that a stop does not wait for a solution.
       auto m = mineOnce(client, 1, appData, 1, nullptr, [](uint64_t) {}, 256);
@@ -8720,9 +8719,7 @@ void CesServer::peerMinerLoop() {
   auto serverPubKey = serverKeyPair_.getPublicKeyAsHash();
   auto serverMapKey = Account::getMapKey(serverPubKey);
 
-  std::string myServerAddr = cfg_.serverName.empty()
-    ? ":" + std::to_string(boundPort_)
-    : cfg_.serverName;
+  const std::string myServerAddr = Resolver::fillPort(cfg_.serverName, boundPort_);
 
   // Gives the client of a probe to stop(). After a stop its calls end at once.
   struct OpenProbe {

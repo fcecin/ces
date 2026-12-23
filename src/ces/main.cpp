@@ -31,6 +31,7 @@
 #include <ces/util/ctrlc.h>
 #include <ces/util/log.h>
 #include <ces/util/helpers.h>
+#include <ces/util/resolver.h>
 #include <ces/util/wallet.h>
 #include <ces/server.h>
 #include <ces/l2/audit_handler.h>
@@ -184,7 +185,8 @@ fee_vm_mult = -1   # built-in: )" << ces::BASE_FEE_VM_MULT << R"(
 fee_discount_enabled = )" << (DEFAULT_FEE_DISCOUNT_ENABLED ? "true" : "false") << R"(
 
 # Server's public address (optional, for peer discovery)
-# If set, included in PoW submissions to peer servers.
+# If set, included in PoW submissions to peer servers. With no port, the server
+# adds its own. Write the port when the public one is another (a port forward).
 # server_name = "myserver.example.com:53830"
 
 # Public HTTP(S) web gateway origin serving this server (optional, e.g. cesweb).
@@ -1668,6 +1670,11 @@ int main(int argc, char* argv[]) {
     s.erase(0, s.find_first_not_of(" \t\r\n"));
     s.erase(s.find_last_not_of(" \t\r\n") + 1);
     config.serverName = s;
+    // A name with only a port is good: the other server takes the host of the packet.
+    if (!s.empty() && !ces::Resolver::isHostPort(ces::Resolver::fillHost(
+                        ces::Resolver::fillPort(s, DEFAULT_PORT), {})))
+      std::cerr << "Warning: server_name must be host or host:port. Other servers do not "
+                   "use this one: " << s << "\n";
   }
   // Trim, validate, and normalize optional web_gateway origin URL.
   {
@@ -1842,6 +1849,9 @@ int main(int argc, char* argv[]) {
     CesConfig::PeerConfig pc;
     pc.pubKeyHex = p.substr(0, at);
     pc.address = p.substr(at + 1);
+    if (!ces::Resolver::isHostPort(pc.address))
+      std::cerr << "Warning: the address of a peer must be host:port. ces does not use "
+                   "this one: " << p << "\n";
     config.peers.push_back(pc);
   }
 

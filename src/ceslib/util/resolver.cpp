@@ -158,6 +158,13 @@ std::string Resolver::fillHost(const std::string& advertised,
   return ip + ":" + port;
 }
 
+std::string Resolver::fillPort(const std::string& address, uint16_t port) {
+  // The colons inside "[2001:db8::5]" start no port. npos + 1 is 0.
+  if (address.find(':', address.rfind(']') + 1) != std::string::npos)
+    return address;
+  return address + ":" + std::to_string(port);
+}
+
 std::unique_ptr<CesClient>
 Resolver::Probe::makeClient(bool useDataset) const {
   if (isTcp)

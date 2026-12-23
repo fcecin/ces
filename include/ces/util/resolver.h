@@ -75,6 +75,10 @@ public:
   static std::string fillHost(const std::string& advertised,
                               const boost::asio::ip::address& srcIp);
 
+  // `address`, with `port` when it has none. A server completes the address that it
+  // tells its peers in this way. An empty one gives ":<port>", for fillHost.
+  static std::string fillPort(const std::string& address, uint16_t port);
+
   // Result of probe(): auto-detected TCP-vs-UDP with pre-resolved endpoints.
   struct Probe {
     std::string hostPort;

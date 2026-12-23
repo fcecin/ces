@@ -2559,4 +2559,35 @@ BOOST_AUTO_TEST_CASE(AnAuditWithNothingToCheckWithIsInTheLog) {
   fs::remove_all(dir, ec);
 }
 
+// ces names a server_name that the other servers refuse, and a peer with no port. A
+// server_name with no port or no host is good, because the servers add it.
+BOOST_AUTO_TEST_CASE(AnAddressThatNobodyUsesIsNamed) {
+  const std::string ces = findCesBinary();
+  fs::path dir = makeUniqueTempDir("ces_cfg_address");
+  const std::string cfg = (dir / "c.toml").string();
+  const auto outputWith = [&](const std::string& name, const std::string& peer) {
+    { std::ofstream f(cfg);
+      f << "data_dir = \"" << (dir / "data").string() << "\"\n"
+        << "min_accounts = 100\nmin_assets = 100\n"
+        << "server_name = \"" << name << "\"\n"
+        << "[[peers]]\nkey = \"" << KeyPair().getPublicKeyHexStr() << "\"\n"
+        << "address = \"" << peer << "\"\n"; }
+    // This command loads the config and the ledger, and ends.
+    const RunResult r = runShell("\"" + ces + "\" --config \"" + cfg + "\" snapshot");
+    BOOST_CHECK_EQUAL(r.exitCode, 0);
+    return r.out;
+  };
+
+  const std::string bad = outputWith("https://ces.example.org", "peer.example.org");
+  assertContains(bad, "Other servers do not use this one: https://ces.example.org\n");
+  assertContains(bad, "ces does not use this one: ");
+  assertContains(bad, "@peer.example.org\n");
+
+  for (const char* good : {"ces.example.org", ":4000"})
+    assertNotContains(outputWith(good, "peer.example.org:53830"), "not use this one");
+
+  boost::system::error_code ec;
+  fs::remove_all(dir, ec);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
