@@ -36,12 +36,12 @@ std::string jesc(const std::string& s) {
 
 // One compute instance as a JSON object (shared by compute ps/stat/instances
 // in --quiet mode).
-std::string instanceJson(const ces::CesComputeClient::InstanceInfo& e) {
+std::string instanceJson(const ces::CesComputeClient::InstanceInfo& e, bool withBalance) {
   std::string o = "{";
   o += "\"pid\":"     + std::to_string(e.pid);
   o += ",\"sourceName\":\""  + jesc(e.sourceName) + "\"";
   o += ",\"startedAtUs\":"   + std::to_string(e.startedAtUs);
-  o += ",\"fileBalance\":"   + std::to_string(e.fileBalance);
+  if (withBalance) o += ",\"fileBalance\":" + std::to_string(e.fileBalance);
   o += ",\"cpuBasisPoints\":"+ std::to_string(e.cpuBasisPoints);
   o += ",\"rssBytes\":"      + std::to_string(e.rssBytes);
   o += ",\"clientPort\":"    + std::to_string(e.clientPort);

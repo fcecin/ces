@@ -91,7 +91,7 @@ the next request connects again.
 | `compute_call` | yes | `target` or `pid`, `memo` or `memo_b64`, and `value` | `reply` (null when it is not text), `reply_b64` |
 | `compute_ps` | yes | none | `instances` |
 | `compute_stat` | yes | `pid`, of any owner | one instance, as in `instances` |
-| `compute_instances` | yes | `path` | `instances` |
+| `compute_instances` | yes | `path` | `instances`, with no `fileBalance` (`compute_stat` gives it) |
 | `compute_spawn` | yes | `path` | `pid`, `startedAtUs` |
 | `compute_kill` | yes | `pid` | `pid`, `killed` |
 | `lua_http` | yes | `target` or `pid`, `request` or `request_b64`, `max_response_bytes` | `response_b64`, `bytes` |

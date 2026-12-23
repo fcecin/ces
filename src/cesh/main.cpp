@@ -3088,7 +3088,7 @@ int ceshRun(int argc, char* argv[]) {
           // JSON array with ports — the form the web gateway consumes.
           std::cout << "[";
           for (size_t i = 0; i < insts.size(); ++i)
-            std::cout << (i ? "," : "") << instanceJson(insts[i]);
+            std::cout << (i ? "," : "") << instanceJson(insts[i], /*withBalance=*/false);
           std::cout << "]\n";
           return 0;
         }

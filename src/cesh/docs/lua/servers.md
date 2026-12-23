@@ -70,7 +70,7 @@ The compute handle:
 | `cc:kill(pid)` | `true` |
 | `cc:stat(pid)` | A table: `pid`, `source_name`, `started_at_us`, `file_balance`, `cpu_basis_points`, `rss_bytes`, `client_port`, `rpc_port`, `program_pubkey` |
 | `cc:list()` | An array of the program key's instances, as `stat` |
-| `cc:instances(path)` | An array of the instances of a source file |
+| `cc:instances(path)` | An array of the instances of a source file, as `stat` with no `file_balance` |
 | `cc:call(pid, raw [, memo])` | The reply of the program's `on_l2call` (see [Paid calls](calls.md)), as a string. Pays `raw` to the program |
 
 ## Call another program

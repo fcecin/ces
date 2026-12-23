@@ -613,7 +613,12 @@ BOOST_AUTO_TEST_CASE(InstancesByPidAndTheErrorsOfTheLedger) {
   json::object r = rpc->ok("compute_instances", p({{"path", "echo.lua"}}));
   BOOST_REQUIRE_EQUAL(r.at("instances").as_array().size(), 1u);
   BOOST_CHECK_EQUAL(num(r.at("instances").as_array()[0].as_object(), "pid"), pid);
-  BOOST_CHECK_EQUAL(rpc->ok("compute_ps", p()).at("instances").as_array().size(), 1u);
+  // INSTANCES gives no balance, so there is no field with a false 0. The list of the owner
+  // has the true one.
+  BOOST_CHECK(!r.at("instances").as_array()[0].as_object().contains("fileBalance"));
+  const json::object ps = rpc->ok("compute_ps", p());
+  BOOST_REQUIRE_EQUAL(ps.at("instances").as_array().size(), 1u);
+  BOOST_CHECK_GT(num(ps.at("instances").as_array()[0].as_object(), "fileBalance"), 0);
   // A launch gives the pid before the program runs, and the call waits for the program.
   BOOST_CHECK_EQUAL(str(rpc->ok("compute_call", p({{"pid", pid}, {"memo", "yo"}})), "reply"), "yo");
   rpc->err("compute_call", p({{"pid", pid}, {"target", "x@owner"}}), "BAD_PARAMS", true);

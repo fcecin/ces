@@ -1259,7 +1259,10 @@ BOOST_FIXTURE_TEST_CASE(ProgramComputeClient, LuaRpcFixture) {
     "local ok = 0\n"
     "if info.pid ~= id then ok = 410\n"
     "elseif not (ids and #ids >= 1) then ok = 411\n"
-    "elseif not (mine and #mine >= 1) then ok = 412 end\n"
+    "elseif not (mine and #mine >= 1) then ok = 412\n"
+    // LIST gives the true balance of a program, and INSTANCES gives none.
+    "elseif (mine[1].file_balance or 0) <= 0 then ok = 413\n"
+    "elseif ids[1].file_balance ~= nil then ok = 414 end\n"
     "cc:kill(id)\n"
     "cc:close()\n"
     "if ok == 0 then ces.transfer(B, 9) else ces.transfer(B, ok) end\n";

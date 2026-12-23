@@ -29,7 +29,9 @@ std::string assetJson(const std::string& queryId, const ces::HashPrefix& owner,
 std::string kvInfoJson(const std::vector<ces::ServerInfoEntry>& entries);
 std::string keyNameJson(const std::string& name, bool found, const minx::Hash& key);
 std::string fileStatJson(const std::string& remote, const ces::CesFileClient::StatInfo& info);
-std::string instanceJson(const ces::CesComputeClient::InstanceInfo& e);
+// `withBalance` is false for an entry of INSTANCES: that verb gives no balance,
+// and a 0 would say that the program has no credits.
+std::string instanceJson(const ces::CesComputeClient::InstanceInfo& e, bool withBalance = true);
 std::string serviceResolveJson(const ces::CesComputeClient::ServiceResolveInfo& r);
 std::string serviceInfoJson(const ces::CesComputeClient::ServiceInfo& s);
 std::string serviceCreateJson(const ces::CesComputeClient::ServiceCreateResult& r);

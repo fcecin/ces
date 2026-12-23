@@ -634,6 +634,9 @@ int lua_cc_instances(lua_State* L) {
       lua_newtable(L);
       for (size_t i = 0; i < infos.size(); ++i) {
         push_instance_info(L, infos[i]);
+        // INSTANCES gives no balance. A 0 would say that there are no credits.
+        lua_pushnil(L);
+        lua_setfield(L, -2, "file_balance");
         lua_rawseti(L, -2, static_cast<int>(i + 1));
       }
       return 1;

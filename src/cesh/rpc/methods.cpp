@@ -759,9 +759,10 @@ json::object computeCall(Session& s, Params& p) {
   return o;
 }
 
-json::object instancesJson(const std::vector<CesComputeClient::InstanceInfo>& list) {
+json::object instancesJson(const std::vector<CesComputeClient::InstanceInfo>& list,
+                           bool withBalance = true) {
   json::array a;
-  for (const auto& e : list) a.push_back(cliJson(instanceJson(e)));
+  for (const auto& e : list) a.push_back(cliJson(instanceJson(e, withBalance)));
   return {{"instances", std::move(a)}};
 }
 
@@ -788,7 +789,7 @@ json::object computeInstances(Session& s, Params& p) {
   check("compute_instances", s.compute(true, [&](CesComputeClient& cc) {
     return cc.instances(path, list);
   }));
-  return instancesJson(list);
+  return instancesJson(list, /*withBalance=*/false);
 }
 
 json::object computeKill(Session& s, Params& p) {
