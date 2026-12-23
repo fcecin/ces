@@ -129,6 +129,7 @@ struct HyleFixture {
   hyle::KeyPair user;
   hyle::KeyPair validator;  // the node key, the key of the program; the only key that may mint
   uint64_t pid = 0;
+  std::string chain;  // its name has the time of its start
   std::unique_ptr<PlexLuaPeer> peer;
   std::unique_ptr<PlexLineReader> lines;
 
@@ -156,14 +157,19 @@ struct HyleFixture {
     BOOST_REQUIRE(node.server->fileHandler()->readProgramPrivkey("/s/hylesolo.lua", vsec));
     validator = hyle::KeyPair::from_secret(vsec);
 
-    // The chain autostarts. A refused genesis is the likely reason it did not, and the
-    // program reports it, so surface that rather than time out on a bare "no chain".
+    waitForChain();
+  }
+
+  // The chain autostarts. A refused genesis is the likely reason it did not, and the
+  // program reports it, so surface that rather than time out on a bare "no chain".
+  void waitForChain() {
     std::string last;
     const bool up = waitUntil([&] {
       last = cmd("height");
       return last.rfind("ok ", 0) == 0 && std::stoull(last.substr(3)) >= 1;
     });
     BOOST_REQUIRE_MESSAGE(up, "chain never produced a block: " + last);
+    chain = field(cmd("info"), "chain");
   }
 
   ~HyleFixture() {
@@ -228,7 +234,7 @@ struct HyleFixture {
     const hyle::wire::Bytes ib = hyle::services::encode_ops(inner);
     hyle::services::Decoded d;
     d.sudos.push_back(hyle::services::make_sudo_propose(
-        validator, seqOf(validator.pub), hyle::wire::View(ib.data(), ib.size()), sv(kChain)));
+        validator, seqOf(validator.pub), hyle::wire::View(ib.data(), ib.size()), sv(chain)));
     return submitApplied(hexOf(hyle::services::encode_ops(d)));
   }
 };
@@ -250,7 +256,7 @@ BOOST_AUTO_TEST_CASE(TheChainRunsAndReportsItself) {
   HyleFixture f;
   const std::string i = f.cmd("info");
   BOOST_REQUIRE(i.rfind("ok ", 0) == 0);
-  BOOST_TEST(HyleFixture::field(i, "chain") == kChain);
+  BOOST_TEST(HyleFixture::field(i, "chain").rfind(std::string(kChain) + "-", 0) == 0u);
   BOOST_TEST(HyleFixture::numField(i, "height") >= 1u);
   BOOST_TEST(HyleFixture::numField(i, "validators") == 1u);
   BOOST_TEST(HyleFixture::numField(i, "quorum") == 1u);  // one validator IS a supermajority
@@ -358,7 +364,7 @@ BOOST_AUTO_TEST_CASE(SignerPublishesAndUpdatesAKeyValue) {
   BOOST_REQUIRE(f.faucet(10000));
 
   BOOST_REQUIRE(f.submitApplied(encEntry(hyle::services::make_entry_put(
-      f.user, sv("greeting"), f.seqOf(f.user.pub), /*fund=*/500, sv("hello"), sv(kChain)))));
+      f.user, sv("greeting"), f.seqOf(f.user.pub), /*fund=*/500, sv("hello"), sv(f.chain)))));
 
   std::string e = f.cmd("entry greeting");
   BOOST_REQUIRE(e.rfind("ok ", 0) == 0);
@@ -368,7 +374,7 @@ BOOST_AUTO_TEST_CASE(SignerPublishesAndUpdatesAKeyValue) {
 
   // update: same name, same owner, new value
   BOOST_REQUIRE(f.submitApplied(encEntry(hyle::services::make_entry_put(
-      f.user, sv("greeting"), f.seqOf(f.user.pub), 0, sv("goodbye"), sv(kChain)))));
+      f.user, sv("greeting"), f.seqOf(f.user.pub), 0, sv("goodbye"), sv(f.chain)))));
 
   e = f.cmd("entry greeting");
   BOOST_TEST(HyleFixture::field(e, "payload") == hexOf(std::string("goodbye")));
@@ -380,17 +386,17 @@ BOOST_AUTO_TEST_CASE(AStrangerCannotOverwriteYourKey) {
   BOOST_REQUIRE(f.faucet(10000));
 
   BOOST_REQUIRE(f.submitApplied(encEntry(hyle::services::make_entry_put(
-      f.user, sv("mine"), f.seqOf(f.user.pub), 0, sv("v1"), sv(kChain)))));
+      f.user, sv("mine"), f.seqOf(f.user.pub), 0, sv("v1"), sv(f.chain)))));
 
   // A second, funded identity tries to take the name. It is admitted (well-formed and
   // paid for) but the owner gate rejects it at apply.
   ces::KeyPair otherCes;
   const hyle::KeyPair other = hyleKeyOf(otherCes);
   BOOST_REQUIRE(f.submitApplied(encTransfer(hyle::services::make_transfer(
-      f.user, hyle::wire::View(acctDest(other.pub)), 5000, f.seqOf(f.user.pub), sv(kChain)))));
+      f.user, hyle::wire::View(acctDest(other.pub)), 5000, f.seqOf(f.user.pub), sv(f.chain)))));
 
   const std::string r = f.cmd("submit " + encEntry(hyle::services::make_entry_put(
-      other, sv("mine"), f.seqOf(other.pub), 0, sv("stolen"), sv(kChain))));
+      other, sv("mine"), f.seqOf(other.pub), 0, sv("stolen"), sv(f.chain))));
   BOOST_REQUIRE(r.rfind("ok ", 0) == 0);
   BOOST_TEST(f.verdict(r.substr(3)) == "0");
 
@@ -407,20 +413,20 @@ BOOST_AUTO_TEST_CASE(OwnershipIsGivenAwayAndTheNewOwnerDeletes) {
   const hyle::KeyPair heir = hyleKeyOf(heirCes);
 
   BOOST_REQUIRE(f.submitApplied(encEntry(hyle::services::make_entry_put(
-      f.user, sv("estate"), f.seqOf(f.user.pub), /*fund=*/700, sv("deed"), sv(kChain)))));
+      f.user, sv("estate"), f.seqOf(f.user.pub), /*fund=*/700, sv("deed"), sv(f.chain)))));
 
   BOOST_REQUIRE(f.submitApplied(encEntry(hyle::services::make_entry_give(
-      f.user, sv("estate"), f.seqOf(f.user.pub), heir.pub, sv(kChain)))));
+      f.user, sv("estate"), f.seqOf(f.user.pub), heir.pub, sv(f.chain)))));
   BOOST_TEST(HyleFixture::field(f.cmd("entry estate"), "owner") == hexOf(heir.pub));
 
   // the heir needs credit of its own to pay the entry fee
   BOOST_REQUIRE(f.submitApplied(encTransfer(hyle::services::make_transfer(
-      f.user, hyle::wire::View(acctDest(heir.pub)), 100, f.seqOf(f.user.pub), sv(kChain)))));
+      f.user, hyle::wire::View(acctDest(heir.pub)), 100, f.seqOf(f.user.pub), sv(f.chain)))));
 
   // delete refunds the entry's remaining balance to whoever owns it now
   const uint64_t before = f.balOf(heir.pub);
   BOOST_REQUIRE(f.submitApplied(encEntry(hyle::services::make_entry_del(
-      heir, sv("estate"), f.seqOf(heir.pub), sv(kChain)))));
+      heir, sv("estate"), f.seqOf(heir.pub), sv(f.chain)))));
 
   BOOST_TEST(f.cmd("entry estate") == "err not_found");
   BOOST_TEST(f.balOf(heir.pub) == before + 700u - 10u);  // refund, less fee_entry
@@ -433,16 +439,16 @@ BOOST_AUTO_TEST_CASE(AnyoneCanFundSomeoneElsesKey) {
   BOOST_REQUIRE(f.faucet(10000));
 
   BOOST_REQUIRE(f.submitApplied(encEntry(hyle::services::make_entry_put(
-      f.user, sv("shared"), f.seqOf(f.user.pub), /*fund=*/100, sv("data"), sv(kChain)))));
+      f.user, sv("shared"), f.seqOf(f.user.pub), /*fund=*/100, sv("data"), sv(f.chain)))));
   BOOST_TEST(HyleFixture::numField(f.cmd("entry shared"), "balance") == 100u);
 
   ces::KeyPair patronCes;
   const hyle::KeyPair patron = hyleKeyOf(patronCes);
   BOOST_REQUIRE(f.submitApplied(encTransfer(hyle::services::make_transfer(
-      f.user, hyle::wire::View(acctDest(patron.pub)), 5000, f.seqOf(f.user.pub), sv(kChain)))));
+      f.user, hyle::wire::View(acctDest(patron.pub)), 5000, f.seqOf(f.user.pub), sv(f.chain)))));
 
   BOOST_REQUIRE(f.submitApplied(encTransfer(hyle::services::make_transfer(
-      patron, hyle::wire::View(entryDest("shared")), 400, f.seqOf(patron.pub), sv(kChain)))));
+      patron, hyle::wire::View(entryDest("shared")), 400, f.seqOf(patron.pub), sv(f.chain)))));
 
   const std::string e = f.cmd("entry shared");
   BOOST_TEST(HyleFixture::numField(e, "balance") == 500u);
@@ -456,7 +462,7 @@ BOOST_AUTO_TEST_CASE(RentStarvesAKeyAndAnyoneMayReapIt) {
 
   // footprint = 1 + name + 64 + payload = 72 bytes, so the fund pays for 277 seconds
   BOOST_REQUIRE(f.submitApplied(encEntry(hyle::services::make_entry_put(
-      f.user, sv("doomed"), f.seqOf(f.user.pub), /*fund=*/20000, sv("x"), sv(kChain)))));
+      f.user, sv("doomed"), f.seqOf(f.user.pub), /*fund=*/20000, sv("x"), sv(f.chain)))));
   BOOST_TEST(f.cmd("entry doomed").rfind("ok ", 0) == 0);
 
   // a rip needs no signature, no sequence and no funds: the culler can be a stranger
@@ -476,7 +482,7 @@ BOOST_AUTO_TEST_CASE(AnUnfundedSignerIsRejected) {
   ces::KeyPair brokeCes;
   const hyle::KeyPair broke = hyleKeyOf(brokeCes);
   const std::string r = f.cmd("submit " + encEntry(hyle::services::make_entry_put(
-      broke, sv("nope"), 0, 0, sv("v"), sv(kChain))));
+      broke, sv("nope"), 0, 0, sv("v"), sv(f.chain))));
   BOOST_TEST(r.rfind("err", 0) == 0);
   BOOST_TEST(f.cmd("entry nope") == "err not_found");
 }
@@ -939,7 +945,7 @@ BOOST_FIXTURE_TEST_CASE(CeshClientDrivesTheChain, HyleFixture) {
   {
     hyle::services::Decoded d;
     d.entries.push_back(hyle::services::make_entry_put(
-        user, sv("raw"), seqOf(user.pub), /*fund=*/500, sv("viaraw"), sv(kChain)));
+        user, sv("raw"), seqOf(user.pub), /*fund=*/500, sv("viaraw"), sv(chain)));
     const std::string opsHex = hexOf(hyle::services::encode_ops(d));
     e2e::assertContains(e2e::runExpect(ph + "submit --in hex:" + opsHex + " --wait").out,
                         "applied", "raw submit of a client-signed op");
@@ -1027,7 +1033,7 @@ BOOST_FIXTURE_TEST_CASE(OperatorFundsManyIdentitiesWhoInteract, HyleFixture) {
   auto put = [&](const hyle::KeyPair& k, const std::string& name, const std::string& val) {
     hyle::services::Decoded d;
     d.entries.push_back(hyle::services::make_entry_put(
-        k, sv(name), seqOf(k.pub), 500, sv(val), sv(kChain)));
+        k, sv(name), seqOf(k.pub), 500, sv(val), sv(chain)));
     return submitApplied(hexOf(hyle::services::encode_ops(d)));
   };
 
@@ -1040,7 +1046,7 @@ BOOST_FIXTURE_TEST_CASE(OperatorFundsManyIdentitiesWhoInteract, HyleFixture) {
   {
     hyle::services::Decoded d;
     d.transfers.push_back(hyle::services::make_transfer(
-        id[0], hyle::wire::View(acctDest(id[1].pub)), 250000, seqOf(id[0].pub), sv(kChain)));
+        id[0], hyle::wire::View(acctDest(id[1].pub)), 250000, seqOf(id[0].pub), sv(chain)));
     BOOST_REQUIRE(submitApplied(hexOf(hyle::services::encode_ops(d))));
   }
   BOOST_TEST(balOf(id[1].pub) == before + 250000u);
@@ -1049,7 +1055,7 @@ BOOST_FIXTURE_TEST_CASE(OperatorFundsManyIdentitiesWhoInteract, HyleFixture) {
   {
     hyle::services::Decoded d;
     d.entries.push_back(hyle::services::make_entry_give(
-        id[2], sv("k2"), seqOf(id[2].pub), id[3].pub, sv(kChain)));
+        id[2], sv("k2"), seqOf(id[2].pub), id[3].pub, sv(chain)));
     BOOST_REQUIRE(submitApplied(hexOf(hyle::services::encode_ops(d))));
   }
   BOOST_TEST(field(cmd("entry k2"), "owner") == hexOf(id[3].pub));
@@ -1077,7 +1083,7 @@ BOOST_AUTO_TEST_CASE(ALargeEntryReadsBack) {
   BOOST_REQUIRE(f.faucet(10000));
   const std::string blob(600 * 1024, '\xA7');
   BOOST_REQUIRE(f.submitApplied(encEntry(hyle::services::make_entry_put(
-      f.user, sv("photo"), f.seqOf(f.user.pub), 0, sv(blob), sv(kChain)))));
+      f.user, sv("photo"), f.seqOf(f.user.pub), 0, sv(blob), sv(f.chain)))));
   const std::string e = f.cmd("entry photo");
   BOOST_TEST(e.rfind("ok ", 0) == 0u, e.substr(0, 80));
   BOOST_TEST((HyleFixture::field(e, "payload") == hexOf(blob)));
@@ -1143,6 +1149,25 @@ BOOST_AUTO_TEST_CASE(ManyInfoCallsDoNotStopTheChain) {
   runChecks(kInfoProgram);
 }
 
+// Each start is a new chain. An operation that was signed for the last one is refused.
+BOOST_AUTO_TEST_CASE(AnOldOperationIsNotGoodAfterARestart) {
+  HyleFixture f;
+  BOOST_REQUIRE(f.faucet(10000));
+  const hyle::KeyPair eve = hyleKeyOf(ces::KeyPair::generate());
+  const std::string pay = encTransfer(hyle::services::make_transfer(
+      f.user, hyle::wire::View(acctDest(eve.pub)), 5000, 0, sv(f.chain)));
+  BOOST_REQUIRE(f.submitApplied(pay));
+
+  std::string out;
+  BOOST_REQUIRE(ces::extensionCommand(f.node.server.get(), "hylesolo", "stop", "", out));
+  BOOST_REQUIRE(ces::extensionCommand(f.node.server.get(), "hylesolo", "start", "", out));
+  f.waitForChain();
+
+  BOOST_REQUIRE(f.faucet(10000));
+  BOOST_TEST(f.cmd("submit " + pay) == "err bad signature");
+  BOOST_TEST(f.balOf(eve.pub) == 0u);
+}
+
 // A put on a taken name is rejected. When the name is free, the same put works, and the chain says so.
 BOOST_AUTO_TEST_CASE(TheSamePutWorksWhenTheNameIsFree) {
   HyleFixture f;
@@ -1151,13 +1176,13 @@ BOOST_AUTO_TEST_CASE(TheSamePutWorksWhenTheNameIsFree) {
   const hyle::KeyPair other = hyleKeyOf(otherCes);
   BOOST_REQUIRE(f.mintTo(other.pub, 10000));
   BOOST_REQUIRE(f.submitApplied(encEntry(hyle::services::make_entry_put(
-      f.user, sv("site"), f.seqOf(f.user.pub), 0, sv("a"), sv(kChain)))));
+      f.user, sv("site"), f.seqOf(f.user.pub), 0, sv("a"), sv(f.chain)))));
 
   const std::string put = encEntry(hyle::services::make_entry_put(
-      other, sv("site"), f.seqOf(other.pub), 0, sv("b"), sv(kChain)));
+      other, sv("site"), f.seqOf(other.pub), 0, sv("b"), sv(f.chain)));
   BOOST_TEST(!f.submitApplied(put));
   BOOST_REQUIRE(f.submitApplied(encEntry(hyle::services::make_entry_del(
-      f.user, sv("site"), f.seqOf(f.user.pub), sv(kChain)))));
+      f.user, sv("site"), f.seqOf(f.user.pub), sv(f.chain)))));
   BOOST_TEST(f.submitApplied(put));
   BOOST_TEST(HyleFixture::field(f.cmd("entry site"), "owner") == hexOf(other.pub));
 }

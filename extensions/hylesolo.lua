@@ -90,7 +90,9 @@ local function do_start()
   if not has_binding() then return "ces.hyle absent -- build the node with --hyle" end
 
   local ok, err = ces.hyle.solo.start{
-    chain_id     = cfg.chain_id or "hylesolo",
+    -- Each start is a new chain, where each account begins at sequence 0. The time makes its name
+    -- new too, so that nobody can send the signed operations of the last chain again.
+    chain_id     = string.format("%s-%d", cfg.chain_id or "hylesolo", ces.now() / 1000),
     -- The sole validator (this program) is allocated the operator's dev bankroll: whoever holds
     -- the node key (via `nodekey`) can transfer it out or mint more.
     alloc        = num("alloc", 1000000000),

@@ -195,6 +195,13 @@ Drop `/s/hylenet.conf` (a `key = value` file). Every validator must ship the SAM
 `chain_id`, `validators`, and economy -- a mismatch is a different genesis and the
 node forks off. The config is read on Start; the panel's config form only saves.
 
+When the chain starts again from nothing, give it a new `chain_id` on every node
+(`hylenet-2`, `hylenet-3`). The chain is in RAM, so this is each time that all nodes
+were down together. An operation is signed for the name of the chain and a sequence
+number. With the old name, everybody who kept the old operations can send them again,
+and they move the credits of the accounts that come back. A single node that restarts
+keeps the name.
+
 After votes changed the members, write the CURRENT members into `validators` before a
 node restarts, and into the config of a new node. A node trusts a snapshot when more
 than two thirds of its list signed it, so a list with too many servers that left keeps

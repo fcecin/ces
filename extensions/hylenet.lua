@@ -534,6 +534,8 @@ local spec = {
     "# HyleNet: a multi-node hyle chain. The validator identity is this CES SERVER's key, and",
     "# consensus rides the CES server peer mesh, so this node must be a mutual CES peer of the",
     "# other validators. Ship the SAME config (chain_id, validators, economy) to every node.",
+    "# When the whole chain starts again from nothing, change chain_id on every node: with the old",
+    "# name, the signed operations of the old chain are good on the new one.",
     "chain_id = hylenet",
     "# the validator set: space-separated 64-hex CES server pubkeys, INCLUDING this node's own.",
     "validators =",

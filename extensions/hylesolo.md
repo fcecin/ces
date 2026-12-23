@@ -198,7 +198,7 @@ The config is read on Start, so Stop and Start after a change. The panel's
 config form only saves.
 
 ```
-chain_id = hylesolo           # chain identity
+chain_id = hylesolo           # chain identity; the time of the start is added
 block_pace_ms = 1000          # one committed block per this interval
 autostart = 1                 # boot the chain when the extension loads
 alloc = 1000000000            # genesis allocation to the program's own account
@@ -245,7 +245,10 @@ rows, the validator pubkey, Start/Stop, and the genesis form.
 
 All state is in RAM and is not persisted: stopping the extension, or the
 process dying, drops the chain. A later Start boots a fresh one from the
-current config.
+current config. Its name is `chain_id` and the time of the start, for example
+`hylesolo-1766412345678`. A client that signs operations itself reads the name
+with `info`, as `cesh hyle` does. So an operation that somebody signed for the
+last chain is not good on the new one.
 
 ---
 
