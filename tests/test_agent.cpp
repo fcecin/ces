@@ -2190,6 +2190,67 @@ BOOST_AUTO_TEST_CASE(ARulesFileThatDoesNotParseIsNotReplaced) {
   fs::remove_all(dir);
 }
 
+// A stop after page 1 must not keep page 1 as the verdict of the full file.
+BOOST_AUTO_TEST_CASE(AStopBetweenTwoPagesKeepsNoVerdict) {
+  using namespace ces::agent;
+  struct Fake : AgentBackend {
+    std::function<void()> afterReply;
+    std::string body;
+    ThinkCallResult think(const std::string& req, uint32_t) override {
+      ThinkCallResult r;
+      r.ok = true;
+      r.content = req.find("PHISHING_BAIT") != std::string::npos
+                      ? R"({"score":910,"category":"phishing","reason":"bad"})"
+                      : R"({"score":10,"category":"clean","reason":"ok"})";
+      if (afterReply) afterReply();
+      return r;
+    }
+    bool hasBackend() const override { return true; }
+    std::string serverName() const override { return "unit.test"; }
+    std::string modelName() const override { return "mock"; }
+    std::string baseUrl() const override { return ""; }
+    bool fileList(const std::vector<std::string>&, bool,
+                  std::vector<AdminFileInfo>& out) override {
+      out.clear();
+      return true;
+    }
+    bool fileRead(const std::string&, uint64_t, ces::Bytes& out,
+                  uint64_t& total, std::string& sha, uint8_t& type) override {
+      out.assign(body.begin(), body.end());
+      total = body.size();
+      sha = "sha_long";
+      type = 0;
+      return true;
+    }
+    bool fileQuarantine(const std::string&, const std::string&,
+                        const std::string&) override { return true; }
+    bool fileDelete(const std::string&) override { return true; }
+  };
+
+  auto dir = makeUniqueTempDir("ces_agent_stop_");
+  Fake bk;
+  bk.body = std::string(4096, 'a') + "PHISHING_BAIT";
+  ContentMonitorConfig cfg;
+  cfg.workDir = dir.string();
+  cfg.chunkBytes = 1024;
+  {
+    ContentMonitor mon(cfg, bk);
+    mon._testSetTools(ToolCapabilities{});
+    bk.afterReply = [&] { mon.requestStop(); };
+    mon.scanFileNow("/p/long.txt");
+    mon.stop();
+  }
+  bk.afterReply = nullptr;
+  {
+    ContentMonitor mon(cfg, bk);
+    mon._testSetTools(ToolCapabilities{});
+    auto rec = mon.scanFileNow("/p/long.txt");
+    BOOST_CHECK_EQUAL(rec.stage, "stage2");
+    BOOST_CHECK_EQUAL(rec.actionTaken, "quarantine");
+  }
+  fs::remove_all(dir);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 #ifdef CES_AGENT

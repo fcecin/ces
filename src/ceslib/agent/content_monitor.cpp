@@ -1046,6 +1046,8 @@ bool ContentMonitor::classifyTextPages(const std::string& labelPath,
     }
     if (outScore >= threshold) break;
   }
+  // A stop ends the loop before the last page, so the verdict is not complete.
+  if (stop_.load()) outComplete = false;
   return anySuccess;
 }
 
