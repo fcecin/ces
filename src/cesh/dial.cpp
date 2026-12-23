@@ -264,10 +264,6 @@ public:
         });
       fut.wait_for(std::chrono::seconds(1));
     }
-    if (tickTimer_) {
-      boost::system::error_code ec;
-      tickTimer_->cancel();
-    }
     flushSends();
     minx_->closeSocket(false);
     if (netGuard_) netGuard_->reset();
@@ -277,7 +273,7 @@ public:
     if (netThread_.joinable()) netThread_.join();
     if (taskThread_.joinable()) taskThread_.join();
     stream_.reset();
-    tickTimer_.reset();
+    tickTimer_.reset();   // not before the join: its thread arms it
     rudp_.reset();
     minx_.reset();
     rudpListener_.setMinx(nullptr);

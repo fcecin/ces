@@ -1985,7 +1985,6 @@ void CesServer::stop(bool flushEvents) {
   // handlers wait for that strand (logicSync).
   if (rpcMinx_) {
     LOGDEBUG << "rpc: closing dedicated MINX socket";
-    if (rpcTickTimer_) rpcTickTimer_->cancel();
     rpcMinx_->closeSocket(false);
     rpcNetIO_.stop();
     rpcTaskIO_.stop();
@@ -1998,23 +1997,8 @@ void CesServer::stop(bool flushEvents) {
 
   LOGDEBUG << "stop closing socket";
   minx_->closeSocket(false);
-  LOGDEBUG << "stop stopping task timers";
-  if (metricsTimer_) {
-    boost::system::error_code ec;
-    metricsTimer_->cancel();
-  }
-  if (dailyTimer_) {
-    boost::system::error_code ec;
-    dailyTimer_->cancel();
-  }
-  if (replyTimer_) {
-    boost::system::error_code ec;
-    replyTimer_->cancel();
-  }
-  if (cronTimer_) {
-    boost::system::error_code ec;
-    cronTimer_->cancel();
-  }
+  // The task threads arm the timers, so a cancel here is a data race. The
+  // stop of their context ends them.
   LOGDEBUG << "stop stopping IO contexts";
   netIO_.stop();
   taskIO_.stop();

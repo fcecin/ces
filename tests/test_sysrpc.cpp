@@ -184,7 +184,6 @@ public:
 
   void stop() {
     if (!minx_) return;
-    if (tickTimer_) tickTimer_->cancel();
     minx_->closeSocket(false);
     netIO_.stop();
     taskIO_.stop();

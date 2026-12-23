@@ -112,16 +112,12 @@ CesPlexEndpoint::~CesPlexEndpoint() {
   running_.store(false);
   if (!minx_) return;   // socket never opened (or already torn down)
 
-  if (tickTimer_) {
-    boost::system::error_code ec;
-    tickTimer_->cancel();
-  }
   minx_->closeSocket(false);
   netIO_.stop();
   taskIO_.stop();
   if (netThread_.joinable()) netThread_.join();
   if (taskThread_.joinable()) taskThread_.join();
-  tickTimer_.reset();
+  tickTimer_.reset();   // not before the join: its thread arms it
   // Threads joined: no callback can race the destructors now. Tear down in
   // reverse construction order — CesPlex holds RudpStreams into rudp_, and
   // the meter references rudp_, so both go before rudp_.
