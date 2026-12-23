@@ -34,9 +34,12 @@ no fee. Use another server.
 ## Opaque-handle DSL
 
 Audit scripts run in a stripped LuaJIT sandbox with no `io`, `os`, `ffi`,
-`debug`, `package`, `coroutine`, `bit`, or write/network APIs. File bytes are
-never exposed to Lua RAM; `audit.read()` returns an opaque C++ handle that
-only passes through host transforms:
+`debug`, `package`, `coroutine`, `bit`, or write/network APIs. There is also no
+`print`, `load` or `table` function, and of `string` only `byte`, `char`, `len`,
+`lower`, `upper`, `reverse` and `sub`. Fill a list with `parts[i] = h`. A script
+gives nothing back but the verdict. File bytes are never exposed to Lua RAM;
+`audit.read()` returns an opaque C++ handle that only passes through host
+transforms:
 
 - Introspection: `audit.caps()`, `audit.rates()`, `audit.balance()`,
   `audit.stat(path)`, `audit.len(h)`
@@ -46,6 +49,16 @@ only passes through host transforms:
   `xor_key`, `aes_ctr`, `aes_cbc`, `aes_gcm`, `chacha20`, `chacha20_poly1305`,
   `base64_decode`, `hex_decode`, `gunzip`, `inflate`, `zip_entry`
 - Evaluation: `audit.submit(h [, {mode = "auto" | "stage0" | "llm"}])`
+
+Errors and limits:
+
+- `script runtime error`: a Lua error outside of `audit`, most often a function
+  that the sandbox does not have. The server does not say more.
+- `file not found`, and nil from `audit.stat()`: no such file, a file that is
+  hidden or that has a read price, or a file over 64 MiB, also for a part of it.
+- A kv file reads as text lines `key: value`, and only its first 1 MiB.
+- `insufficient balance`: with the mode `auto` or `llm` the account must hold
+  `llm_surcharge` too, also when the model then does not run.
 
 Portable scripts query `audit.caps()` before requesting `mode = "llm"`. Calling
 `mode = "llm"` on a server built or configured without an LLM backend raises a

@@ -5752,4 +5752,24 @@ BOOST_AUTO_TEST_CASE(AnAuditPaysForTheModelOfThink) {
   BOOST_CHECK_EQUAL(rep.charged, 1000u + 2u * text.size() + model);
 }
 
+// The facts of the manual page about a script that fails.
+BOOST_AUTO_TEST_CASE(TheManualNamesWhatTheSandboxDoesNotHave) {
+  AuditFixture fx([](CesConfig& cfg) { cfg.audit.enableLlm = false; });
+  fx.putFile(fx.aliceKey, "/p/part1", "a first part of the text");
+  auto insert = fx.runViaWire(
+      fx.bobKey, "local t = {} table.insert(t, audit.read('/p/part1'))");
+  BOOST_CHECK(!insert.ok);
+  BOOST_CHECK_EQUAL(insert.error, "script runtime error");
+  auto index = fx.runViaWire(
+      fx.bobKey,
+      "local t = {} t[1] = audit.read('/p/part1') audit.submit(audit.concat(t))");
+  BOOST_CHECK_MESSAGE(index.ok, index.error);
+  auto kept = fx.runViaWire(
+      fx.bobKey,
+      "for _, n in ipairs({'byte','char','len','lower','upper','reverse','sub'})"
+      " do assert(string[n]) end\n"
+      "assert(print == nil and string.format == nil and string.rep == nil)");
+  BOOST_CHECK_MESSAGE(kept.ok, kept.error);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
