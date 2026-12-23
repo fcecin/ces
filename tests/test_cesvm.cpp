@@ -2556,6 +2556,76 @@ BOOST_FIXTURE_TEST_CASE(AutoexecPacketIsNotGoodOnTheWire, CesFixture) {
   BOOST_CHECK_EQUAL(runs(), 1);
 }
 
+// The boot programs are found before the first one runs. A boot program that a run
+// makes waits for the next start.
+BOOST_FIXTURE_TEST_CASE(AutoexecLeavesNewBootProgramsForTheNextStart, CesFixture) {
+  const auto named = [](uint8_t last) {
+    minx::Hash h{};
+    h[0] = 0xF0; h[1] = last;
+    return h;
+  };
+  const minx::Hash payer = named(0xD1), sample = named(0xD2), maker = named(0xD3);
+  KeyPair dest;
+  const minx::Hash dk = dest.getPublicKeyAsHash();
+  server->_brr(dk, 1000);
+  server->_drainLogic();
+
+  // A boot program that pays 1 unit to `dest`, first at a key where it does not run.
+  VmProgram pay;
+  const Region to = pay.allocHash();
+  pay.copyFromInput(to, 0);
+  pay.sysTransfer({to, Imm(1)});
+  pay.term();
+  CES_REQUIRE_OK(client->createAsset(payer, pay.buildBootBlock(), 30));
+  const auto payment = buildAutoexecContent(
+    payer, 10'000'000, ces::Bytes(dk.begin(), dk.end()), clientKey, client->getServerId());
+  BOOST_REQUIRE(payment);
+  CES_REQUIRE_OK(client->createAsset(sample, *payment, 30));
+
+  // Two boot programs copy it to 40 keys each, where it does run. The input is the
+  // last one of the keys, and its last 8 bytes count down.
+  VmProgram copy;
+  const Region from = copy.allocHash();
+  const Region key = copy.allocHash();
+  const Region owner = copy.allocHashPrefix();
+  const Region content = copy.allocContent();
+  copy.writeBytesToIo(from.cell, sample.data(), sample.size());
+  copy.copyFromInput(key, 0);
+  copy.sysReadAsset({from, owner, content});
+  const VmLabel again = copy.label();
+  copy.place(again);
+  copy.sysCreateAsset({key, content, Imm(1)});
+  copy.dec(Imm(key.cell + 3));
+  copy.jt(Ref(key.cell + 3), again);
+  copy.term();
+  CES_REQUIRE_OK(client->createAsset(maker, copy.buildBootBlock(), 30));
+  const auto lastKey = [](uint8_t set) {
+    minx::Hash k{};
+    ces::Buffer::poke<uint64_t>(&k[8], ces::AUTOEXEC_KEY_MAGIC);
+    k[16] = set;
+    k[24] = 40;
+    return k;
+  };
+  for (uint8_t set = 1; set <= 2; ++set) {
+    const minx::Hash last = lastKey(set);
+    const auto packet = buildAutoexecContent(
+      maker, 500'000'000, ces::Bytes(last.begin(), last.end()), clientKey,
+      client->getServerId());
+    BOOST_REQUIRE(packet);
+    minx::Hash at = last;
+    at[17] = 1;   // no key of a copy
+    CES_REQUIRE_OK(client->createAsset(at, *packet, 30));
+  }
+
+  server->_runAutoexecSync();
+  for (uint8_t set = 1; set <= 2; ++set)
+    BOOST_REQUIRE(server->_adminQueryAsset(lastKey(set)).exists);
+  BOOST_CHECK_EQUAL(server->_balanceOf(dk), 1000);
+
+  server->_runAutoexecSync();
+  BOOST_CHECK_EQUAL(server->_balanceOf(dk), 1001);
+}
+
 BOOST_AUTO_TEST_CASE(AutoexecContentInputCap) {
   // The whole signed run-request lives in one 210-byte asset cell, so input
   // that overflows it must be rejected, not silently truncated.

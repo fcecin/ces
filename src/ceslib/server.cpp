@@ -9839,13 +9839,22 @@ void CesServer::runAutoexec() {
   std::vector<minx::Hash> toDelete; // collect dead autoexec assets
   std::set<Signature> ran;          // the packets of this start
 
-  for (auto& [key, asset] : assets_->getObjects()) {
+  // A run can make assets, and the table can move them all. So find the keys before
+  // the first run. An asset that a run makes here waits for the next start.
+  std::vector<minx::Hash> keys;
+  for (const auto& [key, asset] : assets_->getObjects()) {
     // Check key pattern: first 8 bytes zero, next 8 bytes = magic.
     // peek<uint64_t> reads BE so the comparison is direct.
-    if (ces::Buffer::peek<uint64_t>(key.data()) != 0) continue;
-    if (ces::Buffer::peek<uint64_t>(key.data() + 8) !=
-        CesConfig::AUTOEXEC_KEY_MAGIC) continue;
+    if (ces::Buffer::peek<uint64_t>(key.data()) == 0 &&
+        ces::Buffer::peek<uint64_t>(key.data() + 8) ==
+          CesConfig::AUTOEXEC_KEY_MAGIC)
+      keys.push_back(key);
+  }
 
+  for (const minx::Hash& key : keys) {
+    auto it = assets_->find(key);
+    if (it == assets_->end()) continue;
+    const Asset asset = it->second;
     found++;
     LOGINFO << "autoexec: found autoexec asset" << SVAR(key);
 
@@ -9919,7 +9928,7 @@ void CesServer::runAutoexec() {
     }
   }
 
-  // Delete dead autoexec assets (can't erase during iteration)
+  // Delete dead autoexec assets
   for (auto& k : toDelete)
     assets_->getObjects().erase(k);
 
