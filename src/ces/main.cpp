@@ -1976,7 +1976,19 @@ int main(int argc, char* argv[]) {
     int c = 0;
     while (ces::notInterrupted()) {
       ces::sleep(100);
-      if (server->isPoWEngineReady()) {
+      bool ready = false;
+      try {
+        ready = server->isPoWEngineReady();
+      } catch (const std::exception& e) {
+        LOGERROR << "ces cannot start the PoW engine; stopping" << SVAR(e.what());
+        std::cerr << "Error: the PoW engine cannot start (" << e.what() << ").\n"
+                  << "The full RandomX dataset needs about 2.5 GB of RAM. Set "
+                     "cache_only_pow = true to use about 256 MB, or no_pow_engine = "
+                     "true for a server that takes no proof of work.\n";
+        server->stop();
+        return 1;
+      }
+      if (ready) {
         LOGINFO << "ces pow engine ready";
         break;
       }

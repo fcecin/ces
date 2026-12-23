@@ -2876,4 +2876,23 @@ BOOST_AUTO_TEST_CASE(TheHelpGivesTheRealUnits) {
                              " bytes/alias");
 }
 
+// A PoW engine that gets no memory stops the server in the clean way, and the
+// text names the setting that helps.
+BOOST_AUTO_TEST_CASE(AFailedPowEngineIsAnError) {
+  fs::path dir = makeUniqueTempDir("ces_pow_nomem");
+  { std::ofstream f((dir / "c.toml").string());
+    f << "data_dir = \"" << (dir / "data").string() << "\"\n"
+      << "server_key = \"" << std::string(63, '1') << "2\"\n"
+      << "port = 0\nthreads = 1\nmin_accounts = 100\nmin_assets = 100\n"
+      << "min_aliases = 100\n"; }
+  RunResult r = runShell("ulimit -v 2000000; \"" + findCesBinary() +
+                         "\" --config \"" + (dir / "c.toml").string() + "\"",
+                         /*timeoutSecs=*/60);
+  BOOST_CHECK_EQUAL(r.exitCode, 1);
+  assertContains(r.out, "cache_only_pow = true");
+  assertNotContains(r.out, "SIGABRT");
+  boost::system::error_code ec;
+  fs::remove_all(dir, ec);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
