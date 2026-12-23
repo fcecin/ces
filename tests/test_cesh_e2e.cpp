@@ -139,6 +139,18 @@ BOOST_AUTO_TEST_CASE(BareSqueryShowsHelp) {
   assertContains(r.out, "account");
 }
 
+// A missing argument is named, under the help of the command that the user typed.
+BOOST_AUTO_TEST_CASE(AMissingArgumentIsNamed) {
+  auto service = run(cmd("compute service create lobby"));
+  BOOST_CHECK_EQUAL(service.exitCode, 1);
+  assertContains(service.out, "--idle-sleep", "the help of create");
+  assertContains(service.out, "--code is required");
+
+  auto cross = run(cmd("cross " + fundedPubHex() + " 5000"));
+  BOOST_CHECK_EQUAL(cross.exitCode, 1);
+  assertContains(cross.out, "server is required");
+}
+
 BOOST_AUTO_TEST_CASE(InvalidSubcommand) {
   auto r = run(cmd("notacommand"));
   BOOST_CHECK_NE(r.exitCode, 0);

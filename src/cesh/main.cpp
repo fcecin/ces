@@ -1202,16 +1202,10 @@ int ceshRun(int argc, char* argv[]) {
     for (const std::string& w : words) args.push_back(w.c_str());
     app.parse(argc, args.data());
   } catch (const CLI::RequiredError& e) {
-    auto subs = app.get_subcommands();
-    if (!subs.empty()) {
-      auto* leaf = subs.back();
-      auto leafSubs = leaf->get_subcommands();
-      if (!leafSubs.empty())
-        leaf = leafSubs.back();
-      std::cout << leaf->help() << "\n";
-    } else {
-      std::cout << app.help() << "\n";
-    }
+    CLI::App* leaf = &app;
+    while (!leaf->get_subcommands().empty()) leaf = leaf->get_subcommands().back();
+    std::cout << leaf->help() << "\n";
+    std::cerr << "Error: " << e.what() << "\n";
     return 1;
   } catch (const CLI::ParseError& e) {
     return app.exit(e);
