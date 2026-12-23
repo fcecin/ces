@@ -7,7 +7,7 @@
 // ---------------------------------------------------------------------------
 constexpr const char* kRegLuaRpcConns    = "ces.conn.direct.live";  // [native] = conn
 
-// conn:write(bytes) → true | false (false if the conn is already closed).
+// conn:write(bytes) -> true | nil, err, as on the relay (lua_ces_conn_write).
 int lua_ces_luarpc_conn_write(lua_State* L) {
   luaL_checktype(L, 1, LUA_TTABLE);
   size_t n = 0;
@@ -20,7 +20,7 @@ int lua_ces_luarpc_conn_write(lua_State* L) {
   lua_getfield(L, 1, "closed");
   bool closed = lua_toboolean(L, -1);
   lua_pop(L, 1);
-  if (closed) { lua_pushboolean(L, 0); return 1; }
+  if (closed) { lua_pushnil(L); lua_pushstring(L, "closed"); return 2; }
   lua_getfield(L, 1, "__sid");
   uint64_t id = static_cast<uint64_t>(lua_tonumber(L, -1));
   lua_pop(L, 1);

@@ -312,6 +312,25 @@ BOOST_FIXTURE_TEST_CASE(OnCloseRunsForADirectCloseByTheProgram, LuaRpcFixture) {
   BOOST_CHECK_EQUAL(callText(launch(home + "/closer.bin"), ""), "true nil");
 }
 
+// A write on a closed direct connection gives nil and the reason, as on the relay.
+BOOST_FIXTURE_TEST_CASE(AWriteOnAClosedDirectConnectionSaysWhy, LuaRpcFixture) {
+  const std::string home = "/h/" + ownerKey.getPublicKeyHexStr();
+  const auto serverPk = deploy(home + "/idle.bin",
+    "ces.conn.set_listener({ on_data = function() end })\n"
+    "ces.run()\n");
+  const std::string addr = "127.0.0.1:" + std::to_string(launchListener(home + "/idle.bin"));
+  deploy(home + "/late.bin",
+    "function on_l2call()\n"
+    "  local c, why = ces.conn.connect('" + addr + "', '" + luaBytes(serverPk.data(), 32) + "')\n"
+    "  if not c then return why end\n"
+    "  c:close()\n"
+    "  local ok, err = c:write('late')\n"
+    "  return tostring(ok) .. ' ' .. tostring(err)\n"
+    "end\n"
+    "ces.run()\n");
+  BOOST_CHECK_EQUAL(callText(launch(home + "/late.bin"), ""), "nil closed");
+}
+
 // A program that dials another program with the wrong expected key gets no
 // conn and the "wrong peer" error, and the other program never sees that
 // channel open: the dialer refuses the server hello before it signs a bind, so
