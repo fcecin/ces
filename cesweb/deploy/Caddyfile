@@ -1,11 +1,9 @@
 # Caddyfile for cesweb v2
-# Automatic HTTPS, HTTP/2 + HTTP/3, compression, body caps, and native WebSockets.
+# Automatic HTTPS, HTTP/2 + HTTP/3, compression, and native WebSockets.
+# The limit of an upload is max_body_bytes in cesweb.toml.
 
 ces.pubcom.org {
 	encode zstd gzip
-	request_body {
-		max_size 4MB
-	}
 	reverse_proxy 127.0.0.1:8088 {
 		header_up X-Real-IP {remote_host}
 		header_up X-Forwarded-Proto {scheme}
@@ -17,9 +15,6 @@ ces.pubcom.org {
 # requires DNS-01 TLS challenge + service_domain in cesweb.toml):
 # *.svc.ces.pubcom.org {
 # 	encode zstd gzip
-# 	request_body {
-# 		max_size 4MB
-# 	}
 # 	reverse_proxy 127.0.0.1:8088 {
 # 		header_up X-Real-IP {remote_host}
 # 		header_up X-Forwarded-Proto {scheme}

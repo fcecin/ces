@@ -145,3 +145,9 @@ test('loadConfig merges TOML file with CLI overrides and supports --generate-con
   assert.throws(() => loadConfig(['--nodes', '127.0.0.1:53830']), /unknown option '--nodes'/);
   assert.throws(() => loadConfig(['--unknown-flag']), /unknown option/);
 });
+
+test('the Caddyfile has no upload limit of its own, so max_body_bytes is the one that acts', () => {
+  const caddyfile = fs.readFileSync(new URL('../deploy/Caddyfile', import.meta.url), 'utf8');
+  assert.match(caddyfile, /reverse_proxy 127\.0\.0\.1:8088/);
+  assert.doesNotMatch(caddyfile, /request_body|max_size/);
+});

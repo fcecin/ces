@@ -48,6 +48,10 @@ SKIP_BUILD=0 BUILD_FLAGS="--think --agent" HOST=root@server DOMAIN=ces.pubcom.or
 restart. It adds one `import` line to `/etc/caddy/Caddyfile`, so other sites of
 the host stay.
 
+The limit of an upload is `max_body_bytes` in `/opt/cesweb/cesweb.toml`. If the
+`/etc/caddy/cesweb.caddy` of the host has a `max_size`, Caddy refuses each larger
+upload before the gateway sees it. Remove that `request_body` block.
+
 ## Clear cache
 
 ```bash
