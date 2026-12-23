@@ -1425,7 +1425,7 @@ public:
   bool _testCountSpam(const boost::asio::ip::address& addr) {
     return minx_->checkSpam(addr, /*alsoUpdate=*/true);
   }
-  // Test hook: INFO says that the server has a PoW engine, and none is built.
+  // Test hook: the server counts as one with a PoW engine, and none is built.
   void _testClaimPoWEngine() { testClaimPoWEngine_ = true; }
 
   // Runtime peer-credit target. Reading/writing goes through an atomic the
@@ -2315,6 +2315,7 @@ private:
   std::atomic<uint64_t> lastTimePoWQueueSizeUpdated_ = 0;
   std::atomic<uint16_t> powQueueSize_ = 0;
   std::atomic<bool> testClaimPoWEngine_{false};   // _testClaimPoWEngine
+  bool hasPoWEngine();
 
   // 1Hz metrics pulse. Drives every BucketGauge roll and every PointGauge
   // resample on a single shared timer (see metricsTick).

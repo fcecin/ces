@@ -2148,6 +2148,10 @@ void CesServer::createPoWEngine(bool fullMem) {
   minx_->createPoWEngine(serverKeyPair_.getPublicKeyAsHash());
 }
 
+bool CesServer::hasPoWEngine() {
+  return testClaimPoWEngine_ || minx_->getPoWEngine(serverKeyPair_.getPublicKeyAsHash());
+}
+
 bool CesServer::isPoWEngineReady() {
   return minx_->checkPoWEngine(serverKeyPair_.getPublicKeyAsHash());
 }
@@ -5370,9 +5374,7 @@ void CesServer::incomingGetInfo(const SockAddr& addr, const MinxGetInfo& msg) {
   uint16_t rpcPort = rpcBoundPort_;
   // bit 0: a PoW engine exists (mining submissions can be verified).
   // Appended after the original 7 bytes; older clients read only those.
-  const bool powEngine =
-    testClaimPoWEngine_ || minx_->getPoWEngine(serverKeyPair_.getPublicKeyAsHash());
-  uint8_t powFlags = powEngine ? 0x01 : 0x00;
+  uint8_t powFlags = hasPoWEngine() ? 0x01 : 0x00;
 
   minx::Bytes rdata(sizeof(minSecsPoW) + sizeof(pendingPoWs) + sizeof(tps) +
               sizeof(rpcPort) + sizeof(powFlags));
@@ -5407,7 +5409,7 @@ bool CesServer::delegateProveWork(const SockAddr& addr,
     return false;
   // No PoW engine (no_pow_engine): drop at the door. Queued submissions
   // could never be verified and would sit in pending_pows forever.
-  if (!minx_->getPoWEngine(serverKeyPair_.getPublicKeyAsHash()))
+  if (!hasPoWEngine())
     return false;
   if (overSpamBudget(addr))
     return false;

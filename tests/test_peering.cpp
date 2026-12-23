@@ -127,7 +127,7 @@ BOOST_AUTO_TEST_CASE(AutomatedBilateralPeering) {
   auto serverA = std::make_unique<CesServer>(cfgA);
   uint16_t portA = serverA->start(0);
   BOOST_REQUIRE(portA > 0);
-  serverA->createPoWEngine(false); // cache-only
+  serverA->_testClaimPoWEngine();
 
   // B knows A from its config, and A gets B from the dashboard.
   CesConfig cfgB = cfgA;
@@ -138,13 +138,9 @@ BOOST_AUTO_TEST_CASE(AutomatedBilateralPeering) {
   auto serverB = std::make_unique<CesServer>(cfgB);
   uint16_t portB = serverB->start(0);
   BOOST_REQUIRE(portB > 0);
-  serverB->createPoWEngine(false);
+  serverB->_testClaimPoWEngine();
   BOOST_REQUIRE(serverA->_addOutboundPeer(kpB.getPublicKeyAsHash(),
                                           "localhost:" + std::to_string(portB)));
-
-  BOOST_REQUIRE(waitUntil([&] {
-    return serverA->isPoWEngineReady() && serverB->isPoWEngineReady();
-  }));
 
   // The other server gets each solution as MINX gives it after the check.
   const auto solveFor = [](CesServer& at, const ces::KeyPair& minerKey) {
@@ -1378,7 +1374,7 @@ BOOST_FIXTURE_TEST_CASE(AnUnsignedAnswerGoesWhereItsTicketWent, CesFixture) {
 // with a ticket that went to its source address, also from a verified peer and from
 // loopback, where MINX asks for no ticket.
 BOOST_FIXTURE_TEST_CASE(AProofOfWorkNeedsTheTicketOfItsAddress, CesFixture) {
-  server->createPoWEngine(false);
+  server->_testClaimPoWEngine();
   boost::asio::io_context io;
   boost::asio::ip::udp::socket s(
     io, minx::SockAddr(boost::asio::ip::address_v6::loopback(), 0));
