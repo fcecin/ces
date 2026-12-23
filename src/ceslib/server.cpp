@@ -1334,6 +1334,15 @@ static void replaceFile(const std::string& path, const std::string& content,
   std::filesystem::rename(tmp, path);
 }
 
+// The config of this start has the peer.
+static bool configHasPeer(const CesConfig& cfg, const minx::Hash& ckey) {
+  return std::any_of(cfg.peers.begin(), cfg.peers.end(), [&](const auto& pc) {
+    minx::Hash key;
+    minx::stringToHash(key, pc.pubKeyHex);
+    return key == ckey;
+  });
+}
+
 CesServer::CesServer(const CesConfig& config)
     : cfg_(config),
       logicStrand_(boost::asio::make_strand(taskIO_)),
@@ -8426,8 +8435,8 @@ std::string CesServer::_exportConfig(std::string* errReason) {
     std::ostringstream o;
     o << "# CES server config — exported live from the running server.\n"
       << "# Feed it back on the next boot with:  ces --config " << path << "\n"
-      << "# Peers persist in peerdata.toml and the hello banner in hello.txt;\n"
-      << "# both load automatically and are intentionally NOT duplicated here.\n\n";
+      << "# The peers of the dashboard are in peerdata.toml and the hello banner is\n"
+      << "# in hello.txt. Both load automatically and are NOT duplicated here.\n\n";
 
     // The live effective config, so a re-feed reproduces the running server
     // and set-vs-default is never ambiguous. It leaves out the boot flags
@@ -8663,9 +8672,15 @@ std::string CesServer::_exportConfig(std::string* errReason) {
       o << "policy = " << q(cfg_.audit.policyText) << "\n";
     o << "\n";
 
-    o << "# The [extension] enabled set + [[peers]] are dynamic (dashboard /\n";
-    o << "# peerdata.toml) and not captured here; peers reload from\n";
-    o << "# peerdata.toml automatically. Re-add any [extension] <name> = 1 you rely on.\n";
+    {
+      std::lock_guard lock(peerTableMutex_);
+      for (const auto& p : peerTable_)
+        if (configHasPeer(cfg_, p.ckey))
+          o << "[[peers]]\nkey = " << q(minx::hashToString(p.ckey))
+            << "\naddress = " << q(p.declaredAddress) << "\n\n";
+    }
+    o << "# The [extension] enabled set is dynamic (dashboard) and not captured here.\n";
+    o << "# Re-add any [extension] <name> = 1 you rely on.\n";
 
     replaceFile(path, o.str(), /*ownerOnly=*/true);   // it has the private key
     LOGINFO << "config exported via admin" << SVAR(path);
@@ -8734,6 +8749,13 @@ void CesServer::loadPeerData() {
           if (keyHex.empty()) continue;
           minx::stringToHash(pe.ckey, keyHex);
           pe.declaredAddress = (*t)["address"].value_or(std::string(""));
+          // The operator took it out of the config. No extension brings it back.
+          if ((*t)["from_config"].value_or(false) && !configHasPeer(cfg_, pe.ckey)) {
+            LOGINFO << "peer dropped, the config does not have it any more"
+                    << SVAR(pe.declaredAddress);
+            refusedPeers_.insert(pe.ckey);
+            continue;
+          }
           // resolvedIP is left empty; the peer miner fills it on first probe
           // (off-strand). Keeps DNS off any path that could be hit eagerly.
           pe.totalInboundPoW = static_cast<uint64_t>(
@@ -8826,6 +8848,7 @@ void CesServer::savePeerData() {
       f << "verified = " << (pe.verified ? "true" : "false") << "\n";
       f << "outbound = " << (pe.outbound ? "true" : "false") << "\n";
       f << "pinned = " << (pe.pinned ? "true" : "false") << "\n";
+      f << "from_config = " << (configHasPeer(cfg_, pe.ckey) ? "true" : "false") << "\n";
       f << "ping_failures = " << pe.pingFailures << "\n\n";
     }
     replaceFile(path, f.str());

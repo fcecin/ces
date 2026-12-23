@@ -577,6 +577,8 @@ channel_idle_secs = )" << DEFAULT_RPC_RUDP_CHANNEL_IDLE_SECS << R"(
 #
 # Peer servers
 #
+# A peer that you take out of this list goes at the next start. The peers that you
+# add in the dashboard are in <data_dir>/peerdata.toml, and stay.
 # [[peers]]
 # key = "public_key_hex_of_peer_server"
 # address = "host:port"

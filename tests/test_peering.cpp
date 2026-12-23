@@ -3184,6 +3184,39 @@ BOOST_AUTO_TEST_CASE(TheExportOfTheLargestFlushValueParses) {
   bfs::remove_all(dir, ec);
 }
 
+// A peer that the operator takes out of the config goes at the next start. One that
+// the dashboard added stays, and the exported config has the peers of the config.
+BOOST_AUTO_TEST_CASE(APeerTakenOutOfTheConfigGoes) {
+  bfs::path dir = makeUniqueTempDir("ces_config_peer");
+  minx::Hash priv; priv.fill(0xDB);
+  CesConfig cfg = makePeeringConfig(dir, priv);
+  minx::Hash stays; stays.fill(0x71);
+  minx::Hash goes; goes.fill(0x72);
+  minx::Hash added; added.fill(0x73);
+  cfg.peers.push_back({minx::hashToString(stays), "10.0.4.1:5000"});
+  cfg.peers.push_back({minx::hashToString(goes), "10.0.4.2:5000"});
+  {
+    CesServer srv(cfg);
+    BOOST_REQUIRE(srv._addOutboundPeer(added, "10.0.4.3:5000"));   // saves the file
+  }
+  cfg.peers.pop_back();
+  CesServer again(cfg);
+  std::set<minx::Hash> left;
+  for (const auto& p : again._peerSnapshot()) left.insert(p.ckey);
+  BOOST_CHECK(left == (std::set<minx::Hash>{stays, added}));
+  BOOST_CHECK(again._isPeerRefused(goes));
+  BOOST_CHECK(!again._isPeerRefused(stays));
+
+  auto exported = toml::parse_file(again._exportConfig());
+  const auto* peers = exported["peers"].as_array();
+  BOOST_REQUIRE(peers);
+  BOOST_REQUIRE_EQUAL(peers->size(), 1u);
+  BOOST_CHECK_EQUAL((*peers)[0].as_table()->at("key").value_or(std::string()),
+                    minx::hashToString(stays));
+  boost::system::error_code ec;
+  bfs::remove_all(dir, ec);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 // Resolver::fillHost — give an advertised peer address a routable host from the
