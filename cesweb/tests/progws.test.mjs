@@ -196,8 +196,8 @@ test('WS pre-resolves, wake-coalesces once, enforces maxPayload, and preserves t
       assert.equal(code, expectedStatus);
     }
 
-    const openClient = (urlPath, headers = {}) => new Promise((resolve, reject) => {
-      const ws = new WebSocket(`ws://127.0.0.1:${port}${urlPath}`, { headers });
+    const openClient = (urlPath, headers = {}, protocols = []) => new Promise((resolve, reject) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${port}${urlPath}`, protocols, { headers });
       const msgs = [];
       ws.on('message', (data, isBinary) => msgs.push({ data, isBinary }));
       ws.on('open', () => resolve({ ws, msgs }));
@@ -246,10 +246,19 @@ test('WS pre-resolves, wake-coalesces once, enforces maxPayload, and preserves t
     await received(cSub, 1);
     assert.equal(cSub.msgs[0].data.toString('utf8'), 'hs:GET /live HTTP/1.1');
 
+    // 5. A page that asks for "binary" also gets the bytes that look like text as binary.
+    const looksLikeText = Buffer.from([0x08, 0x01]);
+    const cBin = await openClient('/service/blog/game', {}, ['binary']);
+    cBin.ws.send(looksLikeText);
+    await received(cBin, 2);
+    assert.deepEqual(cBin.msgs.map((m) => m.isBinary), [true, true]);
+    assert.deepEqual(Buffer.from(cBin.msgs[1].data), looksLikeText);
+
     c1.ws.close();
     c2.ws.close();
     cPid.ws.close();
     cSub.ws.close();
+    cBin.ws.close();
   } finally {
     await gw.close();
     cleanup();

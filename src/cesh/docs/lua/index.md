@@ -65,7 +65,7 @@ second that the program runs, and for what the program does.
 - [Paid calls](calls.md): `on_l2call`, its memo and payment, and the reply.
 - [Tasks and time](tasks.md): `ces.spawn`, `ces.sleep`, `ces.every`, `ces.now` and `ces.exit`.
 - [Channels](channels.md): `ces.chan`, to pass values between tasks.
-- [Connections](connections.md): people and programs that dial the program, and dials to other programs.
+- [Connections](connections.md): people, programs and web pages that dial the program, and dials to other programs.
 - [Files](files.md): `ces.file_*`, files on this server as the owner.
 - [Key-value store](store.md): `ces.store`, keys that pay their own rent.
 - [Buckets](buckets.md): `ces.bucket_new`, a cache that forgets after a time.

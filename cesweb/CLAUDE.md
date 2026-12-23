@@ -36,7 +36,8 @@ src/file_cache.js     Instant zero-price static file cache: hard pricePerKb === 
                       and static XSS CSP sandbox headers.
 src/progws.js         Hardened WebSocket bridge over `cesh dial`: pre-resolve and
                       wake coalescing before spawn, bounded pending queue (16
-                      frames / 256 KiB), text+binary frames, SIGTERM->SIGKILL.
+                      frames / 256 KiB), text+binary frames (all binary for the
+                      subprotocol `binary`), SIGTERM->SIGKILL.
 src/pages.js          Editorial light/dark HTML5 portal and semantic error pages.
 src/mime.js           Extension -> Content-Type table.
 src/server.js         HTTP + WS server entrypoint and trusted loopback IP extractor.

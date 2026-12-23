@@ -4,7 +4,9 @@
 // Wire framing with Lua programs uses [u32 BE len][payload]:
 //   frame 0 (cesweb -> program): HTTP upgrade handshake request
 //   frame 1..N (both directions): message payloads
-// Both text and binary WebSocket frames are supported cleanly.
+// A frame does not say if it is text. So a payload that is valid UTF-8 with no zero byte
+// goes to the page as text, and each other one as binary. A page that asks for the
+// subprotocol "binary" gets each one as binary.
 
 import { isUtf8 } from 'node:buffer';
 import { spawn } from 'node:child_process';
@@ -407,7 +409,7 @@ export class ProgWsManager {
         s.rxBuf = Buffer.alloc(0);
         return this._teardown(s, 'client too slow', true);
       }
-      const isBinary = !isUtf8(payload) || payload.includes(0);
+      const isBinary = s.ws.protocol === 'binary' || !isUtf8(payload) || payload.includes(0);
       try {
         s.ws.send(isBinary ? payload : payload.toString('utf8'), { binary: isBinary });
       } catch {}

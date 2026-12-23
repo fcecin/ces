@@ -1,6 +1,6 @@
 ---
 title: Connections
-summary: ces.conn: people and programs that dial the program, terminal bytes, and dials from one program to another
+summary: ces.conn: people, programs and web pages that dial the program, terminal bytes, and dials from one program to another
 order: 4
 ---
 
@@ -81,6 +81,27 @@ is `"\27"`.
   `ces.every(ms, fn)`.
 - A window of character cells, with colors and the mouse, is VS1 (see
   [Loadables](loadables.md)).
+
+## A web page that dials the program
+
+A web gateway relays a WebSocket of a page to the program, for example from
+`wss://<gateway>/service/<name>/`. For the program it is a connection like each
+other one, and `conn.pubkey` is the key of the gateway.
+
+- Each message is a frame, in both directions: 4 bytes with its length, the
+  highest byte first, and then the message. A message has at most 65536 bytes.
+- The first frame that the program gets is the request of the page: the line
+  `GET /path HTTP/1.1` and a few of its headers, such as `Host`.
+- A frame does not say if it is text. A message of the program that is valid
+  UTF-8 with no zero byte arrives in the page as a string, and each other one
+  as bytes. So a page that reads bytes asks for them with the word `binary`.
+  Then each message arrives as bytes.
+
+```js
+const ws = new WebSocket("wss://<gateway>/service/<name>/", "binary");
+ws.binaryType = "arraybuffer";
+ws.onmessage = (e) => draw(new Uint8Array(e.data));
+```
 
 ## Dial another program
 
