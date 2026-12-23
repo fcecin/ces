@@ -2314,6 +2314,20 @@ BOOST_AUTO_TEST_CASE(AnOperationToASilentPeerEnds) {
   BOOST_CHECK_EQUAL(paid, 0u);
 }
 
+// An operation counts from its call, also when the settlement thread is behind. By this
+// count the server refuses a cross-transfer before it takes the credits of the sender.
+BOOST_AUTO_TEST_CASE(TheQueueCountsWhatIsOnItsWay) {
+  boost::asio::io_context io;   // nobody runs it
+  ces::KeyPair kpA, peer, bob;
+  CesClientAsync client(io,
+                        boost::asio::ip::udp::endpoint(
+                          boost::asio::ip::make_address("127.0.0.1"), 9),
+                        kpA, peer.getPublicKeyAsHash(), 1);
+  const minx::Hash dest = bob.getPublicKeyAsHash();
+  for (int i = 0; i < 47'500; ++i) client.openTransfer(dest, 1, [](uint8_t) {});
+  BOOST_CHECK_GE(client.load(), 95);
+}
+
 // A peer that leaves the table does not keep a client, and its socket.
 BOOST_AUTO_TEST_CASE(SettlementClientsEndWithTheirPeer) {
   bfs::path dirA = makeUniqueTempDir("ces_clients_a");
