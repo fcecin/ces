@@ -1465,6 +1465,19 @@ void sendBootstrapFrame(std::shared_ptr<Instance> inst,
                                   body.data(), body.size()));
 }
 
+// Handle one frame of a child or of a worker. A throw, for example of a ledger
+// write, loses this frame only. Else nobody reads the socket any more.
+template <class F>
+void containFrame(uint64_t id, F&& handle) {
+  try {
+    handle();
+  } catch (const std::exception& e) {
+    LOGERROR << "ipc frame lost" << VAR(id) << SVAR(e.what());
+  } catch (...) {
+    LOGERROR << "ipc frame lost" << VAR(id);
+  }
+}
+
 // Async-read one frame from the child. On success, dispatches and
 // re-arms itself for the next frame.
 void startIpcReader(std::shared_ptr<Instance> inst) {
@@ -1497,7 +1510,7 @@ void startIpcReader(std::shared_ptr<Instance> inst) {
             killByPid(*inst->owner, inst->pid);
             return;
           }
-          handleChildFrame(inst);
+          containFrame(inst->pid, [&] { handleChildFrame(inst); });
           // Re-arm only if the instance is still live AND still owns this socket
           // (teardown nulls inst->peer). startIpcReader re-checks inst->peer too.
           // With a full outbox, the write that makes room arms the read.
@@ -3981,7 +3994,7 @@ void startWorkerReader(std::shared_ptr<WorkerProc> w) {
                 handleWorkerDeath(w);
                 return;
               }
-              handleWorkerFrame(w);
+              containFrame(w->workerId, [&] { handleWorkerFrame(w); });
               // With a full outbox, the write that makes room arms the read.
               if (!w->dead && w->sock == sock) {
                 if (w->outboxBytes > kMaxOutboxBytes) w->readPaused = true;

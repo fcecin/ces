@@ -29,6 +29,7 @@
 
 #include <atomic>
 #include <fstream>
+#include <future>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -251,6 +252,7 @@ struct ProgramMailFixture {
   const KeyPair user, other;
   std::vector<std::string> sent;
   std::mutex mu;
+  std::atomic<bool> throwNext{false};   // the next mail throws, in the handler of its frame
 
   explicit ProgramMailFixture(uint64_t feePerMB) {
     blog::init();
@@ -271,6 +273,7 @@ struct ProgramMailFixture {
     cfg.mailFeePerMB = feePerMB;
     server = std::make_unique<CesServer>(cfg);
     server->_testSetMailSink([this](const CesServer::MailMessage& m) {
+      if (throwNext.exchange(false)) throw std::runtime_error("no memory");
       std::lock_guard<std::mutex> lk(mu);
       sent.push_back(m.to + (m.attachmentName.empty() ? "" : "+" + m.attachmentName));
     });
@@ -373,6 +376,38 @@ BOOST_FIXTURE_TEST_CASE(APricedFileGoesOnlyToItsOwner, PaidMailFixture) {
     call(launch(*who, path), to);
   }
   BOOST_CHECK_EQUAL(mails(), "a@example.com+book.pdf c@example.com+leaflet.txt d@example.com+book.pdf");
+}
+// A frame whose handler throws is lost alone. The server reads the next ones of the
+// program, and of all programs on its worker.
+BOOST_AUTO_TEST_CASE(AThrowLosesOnlyItsFrame) {
+  ProgramMailFixture fx(1'000'000);
+  const std::string home = "/h/" + fx.user.getPublicKeyHexStr() + "/";
+  fx.upload(fx.user, home + "poster.lua", ProgramMailFixture::poster());
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("localhost", fx.port, fx.user));
+  CesComputeClient::ServiceCreateParams p;
+  p.path = home + "poster";
+  p.codePath = home + "poster.lua";
+  p.initialDeposit = 10'000'000'000;
+  p.autoStart = true;
+  CesComputeClient::ServiceCreateResult cr;
+  CES_REQUIRE_OK(cc.serviceCreate(p, cr));
+  BOOST_REQUIRE(fx.server->computeHandler()->testInstanceOnWorker(cr.pid));
+
+  const std::string to = "a@b.org";
+  for (const uint64_t pid : {fx.launch(fx.user, home + "poster.lua"), cr.pid}) {
+    fx.throwNext = true;
+    ces::Bytes reply;
+    auto call = std::async(std::launch::async, [&] {
+      return cc.call(pid, 0, ces::Bytes(to.begin(), to.end()), reply);
+    });
+    if (call.wait_for(kTestWaitLimit) != std::future_status::ready) cc.cancel();
+    CES_CHECK_OK(call.get());
+    BOOST_CHECK_EQUAL(std::string(reply.begin(), reply.end()), "sent");
+    BOOST_CHECK(!fx.throwNext);
+  }
+  BOOST_CHECK_EQUAL(fx.mails(), "");
+  cc.disconnect();
 }
 // A program owns the files that it makes with its own key.
 BOOST_FIXTURE_TEST_CASE(AProgramMailsItsOwnPricedFile, PaidMailFixture) {
