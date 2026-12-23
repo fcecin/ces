@@ -4875,8 +4875,8 @@ void scheduleNextIdleCheck(ComputeHandler& H) {
   ComputeHandler* Hp = &H;
   H.idleTimer_->async_wait([Hp](const boost::system::error_code& ec) {
     if (ec) return;
+    scheduleNextIdleCheck(*Hp);   // first, so that a throw ends this check only
     idleCheckTick(*Hp);
-    scheduleNextIdleCheck(*Hp);
   });
 }
 
@@ -5001,8 +5001,8 @@ void scheduleNextTick(ComputeHandler& H) {
   ComputeHandler* Hp = &H;
   H.tickTimer_->async_wait([Hp](const boost::system::error_code& ec) {
     if (ec) return;
+    scheduleNextTick(*Hp);   // first, so that a throw ends this tick only
     supervisorTick(*Hp);
-    scheduleNextTick(*Hp);
   });
 }
 

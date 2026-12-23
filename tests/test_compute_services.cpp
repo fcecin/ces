@@ -3106,6 +3106,44 @@ ces.run()
   }
 }
 
+// The programs pay at each tick, also after a tick that threw. Here the end of a
+// program that cannot pay throws.
+struct FastTickFixture : ServiceFixture {
+  FastTickFixture() : ServiceFixture([](CesConfig& c) {
+    c.computeTickIntervalMs = 5;
+    c.feeComputeSlotSec = static_cast<int64_t>(kSlotFee);
+  }) {}
+};
+
+BOOST_FIXTURE_TEST_CASE(ATickThatThrowsDoesNotEndTheBilling, FastTickFixture) {
+  uploadFile(alice, "/p/on.lua", "ces.run()\n");
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", rpcPort, alice));
+  CesComputeClient::ServiceCreateResult poor, rich;
+  for (auto [name, cr] : {std::pair{"poor@alice", &poor}, std::pair{"rich@alice", &rich}}) {
+    CesComputeClient::ServiceCreateParams p;
+    p.path = name;
+    p.codePath = "/p/on.lua";
+    p.initialDeposit = 5'000'000'000;
+    p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::Manual);
+    p.autoStart = true;
+    CES_REQUIRE_OK(cc.serviceCreate(p, *cr));
+  }
+  auto* compute = server->computeHandler();
+  runSync(server->_rpcTaskIOExecutor(), [&] {
+    auto& call = compute->pendingL2_[~0ull];
+    call.pid = poor.pid;
+    call.deadline = std::chrono::steady_clock::time_point::max();
+    call.report = [](auto&&...) { throw std::runtime_error("no memory"); };
+  });
+  lowerWallet(poor.programPubkey, reserve());
+  BOOST_CHECK(waitInstanceGone(*server, poor.pid));
+  runSync(server->_rpcTaskIOExecutor(), [&] { compute->pendingL2_.erase(~0ull); });
+  const uint64_t then = wallet(rich.programPubkey);
+  BOOST_CHECK(waitUntil([&] { return wallet(rich.programPubkey) < then; }));
+  cc.disconnect();
+}
+
 // The operator hides the code of a running service. The Activation ends, also
 // after an update that gave the service other code and did not restart it. The
 // service stays.
