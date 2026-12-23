@@ -1017,7 +1017,9 @@ int ceshRun(int argc, char* argv[]) {
   uint64_t dial_timeout_arg = 10000;
   cmd_dial->add_option("--line", dial_line_arg,
                        "Send this one line, print the program's one reply line, and end "
-                       "(no stdin, no stdout stream). For scripts and cesh chat.");
+                       "(no stdin, no stdout stream). For scripts and cesh chat. The reply is "
+                       "the first line after the program's `hello`, so a line that the program "
+                       "writes in on_open is taken as the reply.");
   cmd_dial->add_option("--timeout", dial_timeout_arg,
                        "With --line: how long to wait for the reply, in ms (default 10000)");
   bool dial_extsign_arg = false;

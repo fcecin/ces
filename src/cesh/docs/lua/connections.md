@@ -23,6 +23,9 @@ ces.run()
   open stay.
 - `t.hello` is the first text that each connection gets. Keep it small
   (less than 1 KB), and write a bigger first screen in `on_open`.
+- A script talks to a program with `cesh dial <pid> --line <text>`. It
+  sends one line, and prints the first line that comes after `hello`. So a
+  program for scripts greets in `hello`, and writes nothing in `on_open`.
 - `on_open(conn)` runs for a new connection. `on_data(conn, data)` gets the
   bytes that the other side sends. `on_close(conn)` runs one time when the
   connection ends, also after `conn:close()`. Each callback runs as a task,
