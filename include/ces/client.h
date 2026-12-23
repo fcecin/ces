@@ -289,6 +289,7 @@ public:
 
   // Info obtained from the MINX handshake (available after connect)
   uint8_t getMinDifficulty() const { return serverMinDiff_; }
+  // The MINUTES until the server takes proofs of work (0 = now, 255 = or more).
   uint8_t getMinSecsPoW() const { return serverMinSecsPoW_; }
   // For how many more minutes the server drops each proof of work (its pow_delay,
   // after a start). 0 = it takes them, 255 = 255 or more. Through a TCP proxy it is

@@ -174,7 +174,7 @@ std::string pingJson(const CesClient& cc) {
   o += ",\"serverPublicKey\":\"" + minx::hashToString(cc.getServerKey()) + "\"";
   o += ",\"serverId\":\"" + hashPrefixToString(cc.getServerId()) + "\"";
   o += ",\"minDifficulty\":" + std::to_string(cc.getMinDifficulty());
-  o += ",\"minSecsPoW\":" + std::to_string(cc.getMinSecsPoW());
+  o += ",\"minSecsPoW\":" + std::to_string(cc.getMinSecsPoW() * 60);   // from minutes
   o += ",\"pendingPoWs\":" + std::to_string(cc.getPendingPoWs());
   o += ",\"tps\":" + std::to_string(cc.getTps());
   o += ",\"rpcPort\":" + std::to_string(cc.getServerRpcPort());

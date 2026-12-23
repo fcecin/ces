@@ -1733,7 +1733,7 @@ protected:
 
       // Handshake info (free, from MINX layer)
       uint8_t diff = client.getMinDifficulty();
-      uint8_t minSecs = client.getMinSecsPoW();
+      uint8_t minutes = client.getMinSecsPoW();   // until it takes proofs of work
       uint16_t pending = client.getPendingPoWs();
       uint16_t tps = client.getTps();
 
@@ -1741,8 +1741,8 @@ protected:
       client.stop();
 
       QString transport = probe.isTcp ? "TCP" : "UDP";
-      QString status = QString("Online (%1) | diff %2, %3 tps, %4 pending, %5s min")
-        .arg(transport).arg(diff).arg(tps).arg(pending).arg(minSecs);
+      QString status = QString("Online (%1) | diff %2, %3 tps, %4 pending, %5 min to mine")
+        .arg(transport).arg(diff).arg(tps).arg(pending).arg(minutes);
 
       emit pingResult(index_, generation_, status);
     } catch (std::exception& e) {

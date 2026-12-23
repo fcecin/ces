@@ -1497,7 +1497,7 @@ int ceshRun(int argc, char* argv[]) {
                   << "min_difficulty="
                   << static_cast<unsigned>(cc.getMinDifficulty()) << "\n"
                   << "min_secs_pow="
-                  << static_cast<unsigned>(cc.getMinSecsPoW()) << "\n"
+                  << cc.getMinSecsPoW() * 60 << "\n"   // from minutes
                   << "pending_pows=" << cc.getPendingPoWs() << "\n"
                   << "tps=" << cc.getTps() << "\n"
                   << "rpc_port=" << cc.getServerRpcPort() << "\n"

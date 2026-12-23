@@ -399,6 +399,28 @@ BOOST_AUTO_TEST_CASE(PingSucceeds) {
   assertContains(r.out, "rpc_port=0");
 }
 
+// The wait until the server takes proofs of work is in seconds, as the name says.
+BOOST_AUTO_TEST_CASE(PingGivesTheWaitForWorkInSeconds) {
+  const fs::path where = makeUniqueTempDir("cesh_powdelay");
+  minx::Hash priv;
+  priv.fill(0xD2);
+  CesConfig cfg = makeTestConfig(where, priv, std::numeric_limits<uint64_t>::max());
+  cfg.powDelaySecs = 600;
+  auto late = std::make_unique<CesServer>(cfg);
+  const std::string ping = ceshBin + " -l fatal --server localhost:" + std::to_string(late->start(0));
+  // The server rounds down to minutes, so a slow start gives 9 of them.
+  const auto has = [](const std::string& out, const std::string& name) {
+    return out.find(name + "540") != std::string::npos || out.find(name + "600") != std::string::npos;
+  };
+  const std::string text = run(inTempDir(ping + " ping")).out, json = run(inTempDir(ping + " -q ping")).out;
+  BOOST_CHECK_MESSAGE(has(text, "min_secs_pow="), text);
+  BOOST_CHECK_MESSAGE(has(json, "\"minSecsPoW\":"), json);
+  late->stop();
+  late.reset();
+  boost::system::error_code ec;
+  fs::remove_all(where, ec);
+}
+
 // A --server on the command line has priority over $CESH_SERVER: the flag
 // is the choice of this one command.
 BOOST_AUTO_TEST_CASE(ServerFlagBeatsTheEnvironment) {
