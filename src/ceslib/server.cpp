@@ -1582,12 +1582,16 @@ uint16_t CesServer::start(uint16_t serverPort) {
   LOGDEBUG << "server opening socket" << VAR(serverPort);
   receiving_ = true;
   running_ = true;
+  // The rpc port opens at the end, after the store read all its files. INFO tells
+  // it from the first packet on, because 0 means that this server has no files.
+  rpcBoundPort_ = cfg_.rpcPort;
   uint16_t boundPort = minx_->openSocket(boost::asio::ip::address_v6::any(),
                                          serverPort, netIO_, taskIO_);
   if (boundPort == 0) {
     LOGDEBUG << "server failed to open socket";
     receiving_ = false;
     running_ = false;
+    rpcBoundPort_ = 0;
     return 0;
   }
   boundPort_ = boundPort;

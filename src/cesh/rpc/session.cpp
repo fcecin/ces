@@ -277,7 +277,7 @@ uint8_t Session::open(std::unique_ptr<CesPlexClient>& plex, Clock::time_point us
   bool refreshedMain = false;
   if (port == 0 || serverKey.empty()) {
     if (port == 0) port = main().getServerRpcPort();
-    // A server that was starting at the last handshake can have one now.
+    // The server can have restarted with one since the last handshake.
     if (port == 0) {
       port = handshake().getServerRpcPort();
       refreshedMain = true;

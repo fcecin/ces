@@ -472,7 +472,7 @@ cesh is the `ceshcore` library plus a one-line `main` (`src/cesh/cesh_main.cpp`)
 
 `cesh bootstrap` makes a new terminal ready (`bootstrap_command.cpp`). It keeps the wallet that cesh loads, or makes `~/.cesh/CESH_WALLET` with one key on a yes. It connects to `ces.pubcom.org:53830` (only bootstrap knows that server; a `--server` on the command line picks another), shows the signer's balance, and mines at the server's minimum difficulty with live progress until Ctrl+C. Then it `exec`s `$SHELL` with `CESH_SERVER` set, since a program cannot set its parent shell's environment. With no terminal it prints `export CESH_SERVER=...` instead. cesh has no config file: the server comes from `--server`, `$CESH_SERVER` or the default. The hidden `--solutions N` stops the loop (tests). Tests: `CeshBootstrapTests`.
 
-The L2 commands (`file`, `compute`, `think`, `mail`) use the rpc port that the server announces in the handshake when there is no `--rpc-port` (`CeshAnnouncedRpcPortTests`). `dial` uses it too.
+The L2 commands (`file`, `compute`, `think`, `mail`) use the rpc port that the server announces in the handshake when there is no `--rpc-port` (`CeshAnnouncedRpcPortTests`). `dial` uses it too. A server announces it from its first packet on, also while it still reads its files and the port is not open yet (`GetInfoTests/AStartingServerTellsItsRpcPort`).
 
 `setSecurePermission` (`util/fileperm.h`) gives a file 0600 and a directory 0700 (a directory with no execute bit cannot be entered; `FilePermTests`).
 

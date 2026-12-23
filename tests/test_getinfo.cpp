@@ -9,7 +9,11 @@
 #include "test_common.h"
 #include "test_compute_wait.h"
 
+#include <fcntl.h>
+#include <sys/stat.h>
+
 #include <chrono>
+#include <future>
 #include <limits>
 
 // MinxInfo carrying a server key, with >= 7 bytes of data so incomingInfo
@@ -87,6 +91,47 @@ BOOST_AUTO_TEST_CASE(RpcPortZeroWhenDisabled) {
   client.stop();
   server->stop();
   server.reset();
+  boost::system::error_code ec;
+  fs::remove_all(dir, ec);
+}
+
+// A server that still reads its files tells its rpc port already, so nobody takes it
+// for a server with no files and no programs.
+BOOST_AUTO_TEST_CASE(AStartingServerTellsItsRpcPort) {
+  blog::init();
+  blog::set_level(blog::info);
+
+  fs::path dir = makeUniqueTempDir("ces_getinfo_start");
+  minx::Hash priv; priv.fill(0xD4);
+  CesConfig cfg = makeTestConfig(
+    dir, priv, std::numeric_limits<uint64_t>::max());
+  cfg.rpcPort = findFreeUdpPortRange(1);
+  cfg.cesFileStoreDir = (dir / "store").string();
+  cfg.cesFileStoreMaxBytes = 1 << 20;
+  cfg.cesplexMounts["/ces/file/1"] = "builtin:file";
+  // The store reads this file first. A pipe with no writer holds the start there.
+  fs::create_directories(dir / "store");
+  const std::string gate = (dir / "store" / ".store.toml").string();
+  BOOST_REQUIRE_EQUAL(::mkfifo(gate.c_str(), 0600), 0);
+
+  CesServer server(cfg);
+  auto started = std::async(std::launch::async, [&] { return server.start(0); });
+  uint16_t told = 0;
+  if (waitUntil([&] { return server._boundPort() != 0; })) {
+    KeyPair kp;
+    CesClient client(testServerEp(server._boundPort()), false);
+    client.setKey(kp);
+    if (client.start(0) && client.connect()) told = client.getServerRpcPort();
+    client.stop();
+  }
+  // The start goes on. O_RDWR does not wait for the other end of the pipe.
+  const int gateFd = ::open(gate.c_str(), O_RDWR | O_CLOEXEC);
+  BOOST_CHECK(started.get() != 0);
+  ::close(gateFd);
+  BOOST_CHECK_EQUAL(told, cfg.rpcPort);
+  BOOST_CHECK_EQUAL(server._rpcBoundPort(), cfg.rpcPort);
+
+  server.stop();
   boost::system::error_code ec;
   fs::remove_all(dir, ec);
 }

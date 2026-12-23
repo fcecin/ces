@@ -62,3 +62,7 @@ is no proof.
 cesh tries `--tries` times (default 3), then prints
 `Connect failed: no reply from <address> (UDP, 3 tries)`. Check the address
 and the port. A server can also be down.
+
+A server that starts opens its rpc port last. With many files that takes some
+seconds. Until then `cesh ping` works, and the commands for the services get no
+answer (`CES_ERROR_UNREACHABLE`). Try again.
