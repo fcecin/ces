@@ -22,7 +22,7 @@ namespace ces {
 
 // ============================================================================
 
-#define CES_FIELD_DECL(type, name) type name;
+#define CES_FIELD_DECL(type, name) type name{};
 #define CES_FIELD_SIZE(type, name) +sizeof(type)
 #define CES_FIELD_PUT(type, name) buf.put(name);
 #define CES_FIELD_GET(type, name) name = buf.get<type>();

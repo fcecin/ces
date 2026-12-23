@@ -463,6 +463,7 @@ uint8_t CesClient::openTransfer(const ces::Hash& dest, uint64_t amount,
   req.reqNonce = reqNonce;
   req.destKey = dest;
   req.amount = amount;
+  req.time = getMicrosSinceEpoch();
 
   const HashPrefix myId = Account::getMapKey(req.originId);
   uint8_t rc = sendSigned(req, openTransferGen_, openTransferResultCode_, [&] {

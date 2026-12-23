@@ -203,6 +203,7 @@ struct CopiedAnswerServer : minx::MinxListener {
   ces::KeyPair kp;
   const Hash another = ces::KeyPair().getPublicKeyAsHash();
   std::atomic<bool> stranger{false};
+  std::atomic<uint64_t> paidAt{0};   // the field `time` of the last CES_OPEN_TRANSFER
   asio::io_context netIO, taskIO;
   asio::executor_work_guard<asio::io_context::executor_type>
     netWork{netIO.get_executor()}, taskWork{taskIO.get_executor()};
@@ -260,7 +261,13 @@ struct CopiedAnswerServer : minx::MinxListener {
       break;
     }
     case CES_TRANSFER:       answer(CesTransfer{}, CesTransferResult{}); break;
-    case CES_OPEN_TRANSFER:  answer(CesOpenTransfer{}, CesOpenTransferResult{}); break;
+    case CES_OPEN_TRANSFER: {
+      CesOpenTransfer req;
+      req.fromBytes(msg.data);
+      paidAt = req.time;
+      answer(req, CesOpenTransferResult{});
+      break;
+    }
     case CES_CREATE_PAYMENT: answer(CesCreatePayment{}, CesCreatePaymentResult{}); break;
     case CES_CROSS_TRANSFER: answer(CesCrossTransfer{}, CesCrossTransferResult{}); break;
     case CES_BULK_TRANSFER:  answer(CesBulkTransfer{}, CesBulkTransferResult{}); break;
@@ -309,6 +316,24 @@ BOOST_AUTO_TEST_CASE(AnAnswerToAnotherKeyIsNoAnswer) {
       CES_CHECK_RC_EQ(op(), CES_ERROR_TIMEOUT);
     }
   }
+  c.stop();
+}
+
+// The wire has no encryption, so a field that nobody writes shows the memory of
+// the program to each party on the path.
+BOOST_AUTO_TEST_CASE(APaymentHasItsTime) {
+  blog::init();
+  blog::set_level(blog::fatal);
+  CopiedAnswerServer server;
+  CesClient c(testServerEp(server.port), /*useDataset=*/false);
+  BOOST_REQUIRE(c.start(0));
+  c.setKey(KeyPair());
+  BOOST_REQUIRE(c.connect());
+  const uint64_t before = getMicrosSinceEpoch();
+  int64_t left = 0;
+  CES_REQUIRE_OK(c.openTransfer(KeyPair().getPublicKeyAsHash(), 5, left));
+  BOOST_TEST(server.paidAt.load() >= before);
+  BOOST_TEST(server.paidAt.load() <= getMicrosSinceEpoch());
   c.stop();
 }
 
