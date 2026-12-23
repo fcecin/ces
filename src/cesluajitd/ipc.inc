@@ -21,6 +21,7 @@ constexpr uint8_t  TAG_DIRECT_CONNS  = 0x23;  // child -> server ([u32 open inbo
 constexpr uint8_t  TAG_DIRECT_OPEN   = 0x24;  // child -> server ([32B key] of a new inbound direct conn)
 constexpr uint8_t  TAG_NET_UNPAID    = 0x25;  // server -> child ([8B payer]: end its inbound direct conns)
 constexpr uint8_t  TAG_ENDED         = 0x26;  // child -> server (the program ended by itself)
+constexpr uint8_t  TAG_SLEEP         = 0x27;  // server -> child (run on_sleep(), then end)
 
 // Extension contract (ces.extension_admin{}). REGISTER/REP/DISABLE_SELF flow child →
 // server; REQ/CONFIG flow server → child. EXT_REQ carries a corr_id the child
@@ -145,6 +146,8 @@ std::deque<Frame> g_peer_q;      // pending PEER_MSG_IN frames (drained by run()
 std::deque<Frame> g_l2call_q;    // pending L2_CALL_IN frames (drained by run())
 std::deque<Frame> g_think_q;     // pending THINK_PIECE frames (drain_think)
 std::deque<Frame> g_ext_q;       // pending EXT_* frames (drained by run())
+bool g_sleep_asked = false;      // a TAG_SLEEP came, and on_sleep() did not start yet
+lua_State* g_sleep_co = nullptr; // the task that runs on_sleep()
 
 // The ces.think calls in flight (api_think.inc). Here so send_api_call can
 // see their ids.
@@ -386,6 +389,7 @@ void route_to_queue(Frame f) {
   else if (f.tag == TAG_L2_CALL_IN) g_l2call_q.push_back(std::move(f));
   else if (f.tag == TAG_L2_CALL_GO) g_l2call_go_q.push_back(std::move(f));
   else if (f.tag == TAG_THINK_PIECE) g_think_q.push_back(std::move(f));
+  else if (f.tag == TAG_SLEEP) g_sleep_asked = true;
   else if (f.tag == TAG_EXT_REQ || f.tag == TAG_EXT_CONFIG ||
            f.tag == TAG_EXT_UI_WATCH) g_ext_q.push_back(std::move(f));
   // Ignore other tags (BOOTSTRAP is only at startup).

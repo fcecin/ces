@@ -159,6 +159,11 @@ public:
   // accepting verbs. Call on shutdown before CesPlex / rpcRudp_ go away.
   void stop();
 
+  // End all services, each one after its on_sleep(), and let nothing start any
+  // more. Returns when they are gone, after 6.5 s at the latest. Call it on
+  // shutdown while taskIO_ and rpcTaskIO_ still run.
+  void endServices();
+
   // Synchronously flush all coalesced lazy sidecar debits while taskIO_ /
   // logicStrand_ and rpcTaskIO_ are still running (called during shutdown).
   void flushPendingDebits();

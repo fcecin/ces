@@ -2814,6 +2814,316 @@ ces.run()
   cc.disconnect();
 }
 
+namespace {
+// The processes that run programs for this test.
+std::vector<pid_t> programProcesses() {
+  std::vector<pid_t> out;
+  for (const auto& entry : fs::directory_iterator("/proc")) {
+    std::ifstream f((entry.path() / "stat").string());
+    pid_t pid = 0, parent = 0;
+    std::string name, state;
+    if (!(f >> pid >> name >> state >> parent)) continue;
+    if (parent == ::getpid() && state != "Z" &&
+        (name == "(cesluajitd)" || name == "(cesluaworkerd)"))
+      out.push_back(pid);
+  }
+  return out;
+}
+}  // namespace
+
+// A service writes what it has in memory in on_sleep(). That runs at each end that the
+// server plans, on both tiers: the sleep, a stop, a new version and a stop of the server.
+BOOST_AUTO_TEST_CASE(OnSleepRunsAtEachPlannedEnd) {
+  uploadFile(alice, "/p/diary.lua", R"lua(
+local note = ces.kv:get("note") or "none"
+function on_l2call(memo)
+  if memo ~= "" then note = memo end
+  return note
+end
+function on_sleep()
+  ces.sleep(1)                        -- it is a task, and can wait
+  ces.kv:put("note", note, 100000)
+end
+ces.run()
+)lua");
+  auto say = [&](CesComputeClient& c, const std::string& name, const std::string& memo) {
+    ces::Bytes rep;
+    CES_CHECK_OK(c.callByName(name, 0, bytesOf(memo), rep));
+    return strOf(rep);
+  };
+  const std::vector<std::string> names{"diary0@alice", "diary1@alice"};   // by tier
+  {
+    CesComputeClient cc;
+    CES_REQUIRE_OK(cc.connect("127.0.0.1", rpcPort, alice));
+    auto pidOf = [&](const std::string& name) {
+      CesComputeClient::ServiceResolveInfo ri;
+      CES_REQUIRE_OK(cc.resolve(name, ri));
+      BOOST_REQUIRE_GT(ri.pid, 0u);
+      return ri.pid;
+    };
+    for (const ServiceTier tier : {ServiceTier::Micro, ServiceTier::Dedicated}) {
+      const std::string name = names[static_cast<size_t>(tier)];
+      BOOST_TEST_CONTEXT(name) {
+        CesComputeClient::ServiceCreateParams p;
+        p.path = name;
+        p.codePath = "/p/diary.lua";
+        p.initialDeposit = 1'000'000'000;
+        p.tier = static_cast<uint8_t>(tier);
+        CesComputeClient::ServiceCreateResult cr;
+        CES_REQUIRE_OK(cc.serviceCreate(p, cr));
+
+        BOOST_CHECK_EQUAL(say(cc, name, "slept"), "slept");
+        uint64_t pid = pidOf(name);
+        server->computeHandler()->testMakeIdle(pid);
+        BOOST_REQUIRE(waitInstanceGone(*server, pid));
+        BOOST_CHECK_EQUAL(say(cc, name, ""), "slept");
+
+        // The answer of a stop comes when the program is gone.
+        say(cc, name, "stopped");
+        pid = pidOf(name);
+        bool wasRunning = false;
+        CES_CHECK_OK(cc.serviceStop(name, wasRunning));
+        BOOST_CHECK(wasRunning);
+        BOOST_CHECK(!runSync(server->_rpcTaskIOExecutor(), [&] {
+          return server->computeHandler()->instanceExists(pid);
+        }));
+        BOOST_CHECK_EQUAL(say(cc, name, ""), "stopped");
+
+        say(cc, name, "upgraded");
+        pid = pidOf(name);
+        CesComputeClient::ServiceUpdateParams up;
+        up.target = name;
+        up.updateCode = true;
+        up.codePath = "/p/diary.lua";
+        up.restart = true;
+        CesComputeClient::ServiceUpdateResult ur;
+        CES_CHECK_OK(cc.serviceUpdate(up, ur));
+        BOOST_CHECK_GT(ur.pid, pid);
+        BOOST_CHECK_EQUAL(say(cc, name, ""), "upgraded");
+      }
+    }
+    for (const auto& name : names) say(cc, name, "restarted");
+    cc.disconnect();
+  }
+  // Ctrl+C and systemd send their signal to the programs too.
+  const auto programs = programProcesses();
+  BOOST_CHECK_GE(programs.size(), 2u);
+  for (const pid_t p : programs) {
+    ::kill(p, SIGINT);
+    ::kill(p, SIGTERM);
+  }
+  restart();
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", rpcPort, alice));
+  for (const auto& name : names)
+    BOOST_CHECK_MESSAGE(say(cc, name, "") == "restarted", name);
+  cc.disconnect();
+}
+
+// The program "Save when the service ends" of `cesh man store` goes on with its count
+// after a stop.
+BOOST_AUTO_TEST_CASE(TheExampleOfTheManualSavesItsCount) {
+  std::ifstream f(std::string(CES_SOURCE_DIR) + "/src/cesh/docs/lua/store.md");
+  const std::string page((std::istreambuf_iterator<char>(f)), {});
+  const std::string open = "```lua\n";
+  const size_t from = page.find(open, page.find("## Save when the service ends"));
+  BOOST_REQUIRE(from != std::string::npos);
+  const size_t text = from + open.size();
+  uploadFile(alice, "/p/visits.lua", page.substr(text, page.find("```", text) - text));
+
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", rpcPort, alice));
+  CesComputeClient::ServiceCreateParams p;
+  p.path = "visits@alice";
+  p.codePath = "/p/visits.lua";
+  p.initialDeposit = 50'000'000;
+  CesComputeClient::ServiceCreateResult cr;
+  CES_REQUIRE_OK(cc.serviceCreate(p, cr));
+  auto visit = [&] {
+    ces::Bytes rep;
+    CES_REQUIRE_OK(cc.callByName(p.path, 0, {}, rep));
+    return strOf(rep);
+  };
+  BOOST_CHECK_EQUAL(visit(), "visit 1");
+  BOOST_CHECK_EQUAL(visit(), "visit 2");
+  stopService(cc, p.path);
+  BOOST_CHECK_EQUAL(visit(), "visit 3");
+  cc.disconnect();
+}
+
+// on_sleep() does not run before the program has loaded its data. It would write over
+// what the program did not read yet.
+BOOST_AUTO_TEST_CASE(OnSleepDoesNotRunInTheMiddleOfALoad) {
+  // A start counts as done after this time, also when the program still loads.
+  runSync(server->_rpcTaskIOExecutor(), [&] {
+    server->computeHandler()->testSetWorkerTimes(std::chrono::milliseconds(500),
+                                                 std::chrono::milliseconds(20));
+  });
+  const std::string gate = "/p/gate";
+  uploadFile(alice, "/p/list.lua", R"lua(
+local list = "empty"
+function on_sleep() ces.kv:put("list", list, 100000) end
+while not ces.file_stat("/p/gate") do end       -- stands for a long load
+list = ces.kv:get("list") or list
+function on_l2call(memo)
+  if memo ~= "" then
+    list = memo
+    ces.kv:put("list", list, 100000)
+  end
+  return list
+end
+ces.run()
+)lua");
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", rpcPort, alice));
+  for (const ServiceTier tier : {ServiceTier::Micro, ServiceTier::Dedicated}) {
+    BOOST_TEST_CONTEXT("tier " << int(tier)) {
+      uploadFile(alice, gate, "x");
+      CesComputeClient::ServiceCreateParams p;
+      p.path = "list" + std::to_string(int(tier)) + "@alice";
+      p.codePath = "/p/list.lua";
+      p.initialDeposit = 1'000'000'000;
+      p.tier = static_cast<uint8_t>(tier);
+      CesComputeClient::ServiceCreateResult cr;
+      CES_REQUIRE_OK(cc.serviceCreate(p, cr));
+      ces::Bytes rep;
+      CES_REQUIRE_OK(cc.callByName(p.path, 0, bytesOf("kept"), rep));
+      stopService(cc, p.path);
+
+      CesFileClient fc;
+      CES_REQUIRE_OK(fc.connect("127.0.0.1", rpcPort, alice));
+      uint64_t refunded = 0;
+      CES_REQUIRE_OK(fc.deleteFile(gate, refunded));
+      uint64_t pid = 0, at = 0;
+      CES_REQUIRE_OK(cc.serviceStart(p.path, pid, at));   // it loads until the gate is there
+      server->computeHandler()->testMakeIdle(pid);
+      uploadFile(alice, gate, "x");
+      BOOST_REQUIRE(waitInstanceGone(*server, pid));
+      CES_REQUIRE_OK(cc.callByName(p.path, 0, {}, rep));
+      BOOST_CHECK_EQUAL(strOf(rep), "kept");
+
+      CES_REQUIRE_OK(fc.deleteFile(gate, refunded));
+      fc.disconnect();
+    }
+  }
+  cc.disconnect();
+}
+
+// A program with no ces.run() that waits for messages runs its on_sleep() too.
+BOOST_AUTO_TEST_CASE(AProgramThatWaitsForMessagesRunsOnSleep) {
+  uploadFile(alice, "/p/ear.lua",
+             "function on_sleep() ces.kv:put('note', 'x', 100000) end\n"
+             "while ces.client_recv() do end\n");
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", rpcPort, alice));
+  CesFileClient fc;
+  CES_REQUIRE_OK(fc.connect("127.0.0.1", rpcPort, alice));
+  for (const ServiceTier tier : {ServiceTier::Micro, ServiceTier::Dedicated}) {
+    BOOST_TEST_CONTEXT("tier " << int(tier)) {
+      const std::string name = "ear" + std::to_string(int(tier));
+      CesComputeClient::ServiceCreateParams p;
+      p.path = name + "@alice";
+      p.codePath = "/p/ear.lua";
+      p.initialDeposit = 1'000'000'000;
+      p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::Manual);
+      p.tier = static_cast<uint8_t>(tier);
+      p.autoStart = true;
+      CesComputeClient::ServiceCreateResult cr;
+      CES_REQUIRE_OK(cc.serviceCreate(p, cr));
+      stopService(cc, p.path);
+      uint64_t cell = 0;   // this fails when the key is not there
+      CES_CHECK_OK(fc.kvDeposit(home(alice) + name, bytesOf("note"), 1, cell));
+    }
+  }
+  fc.disconnect();
+  cc.disconnect();
+}
+
+// While a service runs its on_sleep(), a start waits for the end. A stop that comes after
+// that start wins, and the service stays off.
+BOOST_AUTO_TEST_CASE(AStopWinsOverAStartThatWaits) {
+  const std::string gate = "/p/gate";
+  uploadFile(alice, "/p/slowsave.lua",
+             "function on_sleep() while not ces.file_stat('" + gate + "') do end end\n"
+             "ces.run()\n");
+  CesComputeClient a, b, c, d;
+  for (auto* k : {&a, &b, &c, &d}) CES_REQUIRE_OK(k->connect("127.0.0.1", rpcPort, alice));
+  CesComputeClient::ServiceCreateParams p;
+  p.path = "save@alice";
+  p.codePath = "/p/slowsave.lua";
+  p.initialDeposit = 1'000'000'000;
+  p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::Manual);
+  p.autoStart = true;
+  CesComputeClient::ServiceCreateResult cr;
+  CES_REQUIRE_OK(d.serviceCreate(p, cr));
+
+  bool first = false, second = false;
+  auto stop1 = std::async(std::launch::async, [&] { return a.serviceStop(p.path, first); });
+  CesComputeClient::ServiceResolveInfo ri;
+  BOOST_CHECK(waitUntil([&] { return d.resolve(p.path, ri) == CES_OK && ri.pid == 0; }));
+  uint64_t pid = 0, at = 0;
+  auto start = std::async(std::launch::async, [&] { return b.serviceStart(p.path, pid, at); });
+  BOOST_CHECK(waitUntil([&] { return server->computeHandler()->testWaitingStarts() == 1; }));
+  auto stop2 = std::async(std::launch::async, [&] { return c.serviceStop(p.path, second); });
+  CES_CHECK_RC_EQ(start.get(), CES_ERROR_COMPUTE_SERVICE_OFFLINE);
+  uploadFile(alice, gate, "x");
+  CES_CHECK_OK(stop1.get());
+  CES_CHECK_OK(stop2.get());
+  BOOST_CHECK(first && second);
+  CES_REQUIRE_OK(d.resolve(p.path, ri));
+  BOOST_CHECK_EQUAL(ri.state, static_cast<uint8_t>(ServiceRunState::Offline));
+  BOOST_CHECK_EQUAL(ri.pid, 0u);
+  for (auto* k : {&a, &b, &c, &d}) k->disconnect();
+}
+
+// A paid call that did not start when the service ends does not start any more, because
+// on_sleep() would not save what it does. The caller gets the credits back.
+BOOST_AUTO_TEST_CASE(ACallThatDidNotStartIsNotPaid) {
+  const std::string gate = "/p/gate";
+  uploadFile(alice, "/p/shop.lua",
+             "local sold = 0\n"
+             "function on_l2call() sold = sold + 1 return 'sold ' .. sold end\n"
+             "function on_sleep() ces.kv:put('sold', tostring(sold), 100000) end\n"
+             "while not ces.file_stat('" + gate + "') do end\n"   // the call waits here
+             "ces.run()\n");
+  CesComputeClient cc, look, buyer;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", rpcPort, alice));
+  CES_REQUIRE_OK(look.connect("127.0.0.1", rpcPort, alice));
+  CES_REQUIRE_OK(buyer.connect("127.0.0.1", rpcPort, visitor));
+  CesComputeClient::ServiceCreateParams p;
+  p.path = "shop@alice";
+  p.codePath = "/p/shop.lua";
+  p.initialDeposit = 1'000'000'000;
+  p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::Manual);
+  p.tier = static_cast<uint8_t>(ServiceTier::Dedicated);
+  p.autoStart = true;
+  CesComputeClient::ServiceCreateResult cr;
+  CES_REQUIRE_OK(cc.serviceCreate(p, cr));
+
+  constexpr uint64_t kPrice = 10'000'000'000;
+  auto credits = [&] {
+    return server->_l2ProgramAccountBalanceSync(visitor.getPublicKeyAsHash());
+  };
+  const int64_t before = credits();
+  ces::Bytes rep;
+  auto call = std::async(std::launch::async, [&] {
+    return buyer.callByName(p.path, kPrice, {}, rep);
+  });
+  BOOST_CHECK(waitUntil([&] { return server->computeHandler()->testOpenCalls() == 1; }));
+  bool wasRunning = false;
+  auto stop = std::async(std::launch::async, [&] {
+    return cc.serviceStop(p.path, wasRunning);
+  });
+  CesComputeClient::ServiceResolveInfo ri;
+  BOOST_CHECK(waitUntil([&] { return look.resolve(p.path, ri) == CES_OK && ri.pid == 0; }));
+  uploadFile(alice, gate, "x");
+  CES_CHECK_RC_EQ(call.get(), CES_ERROR_TIMEOUT);
+  CES_CHECK_OK(stop.get());
+  BOOST_CHECK(wasRunning);
+  BOOST_CHECK_GT(credits(), before - static_cast<int64_t>(kPrice));
+  for (auto* k : {&cc, &look, &buyer}) k->disconnect();
+}
+
 // The program "High scores" of `cesh man store` works after a day with no score,
 // when the server has deleted its empty store.
 BOOST_AUTO_TEST_CASE(TheScoresOfTheManualComeBackAfterAnEmptyDay) {

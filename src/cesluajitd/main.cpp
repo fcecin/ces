@@ -32,6 +32,7 @@
 //   0x01  H→C  Deliver      body = [8B sender_pfx][payload bytes]
 //   0x02  C→H  API call     body = [u16 BE method_id][args...]
 //   0x03  H→C  API reply    body = [u8 status][status-specific]
+//   0x27  H→C  Sleep        no body: run on_sleep(), then end
 //
 // Method IDs (C→H):
 //   0x0001  CLIENT_SEND    args = [8B target_pfx][u16 BE len][bytes]
@@ -180,6 +181,10 @@ int main(int argc, char** argv) {
                  argc > 0 ? argv[0] : "cesluajitd");
     return 2;
   }
+  // Ctrl+C and systemd signal the whole group of processes. The server ends its
+  // programs itself.
+  ::signal(SIGINT, SIG_IGN);
+  ::signal(SIGTERM, SIG_IGN);
   const char* sock_path = argv[1];
   const char* drop_user = argc >= 3 ? argv[2] : "";
   // argv[3]: address-space ceiling in bytes (RLIMIT_AS), from the

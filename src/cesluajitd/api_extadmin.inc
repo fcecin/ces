@@ -325,6 +325,10 @@ bool dispatch_ext_frame(lua_State* L, Frame f) {
 static void resume_coro(lua_State* mainL, lua_State* co, int nargs) {
   int r = lua_resume(co, nargs);
   if (r == LUA_YIELD) return;                  // parked again; nothing to do
+  if (co == g_sleep_co) {                      // on_sleep() is done, so the program ends
+    if (r != 0) host_log(3, "on_sleep error: " + lua_err_str(co));
+    end_process(1);
+  }
   if (r != 0) {
     std::string err = lua_err_str(co);
     bool handler = g_error_co.count(co) > 0;
@@ -547,6 +551,18 @@ static void drain_peer(lua_State* mainL) {
   }
 }
 
+// The server ends this program. Its on_sleep() runs first, as a task, and can save
+// what is only in memory. resume_coro ends the process after it.
+static void start_on_sleep(lua_State* mainL) {
+  g_sleep_asked = false;
+  lua_getglobal(mainL, "on_sleep");
+  if (!lua_isfunction(mainL, -1)) end_process(1);
+  g_sleep_co = lua_newthread(mainL);                             // mainL: [fn, co]
+  g_coro_refs[g_sleep_co] = luaL_ref(mainL, LUA_REGISTRYINDEX);  // mainL: [fn]
+  lua_xmove(mainL, g_sleep_co, 1);                               // co: [fn]
+  resume_coro(mainL, g_sleep_co, 0);
+}
+
 // Resume every ready coroutine (spawn starts, sleep wakeups). Spawns made while
 // draining are picked up in the same pass, so a burst of spawns all start before
 // the loop blocks again.
@@ -652,6 +668,7 @@ static void end_ipc(bool clean) {
   while (::read(g_sock_fd, buf, sizeof buf) > 0) {}
 }
 
+// `code` 0 says that the program ended by itself, so its connections end as a clean end.
 [[noreturn]] static void end_process(int code) {
   luarpc_end(code == 0);
   end_ipc(code == 0);
@@ -744,6 +761,7 @@ int lua_ces_run(lua_State* L) {
     drain_peer(L);
     drain_l2call(L);
     drain_ready(L);
+    if (g_sleep_asked) start_on_sleep(L);   // after the events that came before it
     // Watched panel: render-and-push if the frame changed (500ms budget inside).
     mene_ui_tick(L, g_ext_panel_ref);
 
@@ -767,7 +785,8 @@ int lua_ces_run(lua_State* L) {
                        !g_conn_q.empty() || !g_ext_q.empty() ||
                        !g_think_q.empty() ||
                        gossip_ready() || !g_peer_q.empty() ||
-                       !g_l2call_q.empty() || !g_l2call_go_q.empty();
+                       !g_l2call_q.empty() || !g_l2call_go_q.empty() ||
+                       g_sleep_asked;
     int pollMs = workPending ? 0 : next_timer_timeout_ms();
     const int reopenMs = luarpc_reopen_ms();
     if (reopenMs >= 0 && (pollMs < 0 || pollMs > reopenMs)) pollMs = reopenMs;

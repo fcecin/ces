@@ -96,6 +96,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -163,6 +164,11 @@ constexpr uint16_t kAppPayloadMax = 1024;
 // t=0 as usual.
 constexpr uint64_t kUpfrontSeconds = 15 * 60;
 
+// The server kills a service that did not end this long after it was asked to
+// (endService). Some more than kGracefulSleepUs of cesluaworkerd, which ends its
+// isolate first.
+constexpr std::chrono::milliseconds kServiceEndLimit{5500};
+
 // IPC tags (mirror cesluajitd/main.cpp).
 constexpr uint8_t kIpcTagBootstrap = 0x00;
 constexpr uint8_t kIpcTagDeliver   = 0x01;
@@ -184,6 +190,7 @@ constexpr uint8_t kIpcTagDirectConns  = 0x23;  // child -> server ([u32 open dia
 constexpr uint8_t kIpcTagDirectOpen   = 0x24;  // child -> server ([32B key] of a new dial into the program)
 constexpr uint8_t kIpcTagNetUnpaid    = 0x25;  // server -> child ([8B payer]: end its dials)
 constexpr uint8_t kIpcTagEnded        = 0x26;  // child -> server (the program ended by itself)
+constexpr uint8_t kIpcTagSleep        = 0x27;  // server -> child (run on_sleep(), then end)
 
 // Extension contract (must match cesluajitd TAG_EXT_*).
 constexpr uint8_t kIpcTagExtRegister    = 0x0d;  // child → server
@@ -517,9 +524,11 @@ struct Instance : std::enable_shared_from_this<Instance> {
   // The heap ceiling that its isolate got at the start (memMax can change).
   uint64_t heapMax = 0;
   bool workerAlreadyExited = false;
+  // The server ends it on purpose (endService). It gets no new work.
   bool hibernating = false;
   bool hibernateAllowRewake = false;
   std::shared_ptr<boost::asio::steady_timer> hibernateTimer;
+  std::vector<std::function<void()>> onEnd;   // run when it is gone
   uint32_t activeConnCount = 0;  // mirrored by activeConns.size()
   std::set<uint64_t> activeConns;
   uint32_t directConns = 0;  // the open dials into the instance's own port
@@ -1040,6 +1049,14 @@ void accrueUntilNow(ComputeHandler& H, Instance& inst) {
   accrueFees(*H.server_, inst, now);
 }
 
+// Answer the calls and the starts that wait until the Activation of `path` ends.
+void refuseWaitingStarts(ComputeHandler& H, const std::string& path) {
+  auto waiting = H.pendingWakes_.extract(path);
+  if (waiting.empty()) return;
+  for (const auto& cb : waiting.mapped())
+    if (cb) cb(CES_ERROR_COMPUTE_SERVICE_OFFLINE, 0);
+}
+
 void killByPid(ComputeHandler& H, uint64_t pid) {
   auto it = H.instances_.find(pid);
   if (it == H.instances_.end()) return;
@@ -1150,28 +1167,26 @@ void killByPid(ComputeHandler& H, uint64_t pid) {
   if (!H.stopped_.load() && inst->sourceName.rfind("/s/", 0) == 0)
     regenerateInstanceCatalog(H);
 
-  // Unified deferred wake drainage for hibernating services (F17):
-  // whenever the last Activation for a hibernating service exits — whether
-  // naturally (on_sleep / timer) or via SERVICE_STOP / update / worker death —
-  // never leave pendingWakes_[srcPath] stranded.
+  const auto ended = std::move(inst->onEnd);
+  if (!H.stopped_.load())
+    for (const auto& then : ended) then();
+
+  // A call or a start that came while this Activation ended waits in pendingWakes_.
+  // It starts the service again, or gets an error when the Activation was killed.
   if (inst->hibernating && !H.stopped_.load() && !H.byName_.count(inst->sourceName)) {
-    auto wit = H.pendingWakes_.find(inst->sourceName);
-    if (wit != H.pendingWakes_.end()) {
+    if (!inst->hibernateAllowRewake) {
+      refuseWaitingStarts(H, inst->sourceName);
+    } else if (auto wit = H.pendingWakes_.find(inst->sourceName);
+               wit != H.pendingWakes_.end()) {
       auto cbs = std::move(wit->second);
       H.pendingWakes_.erase(wit);
-      if (inst->hibernateAllowRewake) {
-        H.ensureServiceRunning(
-            inst->sourceName, /*autoWake=*/false,
-            [cbs = std::move(cbs)](uint8_t rc, uint64_t newPid) {
-              for (const auto& cb : cbs) {
-                if (cb) cb(rc, newPid);
-              }
-            });
-      } else {
-        for (const auto& cb : cbs) {
-          if (cb) cb(CES_ERROR_COMPUTE_SERVICE_OFFLINE, 0);
-        }
-      }
+      H.ensureServiceRunning(
+          inst->sourceName, /*autoWake=*/false,
+          [cbs = std::move(cbs)](uint8_t rc, uint64_t newPid) {
+            for (const auto& cb : cbs) {
+              if (cb) cb(rc, newPid);
+            }
+          });
     }
   }
 }
@@ -1516,6 +1531,7 @@ void startIpcReader(std::shared_ptr<Instance> inst) {
     [inst, sock](const boost::system::error_code& ec, std::size_t) {
       if (ec) {
         // Child closed its end (or the socket was torn down). Reap and clean up.
+        inst->hibernateAllowRewake = true;   // as in workerIsolateEnded
         killByPid(*inst->owner, inst->pid);
         return;
       }
@@ -4815,44 +4831,48 @@ void checkWorkerWatchdog(ComputeHandler& H) {
   }
 }
 
-void hibernateInstance(ComputeHandler& H, std::shared_ptr<Instance> inst) {
-  if (!inst || inst->hibernating) return;
-  uint64_t now = monoMicros();
-  uint64_t pid = inst->pid;
-  // Flush any coalesced pending debit before putting the Activation to sleep.
-  if (!flushInstanceDebit(H, *inst, now)) {
+// End a service on purpose. Its on_sleep() runs first and saves what is only in memory.
+// `then` runs when the Activation is gone.
+void endService(ComputeHandler& H, uint64_t pid, std::function<void()> then = {}) {
+  auto it = H.instances_.find(pid);
+  if (it == H.instances_.end()) {
+    if (then) then();
+    return;
+  }
+  auto inst = it->second;
+  if (then) inst->onEnd.push_back(std::move(then));
+  if (inst->hibernating) return;   // it ends already
+  // A program that still starts has nothing to save. One that cannot pay its bill gets
+  // no more time.
+  const bool atOnce = H.pendingWakes_.count(inst->sourceName) > 0 ||
+                      !flushInstanceDebit(H, *inst, monoMicros());
+  inst->hibernating = true;   // after the bill, which can throw
+  if (atOnce) {
     killByPid(H, pid);
     return;
   }
-  if (inst->worker && !inst->worker->dead && inst->worker->connected) {
-    inst->hibernating = true;
+  if (inst->worker) {
     ces::Bytes kb;
     ces::Buffer::put<uint64_t>(kb, pid);
     kb.push_back(1);  // graceful=1 -> invoke optional Lua on_sleep()
     enqueueWorkerFrame(
         inst->worker,
         makeWorkerFrame(0, kWorkerTagKill, 0, kb.data(), kb.size()));
-    auto io = H.server_ ? H.server_->_rpcTaskIOExecutor()
-                        : boost::asio::any_io_executor();
-    if (io) {
-      inst->hibernateTimer = std::make_shared<boost::asio::steady_timer>(io);
-      // Some more than kGracefulSleepUs of the worker, which ends it first.
-      inst->hibernateTimer->expires_after(std::chrono::milliseconds(5500));
-      ComputeHandler* Hp = &H;
-      inst->hibernateTimer->async_wait(
-          [Hp, pid](const boost::system::error_code& ec) {
-            if (ec || Hp->stopped_.load()) return;
-            auto it = Hp->instances_.find(pid);
-            if (it == Hp->instances_.end()) return;
-            it->second->hibernateAllowRewake = true;
-            killByPid(*Hp, pid);
-          });
-    }
-    LOGDEBUG << "hibernating micro service" << VAR(pid) << SVAR(inst->sourceName);
   } else {
-    killByPid(H, pid);
-    LOGDEBUG << "hibernated dedicated service" << VAR(pid) << SVAR(inst->sourceName);
+    enqueueOutbound(inst, makeFrame(kIpcTagSleep, 0, nullptr, 0));
   }
+  inst->hibernateTimer =
+      std::make_shared<boost::asio::steady_timer>(H.server_->_rpcTaskIOExecutor());
+  inst->hibernateTimer->expires_after(kServiceEndLimit);
+  ComputeHandler* Hp = &H;
+  inst->hibernateTimer->async_wait([Hp, pid](const boost::system::error_code& ec) {
+    if (ec || Hp->stopped_.load()) return;
+    auto late = Hp->instances_.find(pid);
+    if (late == Hp->instances_.end()) return;
+    late->second->hibernateAllowRewake = true;
+    killByPid(*Hp, pid);
+  });
+  LOGDEBUG << "service ends" << VAR(pid) << SVAR(inst->sourceName);
 }
 
 // A bill of this size does not wait for the tick. Until it is paid, the owner or the
@@ -4956,9 +4976,7 @@ void idleCheckTick(ComputeHandler& H) {
     }
   }
 
-  for (auto& inst : toHibernate) {
-    if (H.instances_.count(inst->pid)) hibernateInstance(H, inst);
-  }
+  for (auto& inst : toHibernate) endService(H, inst->pid);
 }
 
 void scheduleNextIdleCheck(ComputeHandler& H) {
@@ -5482,8 +5500,8 @@ void dispatchServiceUpdate(std::shared_ptr<ReqCtx> ctx, ces::Bytes pre) {
       livePid = *nit->second.begin();
     }
     if (livePid != 0 && wantRestart) {
-      killByPid(*H, livePid);
-      H->ensureServiceRunning(
+      endService(*H, livePid);
+      H->ensureServiceRunning(   // it waits for that end
           path, /*autoWake=*/false,
           [ctx, H, sendOk](uint8_t src, uint64_t pid) {
             if (src != CES_OK) { sendErrorAndLoop(ctx, src); return; }
@@ -5601,18 +5619,22 @@ void dispatchServiceStop(std::shared_ptr<ReqCtx> ctx, ces::Bytes pre) {
 
   if (chg.duplicate) { sendResponseAndLoop(ctx, CES_OK, ces::Bytes(1, 0)); return; }
   afterPendingStart(*H, resolved.path, [ctx, H, path = resolved.path]() {
-    uint8_t wasRunning = 0;
-    if (auto it = H->byName_.find(path); it != H->byName_.end()) {
-      std::vector<uint64_t> ids(it->second.begin(), it->second.end());
-      wasRunning = ids.empty() ? 0 : 1;
-      for (uint64_t pid : ids) killByPid(*H, pid);
-    }
-    // Also when nothing runs: the start of the server can still have it in line.
-    FileHandler* fh = reqServer(ctx)->fileHandler();
-    if (fh && !fh->setServiceStarted(path, false)) {
-      sendErrorAndLoop(ctx, CES_ERROR_INTERNAL); return;
-    }
-    sendResponseAndLoop(ctx, CES_OK, ces::Bytes(1, wasRunning));
+    auto answer = [ctx, path](uint8_t wasRunning) {
+      // Also when nothing runs: the start of the server can still have it in line.
+      FileHandler* fh = reqServer(ctx)->fileHandler();
+      if (fh && !fh->setServiceStarted(path, false)) {
+        sendErrorAndLoop(ctx, CES_ERROR_INTERNAL); return;
+      }
+      sendResponseAndLoop(ctx, CES_OK, ces::Bytes(1, wasRunning));
+    };
+    const auto it = H->byName_.find(path);
+    if (it == H->byName_.end() || it->second.empty()) { answer(0); return; }
+    const uint64_t pid = *it->second.begin();   // a service has one Activation
+    // When it ends already, a start that waits for that came before this stop.
+    if (auto live = H->instances_.find(pid);
+        live != H->instances_.end() && live->second->hibernating)
+      refuseWaitingStarts(*H, path);
+    endService(*H, pid, [answer] { answer(1); });
   });
 }
 
@@ -6087,6 +6109,25 @@ uint8_t ComputeHandler::start() {
           << SVAR(resolvedWorkerBinary_)
           << SVAR(workDir.string());
   return CES_OK;
+}
+
+void ComputeHandler::endServices() {
+  if (!server_ || stopped_.load()) return;
+  auto ex = server_->_rpcTaskIOExecutor();
+  if (!ex) return;
+  auto gone = std::make_shared<std::promise<void>>();
+  auto allGone = gone->get_future();
+  runSync(ex, [&]() {
+    tickRunning_.store(false);   // nothing starts any more
+    // Each service holds `all` until it is gone.
+    std::shared_ptr<void> all(nullptr, [gone](void*) { gone->set_value(); });
+    std::vector<uint64_t> services;
+    for (const auto& [pid, inst] : instances_)
+      if (inst->isService) services.push_back(pid);
+    for (uint64_t pid : services) endService(*this, pid, [all] {});
+  });
+  // endService bounds each end. This is for a strand that is behind.
+  allGone.wait_for(kServiceEndLimit + std::chrono::seconds(1));
 }
 
 void ComputeHandler::flushPendingDebits() {
@@ -7172,12 +7213,18 @@ uint8_t ComputeHandler::cesplexL2Call(const L2CallRequest& req,
 void ComputeHandler::l2Result(uint64_t pid, uint64_t callId, uint8_t status) {
   auto it = pendingL2_.find(callId);
   // Already settled, or a call of another instance.
-  const bool live = it != pendingL2_.end() && it->second.pid == pid;
+  bool live = it != pendingL2_.end() && it->second.pid == pid;
   if (status == kL2CallAccepted) {
+    const auto inst = instances_.find(pid);
+    // A program that ends starts no call. on_sleep() would not save what the call does.
+    if (live && inst != instances_.end() && inst->second->hibernating) {
+      l2NoAnswer(it);   // a refund
+      live = false;
+    }
     // The program starts the call only if the call did not end meanwhile. An ended
     // call gave its credits back, so it must not run.
     if (live) it->second.delivered = true;   // wait for the reply frame to settle
-    if (auto inst = instances_.find(pid); inst != instances_.end()) {
+    if (inst != instances_.end()) {
       if (live) inst->second->runningCalls.insert(callId);
       ces::Bytes b;
       ces::Buffer::put<uint64_t>(b, callId);

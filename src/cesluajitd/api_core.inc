@@ -737,6 +737,16 @@ int lua_ces_server_verify(lua_State* L) {
   return 1;
 }
 
+// The server ends this program while it waits in ces.client_recv, where no loop can
+// start a task. So on_sleep() runs in place, and its calls block.
+[[noreturn]] static void on_sleep_in_place(lua_State* L) {
+  g_sleep_asked = false;
+  lua_getglobal(L, "on_sleep");
+  if (lua_isfunction(L, -1) && lua_pcall(L, 0, 0, 0) != 0)
+    host_log(3, "on_sleep error: " + lua_err_str(L));
+  end_process(1);
+}
+
 // ces.client_recv([nowait]) → (sender_pfx:string(8), payload:string) | nil
 //
 // Default: BLOCKING. Drains the socket first (so any currently-
@@ -768,6 +778,7 @@ int lua_ces_client_recv(lua_State* L) {
   // dies). Every other frame goes to its queue (a reply, a ces.think
   // piece, a conn event), so nothing is lost while the program waits.
   for (;;) {
+    if (g_sleep_asked) on_sleep_in_place(L);
     Frame f;
     if (!read_frame(f)) return 0; // socket dead
     if (f.tag == TAG_DELIVER) {

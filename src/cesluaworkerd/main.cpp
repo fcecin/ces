@@ -4085,7 +4085,9 @@ void handle_kill(Worker& w, const uint8_t* body, size_t len) {
   if (it == w.isolates.end()) return;
   Isolate* iso = it->second.get();
   if (iso->dead) return;
-  if (!graceful) {
+  // A program that still loads its data has nothing to save, and its on_sleep() would
+  // write over what it did not read yet.
+  if (!graceful || !iso->spawn_ack_sent) {
     mark_dead(iso, EXIT_REASON_KILLED, "killed");
     return;
   }
@@ -4438,6 +4440,10 @@ bool drop_privileges_if_root(const char* user_name) {
 int main(int argc, char** argv) {
   using namespace cesluaworkerd;
   ::signal(SIGPIPE, SIG_IGN);
+  // Ctrl+C and systemd signal the whole group of processes. The server ends its
+  // programs itself.
+  ::signal(SIGINT, SIG_IGN);
+  ::signal(SIGTERM, SIG_IGN);
   if (argc < 2) {
     std::fprintf(stderr,
                  "usage: %s <ipc-socket-path> [drop-to-user] [worker-alloc-max-bytes]"

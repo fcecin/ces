@@ -1927,6 +1927,9 @@ void CesServer::stop(bool flushEvents) {
   // takes their refunds and the rpc port still carries their last replies.
   if (thinkHandler_) thinkHandler_->stop();
   if (auditHandler_) auditHandler_->stop();
+  // The services save what is only in memory (on_sleep), while all threads still
+  // serve them.
+  if (computeHandler_) computeHandler_->endServices();
   // Flush coalesced compute debits while both rpcTaskIO_ and logicStrand_ are
   // still alive so clean shutdown never forgives accrued compute fees.
   if (computeHandler_) computeHandler_->flushPendingDebits();

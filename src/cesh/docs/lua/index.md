@@ -70,7 +70,7 @@ name that lasts (see [Compute](../compute.md)).
 - [Channels](channels.md): `ces.chan`, to pass values between tasks.
 - [Connections](connections.md): people, programs and web pages that dial the program, and dials to other programs.
 - [Files](files.md): `ces.file_*`, files on this server as the owner.
-- [Key-value store](store.md): `ces.store`, keys that pay their own rent.
+- [Key-value store](store.md): `ces.store`, keys that pay their own rent, and `on_sleep`, which saves when a service ends.
 - [Buckets](buckets.md): `ces.bucket_new`, a cache that forgets after a time.
 - [Credits](credits.md): the program's balance, `ces.transfer`, and credit to other servers.
 - [Other servers](servers.md): files, programs and accounts on other servers, as the program's key.

@@ -91,6 +91,42 @@ ces.every(86400000, keep)
   <service>`. After a restart of the server it starts again by itself, and
   pays 15 minutes of its slot again.
 
+## Save when the service ends
+
+A service can keep data in its variables, and write it one time at its end. Before
+the server ends a service, it calls the global function `on_sleep()`.
+
+```lua
+local saved, err = ces.kv:get("visits")
+if err then error("no data " .. err) end   -- do not go on with a wrong number
+local visits = tonumber(saved or "0")
+
+function on_l2call()
+  visits = visits + 1
+  return "visit " .. visits
+end
+
+function on_sleep()
+  -- Each key pays its own rent. Give it 0.01 credit when it is new or has less
+  -- than a week left.
+  local st = ces.kv:stat("visits")
+  local low = not (st and st.exists) or st.ttl_s < 7 * 86400
+  ces.kv:put("visits", tostring(visits), low and 1000000 or 0)
+end
+
+ces.run()
+```
+
+- `on_sleep()` runs before the service sleeps, at `cesh compute service stop`, at
+  `cesh compute service upgrade`, and when the server itself stops.
+- It has 5 seconds. What it did not write by then is lost.
+- It does not run after an error or a crash, when the credits are gone, or at
+  `cesh compute kill` and `cesh compute service destroy`. So write at once what
+  you cannot lose.
+- It runs after `ces.run()` started. A program that still loads its data ends
+  without it.
+- A program that you start with `cesh compute launch` has no `on_sleep()`.
+
 ## High scores
 
 ```lua

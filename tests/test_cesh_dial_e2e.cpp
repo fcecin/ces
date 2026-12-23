@@ -352,7 +352,7 @@ struct DialFixture {
     return instId;
   }
 
-  uint64_t startMicroService(const std::string& path, const std::string& code) {
+  uint64_t startService(const std::string& path, const std::string& code, ServiceTier tier) {
     CesComputeClient cc;
     CES_REQUIRE_OK(cc.connect("localhost", rpcPort, ownerKey));
     CesComputeClient::ServiceCreateParams p;
@@ -360,7 +360,7 @@ struct DialFixture {
     p.codePath = code;
     p.initialDeposit = 100'000'000;
     p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::Manual);
-    p.tier = static_cast<uint8_t>(ServiceTier::Micro);
+    p.tier = static_cast<uint8_t>(tier);
     p.autoStart = true;
     CesComputeClient::ServiceCreateResult made;
     CES_REQUIRE_OK(cc.serviceCreate(p, made));
@@ -533,7 +533,8 @@ BOOST_AUTO_TEST_CASE(AFailedProgramIsNoCleanEnd) {
     for (const bool fails : {false, true}) {
       uint64_t pid = 0;
       if (micro) {
-        pid = startMicroService(home + (fails ? "bad" : "good"), home + "part.lua");
+        pid = startService(home + (fails ? "bad" : "good"), home + "part.lua",
+                           ServiceTier::Micro);
       } else {
         pid = launchScript(home + "part.lua");
       }
@@ -550,6 +551,35 @@ BOOST_AUTO_TEST_CASE(AFailedProgramIsNoCleanEnd) {
                           "micro " << micro << ", fails " << fails << ": exit "
                                    << WEXITSTATUS(status));
     }
+  }
+}
+
+// The owner stops a service while somebody is connected. The program did not end by
+// itself, also when it had time to save its data, so the dial fails.
+BOOST_AUTO_TEST_CASE(AStoppedServiceIsNoCleanEnd) {
+  const std::string home = "/h/" + ownerKey.getPublicKeyHexStr() + "/";
+  uploadScript(home + "saves.lua",
+               "ces.conn.set_listener({ on_data = function(conn) conn:write('here\\n') end })\n"
+               "function on_sleep() end\n"
+               "ces.conn.run()\n");
+  for (const bool micro : {false, true}) {
+    const std::string service = home + (micro ? "micro" : "dedicated");
+    const uint64_t pid = startService(service, home + "saves.lua",
+                                      micro ? ServiceTier::Micro : ServiceTier::Dedicated);
+    BOOST_REQUIRE(ces::waitInstanceListening(*server, pid));
+    DialChild ch = spawnCeshDial(ces::e2e::findCeshBinary(), ownerWalletInline(ownerKey),
+                                 rpcPort, pid, /*verbose=*/false);
+    BOOST_REQUIRE(writeAll(ch.stdinW, "x\n", 2));
+    BOOST_CHECK_EQUAL(readLine(ch.stdoutR, ces::kTestWaitLimit), "here");
+    CesComputeClient cc;
+    CES_REQUIRE_OK(cc.connect("localhost", rpcPort, ownerKey));
+    bool wasRunning = false;
+    CES_CHECK_OK(cc.serviceStop(service, wasRunning));
+    BOOST_CHECK(wasRunning);
+    int status = 0;
+    BOOST_REQUIRE(waitForExit(ch.pid, status, ces::kTestWaitLimit));
+    ch.pid = -1;
+    BOOST_CHECK_MESSAGE(WIFEXITED(status) && WEXITSTATUS(status) == 1, "micro " << micro);
   }
 }
 
