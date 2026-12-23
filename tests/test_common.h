@@ -125,6 +125,18 @@ inline const fs::path& testFilesDir() {
   return dir;
 }
 
+// For tests with a limit on address space, memory or time that a program with the
+// address sanitizer always exceeds.
+inline boost::test_tools::assertion_result noAddressSanitizer(boost::unit_test::test_unit_id) {
+#ifdef __SANITIZE_ADDRESS__
+  boost::test_tools::assertion_result r(false);
+  r.message() << "the address sanitizer needs more than this test allows";
+  return r;
+#else
+  return true;
+#endif
+}
+
 /// Wait until no server has a settlement or a gossip in flight. A server sends its
 /// own copies of a gossip before it answers the sender, and one time only. So a
 /// message that moves ahead of the looks ends after one round for each server.

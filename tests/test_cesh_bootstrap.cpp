@@ -161,7 +161,7 @@ BOOST_AUTO_TEST_CASE(ServerInItsPowDelay_IsNotMined) {
 
 // A machine with no room for the RandomX dataset: bootstrap says what helps, and
 // goes on to its last step.
-BOOST_AUTO_TEST_CASE(NoMemoryForTheEngine_SaysSo) {
+BOOST_AUTO_TEST_CASE(NoMemoryForTheEngine_SaysSo, *boost::unit_test::precondition(noAddressSanitizer)) {
   server->_testClaimPoWEngine();
   auto r = runShell(inTempDir("ulimit -v 2000000; env -u CESH_SERVER CESH_WALLET=" + fundedWalletHex +
                               " timeout -k 3 120 " + ceshBin + " -l fatal --server localhost:" +

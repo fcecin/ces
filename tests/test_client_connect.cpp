@@ -548,7 +548,7 @@ BOOST_AUTO_TEST_CASE(APaymentHasItsTime) {
 }
 
 // A call takes its answer when it comes, and not at the next look 20 ms later.
-BOOST_FIXTURE_TEST_CASE(ACallTakesItsAnswerAtOnce, CesFixture) {
+BOOST_FIXTURE_TEST_CASE(ACallTakesItsAnswerAtOnce, CesFixture, *boost::unit_test::precondition(noAddressSanitizer)) {
   const auto start = std::chrono::steady_clock::now();
   for (int i = 0; i < 100; ++i) {
     int64_t balance = 0;

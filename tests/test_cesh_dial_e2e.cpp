@@ -1069,7 +1069,7 @@ BOOST_AUTO_TEST_CASE(TheEndOfADialFreesItsChannel) {
 
 // A dial is a client with one connection. The web gateway runs one for each open
 // WebSocket, so it must not take the buffers of a server.
-BOOST_AUTO_TEST_CASE(ADialTakesLittleMemory) {
+BOOST_AUTO_TEST_CASE(ADialTakesLittleMemory, *boost::unit_test::precondition(noAddressSanitizer)) {
   const std::string path = "/h/" + ownerKey.getPublicKeyHexStr() + "/echo_rss.lua";
   uploadScript(path,
     "ces.conn.set_listener({\n"

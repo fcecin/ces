@@ -27,9 +27,9 @@ namespace {
 // op (host-endian, LE on supported targets) + code/content as one patch at
 // ALIAS_OFF_OP.
 ces::Bytes opBytes(uint16_t op, const ces::Bytes& rest) {
-  ces::Bytes b(sizeof(op) + rest.size());
+  ces::Bytes b(sizeof(op));
   std::memcpy(b.data(), &op, sizeof(op));
-  std::memcpy(b.data() + sizeof(op), rest.data(), rest.size());
+  b.insert(b.end(), rest.begin(), rest.end());
   return b;
 }
 

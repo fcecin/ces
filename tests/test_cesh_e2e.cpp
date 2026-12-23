@@ -2941,7 +2941,7 @@ BOOST_AUTO_TEST_CASE(TheHelpGivesTheRealUnits) {
 
 // A PoW engine that gets no memory stops the server in the clean way, and the
 // text names the setting that helps.
-BOOST_AUTO_TEST_CASE(AFailedPowEngineIsAnError) {
+BOOST_AUTO_TEST_CASE(AFailedPowEngineIsAnError, *boost::unit_test::precondition(noAddressSanitizer)) {
   fs::path dir = makeUniqueTempDir("ces_pow_nomem");
   { std::ofstream f((dir / "c.toml").string());
     f << "data_dir = \"" << (dir / "data").string() << "\"\n"

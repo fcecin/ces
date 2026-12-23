@@ -666,7 +666,7 @@ BOOST_AUTO_TEST_CASE(GetKeepsLinksPipesAndModes) {
 
 // A put does not load the file into memory: with 2 GB of address space, a file
 // of 3 GB gets as far as the server, which refuses it for its size.
-BOOST_AUTO_TEST_CASE(PutOfAFileLargerThanTheMemory) {
+BOOST_AUTO_TEST_CASE(PutOfAFileLargerThanTheMemory, *boost::unit_test::precondition(noAddressSanitizer)) {
   const fs::path big = tempDir / "big.img";
   { std::ofstream create(big.string()); }
   fs::resize_file(big, 3ull * 1024 * 1024 * 1024);

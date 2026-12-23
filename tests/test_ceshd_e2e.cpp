@@ -329,7 +329,8 @@ boost::test_tools::assertion_result landlockReady(boost::unit_test::test_unit_id
 
 }  // namespace
 
-BOOST_FIXTURE_TEST_SUITE(CeshdE2E, CeshdFixture, *boost::unit_test::precondition(landlockReady))
+BOOST_FIXTURE_TEST_SUITE(CeshdE2E, CeshdFixture, *boost::unit_test::precondition(landlockReady)
+                                                   *boost::unit_test::precondition(noAddressSanitizer))
 
 // A command runs, its output reaches the descriptors of the client, and the
 // reply gives its exit code. Its scratch directory is gone after the reply.
