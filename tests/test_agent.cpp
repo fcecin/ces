@@ -2283,6 +2283,23 @@ BOOST_AUTO_TEST_CASE(AStopBetweenTwoPagesKeepsNoVerdict) {
   fs::remove_all(dir);
 }
 
+// The first bytes of a kv store are a key. They are not a file type.
+BOOST_AUTO_TEST_CASE(AKvStoreIsNotAnExecutable) {
+  using namespace ces::agent;
+  Stage0Filter f;
+  std::string dump = "MZ: ";
+  dump += std::string(80, '\0');
+  dump += "\n";
+  ces::Bytes bytes(dump.begin(), dump.end());
+  auto kv = f.evaluate("/p/game/players", "aa", bytes, bytes.size(),
+                       /*forceTextScan=*/true);
+  BOOST_CHECK_EQUAL(kv.decision, Stage0Result::kEscalate);
+
+  // The same bytes as a file are still a program.
+  auto flat = f.evaluate("/p/game/setup", "aa", bytes, bytes.size());
+  BOOST_CHECK_EQUAL(flat.decision, Stage0Result::kFlag);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 #ifdef CES_AGENT

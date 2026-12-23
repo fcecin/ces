@@ -225,7 +225,8 @@ Stage0Result Stage0Filter::evaluate(const std::string& name,
                                     bool forceTextScan,
                                     uint32_t threshold, bool released) const {
   Stage0Result res;
-  res.fileKind = detectFileKind(name, sample);
+  // The text of a kv store starts with a key, so its first bytes give no type.
+  res.fileKind = forceTextScan ? "kv_store" : detectFileKind(name, sample);
   if (totalSize == 0 || sample.empty()) {
     res.decision = Stage0Result::kClean;
     res.reason = "empty file";
