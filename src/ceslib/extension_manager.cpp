@@ -152,10 +152,17 @@ std::vector<ExtensionItem> extensionList(CesServer* server) {
     byName[n].name = n;
     byName[n].installed = true;
   }
+  // A scan that failed (no free file descriptor, for example) says nothing about
+  // the files, so it makes no orphan.
+  const bool scanned = !ec;
   ComputeHandler* ch = server->computeHandler();
   for (auto& st : ch ? ch->snapshot() : std::vector<ComputeInstanceStat>{}) {
     std::string n = nameFromSource(st.source);
     if (n.empty()) continue;
+    if (!scanned) {
+      byName[n].name = n;
+      byName[n].installed = true;
+    }
     // Invariant: enabled => installed. A running instance whose /s/ source is gone is
     // an ORPHAN (uninstalled out from under it, a crash, a race, or an uncooperative
     // teardown). Never report it as enabled, and force-kill it. killBySource is an

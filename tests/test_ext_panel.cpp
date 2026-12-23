@@ -588,4 +588,31 @@ BOOST_AUTO_TEST_CASE(TheHylenetPanelShowsTheKeyOfTheServer) {
   stopExt(n);
 }
 
+// A list that cannot read /s/ ends no extension: the scan can fail for a moment.
+BOOST_AUTO_TEST_CASE(AFailedScanOfTheZoneEndsNoExtension) {
+  ExtNode n;
+  startPanelNode(n, 8, "paneltest", kPanelExt);
+  std::string frame;
+  BOOST_REQUIRE(waitPanel(n.server.get(), "paneltest", frame));
+  const uint64_t pid = n.server->computeHandler()->snapshot().at(0).pid;
+
+  const fs::path zone = fs::path(n.server->_config().cesFileStoreDir) / "s";
+  const fs::path away = fs::path(n.server->_config().cesFileStoreDir) / "away";
+  boost::system::error_code ec;
+  fs::rename(zone, away, ec);
+  BOOST_REQUIRE(!ec);
+  const auto items = extensionList(n.server.get());
+  // The kill is a task on the rpc thread. This snapshot runs after it.
+  const auto after = n.server->computeHandler()->snapshot();
+  fs::rename(away, zone, ec);
+
+  bool enabled = false;
+  for (const auto& it : items)
+    if (it.name == "paneltest") enabled = it.enabled;
+  BOOST_TEST(enabled);
+  BOOST_REQUIRE_EQUAL(after.size(), 1u);
+  BOOST_TEST(after[0].pid == pid);
+  stopExt(n);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
