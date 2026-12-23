@@ -33,6 +33,7 @@
 #include <array>
 #include <chrono>
 #include <cstring>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -145,6 +146,8 @@ struct L2ComputeFixture {
     cfg.computePortBase = findFreeUdpPortRange(16);
     cfg.computePortCount = 16;
     cfg.feeComputeSlotSec = 1;
+    cfg.feeComputeCpuSec = 0;       // a busy machine takes more CPU time
+    cfg.feeComputeRssByteDay = 0;
     if (idleSecs > 0) cfg.rpcRudpChannelIdleSecs = idleSecs;
     cfg.cesComputeChildBinary = ces::e2e::findBinary("cesluajitd");
     cfg.cesComputeWorkDir = (dir / "cescompute").string();
@@ -157,8 +160,7 @@ struct L2ComputeFixture {
     client = std::make_unique<CesClient>(ep, false);
     client->start(0);
     client->setKey(ownerKey);
-    client->connect();
-    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    BOOST_REQUIRE(client->connect());
   }
   ~L2ComputeFixture() {
     if (client) client->stop();
@@ -254,17 +256,12 @@ BOOST_AUTO_TEST_CASE(Delivered_CreditsProgramAccount) {
   std::string path = "/h/" + myHex() + "/svc.lua";
   auto progPk = deploy(path, "function on_l2call(p, c) end\nces.run()\n");
   uint64_t pid = launch(path);
-  std::this_thread::sleep_for(std::chrono::milliseconds(800));  // child run loop
 
   int64_t before = balanceOf(progPk);
   uint8_t s = runGateway(pid, V);
   BOOST_CHECK_EQUAL(s, CES_OK);   // accepted synchronously => value burned
 
-  bool ok = false;
-  for (int i = 0; i < 100; ++i) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    if (balanceOf(progPk) == before + (int64_t)V) { ok = true; break; }
-  }
+  const bool ok = waitUntil([&] { return balanceOf(progPk) == before + (int64_t)V; });
   BOOST_CHECK_MESSAGE(ok, "program account not credited V; got "
                           << balanceOf(progPk) << " want " << before + (int64_t)V);
 }
@@ -275,15 +272,15 @@ BOOST_AUTO_TEST_CASE(NoHandler_LeavesProgramUncredited) {
   std::string path = "/h/" + myHex() + "/nohandler.lua";
   auto progPk = deploy(path, "ces.run()\n");   // alive, but no on_l2call
   uint64_t pid = launch(path);
-  std::this_thread::sleep_for(std::chrono::milliseconds(800));
 
   int64_t progBefore = balanceOf(progPk);
   uint8_t s = runGateway(pid, V);
   BOOST_CHECK_EQUAL(s, CES_OK);   // instance exists => accepted + burned
 
-  // Give the no-handler ack + refund time to land, then confirm the program
-  // account never received the value.
-  std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+  // The call ends with the no-handler ack. Then confirm the program account
+  // never received the value.
+  BOOST_REQUIRE(waitUntil([&] { return server->computeHandler()->testOpenCalls() == 0; }));
+  server->_drainLogic();
   BOOST_CHECK_EQUAL(balanceOf(progPk), progBefore);
 }
 
@@ -303,7 +300,6 @@ BOOST_AUTO_TEST_CASE(FollowupNotifiesOutcome) {
   std::string fullPath = "/h/" + myHex() + "/full.lua";
   const auto fullPk = deploy(fullPath, okSrc);
   uint64_t pidFull = launch(fullPath);
-  std::this_thread::sleep_for(std::chrono::milliseconds(900));
   fillAccount(fullPk, V / 2);   // no room for V
 
   minx::Hash marker; marker.fill(0); marker[0] = 0xF0; marker[1] = 0x11;
@@ -331,11 +327,10 @@ BOOST_AUTO_TEST_CASE(FollowupNotifiesOutcome) {
     BOOST_REQUIRE(!out.empty());
     BOOST_REQUIRE_EQUAL(out[0], CES_OK);   // SYS_L2_CALL accepted + burned
   };
-  // The balance of the marker, as soon as it is `want`, or after 5 s.
+  // The balance of the marker, as soon as it is `want`.
   auto waitMarker = [&](int64_t want) {
     int64_t b = 0;
-    for (int i = 0; i < 100 && (b = markerBal()) != want; ++i)
-      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    waitUntil([&] { return (b = markerBal()) == want; });
     return b;
   };
 
@@ -355,7 +350,6 @@ BOOST_AUTO_TEST_CASE(CallVerb_Delivered_RepliesAndPays) {
   auto progPk = deploy(path,
     "function on_l2call(memo, ctx) return 'pong:'..memo end\nces.run()\n");
   uint64_t pid = launch(path);
-  std::this_thread::sleep_for(std::chrono::milliseconds(800));
 
   int64_t before = balanceOf(progPk);
   ces::Bytes reply;
@@ -372,7 +366,6 @@ BOOST_AUTO_TEST_CASE(CallVerb_NoHandler_RefundsAndErrors) {
   std::string path = "/h/" + myHex() + "/nohc.lua";
   auto progPk = deploy(path, "ces.run()\n");
   uint64_t pid = launch(path);
-  std::this_thread::sleep_for(std::chrono::milliseconds(800));
 
   int64_t before = balanceOf(progPk);
   ces::Bytes reply;
@@ -380,11 +373,7 @@ BOOST_AUTO_TEST_CASE(CallVerb_NoHandler_RefundsAndErrors) {
   BOOST_CHECK_EQUAL(rc, CES_ERROR_UNSUPPORTED);
   BOOST_CHECK(reply.empty());
   // Refund is posted async; poll for the program account to return to `before`.
-  bool refunded = false;
-  for (int i = 0; i < 100; ++i) {
-    if (balanceOf(progPk) == before) { refunded = true; break; }
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-  }
+  const bool refunded = waitUntil([&] { return balanceOf(progPk) == before; });
   BOOST_CHECK_MESSAGE(refunded, "charge not refunded; got " << balanceOf(progPk));
 }
 
@@ -402,7 +391,6 @@ BOOST_AUTO_TEST_CASE(CallVerb_LargeMemoAndReply_RoundTrip) {
   std::string path = "/h/" + myHex() + "/echo2.lua";
   deploy(path, "function on_l2call(memo, ctx) return memo end\nces.run()\n");
   uint64_t pid = launch(path);
-  std::this_thread::sleep_for(std::chrono::milliseconds(800));
 
   std::string big(40000, 'x');
   for (size_t i = 0; i < big.size(); ++i) big[i] = char('A' + (i % 26));
@@ -437,7 +425,6 @@ BOOST_AUTO_TEST_CASE(CallVerb_NoAnswer_EndsWithTheProgram) {
       const std::string path = "/h/" + myHex() + "/" + c.name + ".lua";
       const auto progPk = deploy(path, c.src);
       const uint64_t pid = launch(path);
-      std::this_thread::sleep_for(std::chrono::milliseconds(800));
       const int64_t sBefore = signerBalance(), pBefore = balanceOf(progPk);
       std::thread killer([&] {
         if (!c.kill) return;
@@ -462,47 +449,24 @@ BOOST_AUTO_TEST_CASE(CallVerb_NoAnswer_EndsWithTheProgram) {
       BOOST_CHECK_EQUAL(rc, CES_OK);
       BOOST_CHECK(reply.empty());
       const int64_t sWant = sBefore - (int64_t)V;
-      bool ok = false;
-      for (int i = 0; i < 100 && !ok; ++i) {
+      const bool ok = waitUntil([&] {
         // Less the fees of the caller, and the rent of the program.
-        ok = signerBalance() <= sWant && signerBalance() >= sWant - 10 * fee &&
-             balanceOf(progPk) >= pBefore + (int64_t)V - 100'000;
-        if (!ok) std::this_thread::sleep_for(std::chrono::milliseconds(50));
-      }
+        return signerBalance() <= sWant && signerBalance() >= sWant - 10 * fee &&
+               balanceOf(progPk) >= pBefore + (int64_t)V - 100'000;
+      });
       BOOST_CHECK_MESSAGE(ok, "signer " << signerBalance() << " want " << sWant << ", program "
                               << balanceOf(progPk) << " before " << pBefore);
     }
   }
 }
 
-// A call over a connection has no deadline, so a slow program answers. The deadline
-// of the calls of VM runs does not touch it.
-BOOST_AUTO_TEST_CASE(CallVerb_HasNoTimeLimit) {
-  const std::string path = "/h/" + myHex() + "/slow.lua";
-  deploy(path, "function on_l2call() ces.sleep(4000) return 'late' end\nces.run()\n");
-  const uint64_t pid = launch(path);
-  std::this_thread::sleep_for(std::chrono::milliseconds(800));
-  runSync(server->_rpcTaskIOExecutor(),
-          [&] { server->computeHandler()->testSetL2CallTimeout(std::chrono::seconds(1)); });
-  ces::Bytes reply;
-  BOOST_CHECK_EQUAL(callVerb(pid, V, "x", reply), CES_OK);
-  BOOST_CHECK_EQUAL(std::string(reply.begin(), reply.end()), "late");
-}
-
-// A program that is busy for 5 s before it takes calls. "ran?" tells how many other
-// calls it ran.
-const char* const kBusyThenTakes =
-  "local t = ces.now()\nwhile ces.now() - t < 5000000 do end\n"
-  "local ran = 0\nfunction on_l2call(m)\n"
-  "  if m == 'ran?' then return tostring(ran) end\n"
-  "  ran = ran + 1\n  return 'ok'\nend\nces.run()\n";
-
-template <class F> bool waitUntil(F&& done) {
-  for (int i = 0; i < 200; ++i) {
-    if (done()) return true;
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-  }
-  return false;
+// A program that takes no call until the file `gate` is there. "ran?" tells how many
+// other calls it ran.
+std::string takesNoCallUntil(const std::string& gate) {
+  return "while not ces.file_stat('" + gate + "') do end\n"
+         "local ran = 0\nfunction on_l2call(m)\n"
+         "  if m == 'ran?' then return tostring(ran) end\n"
+         "  ran = ran + 1\n  return 'ok'\nend\nces.run()\n";
 }
 
 // A call of V credits on its own thread, with the client to hang up on.
@@ -550,47 +514,40 @@ struct Asker {
 // A caller that hangs up before the program starts its call gets its credits back,
 // and the program never runs the call, also when it takes calls later.
 BOOST_AUTO_TEST_CASE(CallVerb_HangUpBeforeTheProgramStarts_Refunds) {
-  const std::string path = "/h/" + myHex() + "/busy.lua";
-  const auto progPk = deploy(path, kBusyThenTakes);
+  const std::string path = "/h/" + myHex() + "/busy.lua", gate = "/h/" + myHex() + "/gate";
+  const auto progPk = deploy(path, takesNoCallUntil(gate));
   const uint64_t pid = launch(path);
-  std::this_thread::sleep_for(std::chrono::milliseconds(300));   // its busy time began
   const int64_t sBefore = signerBalance(), pBefore = balanceOf(progPk);
   const int64_t fee = (int64_t)server->_config().feeQuery;
   HangUpCall h;
   h.start(*this, pid, "x");
-  std::this_thread::sleep_for(std::chrono::milliseconds(700));
+  BOOST_REQUIRE(waitUntil([&] { return server->computeHandler()->testOpenCalls() == 1; }));
   h.cc.cancel();
   h.t.join();
   BOOST_CHECK_EQUAL(h.rc, CES_ERROR_CONNECTION_LOST);
-  bool ok = false;
-  for (int i = 0; i < 100 && !ok; ++i) {
+  const bool ok = waitUntil([&] {
     // Less the fee of the call, which stays.
-    ok = signerBalance() <= sBefore && signerBalance() >= sBefore - 10 * fee;
-    if (!ok) std::this_thread::sleep_for(std::chrono::milliseconds(50));
-  }
+    return signerBalance() <= sBefore && signerBalance() >= sBefore - 10 * fee;
+  });
   BOOST_CHECK_MESSAGE(ok, "signer " << signerBalance() << " before " << sBefore);
   BOOST_CHECK_LE(balanceOf(progPk), pBefore);
 
   // The program goes on and takes calls. The ended one did not run.
+  deploy(gate, "x");
   ces::Bytes reply;
-  std::string got = "none";
-  for (int i = 0; i < 100 && got != "0"; ++i) {
-    if (callVerb(pid, 0, "ran?", reply) == CES_OK) got = std::string(reply.begin(), reply.end());
-    if (got != "0" && got != "none" && got != "1") break;
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-  }
-  BOOST_CHECK_EQUAL(got, "0");
+  BOOST_CHECK_EQUAL(callVerb(pid, 0, "ran?", reply), CES_OK);
+  BOOST_CHECK_EQUAL(std::string(reply.begin(), reply.end()), "0");
 }
 
 // A program that starts a call and holds it until a call "go" comes. "started?" and
 // "finished?" tell how far it is.
 const char* const kHoldsACall =
-  "local started, finished, go = 'no', 'no', false\n"
+  "local started, finished, go = 'no', 'no', ces.chan()\n"
   "function on_l2call(m)\n"
   "  if m == 'started?' then return started end\n"
   "  if m == 'finished?' then return finished end\n"
-  "  if m == 'go' then go = true return 'ok' end\n"
-  "  started = 'yes'\n  while not go do ces.sleep(20) end\n"
+  "  if m == 'go' then go:send(1) return 'ok' end\n"
+  "  started = 'yes'\n  go:recv(60000)\n"
   "  finished = 'yes'\n  return 'done'\nend\nces.run()\n";
 
 // A caller that hangs up on a call that the program started does not get its credits
@@ -600,7 +557,6 @@ BOOST_AUTO_TEST_CASE(CallVerb_HangUpAfterTheProgramStarts_PaysTheProgram) {
   const std::string path = "/h/" + myHex() + "/started.lua";
   const auto progPk = deploy(path, kHoldsACall);
   const uint64_t pid = launch(path);
-  std::this_thread::sleep_for(std::chrono::milliseconds(800));
   const int64_t sBefore = signerBalance(), pBefore = balanceOf(progPk);
   const int64_t fee = (int64_t)server->_config().feeQuery;
   Asker asker(*this, pid);
@@ -617,9 +573,34 @@ BOOST_AUTO_TEST_CASE(CallVerb_HangUpAfterTheProgramStarts_PaysTheProgram) {
   BOOST_CHECK_GE(signerBalance(), sBefore - (int64_t)V - 10 * fee);
   BOOST_CHECK_EQUAL(asker.ask("go"), "ok");
   BOOST_CHECK(asker.becomes("finished?", "yes"));
-  std::this_thread::sleep_for(std::chrono::milliseconds(300));   // its late reply came
+  // Its late reply came.
+  BOOST_REQUIRE(waitUntil([&] { return server->computeHandler()->testRunningCalls(pid) == 0; }));
+  server->_drainLogic();
   BOOST_CHECK_LE(balanceOf(progPk), pBefore + (int64_t)V);
   BOOST_CHECK_GE(signerBalance(), sBefore - (int64_t)V - 10 * fee);
+}
+
+// A call over a connection has no deadline, so a slow program answers. The deadline
+// of the calls of VM runs does not touch it.
+BOOST_AUTO_TEST_CASE(CallVerb_HasNoTimeLimit) {
+  const std::string path = "/h/" + myHex() + "/slow.lua", busy = "/h/" + myHex() + "/busy.lua";
+  deploy(path, kHoldsACall);
+  deploy(busy, "while true do end\n");
+  const uint64_t pid = launch(path), busyPid = launch(busy);
+  auto* compute = server->computeHandler();
+  runSync(server->_rpcTaskIOExecutor(),
+          [&] { compute->testSetL2CallTimeout(std::chrono::milliseconds(50)); });
+  Asker asker(*this, pid);
+  HangUpCall h;
+  h.start(*this, pid, "x");
+  BOOST_REQUIRE(asker.becomes("started?", "yes"));
+  // The call of a VM run comes later, and ends first.
+  BOOST_REQUIRE_EQUAL(runGateway(busyPid, V), CES_OK);
+  BOOST_REQUIRE(waitUntil([&] { return compute->testOpenCalls() == 1; }));
+  BOOST_CHECK_EQUAL(asker.ask("go"), "ok");
+  h.t.join();
+  BOOST_CHECK_EQUAL(h.rc, CES_OK);
+  BOOST_CHECK_EQUAL(std::string(h.reply.begin(), h.reply.end()), "done");
 }
 
 // A server that stops settles the calls in flight. One that the program started pays
@@ -629,7 +610,6 @@ BOOST_AUTO_TEST_CASE(ServerStop_SettlesTheCallsInFlight) {
   const auto heldPk = deploy(held, kHoldsACall);
   const auto busyPk = deploy(busy, "while true do end\n");
   const uint64_t heldPid = launch(held), busyPid = launch(busy);
-  std::this_thread::sleep_for(std::chrono::milliseconds(800));
   const int64_t funds = 1'000'000'000;
   const KeyPair a, b;
   for (const KeyPair* k : {&a, &b}) server->_brr(k->getPublicKeyAsHash(), funds);
@@ -675,7 +655,6 @@ BOOST_AUTO_TEST_CASE(CallVerb_HungUpBeforeHandOver_IsRefused) {
   deploy(path, "local ran = 0\nfunction on_l2call(m)\n"
                "  if m == 'ran?' then return tostring(ran) end\n  ran = ran + 1\nend\nces.run()\n");
   const uint64_t pid = launch(path);
-  std::this_thread::sleep_for(std::chrono::milliseconds(800));
   // The token of a connection that ended, and the one of a connection that ended before
   // the server read the call (0).
   for (uint64_t token : {42, 0}) {
@@ -704,7 +683,6 @@ BOOST_AUTO_TEST_CASE(CallVerb_HungUpBeforeItIsSent_IsNotSent) {
   const std::string path = "/h/" + myHex() + "/notsent.lua";
   const auto progPk = deploy(path, "function on_l2call(m) return m end\nces.run()\n");
   const uint64_t pid = launch(path);
-  std::this_thread::sleep_for(std::chrono::milliseconds(800));
   CesComputeClient cc;
   cc.setServerPubkey(server->_serverKeyPair().getPublicKeyAsHash());
   CES_REQUIRE_OK(cc.connect("localhost", rpcPort, ownerKey));
@@ -737,7 +715,7 @@ BOOST_AUTO_TEST_CASE(AVerbThatTheServerDoesNotKnowEndsTheConnection) {
 }
 
 struct ShortIdleFixture : L2ComputeFixture {
-  ShortIdleFixture() : L2ComputeFixture(2) {}
+  ShortIdleFixture() : L2ComputeFixture(1) {}
 };
 
 // A call that lasts longer than the idle time of the connection stays, because the
@@ -745,54 +723,58 @@ struct ShortIdleFixture : L2ComputeFixture {
 // disturb the next call on the same connection.
 BOOST_FIXTURE_TEST_CASE(CallVerb_ALongWaitKeepsItsConnection, ShortIdleFixture) {
   const std::string path = "/h/" + myHex() + "/longwait.lua";
-  deploy(path, "function on_l2call(m)\n  if m == 'long' then ces.sleep(5000) end\n"
-               "  return m .. '!'\nend\nces.run()\n");
+  deploy(path, kHoldsACall);
   const uint64_t pid = launch(path);
-  std::this_thread::sleep_for(std::chrono::milliseconds(800));
   CesComputeClient cc;
   cc.setServerPubkey(server->_serverKeyPair().getPublicKeyAsHash());
   CES_REQUIRE_OK(cc.connect("localhost", rpcPort, ownerKey));
-  cc._testSetNopEvery(std::chrono::milliseconds(300));
-  ces::Bytes reply;
-  const std::string longMemo = "long", shortMemo = "short";
-  BOOST_CHECK_EQUAL(cc.call(pid, 0, ces::Bytes(longMemo.begin(), longMemo.end()), reply), CES_OK);
-  BOOST_CHECK_EQUAL(std::string(reply.begin(), reply.end()), "long!");
-  BOOST_CHECK_EQUAL(cc.call(pid, 0, ces::Bytes(shortMemo.begin(), shortMemo.end()), reply), CES_OK);
-  BOOST_CHECK_EQUAL(std::string(reply.begin(), reply.end()), "short!");
+  cc._testSetNopEvery(std::chrono::milliseconds(100));
+  const auto call = [&](const std::string& memo) {
+    ces::Bytes reply;
+    BOOST_CHECK_EQUAL(cc.call(pid, 0, ces::Bytes(memo.begin(), memo.end()), reply), CES_OK);
+    return std::string(reply.begin(), reply.end());
+  };
+  auto held = std::async(std::launch::async, [&] { return call("x"); });
+  BOOST_REQUIRE(Asker(*this, pid).becomes("started?", "yes"));
+  // The server drops a quiet connection that came later.
+  Asker quiet(*this, pid);
+  const auto isOpen = [&, pfx = Account::getMapKey(quiet.key.getPublicKeyAsHash())] {
+    const auto rows = server->_channelMeter()->snapshot();
+    return std::any_of(rows.begin(), rows.end(),
+                       [&](const auto& r) { return r.payerPfx == pfx; });
+  };
+  BOOST_REQUIRE(isOpen());
+  BOOST_REQUIRE(waitUntil([&] { return !isOpen(); }));
+  BOOST_CHECK_EQUAL(Asker(*this, pid).ask("go"), "ok");
+  BOOST_CHECK_EQUAL(held.get(), "done");
+  BOOST_CHECK_EQUAL(call("finished?"), "yes");
   cc.disconnect();
 }
 
 // A call of a VM run has no connection, so it keeps its deadline. A program that does
 // not start it by then gives the credits back, and does not run it later.
 BOOST_AUTO_TEST_CASE(VmCall_NotStartedByItsDeadline_Refunds) {
-  const std::string path = "/h/" + myHex() + "/vmbusy.lua";
-  deploy(path, kBusyThenTakes);
+  const std::string path = "/h/" + myHex() + "/vmbusy.lua", gate = "/h/" + myHex() + "/gate";
+  deploy(path, takesNoCallUntil(gate));
   const uint64_t pid = launch(path);
-  std::this_thread::sleep_for(std::chrono::milliseconds(300));
   runSync(server->_rpcTaskIOExecutor(),
-          [&] { server->computeHandler()->testSetL2CallTimeout(std::chrono::milliseconds(700)); });
+          [&] { server->computeHandler()->testSetL2CallTimeout(std::chrono::milliseconds(100)); });
   const int64_t sBefore = signerBalance();
   const int64_t fee = (int64_t)server->_config().feeQuery;
   BOOST_REQUIRE_EQUAL(runGateway(pid, V), CES_OK);
   // The gas of the run and of the gateway's make stays; the amount of the call comes back.
   const int64_t gone = sBefore - signerBalance();
   BOOST_CHECK_GT(gone, (int64_t)V - 1);
-  bool ok = false;
-  for (int i = 0; i < 100 && !ok; ++i) {
-    ok = signerBalance() >= sBefore - gone + (int64_t)V - 10 * fee &&
-         signerBalance() <= sBefore - gone + (int64_t)V + 1;
-    if (!ok) std::this_thread::sleep_for(std::chrono::milliseconds(50));
-  }
+  const bool ok = waitUntil([&] {
+    return signerBalance() >= sBefore - gone + (int64_t)V - 10 * fee &&
+           signerBalance() <= sBefore - gone + (int64_t)V + 1;
+  });
   BOOST_CHECK_MESSAGE(ok, "signer " << signerBalance() << " before " << sBefore << " gone " << gone);
   // It takes calls again after its busy time, and the ended one did not run.
+  deploy(gate, "x");
   ces::Bytes reply;
-  std::string got = "none";
-  for (int i = 0; i < 100 && got != "0"; ++i) {
-    if (callVerb(pid, 0, "ran?", reply) == CES_OK) got = std::string(reply.begin(), reply.end());
-    if (got != "0" && got != "none" && got != "1") break;
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-  }
-  BOOST_CHECK_EQUAL(got, "0");
+  BOOST_CHECK_EQUAL(callVerb(pid, 0, "ran?", reply), CES_OK);
+  BOOST_CHECK_EQUAL(std::string(reply.begin(), reply.end()), "0");
 }
 
 // A payment that the program's account cannot take goes back to the payer, and
@@ -801,18 +783,15 @@ BOOST_AUTO_TEST_CASE(CallVerb_PayeeAtTheBalanceCap_RefundsAndErrors) {
   const std::string path = "/h/" + myHex() + "/rich.lua";
   const auto progPk = deploy(path, "function on_l2call() return 'ok' end\nces.run()\n");
   const uint64_t pid = launch(path);
-  std::this_thread::sleep_for(std::chrono::milliseconds(800));
   fillAccount(progPk, V / 2);   // no room for V
 
   const int64_t sBefore = signerBalance(), fee = (int64_t)server->_config().feeQuery;
   ces::Bytes reply;
   BOOST_CHECK_EQUAL(callVerb(pid, V, "x", reply), CES_ERROR_BALANCE_OVERFLOW);
   BOOST_CHECK(reply.empty());
-  bool ok = false;
-  for (int i = 0; i < 100 && !ok; ++i) {
-    ok = signerBalance() <= sBefore && signerBalance() >= sBefore - 10 * fee;
-    if (!ok) std::this_thread::sleep_for(std::chrono::milliseconds(50));
-  }
+  const bool ok = waitUntil([&] {
+    return signerBalance() <= sBefore && signerBalance() >= sBefore - 10 * fee;
+  });
   BOOST_CHECK_MESSAGE(ok, "signer " << signerBalance() << " before " << sBefore);
   // A call that fits is paid.
   BOOST_CHECK_EQUAL(callVerb(pid, V / 10, "x", reply), CES_OK);
@@ -826,7 +805,6 @@ BOOST_AUTO_TEST_CASE(CallVerb_PayeeIsAPaymentAccount_TakesItsAmountOrNothing) {
   const std::string path = "/h/" + myHex() + "/payment.lua";
   const auto progPk = deploy(path, "function on_l2call() return 'ok' end\nces.run()\n");
   const uint64_t pid = launch(path);
-  std::this_thread::sleep_for(std::chrono::milliseconds(800));
   minx::Hash pk;
   std::memcpy(pk.data(), progPk.data(), pk.size());
   server->_burn(pk, BALANCE_MAX);   // ends the account, so the key can get a new one
@@ -843,11 +821,9 @@ BOOST_AUTO_TEST_CASE(CallVerb_PayeeIsAPaymentAccount_TakesItsAmountOrNothing) {
   const int64_t sBefore = signerBalance(), fee = (int64_t)server->_config().feeQuery;
   BOOST_CHECK_EQUAL(callVerb(pid, V, "x", reply), CES_ERROR_WRONG_PAYMENT_AMOUNT);
   BOOST_CHECK(reply.empty());
-  bool ok = false;
-  for (int i = 0; i < 100 && !ok; ++i) {
-    ok = signerBalance() <= sBefore && signerBalance() >= sBefore - 10 * fee;
-    if (!ok) std::this_thread::sleep_for(std::chrono::milliseconds(50));
-  }
+  const bool ok = waitUntil([&] {
+    return signerBalance() <= sBefore && signerBalance() >= sBefore - 10 * fee;
+  });
   BOOST_CHECK_MESSAGE(ok, "signer " << signerBalance() << " before " << sBefore);
 
   BOOST_CHECK_EQUAL(callVerb(pid, 1000, "x", reply), CES_OK);
@@ -862,7 +838,6 @@ BOOST_AUTO_TEST_CASE(CallVerb_Escrow_SignerPaysPayeeGetsFull) {
   std::string path = "/h/" + myHex() + "/echo3.lua";
   auto progPk = deploy(path, "function on_l2call(m,c) return 'ok' end\nces.run()\n");
   uint64_t pid = launch(path);
-  std::this_thread::sleep_for(std::chrono::milliseconds(800));
 
   int64_t sBefore = signerBalance();
   int64_t pBefore = balanceOf(progPk);
@@ -870,12 +845,10 @@ BOOST_AUTO_TEST_CASE(CallVerb_Escrow_SignerPaysPayeeGetsFull) {
   ces::Bytes reply;
   uint8_t rc = callVerb(pid, V, "x", reply);
   BOOST_CHECK_EQUAL(rc, CES_OK);
-  bool ok = false;
-  for (int i = 0; i < 100; ++i) {
-    if (balanceOf(progPk) == pBefore + (int64_t)V &&
-        signerBalance() == sBefore - (int64_t)V - fee) { ok = true; break; }
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-  }
+  const bool ok = waitUntil([&] {
+    return balanceOf(progPk) == pBefore + (int64_t)V &&
+           signerBalance() == sBefore - (int64_t)V - fee;
+  });
   BOOST_CHECK_MESSAGE(ok, "escrow settle wrong: signer " << signerBalance()
                           << " want " << (sBefore - (int64_t)V - fee) << ", payee "
                           << balanceOf(progPk) << " want " << (pBefore + (int64_t)V));
@@ -888,7 +861,6 @@ BOOST_AUTO_TEST_CASE(CallVerb_NoHandler_PayeeNeverCredited_EscrowRefunded) {
   std::string path = "/h/" + myHex() + "/nohc2.lua";
   auto progPk = deploy(path, "ces.run()\n");
   uint64_t pid = launch(path);
-  std::this_thread::sleep_for(std::chrono::milliseconds(800));
 
   int64_t sBefore = signerBalance();
   int64_t pBefore = balanceOf(progPk);
@@ -896,13 +868,9 @@ BOOST_AUTO_TEST_CASE(CallVerb_NoHandler_PayeeNeverCredited_EscrowRefunded) {
   ces::Bytes reply;
   uint8_t rc = callVerb(pid, V, "x", reply);
   BOOST_CHECK_EQUAL(rc, CES_ERROR_UNSUPPORTED);
-  bool ok = false;
-  for (int i = 0; i < 100; ++i) {
-    if (balanceOf(progPk) == pBefore && signerBalance() == sBefore - fee) {
-      ok = true; break;
-    }
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-  }
+  const bool ok = waitUntil([&] {
+    return balanceOf(progPk) == pBefore && signerBalance() == sBefore - fee;
+  });
   BOOST_CHECK_MESSAGE(ok, "escrow refund wrong: signer " << signerBalance()
                           << " want " << (sBefore - fee) << ", payee "
                           << balanceOf(progPk) << " want " << pBefore);
@@ -919,7 +887,6 @@ BOOST_AUTO_TEST_CASE(TheSignExampleOfTheManualSignsNoTransfer) {
   const std::string path = "/h/" + myHex() + "/notary.lua";
   const auto progPk = deploy(path, src);
   const uint64_t pid = launch(path);
-  std::this_thread::sleep_for(std::chrono::milliseconds(800));
 
   minx::Hash origin;
   std::memcpy(origin.data(), progPk.data(), 32);
@@ -952,7 +919,6 @@ BOOST_AUTO_TEST_CASE(CallVerb_ACopyOnTheSameChannelPaysNothing) {
   const std::string path = "/h/" + myHex() + "/once.lua";
   const auto progPk = deploy(path, "function on_l2call() end\nces.run()\n");
   const uint64_t pid = launch(path);
-  std::this_thread::sleep_for(std::chrono::milliseconds(800));
 
   CesPlexClient cpc;
   cpc.setServerPubkey(server->_serverKeyPair().getPublicKeyAsHash());
@@ -998,7 +964,6 @@ BOOST_AUTO_TEST_CASE(TheGiftExampleOfTheManualGivesOneGift) {
   const std::string path = "/h/" + myHex() + "/gift.lua";
   deploy(path, src);
   const uint64_t pid = launch(path);
-  std::this_thread::sleep_for(std::chrono::milliseconds(800));
 
   const KeyPair visitor;
   const minx::Hash vk = visitor.getPublicKeyAsHash();
@@ -1021,13 +986,10 @@ BOOST_AUTO_TEST_CASE(TheGiftExampleOfTheManualGivesOneGift) {
         });
     }
   });
-  size_t n = 0;
-  for (int i = 0; i < 200 && n < kCalls; ++i) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  BOOST_REQUIRE(waitUntil([&] {
     std::lock_guard<std::mutex> lk(got->m);
-    n = got->replies.size();
-  }
-  BOOST_REQUIRE_EQUAL(n, kCalls);
+    return got->replies.size() == kCalls;
+  }));
   BOOST_CHECK_EQUAL(std::count(got->replies.begin(), got->replies.end(),
                                std::string("a gift of 0.01 credit")), 1);
   std::array<uint8_t, 32> pk{};

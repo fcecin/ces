@@ -6112,6 +6112,17 @@ bool ComputeHandler::testInstanceConnected(uint64_t pid) {
   });
 }
 
+size_t ComputeHandler::testOpenCalls() {
+  return runSync(server_->_rpcTaskIOExecutor(), [&] { return pendingL2_.size(); });
+}
+
+size_t ComputeHandler::testRunningCalls(uint64_t pid) {
+  return runSync(server_->_rpcTaskIOExecutor(), [&]() -> size_t {
+    auto it = instances_.find(pid);
+    return it == instances_.end() ? 0 : it->second->runningCalls.size();
+  });
+}
+
 bool ComputeHandler::testInstanceOnWorker(uint64_t pid) {
   CesServer* server = server_;
   if (!server) return false;

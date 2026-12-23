@@ -323,6 +323,10 @@ public:
   // sent before then is dropped (the lane is lossy), so a test waits for
   // this instead of sleeping for a guessed time. Any thread.
   bool testInstanceConnected(uint64_t pid);
+  // The paid calls that nobody settled yet, and the ones that the program of `pid`
+  // runs. Any thread.
+  std::size_t testOpenCalls();
+  std::size_t testRunningCalls(uint64_t pid);
   // True iff `pid` is hosted inside a shared cesluaworkerd shard process.
   bool testInstanceOnWorker(uint64_t pid);
   // Live worker shard process count & aggregate OS RSS bytes across all workers.
