@@ -84,7 +84,9 @@ this server or on another one. `addr` is `host:port` of that program's own
 rpc port, and `key` is that program's key (`ces.program_pubkey()` there).
 `compute_client:stat(pid)` gives both (see [Other servers](servers.md)).
 It returns a connection, or nil and an error. The replies come to the
-program's own `on_data`, so the program needs a listener.
+program's own `on_data`, so the program needs a listener. The key of the
+program pays on the other program's server for the connection, so it needs
+credit there. With none, the connection ends at once.
 
 ```lua
 -- Dials another program of this server and sends it a line: memo is its pid.

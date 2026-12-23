@@ -233,6 +233,9 @@ void dispatch_luarpc_event(lua_State* L, LuaRpcEvent e) {
   uint64_t id = e.connId;
   LuaRpcExec& ce = g_luarpc_exec[id];
   if (e.type == LuaRpcEvent::Type::Closed) ce.ended = true;
+  // The server looks at the credit of the dialer, and answers when it has none.
+  if (e.type == LuaRpcEvent::Type::Opened)
+    write_frame(TAG_DIRECT_OPEN, 0, e.peer.data(), e.peer.size());
   ce.pending.push_back(std::move(e));
   g_luarpc_advance.push_back(id);
   (void)L;

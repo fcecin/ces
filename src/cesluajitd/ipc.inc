@@ -18,6 +18,8 @@ constexpr uint8_t  TAG_LOG           = 0x0b;  // child → server (ces.log, one-
 constexpr uint8_t  TAG_HOST_LOG      = 0x0c;  // child → server (host C++, one-way)
 constexpr uint8_t  TAG_NET_USAGE     = 0x15;  // child -> server (channel usage, one-way)
 constexpr uint8_t  TAG_DIRECT_CONNS  = 0x23;  // child -> server ([u32 open inbound direct conns])
+constexpr uint8_t  TAG_DIRECT_OPEN   = 0x24;  // child -> server ([32B key] of a new inbound direct conn)
+constexpr uint8_t  TAG_NET_UNPAID    = 0x25;  // server -> child ([8B payer]: end its inbound direct conns)
 
 // Extension contract (ces.extension_admin{}). REGISTER/REP/DISABLE_SELF flow child →
 // server; REQ/CONFIG flow server → child. EXT_REQ carries a corr_id the child
@@ -361,6 +363,7 @@ constexpr size_t kMaxInboxFrames = 1024;
 // arriving while the program is blocked on an API call go to g_conn_q;
 // ces.conn.run() drains it before reading new frames so the listener
 // callbacks never silently miss a connection event.
+namespace { void luarpc_end_payer(const Frame& f); }
 void route_to_queue(Frame f) {
   if (f.tag == TAG_DELIVER) {
     if (g_inbox.size() < kMaxInboxFrames) g_inbox.push_back(std::move(f));
@@ -376,6 +379,7 @@ void route_to_queue(Frame f) {
   else if (f.tag == TAG_GOSSIP_IN) {
     if (g_gossip_q.size() < kMaxGossipQFrames) g_gossip_q.push_back(std::move(f));
   }
+  else if (f.tag == TAG_NET_UNPAID) luarpc_end_payer(f);
   else if (f.tag == TAG_PEER_MSG_IN) g_peer_q.push_back(std::move(f));
   else if (f.tag == TAG_L2_CALL_IN) g_l2call_q.push_back(std::move(f));
   else if (f.tag == TAG_L2_CALL_GO) g_l2call_go_q.push_back(std::move(f));

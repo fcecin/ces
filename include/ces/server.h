@@ -552,10 +552,9 @@ struct CesConfig {
   // feeComputeRssByteDay is too tuned-down to derive a non-zero rate.
   int64_t feeBucketByteSec     = -1;
   // compute_payout_factor, in basis points (10000 = 1x). A channel that
-  // ATTACHes to a compute instance over /ces/lua/1 costs its caller the
-  // network price times this factor. (A direct /ces/luarpc/1 dial pays the
-  // network price only; see the compute handler's TAG_NET_USAGE.) The server
-  // keeps the network price, and the part above it goes to the account of
+  // ATTACHes to a compute instance over /ces/lua/1, or that dials it over
+  // /ces/luarpc/1, costs its caller the network price times this factor. The
+  // server keeps the network price, and the part above it goes to the account of
   // the program. A program in the server zone (/s/) gets no payout, and its
   // callers pay the network price only. The default, 20000 (2x), gives the
   // program what the network gets. 10000 charges the network price only. The
@@ -1823,13 +1822,13 @@ public:
   // per-instance-endpoint billing.
   uint64_t priceNetUsage(const CesPlexUsage& usage) const;
 
-  // Debit a pre-priced net bill to `payerPfx` on logicStrand_, no close callback
-  // (the per-instance endpoint owns its channel). Used by the compute handler to
-  // bill a child's INBOUND luarpc usage to the caller. Pair with priceNetUsage.
-  // `payeePfx` is the instance's program account, or zero for no payout (see
-  // _l2DebitNetworkBill).
+  // Debit a pre-priced net bill to `payerPfx` on logicStrand_. Used by the
+  // compute handler to bill a child's INBOUND luarpc usage to the caller. Pair
+  // with priceNetUsage. `payeePfx` is the instance's program account, or zero for
+  // no payout (see _l2DebitNetworkBill). `cb` runs on rpcTaskIO_, with false when
+  // the payer is short.
   void debitNetworkBill(const HashPrefix& payerPfx, const HashPrefix& payeePfx,
-                        uint64_t amount);
+                        uint64_t amount, std::function<void(bool ok)> cb = nullptr);
 
   // The rpcTaskIO executor — L2 handlers that need to post work onto
   // the CesPlex / handler strand (e.g. the compute supervisor tick,

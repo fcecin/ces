@@ -179,7 +179,7 @@ The `ATTACH` verb of `/ces/lua/1` has the same signature. Its preamble is the 8-
 
 **Metering.** The server measures each bound channel, except a `/ces/peer/1` channel, and bills its bound key at each tick (60 s) and once more when the channel closes. The payout factor (`compute_payout_factor`, default 2) makes a channel into a program cost its caller the network price (the server's price for the bytes of a channel) times the factor, and the program's account gets the part above the network price. A program in the server zone (`/s/`) gets no payout.
 
-On `/ces/lua/1`, the server meters the channel itself. On a direct `/ces/luarpc/1` channel, the program's process meters it and reports the payer and the usage to its server, and the server bills that report (rule 8).
+On `/ces/lua/1`, the server meters the channel itself. On a direct `/ces/luarpc/1` channel, the program's process meters it and reports the payer and the usage to its server, and the server bills that report (rule 8). The server also tells the process when a payer has no credit, and the process ends the channels of that payer.
 
 **Program endpoints.** Each compute instance can have its own CesPlex endpoint, with its own program key. Its hello carries the program key, so a bind for another program fails there.
 

@@ -132,6 +132,7 @@ struct LuaRpcConn {
   std::deque<std::string> writeQ;   // RudpStream forbids overlapping writes,
   bool writing = false;             //   so we serialize: one in flight.
   bool inbound = false;             // a dial into this program
+  ces::HashPrefix payer{};          // who pays for an inbound one
   bool closing = false;
   bool closeAfterWrites = false;
   size_t queuedBytes = 0;           // sum of writeQ payloads; bounded by the cap
@@ -291,6 +292,19 @@ void luarpc_conn_close(uint64_t id) {
   });
 }
 
+// The server says that a payer has no credit: end its dials into this program.
+void luarpc_end_payer(const Frame& f) {
+  ces::HashPrefix payer{};
+  if (!g_luarpc_io || f.body.size() < payer.size()) return;
+  std::memcpy(payer.data(), f.body.data(), payer.size());
+  boost::asio::post(*g_luarpc_io, [payer]() {
+    std::vector<std::shared_ptr<LuaRpcConn>> unpaid;   // the end of a read takes a conn out of the map
+    for (const auto& [id, c] : g_luarpc_conns)
+      if (c->inbound && c->payer == payer) unpaid.push_back(c);
+    for (const auto& c : unpaid) c->stream->close();
+  });
+}
+
 // Outbound dialing rides the SAME endpoint Rudp/socket as serving (the user's
 // "religiously the same socket"). Armed in main alongside g_luarpc_io.
 minx::Rudp*                   g_luarpc_rudp = nullptr;
@@ -410,6 +424,7 @@ public:
     auto c = std::make_shared<LuaRpcConn>();
     c->stream = std::move(stream);
     c->inbound = true;
+    c->payer = bound.payerPfx;
     g_luarpc_inbound.fetch_add(1);
     LuaRpcEvent opened{LuaRpcEvent::Type::Opened, id, {}, {}};
     const ces::Hash& pk = bound.boundPubkey.getHash();
@@ -503,8 +518,7 @@ void luarpc_ensure_endpoint() {
     minxCfg.randomXVMsToKeep = 0;
     minxCfg.randomXInitThreads = 0;
     // No PoW engine + spam disabled → dialable without tickets, mirroring the
-    // server's own rpc port. (Anti-spam posture for a public luarpc port is a
-    // deliberate decision still owed — see the compute closure design doc.)
+    // server's own rpc port. A dialer pays with its credit: see luarpc_end_payer.
     minxCfg.spamThreshold = std::numeric_limits<uint16_t>::max();
     minxCfg.spamSampleRate = 512;
     minxCfg.trustLoopback = true;

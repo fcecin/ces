@@ -181,6 +181,8 @@ constexpr uint8_t kIpcTagLog          = 0x0b;  // child → server (ces.log)
 constexpr uint8_t kIpcTagHostLog      = 0x0c;  // child → server (host C++)
 constexpr uint8_t kIpcTagNetUsage     = 0x15;  // child -> server (channel usage)
 constexpr uint8_t kIpcTagDirectConns  = 0x23;  // child -> server ([u32 open dials into the program])
+constexpr uint8_t kIpcTagDirectOpen   = 0x24;  // child -> server ([32B key] of a new dial into the program)
+constexpr uint8_t kIpcTagNetUnpaid    = 0x25;  // server -> child ([8B payer]: end its dials)
 
 // Extension contract (must match cesluajitd TAG_EXT_*).
 constexpr uint8_t kIpcTagExtRegister    = 0x0d;  // child → server
@@ -1283,6 +1285,11 @@ void sendDeliverFrame(std::shared_ptr<Instance> inst,
 
 // Send a TAG_API_REPLY frame to the child. Reply body is a 1-byte
 // status code optionally followed by a method-specific payload.
+// The payer of a direct dial has no credit: the process of the program ends its dials.
+void sendNetUnpaid(const std::shared_ptr<Instance>& inst, const HashPrefix& payer) {
+  enqueueOutbound(inst, makeFrame(kIpcTagNetUnpaid, 0, payer.data(), payer.size()));
+}
+
 void sendApiReply(std::shared_ptr<Instance> inst,
                   uint16_t corr_id, uint8_t status) {
   uint8_t body = status;
@@ -1779,6 +1786,19 @@ void handleChildFrame(std::shared_ptr<Instance> inst) {
     inst->lastActiveUs = getMicrosSinceEpoch();
     return;
   }
+  if (tag == kIpcTagDirectOpen) {
+    // As for an ATTACH: a visitor with no credit cannot stay.
+    if (inst->worker || body.size() < kIpcHdr + sizeof(minx::Hash)) return;
+    CesServer* server = inst->owner->server_;
+    if (!server) return;
+    minx::Hash key;
+    std::memcpy(key.data(), body.data() + kIpcHdr, key.size());
+    server->_l2QueryAccount(key,
+      [inst, key](int64_t balance, uint32_t, HashPrefix, uint64_t, uint32_t) {
+        if (balance <= 0) sendNetUnpaid(inst, Account::getMapKey(key));
+      }, instExecutor(*inst));
+    return;
+  }
   if (tag == kIpcTagNetUsage) {
     // Worker-hosted micro isolates have no dedicated UDP endpoints and cannot
     // submit network billing claims (prevents spoofed payee billing).
@@ -1815,7 +1835,10 @@ void handleChildFrame(std::shared_ptr<Instance> inst) {
     } else {
       const ces::HashPrefix payee =
         isServerZone(inst->sourceName) ? ces::HashPrefix{} : self;
-      server->debitNetworkBill(payer, payee, amount);                // inbound: caller pays
+      // inbound: caller pays, or loses its dials
+      server->debitNetworkBill(payer, payee, amount, [inst, payer](bool ok) {
+        if (!ok) sendNetUnpaid(inst, payer);
+      });
     }
     return;
   }

@@ -658,6 +658,38 @@ BOOST_FIXTURE_TEST_CASE(ADirectDialPaysAtTheCloseAndPaysTheProgram, PayoutLuaCon
   BOOST_CHECK_EQUAL(payout * 2, paid);
 }
 
+// The rule of the ATTACH on the direct port: a visitor with no credit cannot stay, and
+// one whose bill fails loses its other dials.
+BOOST_FIXTURE_TEST_CASE(AVisitorWithNoCreditCannotStayOnTheDirectPort, PayoutLuaConnFixture) {
+  const std::string path = "/h/" + ownerKey.getPublicKeyHexStr() + "/freedirect.lua";
+  uploadScript(path, kEcho);
+  const uint64_t instId = launchScript(path);
+  BOOST_REQUIRE(waitInstanceListening(*server, instId));
+  const uint16_t port = server->computeHandler()->testInstanceRpcPort(instId);
+  BOOST_REQUIRE(port != 0);
+  const auto dial = [&](PlexLuaPeer& peer, const KeyPair& who) {
+    BOOST_REQUIRE(peer.start() != 0);
+    ces::BindDigest digest{};
+    BOOST_REQUIRE(peer.bind(port, who, digest, kTestWaitLimit, "/ces/luarpc/1"));
+  };
+  PlexLuaPeer free;
+  dial(free, KeyPair());
+  BOOST_CHECK(free.ends());
+
+  KeyPair poor;
+  server->_brr(poor.getPublicKeyAsHash(), 1);
+  PlexLuaPeer first, second;
+  dial(first, poor);
+  dial(second, poor);
+  ces::Bytes got;
+  for (PlexLuaPeer* p : {&second, &first}) {
+    BOOST_REQUIRE(peerWrite(*p, ces::Bytes(4096, 'x')));
+    BOOST_REQUIRE(peerReadExact(*p, got, 4096));
+  }
+  first.closeStream();        // this bill is more than 1
+  BOOST_CHECK(second.ends());
+}
+
 // The endpoint of a program takes only a bind signed for that program's key:
 // a bind for the key of another program, with the true challenge, gets a NACK.
 BOOST_FIXTURE_TEST_CASE(LuaRpcBindForAnotherProgramIsRejected, PayoutLuaConnFixture) {

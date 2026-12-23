@@ -6867,11 +6867,12 @@ void CesServer::cesplexReportUsage(const HashPrefix& payer,
 }
 
 void CesServer::debitNetworkBill(const HashPrefix& payerPfx,
-                                 const HashPrefix& payeePfx, uint64_t amount) {
-  // Per-instance endpoint billing: charge a child's INBOUND luarpc caller. No
-  // close callback - the child owns the channel (no rpc-side channel to evict).
+                                 const HashPrefix& payeePfx, uint64_t amount,
+                                 std::function<void(bool ok)> cb) {
+  // Per-instance endpoint billing: charge a child's INBOUND luarpc caller. The
+  // child owns the channel, so `cb` tells it when the caller cannot pay.
   if (amount == 0) return;
-  _l2DebitNetworkBill(payerPfx, payeePfx, amount, nullptr,
+  _l2DebitNetworkBill(payerPfx, payeePfx, amount, std::move(cb),
                       rpcTaskIO_.get_executor());
 }
 
