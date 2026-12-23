@@ -14,15 +14,30 @@
 // had always applied. So a file that has no index of its own can pay the
 // base price since its last charge, and the two kinds of file agree.
 //
+// A kv cell keeps the time of its last charge and no index. The daily sweep
+// charges all cells, so they pay the mean multiplier since the last sweep
+// (RentRate).
+//
 // Not thread-safe. The owner serializes access.
 
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 
 namespace ces {
 
 __extension__ typedef unsigned __int128 RentU128;   // exact bp * time sums
+
+// A multiplier, as the index span (bp * ms) of `us` microseconds.
+struct RentRate {
+  uint64_t span = 10000;
+  uint64_t us = 1000;
+
+  uint64_t over(uint64_t elapsedUs) const {
+    return static_cast<uint64_t>(static_cast<RentU128>(span) * elapsedUs / us);
+  }
+};
 
 class RentIndex {
  public:
@@ -55,6 +70,15 @@ class RentIndex {
       s_.atUs = nowUs;
     }
     s_.bp = bp;
+  }
+
+  // The mean multiplier since `then`. It is the one of now when no time passed,
+  // or when the clock went back.
+  RentRate meanSince(const State& then, uint64_t nowUs) const {
+    const uint64_t index = at(nowUs);
+    if (nowUs <= then.atUs || index < then.index) return {s_.bp, 1000};
+    const uint64_t us = nowUs - then.atUs;
+    return {std::min(index - then.index, us * 10), us};   // 10 is the full bp
   }
 
   uint16_t bp() const { return s_.bp; }

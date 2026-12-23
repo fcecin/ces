@@ -2430,6 +2430,8 @@ void handleChildApiCall(std::shared_ptr<Instance> inst,
       {"circulating", static_cast<uint64_t>(st.circulating)}, {"tx_count", st.txCount},
       {"tps", server->getTps()}, {"min_difficulty", c.minDiff},
       {"fee_tx", c.feeTx}, {"fee_query", c.feeQuery}, {"fee_account", c.feeAccount},
+      {"fee_file_rent", static_cast<uint64_t>(c.feeFileRent)},
+      {"file_rent_bp", server->fileHandler() ? server->fileHandler()->rentBp() : 0u},
       {"rpc_port", static_cast<uint64_t>(server->_rpcBoundPort())},
     };
     const std::pair<std::string, const std::string*> strs[] = {

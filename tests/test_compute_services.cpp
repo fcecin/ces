@@ -1021,6 +1021,10 @@ local function handle(memo)
   if op == "get" then return tostring((ces.kv:get(key))) end
   if op == "stat" then return show(ces.kv:stat(key)) end
   if op == "other" then return show(ces.store("/p/nothere"):stat(key)) end
+  if op == "price" then
+    local s = ces.server_info()
+    return string.format("%.0f,%.0f", s.fee_file_rent, s.file_rent_bp)
+  end
   if op == "nan" then return tostring((select(2, ces.kv:deposit(key, 0/0)))) end
   if op == "fcreate" then
     local ok, err = ces.file_create("/p/" .. key, 100, 0, tonumber(amount))
@@ -1044,6 +1048,8 @@ ces.run()
   CES_REQUIRE_OK(cc.connect("127.0.0.1", rpcPort, alice));
   const std::string owner = hex32(alice.getPublicKeyAsHash());
   const uint64_t cell = 1 + 16 + 5;   // key "k", header, value
+  constexpr uint16_t kBp = 100;       // the rent multiplier
+  server->fileHandler()->_testPinRentBp(kBp);
   auto lua = [](uint8_t rc) { return "nil," + std::to_string(int(rc)); };
 
   for (const ServiceTier tier : {ServiceTier::Micro, ServiceTier::Dedicated}) {
@@ -1063,7 +1069,7 @@ ces.run()
         CES_REQUIRE_OK(cc.callByName(p.path, 0, ces::Bytes(memo.begin(), memo.end()), rep));
         return std::string(rep.begin(), rep.end());
       };
-      // Seconds that `balance` pays for, less a few that the test takes.
+      // The time to live is the seconds that `balance` pays for.
       auto checkStat = [&](uint64_t balance) {
         const std::string got = ask("stat k");
         unsigned long long size = 0, bal = 0, ttl = 0;
@@ -1073,9 +1079,8 @@ ces.run()
         BOOST_CHECK_EQUAL(size, 5u);
         BOOST_CHECK_EQUAL(bal, balance);
         BOOST_CHECK_EQUAL(std::string(who), owner);
-        const uint64_t full = balance * 86400 / cell;   // feeFileRent = 1
-        BOOST_CHECK_LE(ttl, full);
-        BOOST_CHECK_GE(ttl + 120 + 86400 / cell, full);
+        // feeFileRent = 1, so the time of the test costs nothing.
+        BOOST_CHECK_EQUAL(ttl, balance * 86400 * 10000 / (cell * kBp));
       };
 
       // A missing key is not an error, and an error is not a missing key.
@@ -1083,6 +1088,7 @@ ces.run()
       BOOST_CHECK_EQUAL(ask("other k"), lua(CES_ERROR_FILE_NOT_FOUND));
       BOOST_CHECK_EQUAL(ask("deposit k 100"), lua(CES_ERROR_FILE_NOT_FOUND));
 
+      BOOST_CHECK_EQUAL(ask("price k"), "1," + std::to_string(kBp));
       BOOST_CHECK_EQUAL(ask("put k 0"), "true");
       BOOST_CHECK_EQUAL(ask("stat k"), "5,0,0," + owner);   // the next sweep erases it
       BOOST_CHECK_EQUAL(ask("put k 1000"), "true");
@@ -1777,8 +1783,7 @@ ces.run()
 
   // The sweep counts the rent of each cell down in its header. "poor" (21
   // bytes, 1 prepaid) is dry after 4.2 ms and goes. The wallet does not move.
-  BOOST_REQUIRE(waitUntil([&] { return getMicrosSinceEpoch() > filledUs + 5000; }));
-  fh->sweepKvRent();
+  fh->sweepKvRent(filledUs + 5000);
   BOOST_CHECK_EQUAL(walletNow(), w0);
   CES_CHECK_RC_EQ(ownerFc.kvDeposit(svc, bytesOf("poor"), 1, cell),
                   CES_ERROR_FILE_NOT_FOUND);
@@ -2399,6 +2404,7 @@ BOOST_AUTO_TEST_CASE(TheRecipeOfTheManualKeepsAKeyOfAServiceThatSleeps) {
   const std::string recipe =
       page.substr(from + open.size(), page.find("```", from + open.size()) - from - open.size());
 
+  server->fileHandler()->_testPinRentBp(10000);   // the first deposit lasts less than a week
   uploadFile(alice, "/p/keep.lua", recipe + R"lua(
 function on_l2call(memo)
   if memo == "put" then return tostring((ces.kv:put("post", "hello", 100))) end

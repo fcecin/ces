@@ -30,8 +30,12 @@ stops.
   much time left, as in the examples below.
 - Each `put` pays a small write fee from the program's balance. A `deposit`
   pays no fee and leaves the value, so use it to keep a key.
-- `ttl_s` is the number of seconds that the key's balance pays for. `size` is
-  the bytes of the value, and `owner` is the key of the store's owner in hex.
+- `ttl_s` is the number of seconds that the key's balance pays for at the price
+  of now. `size` is the bytes of the value, and `owner` is the key of the
+  store's owner in hex.
+- The price is the price of a file: it follows how full the server's store is.
+  `ces.server_info()` gives it. Each byte pays `fee_file_rent * file_rent_bp /
+  10000` raw a day. The bytes of a key are its name, its value and 16 more.
 - In a service, `ces.kv` is the handle of its own store. Its `deposit` never
   takes the credits that the service needs for 24 hours of its own rent. It
   fails with `INSUFFICIENT_BALANCE` and takes nothing.

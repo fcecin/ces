@@ -252,8 +252,9 @@ public:
   // Daily per-key rent sweep for kv files and services: count each cell's
   // rent down in its prepaid header and evict cells whose balance hits 0.
   // Removes a kv file that is empty and idle for a day. MUST run OFF
-  // logicStrand_. Sweeps all stores before it returns.
-  void sweepKvRent();
+  // logicStrand_. Sweeps all stores before it returns. `nowUs` is the time that
+  // the cells pay up to.
+  void sweepKvRent(uint64_t nowUs = getMicrosNow());
   // The same for the daily pass. Call it on rpcTaskIO_. Each store is a task of
   // its own there, so the other work of that thread goes on between two stores,
   // and this returns after the first one.
@@ -482,9 +483,9 @@ public:
   // fraction of the metered store (total bytes / file_store_max_bytes),
   // floored at 1 bp. An empty store pays almost nothing (up to 99.99% off);
   // a full one pays the base rent. Space is the scarce thing, so its price
-  // follows how much of it is held. Only rent scales: writes (mechanical
-  // wear), reads, the prepaid kv cell rent and the GC cap check stay at
-  // base. Thread-safe.
+  // follows how much of it is held. Only rent scales, that of files and of kv
+  // cells: writes (mechanical wear), reads and the GC cap check stay at base.
+  // Thread-safe.
   uint16_t rentBp();
   // The multiplier after `extraBytes` more are stored. The upfront rent of
   // a request that grows the store uses it, so a request pays the price that
@@ -494,15 +495,21 @@ public:
   // The rent of a file is the index span since its last charge. GC and the
   // rent charge both use it. Thread-safe.
   uint64_t rentIndex();
+  // The mean multiplier since the last kv sweep, which the cells pay. A store
+  // that is full for a short time thus does not set the price of a day.
+  RentRate kvRentRate(uint64_t nowUs);
   // Set the gauge that rentBp reads, and move the index to now at the old
   // multiplier. writeStoreMeta calls it each time it writes the store
   // totals.
   void noteStoreBytes(uint64_t bytes);
-  // The index state to save with the store totals, and to load at start.
+  // The index state to save with the store totals, and to load at start: now,
+  // and at the last kv sweep.
   RentIndex::State rentIndexState();
-  void loadRentIndex(const RentIndex::State& s);
+  RentIndex::State kvSweepState();
+  void loadRentIndex(const RentIndex::State& s, const RentIndex::State& kvSweep);
   // Test hook: make rentBp return `bp` (0 = follow the gauge again). For
-  // tests that check rent at the base price. The index follows the pin.
+  // tests that check rent at a known price. The index follows the pin, and the
+  // time before the pin is not in the price of the next kv sweep.
   void _testPinRentBp(uint16_t bp);
   // Test hook: runs in quarantineFileIfMatch between the hash and the action.
   std::function<void()> _testAfterHash;
@@ -544,9 +551,11 @@ public:
   std::unique_ptr<FileKvCache> kv_;
 
 private:
-  void sweepKvStore(const std::string& name);
+  // The price of a kv sweep at `nowUs`. The next sweep counts from there.
+  RentRate beginKvSweep(uint64_t nowUs);
+  void sweepKvStore(const std::string& name, uint64_t nowUs, RentRate rate);
   void sweepKvStoresFrom(std::shared_ptr<const std::vector<std::string>> names,
-                         size_t at);
+                         size_t at, RentRate rate);
   std::atomic<bool> stopped_{false};
   // The hashes of the code files read last, by path (codeSha256). An entry is
   // good for one program key, size and modified time.
@@ -559,10 +568,11 @@ private:
   std::mutex codeShaMutex_;
   std::unordered_map<std::string, CodeSha> codeSha_;
   uint16_t bpFor(uint64_t bytes) const;
-  std::mutex rentMu_;                     // guards the three below
+  std::mutex rentMu_;                     // guards the four below
   uint64_t storeBytes_ = 0;               // store total_bytes (rent gauge)
   uint16_t pinnedRentBp_ = 0;             // test pin (0 = none)
   RentIndex rentIndex_{RentIndex::fresh(getMicrosNow())};
+  RentIndex::State kvSweep_ = rentIndex_.state();   // at the last kv sweep
   static uint64_t getMicrosNow();
 };
 

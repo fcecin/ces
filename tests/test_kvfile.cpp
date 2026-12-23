@@ -50,10 +50,14 @@ constexpr uint8_t KV_ERASE   = 0x0e;
 constexpr uint8_t KV_ITER    = 0x0f;
 constexpr uint8_t KV_DEPOSIT = 0x10;
 constexpr uint8_t KV_RANGE   = 0x11;
+constexpr uint8_t KV_STAT    = 0x12;
 constexpr uint8_t FLAT_STAT  = 0x04;
 
 // Per-cell billing header overhead (matches kKvHeaderLen in file_handler.cpp).
 constexpr uint64_t HDR = 16;
+
+constexpr uint64_t kRentFee = 1'000'000'000;   // raw for each byte and day
+constexpr uint64_t kDayUs = 86'400'000'000;
 
 std::string toHex(const minx::Hash& h) {
   static const char* d = "0123456789abcdef";
@@ -101,9 +105,7 @@ struct KvFixture {
     cfg.rpcAutoPort = true;
     cfg.cesplexMounts = { {"/ces/file/1", "builtin:file"} };
     cfg.cesFileStoreMaxBytes = 100 * 1024 * 1024;
-    // High rent, so a cell with a balance of 1 is empty after 5 microseconds, and
-    // the first sweep after its PUT erases it.
-    cfg.feeFileRent = 1'000'000'000ull;
+    cfg.feeFileRent = static_cast<int64_t>(kRentFee);
     cfg.feeQuery = 20000;
     return cfg;
   }
@@ -163,6 +165,17 @@ struct KvFixture {
               const std::string& v, uint64_t deposit) {
     auto r = req(KV_PUT, name); r.key = b_(k); r.value = b_(v); r.amount = deposit;
     return exec(r).status;
+  }
+  FileExecResp kvStat(const std::string& name, const std::string& k) {
+    auto r = req(KV_STAT, name); r.key = b_(k);
+    auto resp = exec(r);
+    CES_REQUIRE_OK(resp.status);
+    BOOST_REQUIRE(resp.found);
+    return resp;
+  }
+  // The rent sweep of the next day. A cell with a balance of 1 is dry then.
+  void sweepTomorrow() {
+    server->fileHandler()->sweepKvRent(getMicrosSinceEpoch() + kDayUs);
   }
   uint64_t statSize(const std::string& name) {
     return exec(req(FLAT_STAT, name)).size;
@@ -295,7 +308,7 @@ BOOST_AUTO_TEST_CASE(SweepEvictsUnfundedKeepsFunded) {
   CES_REQUIRE_OK(put(name, "poor", "x", 1));                    // tiny balance
   CES_REQUIRE_OK(put(name, "rich", "y", 1'000'000'000'000ull)); // huge balance
 
-  server->fileHandler()->sweepKvRent();
+  sweepTomorrow();
 
   { auto r = req(KV_GET, name); r.key = b_("poor");
     BOOST_CHECK(!exec(r).found); }                              // evicted
@@ -306,6 +319,84 @@ BOOST_AUTO_TEST_CASE(SweepEvictsUnfundedKeepsFunded) {
     BOOST_CHECK_EQUAL(s_(resp.value), "y"); }                   // survived
   // Only the rich cell's bytes remain.
   BOOST_CHECK_EQUAL(statSize(name), 4 + HDR + 1);               // "rich"(4)+hdr+"y"(1)
+}
+
+// A byte in a cell costs what a byte in a file costs: the sweep takes the base
+// rent times the multiplier of the store, and the stat counts with it too.
+BOOST_AUTO_TEST_CASE(ACellPaysThePriceOfTheStore) {
+  const std::string name = home() + "price.kv";
+  createStore(name);
+  CES_REQUIRE_OK(put(name, "key", "value", 1'000'000'000'000ull));
+  const uint64_t day = (3 + HDR + 5) * kRentFee;   // at the base price
+  FileHandler* fh = server->fileHandler();
+  uint64_t t = getMicrosSinceEpoch() + 1'000'000;
+  fh->sweepKvRent(t);
+
+  uint64_t balance = kvStat(name, "key").fileBalance;
+  for (const uint16_t bp : {1, 100, 10000}) {
+    fh->_testPinRentBp(bp);
+    fh->loadRentIndex({0, t, bp}, {0, t, bp});
+    BOOST_CHECK_EQUAL(kvStat(name, "key").ttlSecs,
+                      balance * 86400 / (day / 10000 * bp));
+    fh->sweepKvRent(t += kDayUs);
+    const uint64_t now = kvStat(name, "key").fileBalance;
+    BOOST_CHECK_EQUAL(balance - now, day / 10000 * bp);
+    balance = now;
+  }
+
+  // The longest time that a stat gives is not the mark of a cell with no rent.
+  fh->_testPinRentBp(1);
+  auto r = req(KV_DEPOSIT, name); r.key = b_("key"); r.amount = UINT64_MAX;
+  CES_REQUIRE_OK(exec(r).status);
+  BOOST_CHECK_LT(kvStat(name, "key").ttlSecs, kKvNoExpiry);
+}
+
+// The cells pay the mean multiplier since the last sweep. Else a store that is
+// full for a short time before the sweep makes them pay the full price of a day.
+BOOST_AUTO_TEST_CASE(AShortPeakDoesNotSetThePriceOfADay) {
+  const std::string name = home() + "peak.kv";
+  createStore(name);
+  CES_REQUIRE_OK(put(name, "key", "value", 1'000'000'000'000ull));
+  FileHandler* fh = server->fileHandler();
+  const uint64_t t = getMicrosSinceEpoch() + 1'000'000;
+  fh->sweepKvRent(t);
+  const uint64_t before = kvStat(name, "key").fileBalance;
+
+  // 23 hours at 1 bp, and then the last hour at the full price.
+  constexpr uint64_t kHourMs = 3'600'000;
+  fh->loadRentIndex({23 * kHourMs, t + 23 * kHourMs * 1000, 10000}, {0, t, 1});
+  fh->sweepKvRent(t + kDayUs);
+  BOOST_CHECK_EQUAL(before - kvStat(name, "key").fileBalance,
+                    rentForIndexSpan(3 + HDR + 5, kRentFee,
+                                     23 * kHourMs + kHourMs * 10000));
+}
+
+// Rent below one unit for each sweep is not free: it adds up.
+BOOST_AUTO_TEST_CASE(SmallRentAddsUp) {
+  const std::string name = home() + "small.kv";
+  createStore(name);
+  CES_REQUIRE_OK(put(name, "key", "value", 1'000'000));
+  FileHandler* fh = server->fileHandler();
+  uint64_t t = getMicrosSinceEpoch() + 1'000'000;
+  fh->sweepKvRent(t);
+  const uint64_t before = kvStat(name, "key").fileBalance;
+
+  // 24 bytes at 1 bp cost one unit in 36 ms.
+  fh->_testPinRentBp(1);
+  for (int i = 0; i < 20; ++i) fh->sweepKvRent(t += 10'000);
+  const uint64_t paid = before - kvStat(name, "key").fileBalance;
+  BOOST_CHECK_GE(paid, 4u);
+  BOOST_CHECK_LE(paid, 5u);
+}
+
+// The sweep saves its mark with the rent index.
+BOOST_AUTO_TEST_CASE(TheMarkOfASweepSurvivesARestart) {
+  createStore(home() + "mark.kv");
+  server->fileHandler()->sweepKvRent();
+  const RentIndex::State mark = server->fileHandler()->kvSweepState();
+  restartServer();
+  BOOST_CHECK_EQUAL(server->fileHandler()->kvSweepState().index, mark.index);
+  BOOST_CHECK_EQUAL(server->fileHandler()->kvSweepState().atUs, mark.atUs);
 }
 
 // A deposit tops up a cell's balance so it survives a sweep it would otherwise
@@ -321,7 +412,7 @@ BOOST_AUTO_TEST_CASE(DepositKeepsCellAlive) {
     CES_REQUIRE_OK(resp.status);
     BOOST_CHECK_GT(resp.fileBalance, 1'000'000'000'000ull); }   // 1 + deposit
 
-  server->fileHandler()->sweepKvRent();
+  sweepTomorrow();
   { auto r = req(KV_GET, name); r.key = b_("twin");
     BOOST_CHECK(!exec(r).found); }                              // evicted
 
@@ -889,7 +980,7 @@ BOOST_AUTO_TEST_CASE(AFailedCompactionKeepsTheStoreAndTheServer) {
   const std::string big(1024, 'x');
   for (int i = 0; i < 100; ++i)
     CES_REQUIRE_OK(put(name, "k", big + std::to_string(i), 1'000'000'000'000ull));
-  server->fileHandler()->sweepKvRent();
+  sweepTomorrow();
   valueIs(big + "99");
 
   // The disk is good again, and a restart loads all of it.
@@ -1022,7 +1113,6 @@ BOOST_AUTO_TEST_CASE(ACrashInASealOrAHeadLeavesTheNameFree) {
 // The /m/ zone is private, for a store as for a flat file. A program of another
 // owner reads nothing there, and does not learn which stores exist.
 BOOST_AUTO_TEST_CASE(AStoreInThePrivateZoneIsPrivate) {
-  constexpr uint8_t KV_STAT = 0x12;
   const std::string name =
       "/m/" + toHex(ownerKey.getPublicKeyAsHash()) + "/box.kv";
   createStore(name);
@@ -1118,7 +1208,7 @@ BOOST_AUTO_TEST_CASE(TheFilesOfAStoreFollowItsDataDown) {
 
   const std::string expired = home() + "expired.kv";
   fill(expired);
-  server->fileHandler()->sweepKvRent();
+  sweepTomorrow();
   BOOST_CHECK_LT(disk(expired), 80u * 1024);
   BOOST_CHECK_GE(sidecarSize(expired) + 4u * 1024, disk(expired));
 

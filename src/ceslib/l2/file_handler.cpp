@@ -1165,6 +1165,7 @@ struct StoreMeta {
   // for the time the server was down. has_rent_index false: none saved.
   bool has_rent_index = false;
   RentIndex::State rent_index;
+  RentIndex::State kv_sweep;   // the index at the last kv sweep
 };
 
 // Debounce window for JIT GC on CREATE. If the last gcReclaim ran
@@ -1208,6 +1209,14 @@ bool readStoreMeta(const std::filesystem::path& path, StoreMeta& m) {
     m.rent_index = RentIndex::State{static_cast<uint64_t>(*idx),
                                     static_cast<uint64_t>(*idxUs),
                                     static_cast<uint16_t>(*idxBp)};
+  // With none saved, the next kv sweep counts from the index above.
+  auto kvIdx = tbl["kv_sweep_index"].value<int64_t>();
+  auto kvUs = tbl["kv_sweep_us"].value<int64_t>();
+  m.kv_sweep = m.rent_index;
+  if (kvIdx && kvUs && *kvIdx >= 0 && *kvUs >= 0) {
+    m.kv_sweep.index = static_cast<uint64_t>(*kvIdx);
+    m.kv_sweep.atUs = static_cast<uint64_t>(*kvUs);
+  }
   return true;
 }
 
@@ -1227,6 +1236,9 @@ bool writeStoreMeta(FileHandler* fh, const std::filesystem::path& path,
     oss << "rent_index = " << ri.index << "\n";
     oss << "rent_index_us = " << ri.atUs << "\n";
     oss << "rent_index_bp = " << ri.bp << "\n";
+    const RentIndex::State kv = fh->kvSweepState();
+    oss << "kv_sweep_index = " << kv.index << "\n";
+    oss << "kv_sweep_us = " << kv.atUs << "\n";
   }
   std::filesystem::path tmp = path;
   tmp += ".tmp";
@@ -3464,16 +3476,25 @@ KvDepositOutcome kvDepositCore(CesServer* server, const std::string& name,
   return { CES_OK, funded };
 }
 
-// Seconds that the prepaid rent of a cell lasts from now, at the base price
-// that sweepKvRent charges. The sweep erases a cell with no balance at any price.
-uint64_t kvCellTtlSecs(uint64_t bytes, int64_t feeRent, const KvCell& c, uint64_t nowUs) {
+// The rent that a cell owes at `nowUs`, at the price `rate`.
+uint64_t kvOwedRent(uint64_t bytes, int64_t feeRent, const KvCell& c,
+                    uint64_t nowUs, const RentRate& rate) {
+  if (nowUs <= c.lastChargedUs) return 0;
+  return rentForIndexSpan(bytes, feeRent, rate.over(nowUs - c.lastChargedUs));
+}
+
+// Seconds that the prepaid rent of a cell lasts from now, at the multiplier of
+// now. The sweep erases a cell with no balance at any price.
+uint64_t kvCellTtlSecs(FileHandler* fh, uint64_t bytes, int64_t feeRent,
+                       const KvCell& c, uint64_t nowUs) {
   if (c.balance == 0) return 0;
   if (feeRent <= 0 || bytes == 0) return kKvNoExpiry;
-  const uint64_t owed = computeOwedRent(bytes, feeRent, c.lastChargedUs, nowUs);
+  const uint64_t owed = kvOwedRent(bytes, feeRent, c, nowUs, fh->kvRentRate(nowUs));
   if (owed >= c.balance) return 0;
   const __uint128_t secs = static_cast<__uint128_t>(c.balance - owed) *
-                           (kUsecsPerDay / 1'000'000) /
-                           (static_cast<__uint128_t>(bytes) * static_cast<uint64_t>(feeRent));
+                           (kUsecsPerDay / 1'000'000) * 10000u /
+                           (static_cast<__uint128_t>(bytes) *
+                            static_cast<uint64_t>(feeRent) * fh->rentBp());
   return static_cast<uint64_t>(std::min<__uint128_t>(secs, kKvNoExpiry - 1));
 }
 
@@ -3499,7 +3520,8 @@ KvStatOutcome kvStatCore(CesServer* server, const std::string& name,
   // The /s/ zone has no rent sweep.
   const uint64_t ttl = isServerZone(name)
     ? kKvNoExpiry
-    : kvCellTtlSecs(key.size() + it->second.size(), cfg.feeFileRent, c, getMicrosSinceEpoch());
+    : kvCellTtlSecs(server->fileHandler(), key.size() + it->second.size(),
+                    cfg.feeFileRent, c, getMicrosSinceEpoch());
   return { CES_OK, true, c.userLen, c.balance, ttl, owner };
 }
 
@@ -5080,15 +5102,40 @@ RentIndex::State FileHandler::rentIndexState() {
   return rentIndex_.state();
 }
 
-void FileHandler::loadRentIndex(const RentIndex::State& s) {
+RentIndex::State FileHandler::kvSweepState() {
+  std::lock_guard<std::mutex> lk(rentMu_);
+  return kvSweep_;
+}
+
+void FileHandler::loadRentIndex(const RentIndex::State& s,
+                                const RentIndex::State& kvSweep) {
   std::lock_guard<std::mutex> lk(rentMu_);
   rentIndex_ = RentIndex(s);
+  kvSweep_ = kvSweep;
+}
+
+RentRate FileHandler::kvRentRate(uint64_t nowUs) {
+  std::lock_guard<std::mutex> lk(rentMu_);
+  return rentIndex_.meanSince(kvSweep_, nowUs);
+}
+
+RentRate FileHandler::beginKvSweep(uint64_t nowUs) {
+  RentRate rate;
+  {
+    std::lock_guard<std::mutex> lk(rentMu_);
+    rate = rentIndex_.meanSince(kvSweep_, nowUs);
+    kvSweep_ = {rentIndex_.at(nowUs), nowUs, rentIndex_.bp()};
+  }
+  std::lock_guard<std::mutex> lk(storeMetaMutex_);
+  adjustStoreMeta(this, server_->_config().cesFileStoreDir, 0, 0);   // save it
+  return rate;
 }
 
 void FileHandler::_testPinRentBp(uint16_t bp) {
   std::lock_guard<std::mutex> lk(rentMu_);
   pinnedRentBp_ = bp;
   rentIndex_.setBp(bpFor(storeBytes_), getMicrosSinceEpoch());
+  kvSweep_ = rentIndex_.state();
 }
 
 namespace {
@@ -5137,34 +5184,36 @@ std::vector<std::string> meteredStoreNames(const std::string& dir) {
 
 } // namespace
 
-void FileHandler::sweepKvRent() {
+void FileHandler::sweepKvRent(uint64_t nowUs) {
+  const RentRate rate = beginKvSweep(nowUs);
   for (const auto& name : meteredStoreNames(server_->_config().cesFileStoreDir))
-    sweepKvStore(name);
+    sweepKvStore(name, nowUs, rate);
 }
 
 void FileHandler::sweepKvRentInTurns() {
   sweepKvStoresFrom(std::make_shared<const std::vector<std::string>>(
                         meteredStoreNames(server_->_config().cesFileStoreDir)),
-                    0);
+                    0, beginKvSweep(getMicrosSinceEpoch()));
 }
 
 void FileHandler::sweepKvStoresFrom(
-    std::shared_ptr<const std::vector<std::string>> names, size_t at) {
+    std::shared_ptr<const std::vector<std::string>> names, size_t at,
+    RentRate rate) {
   if (stopped_.load() || at >= names->size()) return;
-  sweepKvStore((*names)[at]);
+  sweepKvStore((*names)[at], getMicrosSinceEpoch(), rate);
   CesServer* server = server_;
   if (auto ex = server->_rpcTaskIOExecutor())
-    boost::asio::post(ex, [server, names, at]() {
+    boost::asio::post(ex, [server, names, at, rate]() {
       if (FileHandler* fh = server->fileHandler())
-        fh->sweepKvStoresFrom(names, at + 1);
+        fh->sweepKvStoresFrom(names, at + 1, rate);
     });
 }
 
-void FileHandler::sweepKvStore(const std::string& name) {
+void FileHandler::sweepKvStore(const std::string& name, uint64_t now,
+                               RentRate rate) {
   CesServer* server = server_;
   const auto& cfg = server->_config();
   const int64_t feeRent = cfg.feeFileRent;
-  const uint64_t now = getMicrosSinceEpoch();
 
   // logkv update/flush throw on a disk error. This runs on rpcTaskIO_, so an
   // escaped throw would terminate the server; contain it per store (one bad
@@ -5187,16 +5236,18 @@ void FileHandler::sweepKvStore(const std::string& name) {
           KvCell c{};
           if (!kvCellParse(kv.second, c)) continue;
           uint64_t bytes = kv.first.size() + kv.second.size();
-          uint64_t owed = computeOwedRent(bytes, feeRent, c.lastChargedUs, now);
+          uint64_t owed = kvOwedRent(bytes, feeRent, c, now, rate);
           uint64_t charge = owed < c.balance ? owed : c.balance;
           uint64_t nb = c.balance - charge;
           if (nb == 0) {
             toErase.push_back(kv.first);
-          } else {
-            // Copy user bytes now: c.user points into the stored value.
-            toUpdate.emplace_back(kv.first, kvCellBuild(nb, now, c.user, c.userLen));
-            liveBytes += bytes;
+            continue;
           }
+          liveBytes += bytes;
+          // Rent below one unit stays owed, and adds up.
+          if (owed == 0 && feeRent > 0) continue;
+          // Copy user bytes now: c.user points into the stored value.
+          toUpdate.emplace_back(kv.first, kvCellBuild(nb, now, c.user, c.userLen));
         }
         for (auto& [k, v] : toUpdate) st->update(k, v);
         for (auto& k : toErase) st->erase(k);
@@ -6581,7 +6632,7 @@ void FileHandler::startupReconcile() {
     StoreMeta old;
     if (readStoreMeta(storeMetaPath(dir), old)) {
       std::lock_guard lk(storeMetaMutex_);
-      if (old.has_rent_index) loadRentIndex(old.rent_index);
+      if (old.has_rent_index) loadRentIndex(old.rent_index, old.kv_sweep);
       std::lock_guard<std::mutex> rl(rentMu_);
       storeBytes_ = old.total_bytes;
     }

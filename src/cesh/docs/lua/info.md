@@ -9,7 +9,7 @@ order: 12
 | `ces.program_pubkey()` | The program's own key (32 raw bytes). Its account is the program's balance |
 | `ces.owner_pubkey()` | The key of the owner of the source file |
 | `ces.keyname(key)` | The key name of `key` on this server (see [Key names](../names/keynames.md)), or `nil` |
-| `ces.server_info()` | A table of this server's facts: `server_name`, `web_gateway` (`""` when unset), `rpc_port`, `version`, the fees (`fee_tx`, ...), `min_difficulty` and its counts |
+| `ces.server_info()` | A table of this server's facts: `server_name`, `web_gateway` (`""` when unset), `rpc_port`, `version`, the fees (`fee_tx`, ...), `file_rent_bp` (the part of `fee_file_rent` that storage costs now, in 1/10000), `min_difficulty` and its counts |
 | `ces.peers()` | An array of this server's peers: `pubkey`, `address`, `reachable`, `verified`, `outbound`, `inbound` |
 | `ces.ping(addr)` | `{pubkey, rpc_port, min_difficulty}` of the server at `host:port`, or `nil, error`. Free |
 | `ces.peer_info(addr, i)` | Entry `i` of the peer table of the server at `addr`: `{count, found, pubkey, address}` |
