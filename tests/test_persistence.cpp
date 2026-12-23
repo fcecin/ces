@@ -2307,4 +2307,42 @@ BOOST_AUTO_TEST_CASE(ARunSavesEachCellOneTime) {
   fs::remove_all(pDir, ec);
 }
 
+// A run for later pays its budget when it is queued. The schedule is only in memory,
+// so a stop of the server gives the budget back.
+BOOST_AUTO_TEST_CASE(AStopGivesTheBudgetOfAWaitingRunBack) {
+  fs::path pDir = makeUniqueTempDir("ces_sched_stop");
+  minx::Hash sPriv;
+  sPriv.fill(0xEE);
+  KeyPair user;
+  const minx::Hash uk = user.getPublicKeyAsHash();
+  const int64_t funds = 10'000'000'000, budget = 1'000'000'000;
+  int64_t waiting = 0;
+  {
+    CesServer srv(makeTestConfig(pDir, sPriv, 0));
+    BOOST_REQUIRE(srv.start(0) > 0);
+    srv._brr(uk, funds);
+    srv._drainLogic();
+    CesRunAsset req;
+    req.originId = uk;
+    req.serverId = Account::getMapKey(srv._serverKeyPair().getPublicKeyAsHash());
+    req.reqNonce = srv._nonceOf(uk) + 1;
+    req.assetId = makeHash("LATER_PROG");
+    req.budget = budget;
+    req.time = ces::getMicrosSinceEpoch() + 3'600'000'000ULL;   // in one hour
+    sendAndSettle(srv, req.toBytes(user));
+    BOOST_REQUIRE_EQUAL(srv._scheduledRunCount(), 1u);
+    waiting = balanceOf(srv, user);
+    BOOST_CHECK_LT(waiting, funds - budget);   // the place has a price too
+    srv.stop();
+  }
+  {
+    CesServer srv(makeTestConfig(pDir, sPriv, 0));
+    BOOST_REQUIRE(srv.start(0) > 0);
+    BOOST_CHECK_EQUAL(balanceOf(srv, user), waiting + budget);
+    srv.stop();
+  }
+  boost::system::error_code ec;
+  fs::remove_all(pDir, ec);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

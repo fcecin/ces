@@ -2074,6 +2074,15 @@ void CesServer::stop(bool flushEvents) {
   }
 
   if (flushEvents) {
+    // The schedule is only in memory. A run that paid before its time and still
+    // waits gets its budget back.
+    std::erase_if(scheduledRuns_, [this](const auto& entry) {
+      const ScheduledRun& run = entry.second;
+      if (!run.prepaid) return false;
+      auto caller = accounts_.get(run.callerPrefix);
+      if (caller.exists()) caller.credit(run.budget);
+      return true;
+    });
     LOGINFO << "flushing event logs...";
     accounts_.flushLog(true);
     assets_.flushLog(true);

@@ -379,7 +379,9 @@ alias-to-alias async call: A's program enqueues a future run of B's cell
 with input bytes and a carved allowance. The fired child boots B's code area
 with principal = B (consented code), self = 0, invoke kind
 `INVOKE_SCHEDULED_ALIAS`, gas debited from the SCHEDULING account at fire
-time (or prepaid for the wire future-time form).
+time (or prepaid for the wire future-time form). The schedule is only in
+memory. A clean stop of the server drops each waiting run, and gives a
+prepaid budget back.
 
 The target must be `ALIAS_OP_INLINE_PROGRAM` at queue time (syscall) AND at
 fire time: a cell that was deleted or repurposed in between is skipped, like
