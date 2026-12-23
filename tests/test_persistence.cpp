@@ -1798,6 +1798,46 @@ BOOST_AUTO_TEST_CASE(NoncelessDelaySetsTheCutoff) {
   fs::remove_all(pDir, ec);
 }
 
+// The account log is /dev/full, so each write to it fails as on a full disk. The
+// small buffer is full after a few transfers. Each transfer still moves its
+// credits one time, and tells the sender.
+BOOST_AUTO_TEST_CASE(AFullDiskMakesNoCredits) {
+  if (!fs::exists("/dev/full")) return;   // not on this system
+  fs::path pDir = makeUniqueTempDir("ces_full_disk");
+  fs::create_directories(pDir / "accounts");
+  fs::create_symlink("/dev/full",
+                     pDir / "accounts" / "00000000000000000000.events");
+  minx::Hash sPriv;
+  sPriv.fill(0xEE);
+  CesConfig cfg = makeTestConfig(pDir, sPriv, 0);
+  cfg.accountStoreBufferSize = 512;
+  cfg.feeTx = 0;
+  cfg.feeQuery = 0;
+  {
+    CesServer srv(cfg);
+    BOOST_REQUIRE(srv.start(0) > 0);
+    KeyPair a, b;
+    const minx::Hash ka = a.getPublicKeyAsHash(), kb = b.getPublicKeyAsHash();
+    srv._brr(ka, 1'000'000);
+    srv._brr(kb, 1'000'000);
+    srv._drainLogic();
+    const int64_t all = srv._getTotalCredits();
+    for (int i = 1; i <= 100; ++i) {
+      int64_t left = 0;
+      uint8_t rc = CES_ERROR_INTERNAL;
+      BOOST_REQUIRE_NO_THROW(
+        rc = srv.transfer(ka, kb, 100, CesServer::TransferMode::Open, 0, 0, left));
+      CES_REQUIRE_OK(rc);
+      BOOST_REQUIRE_EQUAL(srv._balanceOf(ka), 1'000'000 - 100 * i);
+      BOOST_REQUIRE_EQUAL(srv._balanceOf(kb), 1'000'000 + 100 * i);
+    }
+    BOOST_CHECK_EQUAL(srv._getTotalCredits(), all);
+    BOOST_CHECK_NO_THROW(srv.stop());
+  }
+  boost::system::error_code ec;
+  fs::remove_all(pDir, ec);
+}
+
 // flush_value 0 is "flush every change": also a change whose fee the idle
 // discount brought to 0, and a mint. The first server ends with no stop().
 BOOST_AUTO_TEST_CASE(EachChangeIsFlushedAlsoWithNoFee) {
