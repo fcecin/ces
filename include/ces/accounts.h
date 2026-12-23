@@ -27,6 +27,9 @@ public:
     const Account& data() const;
     int64_t balance() const;
     uint32_t nonce() const;
+    // False for a number that is not the next one. Such a request is a copy of an
+    // old one that its signer did not send, so it costs nothing.
+    bool takesNonce(uint32_t reqNonce) const;
     uint8_t validateSpend(uint64_t amount, uint64_t fee, uint32_t reqNonce,
                           int64_t errFee);
     void debit(uint64_t totalAmount);
@@ -43,6 +46,8 @@ public:
     void credit(uint64_t amount);
     void settlePayment(uint64_t amount);
     void chargeError(int64_t errFee);
+    // A refused request uses up its number, so that a copy of it cannot run later.
+    void useNonce();
   };
 
   Accounts(const std::string& dataDir, uint64_t minAcc, uint64_t flushValue,

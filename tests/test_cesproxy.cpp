@@ -744,11 +744,14 @@ BOOST_AUTO_TEST_CASE(ALaterCopyDoesNotMakeAPaymentLookRefused) {
   server->_drainLogic();
   BOOST_CHECK_EQUAL(server->_l2ProgramAccountBalanceSync(to), before + 5000);
 
-  // A real refusal keeps its code, also when later copies went out.
+  // When the answer to a refused payment is lost, the server has its number and says
+  // no more. So the client does not know the outcome.
   client.lose = 1;
+  CES_CHECK_RC_EQ(client.transfer(to, 90'000'000'000, left), CES_ERROR_TIMEOUT);
+  BOOST_CHECK_EQUAL(client.lose.load(), 0);
+  // An answer that arrives keeps its code.
   CES_CHECK_RC_EQ(client.transfer(to, 90'000'000'000, left),
                   CES_ERROR_INSUFFICIENT_BALANCE);
-  BOOST_CHECK_EQUAL(client.lose.load(), 0);
   client.stop();
 }
 

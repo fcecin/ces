@@ -113,6 +113,74 @@ BOOST_AUTO_TEST_CASE(NoncelessSucceededOpNotReapplied) {
   BOOST_CHECK_EQUAL(destBal, static_cast<int64_t>(5000 + amount));
 }
 
+// A signed request takes a fee one time, and a copy of it does nothing. This holds for
+// a request that worked, and for one that the server refused.
+BOOST_AUTO_TEST_CASE(ACopyOfARequestCostsNothingAndNeverRuns) {
+  KeyPair alice(KeyAlgo::ED25519), shop(KeyAlgo::ED25519);
+  const minx::Hash ak = alice.getPublicKeyAsHash(), sk = shop.getPublicKeyAsHash();
+  server->_brr(ak, 1'000'000);
+  server->_brr(sk, 5000);
+  server->_drainLogic();
+  const minx::SockAddr addr(boost::asio::ip::address_v6::loopback(), 40000);
+  const auto send = [&](const minx::Bytes& packet) {
+    server->incomingMessage(addr, minx::MinxMessage{0, 0, 0, packet});
+    server->_drainLogic();
+  };
+  const HashPrefix srv = Account::getMapKey(server->_serverKeyPair().getPublicKeyAsHash());
+  const auto pay = [&](uint32_t number, uint64_t amount) {
+    CesTransfer req;
+    req.originId = ak;
+    req.serverId = srv;
+    req.reqNonce = number;
+    req.destKey = sk;
+    req.amount = amount;
+    return req.toBytes(alice);
+  };
+
+  // Ten copies of a payment that worked.
+  const minx::Bytes good = pay(1, 1000);
+  send(good);
+  BOOST_REQUIRE_EQUAL(server->_balanceOf(sk), 6000);
+  int64_t left = server->_balanceOf(ak);
+  for (int i = 0; i < 10; ++i) send(good);
+  BOOST_CHECK_EQUAL(server->_balanceOf(sk), 6000);
+  BOOST_CHECK_EQUAL(server->_balanceOf(ak), left);
+  BOOST_CHECK_EQUAL(server->_nonceOf(ak), 1u);
+
+  // A payment with too few credits takes the fee and uses up its number.
+  const minx::Bytes refused = pay(2, 5'000'000);
+  send(refused);
+  BOOST_CHECK_LT(server->_balanceOf(ak), left);
+  BOOST_CHECK_EQUAL(server->_nonceOf(ak), 2u);
+
+  // The credits come later. No copy pays the shop.
+  server->_brr(ak, 100'000'000);
+  server->_drainLogic();
+  left = server->_balanceOf(ak);
+  for (int i = 0; i < 10; ++i) send(refused);
+  BOOST_CHECK_EQUAL(server->_balanceOf(sk), 6000);
+  BOOST_CHECK_EQUAL(server->_balanceOf(ak), left);
+
+  // A purchase of an asset that is not there costs the fee one time too.
+  CesBuyAsset buy;
+  buy.originId = ak;
+  buy.serverId = srv;
+  buy.reqNonce = 3;
+  buy.assetId = makeHash("NOT_THERE");
+  buy.priceLimit = 1000;
+  const minx::Bytes missing = buy.toBytes(alice);
+  send(missing);
+  BOOST_CHECK_LT(server->_balanceOf(ak), left);
+  BOOST_CHECK_EQUAL(server->_nonceOf(ak), 3u);
+  left = server->_balanceOf(ak);
+  for (int i = 0; i < 10; ++i) send(missing);
+  BOOST_CHECK_EQUAL(server->_balanceOf(ak), left);
+
+  // The next request of Alice works.
+  send(pay(4, 1000));
+  BOOST_CHECK_EQUAL(server->_balanceOf(sk), 7000);
+}
+
 // Bug 0010. The server keeps the signature of a CES_NONCELESS request for as
 // long as a copy of the request can arrive. A request can be stamped up to the
 // future drift ahead, and it is good until one window after its stamp. The test
@@ -544,10 +612,9 @@ BOOST_AUTO_TEST_CASE(TotalCredits_Tracking) {
   expected -= (TX + CREATE3); // amount neutral, fees burned
   BOOST_CHECK_EQUAL(server->_getTotalCredits(), expected);
 
-  // --- 6. Error: wrong nonce (chargeError burns errFee) ---
+  // --- 6. Error: a wrong nonce costs nothing ---
   rc = server->transfer(clientKey.getPublicKeyAsHash(), bob.getPublicKeyAsHash(), 1, CesServer::TransferMode::Open, 0, 99999, newBal);
   CES_CHECK_RC_EQ(rc, CES_ERROR_WRONG_NONCE);
-  expected -= ERR;
   BOOST_CHECK_EQUAL(server->_getTotalCredits(), expected);
 
   // --- 7. Error: insufficient balance (chargeError burns errFee) ---
@@ -713,9 +780,9 @@ BOOST_AUTO_TEST_CASE(Test_Burn) {
   server->_drainLogic();
 }
 
-// Only a request that the server applies sets the address of its key. A refused
-// request, a key with no account and a copy of an old request leave nothing.
-BOOST_AUTO_TEST_CASE(OnlyAnAppliedRequestSetsThePresence) {
+// Only a request with a new number sets the address of its key, also when the
+// server refuses it. A key with no account and a copy leave nothing.
+BOOST_AUTO_TEST_CASE(OnlyANewRequestSetsThePresence) {
   const auto at = [](uint16_t port) {
     return minx::SockAddr(boost::asio::ip::address_v6::loopback(), port);
   };
@@ -746,13 +813,14 @@ BOOST_AUTO_TEST_CASE(OnlyAnAppliedRequestSetsThePresence) {
     send(free1, port);
     send(free2, port + 1000);
   }
-  BOOST_CHECK_EQUAL(server->_presenceReverseSize(), before);
+  BOOST_CHECK_EQUAL(server->_presenceReverseSize(), before + 1);
+  BOOST_CHECK(server->_presenceOf(bobPfx) == at(20000));
 
   // A good request sets the address. A copy from another one does not move it.
   CesQueryAccount query;
   query.originId = bob.getPublicKeyAsHash();
   query.serverId = srv;
-  query.reqNonce = 1;
+  query.reqNonce = 2;
   query.queryId = bobPfx;
   query.items = 0;
   const minx::Bytes good = query.toBytes(bob);
@@ -763,7 +831,7 @@ BOOST_AUTO_TEST_CASE(OnlyAnAppliedRequestSetsThePresence) {
 
   // A new request moves it, and the old address is forgotten.
   const size_t one = server->_presenceReverseSize();
-  query.reqNonce = 2;
+  query.reqNonce = 3;
   send(query.toBytes(bob), 22002);
   BOOST_CHECK(server->_presenceOf(bobPfx) == at(22002));
   BOOST_CHECK_EQUAL(server->_presenceReverseSize(), one);

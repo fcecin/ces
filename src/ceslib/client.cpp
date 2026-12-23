@@ -392,18 +392,6 @@ uint8_t CesClient::getMyNonce(uint32_t& outNextNonce) {
   return CES_OK;
 }
 
-bool CesClient::earlierCopyRan(uint8_t rc, uint32_t reqNonce) {
-  // The first copy used the nonce, spent the balance or bought the asset, or the
-  // GATE hook of the payee, which runs first, does not take a second payment.
-  if (rc != CES_ERROR_WRONG_NONCE && rc != CES_ERROR_INSUFFICIENT_BALANCE &&
-      rc != CES_ERROR_INVALID_TARGET_ACCOUNT && rc != CES_ERROR_HOOK_REJECTED)
-    return false;
-  if (reqNonce == CES_NONCELESS)   // the server knows a copy by its signature
-    return false;
-  uint32_t next = 0;
-  return getMyNonce(next) != CES_OK || next != reqNonce;
-}
-
 uint8_t CesClient::queryAccountSigned(const ces::HashPrefix& accountMapKey,
                                       uint8_t items,
                                       std::vector<AccountEntry>& accounts) {

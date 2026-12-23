@@ -2309,8 +2309,12 @@ void CesServer::dispatchSigned(const SockAddr& addr, const MinxMessage& msg,
         return;
       const uint32_t nonce = acc.nonce();
       fn(req, prefix, addr, msg);
-      // A copy of an old request, or a refused one, does not move the nonce.
-      const ActiveAccount after = accounts_.get(prefix);
+      ActiveAccount after = accounts_.get(prefix);
+      // The nonce of a payment account counts days.
+      if (req.reqNonce == nonce + 1 && after.exists() && after.balance() >= 0 &&
+          after.nonce() == nonce)
+        after.useNonce();
+      // A copy of an old request does not move the nonce.
       if (!after.exists() || after.nonce() != nonce)
         notePresence(prefix, addr);
     });
@@ -2403,6 +2407,11 @@ uint8_t CesServer::transfer(const minx::Hash& originKey,
   // verdict rejects the whole transfer with nothing mutated. Read-only peeks
   // inside the helper: no handle is held across the run, which may rehash maps.
   if (mode == TransferMode::Safe) {
+    ActiveAccount signer = accounts_.get(Account::getMapKey(originKey));
+    if (signer.exists() && !signer.takesNonce(providedNonce)) {
+      outOriginBalance = signer.balance();
+      return CES_ERROR_WRONG_NONCE;
+    }
     // Inbound dust floor: a deposit worth less than the cost of screening it
     // fires no inbound hook. Outbound has no floor (your account, your
     // footgun), so the OUT gate always runs.
@@ -3352,6 +3361,8 @@ uint8_t CesServer::buyAsset(const minx::Hash& originKey,
   ActiveAccount buyer = accounts_.get(Account::getMapKey(originKey));
   if (!buyer.exists())
     return CES_ERROR_ORIGIN_NOT_FOUND;
+  if (!buyer.takesNonce(providedNonce))
+    return CES_ERROR_WRONG_NONCE;
 
   ActiveAsset asset = assets_.get(assetId);
 

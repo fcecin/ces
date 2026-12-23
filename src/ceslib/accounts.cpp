@@ -78,12 +78,21 @@ uint32_t Accounts::ActiveAccount::nonce() const {
   return exists() ? it->second.getNonce() : 0;
 }
 
+bool Accounts::ActiveAccount::takesNonce(uint32_t reqNonce) const {
+  return reqNonce == 0 || reqNonce == CES_NONCELESS || reqNonce == nonce() + 1;
+}
+
 uint8_t Accounts::ActiveAccount::validateSpend(uint64_t amount, uint64_t fee,
                                                uint32_t reqNonce,
                                                int64_t errFee) {
   if (!exists()) {
     LOGDEBUG << "validateSpend: origin not found";
     return CES_ERROR_ORIGIN_NOT_FOUND;
+  }
+  if (!takesNonce(reqNonce)) {
+    LOGDEBUG << "validateSpend: wrong nonce" << VAR(id) << VAR(reqNonce)
+             << VAR(nonce());
+    return CES_ERROR_WRONG_NONCE;
   }
 
   uint64_t totalDeduction;
@@ -99,15 +108,6 @@ uint8_t Accounts::ActiveAccount::validateSpend(uint64_t amount, uint64_t fee,
              << VAR(totalDeduction);
     chargeError(errFee);
     return CES_ERROR_INSUFFICIENT_BALANCE;
-  }
-
-  if (reqNonce != 0 &&
-      reqNonce != CES_NONCELESS &&
-      reqNonce != nonce() + 1) {
-    LOGDEBUG << "validateSpend: wrong nonce" << VAR(id) << VAR(reqNonce)
-             << VAR(nonce());
-    chargeError(errFee);
-    return CES_ERROR_WRONG_NONCE;
   }
 
   return CES_OK;
@@ -274,6 +274,14 @@ void Accounts::ActiveAccount::chargeError(int64_t errFee) {
     parent.store_.persist(it);
     LOGTRACE << "chargeError" << VAR(id) << VAR(errFee) << VAR(b);
   }
+  parent.checkFlush();
+}
+
+void Accounts::ActiveAccount::useNonce() {
+  if (!exists())
+    return;
+  data().setNonce(nonce() + 1);
+  parent.store_.persist(it);
   parent.checkFlush();
 }
 

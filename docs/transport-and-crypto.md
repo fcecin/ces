@@ -109,14 +109,14 @@ Accounts, transfers, assets and queries use MINX `MESSAGE` datagrams on the main
 
 **Signed requests.** The client signs each request with its account key. The signed bytes include:
 - `serverId`, the first 8 bytes of the server key. The server drops a request for another `serverId`, so a copy fails at each other server.
-- `reqNonce`, the next nonce of the account. A copy fails at the same server, because the nonce moved on.
+- `reqNonce`, the next nonce of the account. A copy fails at the same server, because the nonce moved on. A refused request moves it too, so a copy of it never runs. A request with a wrong nonce costs nothing and changes nothing.
 - Or `CES_NONCELESS` with a time. The server accepts a time up to 1 hour old and 5 minutes ahead. It keeps the first 8 bytes of each accepted signature in memory, for at least 65 minutes, the longest time that a copy is good. A second copy gets `CES_OK`, and the server does not do it again. A restart clears this record. So a server whose ledger has an earlier run refuses each time before its boot plus `nonceless_delay`, 10 minutes by default: the earlier run took times up to 5 minutes after it stopped. This holds if the clock at boot is not more than 5 minutes behind the clock of the earlier run. A request stamped before the cutoff fails for good, and the sender does not sign a settlement again. The amount of that settlement stays in the vostro, the account of the receiving server at the sending server. Test networks set `nonceless_delay = 0`. Only some operations accept this form.
 
 The server looks up the account by the first 8 bytes of the key, then checks the full key, so two keys with the same prefix are not mixed. The server's own bills (network use, a program's compute fees, burns) do not move the account nonce, so a signed request that runs at the same time keeps its nonce. The server signs its replies to signed requests with its key.
 
 **Unsigned queries.** Seven queries have no signature, and their replies have none: `CES_UNSIGNED_QUERY_ACCOUNT`, `CES_UNSIGNED_QUERY_SOLUTION`, `CES_UNSIGNED_QUERY_ASSET`, `CES_QUERY_PEER_INFO`, `CES_QUERY_ALIAS`, `CES_QUERY_KEYNAME` and `CES_QUERY_KEYNAME_BY_NAME`. A party on the path can change these replies. So a name that such a reply gives is not proof of a key.
 
-**Presence.** The server keeps a table from each key to the address of its last signed request. It writes that table when it applied the request. So a copy of an old request, or a request that it refuses, does not move the presence of a key.
+**Presence.** The server keeps a table from each key to the address of its last signed request. It writes that table when the request used up its number, also when the server refused it. So a copy of an old request does not move the presence of a key.
 
 **Application datagrams.** A client can send an unsigned datagram to a program on the main port (`CES_APP_COMPUTE_MSG`). It needs no ticket. The server tells the program a sender: the key whose presence is at that address and port. A program can send an unsigned datagram to the presence address of a key (`ces.client_send`), and the client accepts it by its source address only. So this sender is a claim about an address only, and a program must not give a right to it.
 

@@ -15,7 +15,7 @@ These are the common codes.
 | `CES_ERROR_INSUFFICIENT_BALANCE` | The payer has too few credits for the amount plus the fee | Send less, or add credits |
 | `CES_ERROR_INSUFFICIENT_BALANCE_WITH_CREATE` | The payer cannot pay the amount plus the cost to open the destination | Send less, or add credits |
 | `CES_ERROR_TARGET_NOT_FOUND` | The destination account does not exist | Add `--open` to the transfer |
-| `CES_ERROR_WRONG_NONCE` | The replay counter did not match | Run the command again |
+| `CES_ERROR_WRONG_NONCE` | The replay counter did not match. It costs nothing | Run the command again |
 | `CES_ERROR_WRONG_PAYMENT_AMOUNT` | A transfer to a payment account must be its exact amount | Send the exact amount |
 | `CES_ERROR_BALANCE_OVERFLOW` | The result is too large | Send less |
 

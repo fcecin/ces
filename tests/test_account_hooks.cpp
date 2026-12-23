@@ -191,6 +191,32 @@ BOOST_AUTO_TEST_CASE(GateRejectBlocksDeposit) {
   BOOST_CHECK_GT(bal(send), sendBefore - static_cast<int64_t>(kAbove)); // not amount
 }
 
+// The gate sees a signed payment one time. A copy of a refused one takes no fee.
+BOOST_AUTO_TEST_CASE(ACopyOfARefusedPaymentRunsNoGate) {
+  installGate(gateReject());
+  CesTransfer req;
+  req.originId = send.getPublicKeyAsHash();
+  req.serverId = Account::getMapKey(server->_serverKeyPair().getPublicKeyAsHash());
+  req.reqNonce = 1;
+  req.destKey = recv.getPublicKeyAsHash();
+  req.amount = kAbove;
+  const minx::Bytes packet = req.toBytes(send);
+  const auto deliver = [&] {
+    server->incomingMessage(
+      minx::SockAddr(boost::asio::ip::address_v6::loopback(), 40000),
+      minx::MinxMessage{0, 0, 0, packet});
+    server->_drainLogic();
+  };
+  const int64_t sendBefore = bal(send), recvBefore = bal(recv);
+  deliver();
+  const int64_t left = bal(send);
+  BOOST_CHECK_LT(left, sendBefore);
+  BOOST_CHECK_EQUAL(server->_nonceOf(send.getPublicKeyAsHash()), 1u);
+  deliver();
+  BOOST_CHECK_EQUAL(bal(send), left);
+  BOOST_CHECK_EQUAL(bal(recv), recvBefore);
+}
+
 // A deposit below the dust floor fires no inbound hook: even a reject gate is
 // skipped and the money just lands ("thanks for the money").
 BOOST_AUTO_TEST_CASE(DustBelowFloorSkipsInboundHook) {
