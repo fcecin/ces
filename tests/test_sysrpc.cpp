@@ -870,6 +870,11 @@ struct ShortTimeoutFixture : SysRpcFixture {
     [](CesConfig& c) { c.rpcResponseTimeoutMs = 50; }) {}
 };
 
+struct OneChannelFixture : SysRpcFixture {
+  OneChannelFixture() : SysRpcFixture(
+    [](CesConfig& c) { c.rpcRudpMaxChannelsPerPeer = 1; }) {}
+};
+
 BOOST_AUTO_TEST_SUITE(SysRpcFlowControlTests)
 
 // Deploys the observable gateway + noop followup, sends the input,
@@ -1035,6 +1040,47 @@ BOOST_FIXTURE_TEST_CASE(ShortTimeoutFailsAsync, ShortTimeoutFixture) {
                         "completion observer never fired");
   uint8_t status = doneF.get();
   BOOST_CHECK_EQUAL((int)status, (int)CES_ERROR_TIMEOUT);
+}
+
+// A call over the channel cap of its address ends with QUEUE_FULL, and not as a
+// fault of the server. The call that has the channel goes on.
+BOOST_FIXTURE_TEST_CASE(ACallOverTheChannelCapIsQueueFull, OneChannelFixture) {
+  // The service answers the first call when the second one has its end.
+  std::promise<void> hold;
+  restartMockWith([gate = hold.get_future().share()](const ces::Bytes& in) {
+    gate.wait();
+    return in;
+  });
+  std::promise<uint8_t> first, second;
+  server->_rpcCompletionObserver = [&, n = 0](uint8_t status) mutable {
+    if (n < 2) (n++ == 0 ? first : second).set_value(status);
+  };
+
+  minx::Hash gatewayKey{}; gatewayKey[0] = 0xE0;
+  CES_REQUIRE_OK(client->createAsset(gatewayKey, buildGatewayProgram(), 1));
+  minx::Hash followupKey{}; followupKey[0] = 0xE1;
+  CES_REQUIRE_OK(client->createAsset(followupKey, buildNoopFollowup(), 1));
+  const ces::Bytes body(20, 'x');
+  for (uint8_t i = 0; i < 2; ++i) {
+    minx::Hash fileKey{}; fileKey[0] = static_cast<uint8_t>(0xE2 + i);
+    CES_REQUIRE_OK(ramfilePut(*client, fileKey, body.data(), body.size(), 1));
+    uint64_t vmError = 0, budgetUsed = 0;
+    ces::Bytes output;
+    CES_REQUIRE_OK(client->runAsset(gatewayKey, 10'000'000,
+                                    buildGatewayInput(mockPort, fileKey, followupKey),
+                                    vmError, budgetUsed, output));
+    BOOST_REQUIRE_EQUAL(vmError, CESVM_OK);
+  }
+  auto ended = [](std::promise<uint8_t>& p) {
+    auto f = p.get_future();
+    BOOST_REQUIRE(f.wait_for(ces::kTestWaitLimit) == std::future_status::ready);
+    return f.get();
+  };
+  CES_CHECK_RC_EQ(ended(first), CES_ERROR_QUEUE_FULL);
+  hold.set_value();
+  CES_CHECK_RC_EQ(ended(second), CES_OK);
+  server->_drainLogic();
+  server->_rpcCompletionObserver = nullptr;
 }
 
 BOOST_AUTO_TEST_SUITE_END()

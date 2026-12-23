@@ -439,10 +439,10 @@ public:
     rudp_.tick(getMonotonicMicros());
     // Bind the stream to the channel — RUDP starts the handshake on
     // the next pulse and routes per-channel events into the stream
-    // automatically. Failure means the per-peer channel cap is
-    // exhausted; surface as INTERNAL.
+    // automatically. Failure means that this address has all the channels that
+    // it can have (max_channels_per_peer). The end of another call gives a place.
     if (!rudp_.registerChannel(peer_, channelId_, stream_)) {
-      finish(CES_ERROR_INTERNAL, {});
+      finish(CES_ERROR_QUEUE_FULL, {});
       return;
     }
     // ChannelMeter tracking starts after the bind succeeds (see bind()),

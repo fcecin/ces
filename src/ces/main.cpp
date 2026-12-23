@@ -247,7 +247,9 @@ rpc_port = 0
 
 # SYS_RPC outbound flow control (only relevant when rpc_port != 0).
 # - rpc_max_pending: cap on concurrent outbound calls; queueRpc returns
-#   CES_ERROR_QUEUE_FULL beyond this.
+#   CES_ERROR_QUEUE_FULL beyond this. At most max_channels_per_peer (see
+#   [rpc_rudp]) of them go to one address and port at one time. A call over
+#   that ends with the status CES_ERROR_QUEUE_FULL.
 # - rpc_max_request_bytes / rpc_max_response_bytes: size caps per call.
 # - rpc_response_timeout_ms: per-call asio timer firing CES_ERROR_TIMEOUT.
 # - rpc_rudp_bytes_per_second / rpc_rudp_burst_bytes: per-channel RUDP
