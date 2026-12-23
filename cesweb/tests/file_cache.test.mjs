@@ -757,3 +757,59 @@ test('the updates of many old copies leave room for a new file', async () => {
     cleanup();
   }
 });
+
+test('a copy that nobody checked for a day is checked before a visitor gets it', async () => {
+  const { cfg, dir, cleanup } = makeTemp();
+  const DAY = 24 * 3600 * 1000;
+  let fakeNow = DAY;
+  let server = 'v1'; // the file on the server. null: deleted. 'down': no answer.
+  let hangs = null;  // a server that does not even say that it is down
+  const stat = () => {
+    if (server === 'down') throw new RpcError('UNREACHABLE', 'no reply', true);
+    if (server === null) throw new RpcError('FILE_NOT_FOUND', 'missing', true);
+    return { size: 2, pricePerKb: 0, modifiedUs: Number(server[1]) * 1000000 };
+  };
+  const fakeRpc = {
+    async fileStat() {
+      if (hangs) await hangs;
+      return stat();
+    },
+    async fileGet(_node, params) {
+      const got = stat();
+      fs.writeFileSync(params.out_path, server);
+      return got;
+    },
+    async close() {},
+  };
+  const now = () => fakeNow;
+  const resolver = new NodeResolver({ node: cfg.node, rpc: fakeRpc, now });
+  const fileCache = new FileCache({ cacheDir: dir, cacheMb: 1, resolver, rpc: fakeRpc, now, log: () => {} });
+  const gw = createGateway(cfg, { rpc: fakeRpc, resolver, fileCache, log: () => {} });
+  const { port } = await gw.listen();
+  const open = async (p) => {
+    const r = await reqHttp(port, { path: p });
+    return r.status === 200 ? r.body.toString() : r.status;
+  };
+  const openTheNextDay = () => {
+    fakeNow += DAY;
+    return open('/p/page.txt');
+  };
+  try {
+    assert.equal(await openTheNextDay(), 'v1');
+    server = 'v2';
+    assert.equal(await openTheNextDay(), 'v2');
+    assert.equal(await open('/p/style.txt'), 'v2');
+    server = 'down';
+    assert.equal(await openTheNextDay(), 'v2', 'with no answer the old copy is still good');
+    let answer;
+    hangs = new Promise((r) => { answer = r; });
+    assert.equal(await open('/p/style.txt'), 'v2', 'only the first file waits for a server that is down');
+    hangs = null;
+    answer();
+    server = null;
+    assert.equal(await openTheNextDay(), 404);
+  } finally {
+    await gw.close();
+    cleanup();
+  }
+});

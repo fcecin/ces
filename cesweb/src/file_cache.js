@@ -82,6 +82,9 @@ export class FileCache {
     this.now = opts.now || (() => Date.now());
     this.log = opts.log || (() => {});
     this.revalidateTtlMs = opts.revalidateTtlMs ?? 60000;
+    // How much older a copy may be while the server is asked. The Cache-Control
+    // header of serveEntry has the same two times.
+    this.maxStaleMs = opts.maxStaleMs ?? 300000;
     this.revalidateTimeoutMs = opts.revalidateTimeoutMs ?? 10000;
     this.fetchTimeoutMs = opts.fetchTimeoutMs ?? 60000;
     this.fetchSem = new Semaphore(opts.maxConcurrentFetches ?? 4);
@@ -93,7 +96,8 @@ export class FileCache {
     this.reservedBytes = 0;
     this.blobGen = 1;
     this.inflight = new Map();
-    this.revalidating = new Set();
+    this.revalidating = new Map(); // cesPath -> the promise of the check
+    this.noAnswerMs = -Infinity;   // the time of the last check that the server did not answer
 
     fs.mkdirSync(this.blobsDir, { recursive: true });
     this._loadExisting();
@@ -365,15 +369,18 @@ export class FileCache {
 
   _scheduleRevalidate(entry, trusted) {
     const cesPath = entry.path;
-    if (this.revalidating.has(cesPath)) return;
-    this.revalidating.add(cesPath);
+    const running = this.revalidating.get(cesPath);
+    if (running) return running;
 
     const run = async () => {
       const release = await this.revalidateSem.acquire();
       const probe = await withTimeout(
         this.resolver.resolveFile(cesPath, { bypassNegCache: true }),
         this.revalidateTimeoutMs, `revalidate ${cesPath}`).finally(release);
-      if (probe.nodeDown || probe.busy) return;
+      if (probe.nodeDown || probe.busy) {
+        this.noAnswerMs = this.now();
+        return;
+      }
       if (!probe.found) {
         if (probe.code === 'FILE_NOT_FOUND') this._removeEntry(cesPath);
         return;
@@ -398,25 +405,35 @@ export class FileCache {
       }
     };
 
-    run()
+    const check = run()
       .catch((err) => {
+        this.noAnswerMs = this.now();
         this.log(`[cache] revalidate failed for ${cesPath}: ${err.message}`);
       })
       .finally(() => {
         this.revalidating.delete(cesPath);
       });
+    this.revalidating.set(cesPath, check);
+    return check;
   }
 
   async get(cesPath, { trusted = false } = {}) {
-    const existing = this.entries.get(cesPath);
+    let existing = this.entries.get(cesPath);
     if (existing && fs.existsSync(existing.diskPath)) {
       this._touch(existing);
-      if (this.now() - existing.fetchedMs >= this.revalidateTtlMs) {
-        this._scheduleRevalidate(existing, trusted);
+      const ageMs = this.now() - existing.fetchedMs;
+      if (ageMs >= this.revalidateTtlMs) {
+        const check = this._scheduleRevalidate(existing, trusted);
+        // Each visitor of a page with many files does not wait again for a server that is down.
+        if (ageMs >= this.revalidateTtlMs + this.maxStaleMs &&
+            this.now() - this.noAnswerMs >= this.revalidateTtlMs) {
+          await check;
+          // The check can replace the copy or remove it. With no answer the old one stays.
+          existing = this.entries.get(cesPath);
+        }
       }
-      return { ok: true, entry: existing, cacheHit: true };
-    }
-    if (existing) {
+      if (existing) return { ok: true, entry: existing, cacheHit: true };
+    } else if (existing) {
       this._removeEntry(cesPath);
     }
 
