@@ -869,6 +869,13 @@ BOOST_FIXTURE_TEST_CASE(CeshClientDrivesTheChain, HyleFixture) {
   e2e::assertContains(e2e::runExpect(phq + "account " + userHex).out, "balance=10000000",
                       "mint credited the recipient");
 
+  // cesh signs for no chain but the one that the person names, and says which one it was.
+  const auto other = e2e::runShell(ph + "put greeting hello --chain hylenet");
+  BOOST_CHECK_NE(other.exitCode, 0);
+  e2e::assertContains(other.out, "Nothing was signed", "a chain with another name");
+  e2e::assertContains(e2e::runExpect(ph + "put greeting hello --wait").out, " on chain ",
+                      "the name of the chain");
+
   // Sudo, general form: the operator proposes an arbitrary inner act via --in. Here the act is a
   // mint to a fresh key; on a one-validator chain the propose is its own quorum and executes, so
   // the raw propose path and the specialized `mint` verb converge on the same effect.

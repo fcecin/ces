@@ -40,6 +40,10 @@ anyone at all may reap an entry whose balance ran out and collect
 the bytes over; the program relays them without reading them and never
 holds a user's key. CES is the carrier, the chain is the authority.
 
+An operation is good on each chain that has the name in it, and the program tells
+the client that name. For the chain of a stranger, give `cesh hyle` the name with
+`--chain`, or use a key that has nothing on another chain.
+
 ---
 
 ## Prerequisite: a `--hyle` node

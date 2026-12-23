@@ -1131,6 +1131,7 @@ int ceshRun(int argc, char* argv[]) {
   std::string hyle_out_arg;
   bool hyle_hex_arg = false;
   uint64_t hyle_fund_arg = 0;
+  std::string hyle_chain_arg;
   bool hyle_wait_arg = false;
   auto* cmd_hyle = app.add_subcommand(
     "hyle",
@@ -1157,6 +1158,9 @@ int ceshRun(int argc, char* argv[]) {
                        "get: write the raw value bytes to this file (default: stdout).");
   cmd_hyle->add_flag("--hex", hyle_hex_arg, "get: print the value as a hex string.");
   cmd_hyle->add_option("--fund", hyle_fund_arg, "put: initial entry funding.");
+  cmd_hyle->add_option("--chain", hyle_chain_arg,
+                       "Write verbs: sign for the chain with this name only. Without it, cesh "
+                       "signs for the chain that the program names.");
   cmd_hyle->add_flag("--wait", hyle_wait_arg,
                      "Write verbs: poll txr until the tx applies or is rejected.");
 #endif
@@ -1946,6 +1950,7 @@ int ceshRun(int argc, char* argv[]) {
     hc.hexOut = hyle_hex_arg;
     hc.args = hyle_args;
     hc.fund = hyle_fund_arg;
+    hc.chain = hyle_chain_arg;
     hc.wait = hyle_wait_arg;
     hc.quiet = g_quiet;
     return runHyle(hc);

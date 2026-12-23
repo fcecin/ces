@@ -35,6 +35,10 @@ Plus rent and the permissionless cull (`rip_bounty`). **The client signs its own
 ops** and hands the bytes over; the program relays them without reading them.
 CES is the carrier, the chain is the authority.
 
+An operation is good on each chain that has the name in it, and the program tells
+the client that name. For the chain of a stranger, give `cesh hyle` the name with
+`--chain`, or use a key that has nothing on another chain.
+
 ---
 
 ## Prerequisite: a `--hyle` node on an ed25519 server key

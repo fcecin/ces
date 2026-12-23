@@ -38,6 +38,7 @@ struct HyleCli {
   std::optional<minx::Hash> expectedServerPk;
   std::string source = "/s/hylesolo.lua"; // `list`: which source's instances to enumerate
   std::vector<std::string> args;          // "list", or <pid> <verb> [operands]
+  std::string chain;                      // --chain: sign for this chain only ("" = what the program names)
   uint64_t fund = 0;                      // put: initial entry funding
   bool wait = false;                      // write verbs: poll txr until it settles
   bool quiet = false;                     // -q: data-only stdout
@@ -196,14 +197,16 @@ const std::set<std::string>& hyRelayVerbs() {
 
 // Submit hexOps to the chain, print the tx id, and with --wait poll txr until it settles.
 // Shared by the op-building verbs and the raw submit escape hatch.
-int hySubmit(ces::DialLineSession& sess, const std::string& hexOps, const HyleCli& c) {
+int hySubmit(ces::DialLineSession& sess, const std::string& hexOps, const HyleCli& c,
+             const std::string& chain = "") {
   std::string reply;
   if (std::string e = sess.request("submit " + hexOps, reply); !e.empty()) return hyErr(e);
   if (reply.rfind("ok ", 0) != 0) { std::cerr << reply << "\n"; return 1; }
   const auto sp = reply.find(' ', 3);
   const std::string txid = reply.substr(3, sp == std::string::npos ? std::string::npos : sp - 3);
+  const std::string where = chain.empty() ? "" : " on chain " + hyRenderBlob(chain);
   if (!c.wait) {
-    std::cout << (c.quiet ? txid : ("submitted tx " + txid)) << "\n";
+    std::cout << (c.quiet ? txid : ("submitted tx " + txid + where)) << "\n";
     return 0;
   }
   int pause = 1;   // the next block can come at once
@@ -213,7 +216,7 @@ int hySubmit(ces::DialLineSession& sess, const std::string& hexOps, const HyleCl
     if (t.rfind("ok ", 0) == 0) {
       const bool applied = hyField(t, "applied") == "1";
       std::cout << (c.quiet ? (applied ? "1" : "0")
-                            : ("tx " + txid + (applied ? " applied" : " rejected"))) << "\n";
+                            : ("tx " + txid + (applied ? " applied" : " rejected") + where)) << "\n";
       return applied ? 0 : 1;
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(pause));
@@ -367,6 +370,10 @@ int runHyle(const HyleCli& c) {
   if (info.rfind("ok ", 0) != 0) return hyErr("info: " + info);
   const std::string chain = hyChainId(info);
   if (chain.empty()) return hyErr("could not read chain id from info");
+  // The program names the chain, and the signature is good on each chain of that name.
+  if (!c.chain.empty() && chain != c.chain)
+    return hyErr("the program says that its chain is " + hyRenderBlob(chain) + ", and not " +
+                 hyRenderBlob(c.chain) + ". Nothing was signed");
 
   std::string acct;
   if (std::string e = ask("account " + hyHex(hk.pub), acct); !e.empty()) return hyErr(e);
@@ -471,7 +478,7 @@ int runHyle(const HyleCli& c) {
     return hyErr(std::string("bad argument: ") + e.what());
   }
 
-  return hySubmit(sess, hyHex(hyle::services::encode_ops(d)), c);
+  return hySubmit(sess, hyHex(hyle::services::encode_ops(d)), c, chain);
 }
 
 }  // namespace
