@@ -3891,7 +3891,10 @@ void handleWorkerDeath(std::shared_ptr<WorkerProc> w) {
   }
   endProcess(*w->owner, w->ospid);
   w->ospid = -1;
+  // The program that ran last can be the one that ended the worker.
+  uint64_t lastRan = 0;
   if (w->activeInstShm) {
+    lastRan = w->activeInstShm->load(std::memory_order_relaxed);
     ::munmap(w->activeInstShm, 64);
     w->activeInstShm = nullptr;
   }
@@ -3933,10 +3936,19 @@ void handleWorkerDeath(std::shared_ptr<WorkerProc> w) {
   for (uint64_t pid : ids) {
     if (auto it = H.instances_.find(pid); it != H.instances_.end()) {
       it->second->workerAlreadyExited = true;
+      const std::string path = it->second->sourceName;
       killByPid(H, pid);
+      if (pid == lastRan && H.tickRunning_.load())
+        if (FileHandler* fh = fileHOf(H.server_)) fh->setServiceStarted(path, false);
     }
   }
   refreshPoolMemUsedBytes(H);
+  // The other manual services did not end by themselves, so they start again. A worker
+  // that had no program yet starts nothing, or a broken worker binary would loop.
+  if (!ids.empty() && H.tickRunning_.load())
+    boost::asio::post(H.server_->_rpcTaskIOExecutor(), [Hp = &H] {
+      Hp->restartManualServices();
+    });
 }
 
 // The worker says that this isolate is gone. Its instance goes too.

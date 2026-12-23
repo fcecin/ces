@@ -4146,6 +4146,43 @@ BOOST_FIXTURE_TEST_CASE(AManualServiceRunsAgainAfterARestartOfTheServer, Service
   cc.disconnect();
 }
 
+// A worker process ends with all its programs. The manual services in it start again, and
+// the one that its owner stopped stays off.
+BOOST_AUTO_TEST_CASE(ManualServicesComeBackAfterTheEndOfTheirWorker) {
+  uploadFile(alice, "/p/bot.lua", "function on_l2call() return 'up' end\nces.run()\n");
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", rpcPort, alice));
+  uint64_t firstPid = 0;
+  for (const std::string name : {"one", "two", "off"}) {
+    CesComputeClient::ServiceCreateParams p;
+    p.path = name + "@alice";
+    p.codePath = "/p/bot.lua";
+    p.initialDeposit = 20'000'000;
+    p.wakePolicy = static_cast<uint8_t>(ServiceWakePolicy::Manual);
+    p.autoStart = true;
+    CesComputeClient::ServiceCreateResult cr;
+    CES_REQUIRE_OK(cc.serviceCreate(p, cr));
+    BOOST_REQUIRE(server->computeHandler()->testInstanceOnWorker(cr.pid));
+    if (firstPid == 0) firstPid = cr.pid;
+  }
+  stopService(cc, "off@alice");
+
+  const std::vector<pid_t> worker = programProcesses();
+  BOOST_REQUIRE_EQUAL(worker.size(), 1u);
+  BOOST_REQUIRE_EQUAL(::kill(worker[0], SIGKILL), 0);
+  BOOST_REQUIRE(waitInstanceGone(*server, firstPid));
+
+  CesComputeClient::ServiceResolveInfo ri;
+  for (const std::string name : {"one@alice", "two@alice"}) {
+    BOOST_CHECK(waitUntil([&] { return cc.resolve(name, ri) == CES_OK && ri.pid != 0; }));
+    ces::Bytes rep;
+    CES_CHECK_OK(cc.callByName(name, 0, {}, rep));
+  }
+  CES_REQUIRE_OK(cc.resolve("off@alice", ri));
+  BOOST_CHECK_EQUAL(ri.pid, 0u);
+  cc.disconnect();
+}
+
 // The start of the server starts the services one after the other. A stop also reaches
 // one that still waits for its turn.
 BOOST_AUTO_TEST_CASE(AStopReachesAServiceThatWaitsForItsStart) {
