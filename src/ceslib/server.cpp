@@ -735,7 +735,7 @@ public:
 
   uint8_t deposit(uint64_t amount) override {
     if (uint8_t rc = checkCredit(programOwnerPrefix_, amount); rc != CES_OK) return rc;
-    auto ownerIt = server_.accounts_->find(programOwnerPrefix_);
+    auto ownerIt = programOwnerAccount();
     if (ownerIt == server_.accounts_->end()) return CES_ERROR_ORIGIN_NOT_FOUND;
     if (uint8_t rc = debitCaller(amount); rc != CES_OK) return rc;
     maybeSaveAccount(programOwnerPrefix_);
@@ -1165,6 +1165,14 @@ private:
     if (saveAssetFn_) saveAssetFn_(key);
   }
 
+  // The account that the run acts for, or end(). Zeros name nobody, also when
+  // somebody sent credits to a key that starts with them.
+  Accounts::AccountStore::iterator programOwnerAccount() {
+    return programOwnerPrefix_ == HashPrefix{}
+             ? server_.accounts_->end()
+             : server_.accounts_->find(programOwnerPrefix_);
+  }
+
   // An asset that keeps the asset-owned flag in the hands of an account belongs
   // to each program whose key starts with the 8 bytes of the account.
   void setAssetOwner(Asset& asset, const HashPrefix& newOwner) {
@@ -1242,7 +1250,7 @@ private:
   // (e.g. an asset-owned program chain).
   uint8_t debitProgramOwner(uint64_t amount) {
     if (amount == 0) return CES_OK;
-    auto ownerIt = server_.accounts_->find(programOwnerPrefix_);
+    auto ownerIt = programOwnerAccount();
     if (ownerIt == server_.accounts_->end()) return CES_ERROR_ORIGIN_NOT_FOUND;
     // The gas that a hook got with SYS_REFILL stays in its account until the
     // charge at the end of the run.

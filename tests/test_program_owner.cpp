@@ -261,4 +261,27 @@ BOOST_AUTO_TEST_CASE(APriceStaysAPrice) {
   }
 }
 
+// A program with no principal acts for nobody, also when an account with a prefix
+// of zeros exists.
+BOOST_AUTO_TEST_CASE(NobodyIsNotTheAccountOfTheKeyOfZeros) {
+  const minx::Hash zeros{};
+  server->_brr(zeros, 1'000'000);
+  server->_drainLogic();
+  BOOST_REQUIRE(server->_accountExists(zeros));
+  const auto leavesItAlone = [&](const minx::Hash& program) {
+    const int64_t before = server->_balanceOf(zeros);
+    run(attacker, program);
+    BOOST_CHECK_EQUAL(server->_balanceOf(zeros), before);
+  };
+
+  VmProgram takesABet;
+  takesABet.sysDeposit({Imm(1000)});
+  takesABet.term();
+  create(attacker, victimId, keyOf(1), takesABet.buildBootBlock());
+  leavesItAlone(keyOf(1));
+
+  create(attacker, victimId, keyOf(2), paysItsCaller());
+  leavesItAlone(keyOf(2));
+}
+
 BOOST_AUTO_TEST_SUITE_END()
