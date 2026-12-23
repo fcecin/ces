@@ -76,6 +76,7 @@ export class FileCache {
     this.maxEntries = Math.floor(this.maxBytes / 8192);
     this.untrustedMaxFileBytes = opts.untrustedMaxFileBytes ??
       Math.min(32 * 1024 * 1024, Math.floor(this.maxBytes / 4));
+    this.pageCsp = `sandbox ${opts.pageSandbox ?? ''}`.trim();
     this.resolver = opts.resolver;
     this.rpc = opts.rpc;
     this.now = opts.now || (() => Date.now());
@@ -509,13 +510,17 @@ export class FileCache {
 
     // Static XSS neutralization:
     // - SVG everywhere gets a strict non-script sandbox CSP.
-    // - Untrusted zones (/h/, /p/, /f/, /@user/files/) get CSP: sandbox.
+    // - Untrusted zones (/h/, /p/, /f/, /@user/files/) get CSP: sandbox, with the words of
+    //   `page_sandbox` in the config.
     // - Operator /s/ non-SVG content stays trusted.
     if (contentType === 'image/svg+xml') {
       headers['content-security-policy'] = "default-src 'none'; style-src 'unsafe-inline'; sandbox";
     } else if (!trusted) {
-      headers['content-security-policy'] = 'sandbox';
+      headers['content-security-policy'] = this.pageCsp;
     }
+    // A page in the sandbox has the origin "null", so each font is one of another site for it.
+    // A browser loads such a font only with this header. The files are public.
+    if (contentType.startsWith('font/')) headers['access-control-allow-origin'] = '*';
 
     // Conditional 304 Not Modified.
     const inm = req.headers['if-none-match'];

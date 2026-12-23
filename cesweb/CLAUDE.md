@@ -82,8 +82,12 @@ Zero `CESWEB_*` environment variables are read.
   enforce `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and
   `X-Frame-Options: SAMEORIGIN`.
 - Untrusted static zones (`/h/`, `/p/`, `/f/`, `/@user/files/`) emit
-  `Content-Security-Policy: sandbox`; `image/svg+xml` everywhere emits
+  `Content-Security-Policy: sandbox` with the words of `page_sandbox`. By default these
+  permit downloads and new tabs. Scripts, forms and the origin of the gateway stay off,
+  because all these pages share one address. `image/svg+xml` everywhere emits
   `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; sandbox`.
+- Fonts emit `Access-Control-Allow-Origin: *`: a page in the sandbox has the origin
+  `null`, and a browser loads a font of another origin only with this header.
 
 ## Development and Tests
 

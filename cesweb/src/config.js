@@ -16,6 +16,7 @@ export const DEFAULT_CONFIG = Object.freeze({
   cache_dir: '/opt/cesweb/cache',
   cache_mb: 256,
   mem_cache_mb: 64,
+  page_sandbox: 'allow-downloads allow-popups allow-popups-to-escape-sandbox',
   max_body_bytes: 4194304,
   max_response_bytes: 8388608,
   max_body_seconds: 180,
@@ -253,7 +254,7 @@ export function validateConfig(raw) {
   }
   const cfg = { ...DEFAULT_CONFIG, ...raw };
 
-  for (const k of ['listen', 'domain', 'title', 'tagline', 'cesh', 'wallet', 'cache_dir', 'service_domain', 'node']) {
+  for (const k of ['listen', 'domain', 'title', 'tagline', 'cesh', 'wallet', 'cache_dir', 'page_sandbox', 'service_domain', 'node']) {
     if (typeof cfg[k] !== 'string') {
       throw new Error(`config '${k}' must be a string`);
     }
@@ -301,6 +302,12 @@ export function validateConfig(raw) {
     throw new Error(`config 'service_domain' contains invalid characters`);
   }
 
+  const words = cfg.page_sandbox.split(' ').filter(Boolean);
+  if (words.some((w) => !/^allow-[a-z-]+$/.test(w))) {
+    throw new Error(`config 'page_sandbox' must have only words such as allow-downloads, with spaces between them`);
+  }
+  cfg.page_sandbox = words.join(' ');
+
   return cfg;
 }
 
@@ -324,6 +331,11 @@ wallet = "/opt/cesweb/wallet.txt"
 cache_dir = "/opt/cesweb/cache"
 cache_mb = 256
 mem_cache_mb = 64
+
+# What a page in /p/, /h/, /f/ or /@user/files/ may do in the browser: the words of the
+# CSP directive "sandbox". An empty text is the strictest. All these pages share one address,
+# so with allow-scripts and allow-same-origin, a page can act as the page of another person.
+page_sandbox = "allow-downloads allow-popups allow-popups-to-escape-sandbox"
 
 # Request/response payload caps for Compute Services.
 # Hard ceilings: max_body_bytes <= 8323072, max_response_bytes <= 12578816.

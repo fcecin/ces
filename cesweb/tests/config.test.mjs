@@ -30,6 +30,7 @@ test('generateConfigToml round-trips through parseToml and validateConfig', () =
   assert.equal(cfg.cache_dir, DEFAULT_CONFIG.cache_dir);
   assert.equal(cfg.cache_mb, 256);
   assert.equal(cfg.mem_cache_mb, 64);
+  assert.equal(parsed.page_sandbox, 'allow-downloads allow-popups allow-popups-to-escape-sandbox');
   assert.equal(cfg.max_body_bytes, 4194304);
   assert.equal(cfg.max_response_bytes, 8388608);
   assert.equal(parsed.max_body_seconds, 180);
@@ -104,6 +105,10 @@ test('validateConfig enforces cesh rpc body/response caps, non-empty paths, sing
   assert.throws(() => validateConfig({ cache_dir: '' }), /non-empty path/);
   assert.throws(() => validateConfig({ domain: 'bad\r\nhost' }), /control characters/);
   assert.throws(() => validateConfig({ domain: 'bad host' }), /without whitespace/);
+  assert.equal(validateConfig({ page_sandbox: '' }).page_sandbox, '');
+  for (const bad of ['allow-forms; script-src *', 'allow-forms,allow-popups', 'downloads']) {
+    assert.throws(() => validateConfig({ page_sandbox: bad }), /page_sandbox/, bad);
+  }
   assert.throws(() => parseToml('a = 1\na = 2'), /duplicate key/);
 });
 

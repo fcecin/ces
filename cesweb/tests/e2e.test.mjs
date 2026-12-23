@@ -297,7 +297,10 @@ ces.run()
     const elapsedMs = Date.now() - t0;
     assert.equal(rStatic.status, 200);
     assert.equal(rStatic.body.toString(), 'free static bytes from ces');
-    assert.equal(rStatic.headers['content-security-policy'], 'sandbox');
+    assert.equal(
+      rStatic.headers['content-security-policy'],
+      'sandbox allow-downloads allow-popups allow-popups-to-escape-sandbox',
+    );
     assert.equal(rStatic.headers['x-content-type-options'], 'nosniff');
     assert.ok(elapsedMs < 5000, `cold static fetch took ${elapsedMs}ms`);
 

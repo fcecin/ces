@@ -316,9 +316,13 @@ test('static XSS neutralization: CSP sandbox on untrusted zones & SVG everywhere
   const files = {
     [`/h/${aliceHex}/doc.html`]: Buffer.from('<h1>untrusted</h1>'),
     '/p/site/page.html': Buffer.from('<h1>public</h1>'),
+    '/p/site/title.woff2': Buffer.from('font'),
     '/s/index.html': Buffer.from('<h1>operator</h1>'),
     '/s/icon.svg': Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"/>'),
+    '/s/title.woff2': Buffer.from('font'),
   };
+  // Downloads and new tabs. No scripts, no forms and no origin.
+  const pageCsp = 'sandbox allow-downloads allow-popups allow-popups-to-escape-sandbox';
 
   const fakeRpc = {
     async keynameResolve(_node, name) {
@@ -341,13 +345,25 @@ test('static XSS neutralization: CSP sandbox on untrusted zones & SVG everywhere
   try {
     const rUser = await reqHttp(port, { path: '/@alice/files/doc.html' });
     assert.equal(rUser.status, 200);
-    assert.equal(rUser.headers['content-security-policy'], 'sandbox');
+    assert.equal(rUser.headers['content-security-policy'], pageCsp);
     assert.equal(rUser.headers['x-content-type-options'], 'nosniff');
     assert.equal(rUser.headers['x-frame-options'], 'SAMEORIGIN');
 
     const rPub = await reqHttp(port, { path: '/p/site/page.html' });
     assert.equal(rPub.status, 200);
-    assert.equal(rPub.headers['content-security-policy'], 'sandbox');
+    assert.equal(rPub.headers['content-security-policy'], pageCsp);
+    assert.equal(rPub.headers['access-control-allow-origin'], undefined);
+
+    // The page has the origin "null", so its fonts need the header, also in a 304.
+    for (const p of ['/p/site/title.woff2', '/s/title.woff2']) {
+      const rFont = await reqHttp(port, { path: p });
+      assert.equal(rFont.status, 200);
+      assert.equal(rFont.headers['content-type'], 'font/woff2');
+      assert.equal(rFont.headers['access-control-allow-origin'], '*');
+      const r304 = await reqHttp(port, { path: p, headers: { 'If-None-Match': rFont.headers.etag } });
+      assert.equal(r304.status, 304);
+      assert.equal(r304.headers['access-control-allow-origin'], '*');
+    }
 
     const rSvg = await reqHttp(port, { path: '/s/icon.svg' });
     assert.equal(rSvg.status, 200);
@@ -364,6 +380,29 @@ test('static XSS neutralization: CSP sandbox on untrusted zones & SVG everywhere
   } finally {
     await gw.close();
     cleanup();
+  }
+});
+
+test('page_sandbox sets what a page of an untrusted zone may do', async () => {
+  const fakeRpc = {
+    async fileStat(_node, p) { return { remote: p, size: 1, pricePerKb: 0, modifiedUs: 1000000 }; },
+    async fileGet(_node, params) {
+      fs.writeFileSync(params.out_path, 'x');
+      return { remote: params.path, size: 1, pricePerKb: 0, modifiedUs: 1000000 };
+    },
+    async close() {},
+  };
+  for (const [words, csp] of [['', 'sandbox'], ['allow-forms', 'sandbox allow-forms']]) {
+    const { cfg, cleanup } = makeTemp({ page_sandbox: words });
+    const gw = createGateway(cfg, { rpc: fakeRpc, log: () => {} });
+    const { port } = await gw.listen();
+    try {
+      const page = await reqHttp(port, { path: '/p/a.html' });
+      assert.equal(page.headers['content-security-policy'], csp);
+    } finally {
+      await gw.close();
+      cleanup();
+    }
   }
 });
 

@@ -27,5 +27,10 @@ Each file path starts with a zone. A path in no zone fails with
   `/p/` or `/s/` can read it. Only `/s/` has a list, but a path is not a
   secret: for example, the server shows everyone the path of a program that
   runs. Only `/m/` is private.
+- A web gateway shows the public files that have no price to a browser. The
+  pages of all people share one web address there. So a page in `/h/`, `/f/`
+  or `/p/` runs no scripts and sends no forms, unless the operator of the
+  gateway permits it. Pictures, styles, fonts, links, links to a new tab and
+  links to a file such as `photos.zip` work.
 - The owner is set when the file is made, and does not change. The files in
   `/f/<name>/` end when another key takes the name.

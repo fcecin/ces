@@ -187,6 +187,7 @@ export function createGateway(config, deps = {}) {
   const fileCache = deps.fileCache || new FileCache({
     cacheDir: config.cache_dir,
     cacheMb: config.cache_mb,
+    pageSandbox: config.page_sandbox,
     resolver,
     rpc,
     log,
@@ -213,8 +214,7 @@ export function createGateway(config, deps = {}) {
 
   const serveStaticPath = async (req, res, method, cesPath, trusted, label, clientIp) => {
     // A service worker answers for the whole directory of its script, and /p/ belongs to
-    // everybody. Browsers mark this request. Pages of these zones run no scripts, so none
-    // of them needs a worker.
+    // everybody. Browsers mark this request. It is refused with each `page_sandbox`.
     if (!trusted && req.headers['service-worker'] !== undefined) {
       return sendHtml(
         res,
