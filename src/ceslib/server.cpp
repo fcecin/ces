@@ -1501,14 +1501,6 @@ CesServer::CesServer(const CesConfig& config)
   if (cfg_.feeComputeCpuSec < 0) {
     cfg_.feeComputeCpuSec = 5'000'000;
   }
-  // Bucket cache capacity rent: same byte-day basis as RSS, but
-  // charged per-second since buckets are a standing committed
-  // footprint rather than a sampled measurement.
-  if (cfg_.feeBucketByteSec < 0) {
-    int64_t v = cfg_.feeComputeRssByteDay / 86400;
-    if (v == 0) v = 1;
-    cfg_.feeBucketByteSec = v;
-  }
   // compute_payout_factor is 1x .. 10000x. Below 1x the payer would pay less
   // than the price.
   if (cfg_.computePayoutFactorBp < 10000 ||

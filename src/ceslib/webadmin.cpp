@@ -604,7 +604,7 @@ std::string buildConfig(CesServer& s) {
   kv(o, "feeComputeCpuSec", static_cast<uint64_t>(c.feeComputeCpuSec), false);
   kv(o, "feeComputeRssByteDay", static_cast<uint64_t>(c.feeComputeRssByteDay), false);
   kv(o, "feeComputeNetByte", static_cast<uint64_t>(c.feeComputeNetByte), false);
-  kv(o, "feeBucketByteSec", static_cast<uint64_t>(c.feeBucketByteSec), false);
+  o << ",\"feeBucketByteSec\":" << c.feeBucketByteSec;   // -1 = the price of RSS
   o << "},\"feeDiscountEnabled\":" << (c.feeDiscountEnabled ? "true" : "false");
   // Per-FeeKind live discount multipliers (basis points 0..10000).
   static const std::pair<const char*, FeeKind> kinds[] = {
@@ -3381,7 +3381,7 @@ async function helloLoad(){const r=await post('/api/hello_load',{});
 const FEES_BASE=[['fee_account','feeAccount','Account rent / day'],['fee_asset','feeAsset','Asset rent / day'],['fee_tx','feeTx','Per signed op'],['fee_query','feeQuery','Per signed query'],['fee_vm_mult','feeVmMult','VM gas multiplier']];
 const FEES_NET=[['fee_net_kib_sent','feeNetKiBSent','Per KiB sent (S→C)'],['fee_net_kib_received','feeNetKiBReceived','Per KiB received (C→S)'],['fee_net_channel_sec','feeNetChannelSec','Per channel-second open'],['fee_net_mem_byte_day','feeNetMemByteDay','Per RUDP mem byte-day']];
 const FEES_FILE=[['fee_file_rent','feeFileRent','Rent / byte-day'],['fee_file_write','feeFileWrite','Write / KB'],['fee_file_read','feeFileRead','Read / KB']];
-const FEES_COMPUTE=[['fee_compute_slot_sec','feeComputeSlotSec','Slot / sec'],['fee_compute_cpu_sec','feeComputeCpuSec','CPU / core-sec'],['fee_compute_rss_byte_day','feeComputeRssByteDay','RSS / byte-day'],['fee_compute_net_byte','feeComputeNetByte','Net / byte'],['fee_bucket_byte_sec','feeBucketByteSec','Bucket / byte-sec']];
+const FEES_COMPUTE=[['fee_compute_slot_sec','feeComputeSlotSec','Slot / sec'],['fee_compute_cpu_sec','feeComputeCpuSec','CPU / core-sec'],['fee_compute_rss_byte_day','feeComputeRssByteDay','RSS / byte-day'],['fee_compute_net_byte','feeComputeNetByte','Net / byte'],['fee_bucket_byte_sec','feeBucketByteSec','Bucket / byte-sec (-1 = as RSS)']];
 // Render a fee-editor group; input id = fee_<camel>, config key shown in mono.
 function feeRows(fields){return fields.map(f=>`<div class="row" style="align-items:center;gap:8px;margin-bottom:6px"><label style="width:210px"><div class="mono">${f[0]}</div><div class="muted" style="font-size:11px">${f[2]}</div></label><input type="number" min="0" class="addr" id="fee_${f[1]}" style="flex:1"></div>`).join('');}
 // Show the live values. A field that the operator changed and did not apply stays.

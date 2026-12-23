@@ -545,11 +545,8 @@ struct CesConfig {
   // all of an instance's buckets). Charged on the same supervisor
   // tick that bills slot/cpu/rss, against the source file's
   // file_balance. /s/ files are exempt (the file handler's debitBalance is a
-  // no-op there). Negative = derive from feeComputeRssByteDay /
-  // 86400 — same per-byte basis as RSS, but on a per-second cadence
-  // because the buckets are an explicit standing capacity rather
-  // than a sampled measurement. Use a small positive value if
-  // feeComputeRssByteDay is too tuned-down to derive a non-zero rate.
+  // no-op there). Negative = the price of a byte of RSS. It stays negative,
+  // because that price is less than 1 raw for a second.
   int64_t feeBucketByteSec     = -1;
   // compute_payout_factor, in basis points (10000 = 1x). A channel that
   // ATTACHes to a compute instance over /ces/lua/1, or that dials it over

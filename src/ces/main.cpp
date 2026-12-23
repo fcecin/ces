@@ -353,7 +353,7 @@ fee_file_read  = -1   # when -1: fee_file_rent / 8       (read, per KB)
 # fee_compute_rss_byte_day = -1   # when -1: fee_asset / 256
 # fee_compute_net_byte     = -1   # when -1: 0 (reserved, unused)
 # fee_compute_slot_sec     = -1   # when -1: fee_asset / 86400
-# fee_bucket_byte_sec      = -1   # when -1: fee_compute_rss_byte_day / 86400
+# fee_bucket_byte_sec      = -1   # when -1: the price of a byte of RSS
 #
 # A channel that ATTACHes to a compute instance costs its caller the network
 # price times compute_payout_factor (1 to 10000). The server keeps the network price, and

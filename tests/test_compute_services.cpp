@@ -290,6 +290,20 @@ struct FreeBucketFixture : ServiceFixture {
   FreeBucketFixture() : ServiceFixture([](CesConfig& c) { c.feeBucketByteSec = 0; }) {}
 };
 
+// A byte of a bucket costs 1 raw in a second at the full price, and the discount is on, as
+// in the default config. All else of a program costs almost nothing.
+struct BucketBillFixture : ServiceFixture {
+  BucketBillFixture()
+      : ServiceFixture([](CesConfig& c) {
+          c.feeDiscountEnabled = true;
+          c.feeBucketByteSec = 1;
+          c.feeComputeRssByteDay = 0;
+          c.feeComputeCpuSec = 0;
+        }) {
+    server->runMetricsTickOnce();   // the discount of this host, and not the first full price
+  }
+};
+
 // A server that gives its programs UDP ports, which ces.compute_client needs.
 struct ServicePortsFixture : ServiceFixture {
   ServicePortsFixture()
@@ -1164,6 +1178,32 @@ BOOST_AUTO_TEST_CASE(ResolveGivesTheCodeAndTheTierThatRun) {
 
 // The buckets of a program are in the memory of the server. All of them together take at
 // most what the server gives one program, and an entry of 4 bytes takes more than 4.
+// The manual says that a program pays for its buckets, also when they are empty.
+BOOST_FIXTURE_TEST_CASE(ADiscountDoesNotMakeBucketsFree, BucketBillFixture) {
+  uploadFile(alice, "/p/hold.lua",
+             "local b = ces.bucket_new(60, 500000, 64)\n"
+             "function on_l2call() return tostring(b ~= nil) end\nces.run()\n");
+  CesComputeClient cc;
+  CES_REQUIRE_OK(cc.connect("127.0.0.1", rpcPort, alice));
+  CesComputeClient::ServiceCreateParams p;
+  p.path = "hold@alice";
+  p.codePath = "/p/hold.lua";
+  p.initialDeposit = 20'000'000'000;
+  CesComputeClient::ServiceCreateResult cr;
+  CES_REQUIRE_OK(cc.serviceCreate(p, cr));
+  ces::Bytes rep;
+  CES_REQUIRE_OK(cc.callByName(p.path, 0, {}, rep));
+  BOOST_REQUIRE_EQUAL(strOf(rep), "true");
+
+  // 32 MB cost 32 raw in a microsecond, times the used part of the memory of this host.
+  const uint64_t before = wallet(cr.programPubkey);
+  BOOST_CHECK(waitUntil([&] {
+    server->computeHandler()->testForceTick();
+    return wallet(cr.programPubkey) + 100'000 <= before;
+  }));
+  cc.disconnect();
+}
+
 BOOST_FIXTURE_TEST_CASE(TheBucketsOfAProgramHaveOneLimit, FreeBucketFixture) {
   uploadFile(alice, "/p/buckets.lua", R"lua(
 function on_l2call()

@@ -3198,6 +3198,14 @@ bool sourceFitsFrame(const CesConfig& cfg, const std::string& name) {
   return !ec && n <= kIpcMaxFrameLen - 4096;
 }
 
+// The price of one byte of a bucket for a day. A price for a second can be 1 raw or less,
+// and then the discount would round it to 0.
+int64_t bucketFeePerByteDay(const CesConfig& cfg) {
+  constexpr int64_t kDay = 86'400;
+  if (cfg.feeBucketByteSec < 0) return cfg.feeComputeRssByteDay;
+  return std::min(cfg.feeBucketByteSec, std::numeric_limits<int64_t>::max() / kDay) * kDay;
+}
+
 // Read the Lua source from disk for a source-file path (e.g.
 // /h/<hex>/echo.lua). Returns empty vector on any failure. The
 // handler is the caller; it already validated that the file exists
@@ -5053,7 +5061,7 @@ uint64_t feesSinceLastBill(const CesServer& server, const Instance& inst, uint64
   const __uint128_t slotRate = server.discountFee(FeeKind::ComputeSlot, slotFeePerSec(cfg));
   const __uint128_t rssRate = rate(FeeKind::ComputeRss, cfg.feeComputeRssByteDay);
   const __uint128_t cpuRate = rate(FeeKind::ComputeCpu, cfg.feeComputeCpuSec);
-  const __uint128_t bucketRate = rate(FeeKind::BucketByteSec, cfg.feeBucketByteSec);
+  const __uint128_t bucketRate = rate(FeeKind::BucketByteSec, bucketFeePerByteDay(cfg));
 
   const uint64_t elapsedUs = now - inst.lastTickUs;
   uint64_t bucketBytes = 0;
@@ -5068,7 +5076,7 @@ uint64_t feesSinceLastBill(const CesServer& server, const Instance& inst, uint64
     slotRate * elapsedUs / 1'000'000 +
     rssByteUs * rssRate / (86400ull * 1'000'000) +
     cpuDebit +
-    bucketBytes * bucketRate * elapsedUs / 1'000'000;
+    bucketBytes * bucketRate * elapsedUs / (86400ull * 1'000'000);
   return static_cast<uint64_t>(std::min<__uint128_t>(total, UINT64_MAX));
 }
 
@@ -7106,8 +7114,8 @@ void ComputeHandler::cesplexInfo(
     server_->discountFee(FeeKind::ComputeCpu, rate(c.feeComputeCpuSec))));
   out.emplace_back("feeComputeRssByteDay", std::to_string(
     server_->discountFee(FeeKind::ComputeRss, rate(c.feeComputeRssByteDay))));
-  out.emplace_back("feeBucketByteSec", std::to_string(
-    server_->discountFee(FeeKind::BucketByteSec, rate(c.feeBucketByteSec))));
+  out.emplace_back("feeBucketByteDay", std::to_string(
+    server_->discountFee(FeeKind::BucketByteSec, rate(bucketFeePerByteDay(c)))));
   out.emplace_back("computePayoutFactor", basisPointsText(c.computePayoutFactorBp));
 }
 

@@ -362,6 +362,7 @@ BOOST_AUTO_TEST_CASE(BuiltinInfoGivesThePricesOfNow) {
   const CesConfig& c = server->_config();
   server->_testSetFeeMult(FeeKind::Net, 5000);
   server->_testSetFeeMult(FeeKind::ComputeCpu, 2500);
+  server->_testSetFeeMult(FeeKind::BucketByteSec, 5000);
   BOOST_REQUIRE(server->_setConfigKnob("fee_compute_slot_sec", 0));
   // The price is the one that a start gives, and not another one.
   BOOST_CHECK_EQUAL(server->_config().feeComputeSlotSec,
@@ -371,6 +372,8 @@ BOOST_AUTO_TEST_CASE(BuiltinInfoGivesThePricesOfNow) {
   BOOST_CHECK_EQUAL(get(es, "feeNetKiBSent"), std::to_string(c.feeNetKiBSent / 2));
   BOOST_CHECK_EQUAL(get(es, "feeComputeCpuSec"),
                     std::to_string(c.feeComputeCpuSec / 4));
+  // With no price in the config, a byte of a bucket costs what a byte of RSS costs.
+  BOOST_CHECK_EQUAL(get(es, "feeBucketByteDay"), std::to_string(c.feeComputeRssByteDay / 2));
   BOOST_CHECK_NE(get(es, "feeComputeSlotSec"), "0");
   BOOST_CHECK(!get(es, "feeComputeSlotSec").empty());
 
