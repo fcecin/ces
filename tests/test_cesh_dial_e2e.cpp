@@ -433,6 +433,38 @@ BOOST_AUTO_TEST_CASE(EchoThenSigterm) {
   ch.pid = -1; // already reaped
 }
 
+// A signal can come while the dial starts its pump: the greeting of the program is out,
+// and nothing reads stdin yet. A read of stdin that starts after the end of the pump
+// waits for ever, because stdin blocks again. About 1 dial in 30 did that.
+BOOST_AUTO_TEST_CASE(ASignalAtTheGreetingEndsTheDial) {
+  const std::string path = "/h/" + ownerKey.getPublicKeyHexStr() + "/hello.lua";
+  uploadScript(path, "ces.conn.set_listener({ hello = 'hello\\n' })\nces.run()\n");
+  const uint64_t pid = launchScript(path);
+  BOOST_REQUIRE(pid > 0);
+  BOOST_REQUIRE(ces::waitInstanceListening(*server, pid));
+
+  const std::string bin = ces::e2e::findCeshBinary();
+  const std::string wallet = ownerWalletInline(ownerKey);
+  for (int round = 0; round < 20; ++round) {
+    std::vector<std::unique_ptr<DialChild>> dials;
+    for (int i = 0; i < 8; ++i) {
+      dials.emplace_back(new DialChild(
+        spawnCeshDial(bin, wallet, rpcPort, pid, /*verbose=*/false)));
+    }
+    for (const auto& d : dials) {
+      BOOST_REQUIRE_EQUAL(readUntil(d->stdoutR, "hello\n"), "hello\n");
+      ::kill(d->pid, SIGTERM);
+    }
+    for (const auto& d : dials) {
+      int status = 0;
+      BOOST_REQUIRE(waitForExit(d->pid, status, ces::kTestWaitLimit));
+      d->pid = -1;
+      BOOST_CHECK(WIFEXITED(status));
+      BOOST_CHECK_EQUAL(WEXITSTATUS(status), 143);
+    }
+  }
+}
+
 // While its input is open, a quiet dial sends probes, so neither side drops its
 // channel for the idle time. After the end of the input it sends none.
 BOOST_AUTO_TEST_CASE(AQuietDialStaysWhileItsInputIsOpen) {

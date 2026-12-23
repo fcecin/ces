@@ -767,7 +767,10 @@ public:
     auto stdinBuf = std::make_shared<std::array<uint8_t, 4096>>();
     auto readStdin = std::make_shared<std::function<void()>>();
     std::weak_ptr<std::function<void()>> readStdinW = readStdin;
-    *readStdin = [strm, stdinFd, stdinBuf, readStdinW]() {
+    *readStdin = [strm, stdinFd, stdinBuf, readStdinW, exitSet]() {
+      // A signal can end the pump before its first read, or before the next one. Then
+      // stdin has the flags of the shell again, and a read waits until input comes.
+      if (*exitSet) return;
       stdinFd->async_read_some(
         boost::asio::buffer(*stdinBuf),
         [strm, stdinBuf, readStdinW]
@@ -819,13 +822,8 @@ public:
       (*readChan)();
     });
 
-    int code = exitFut.get();
-
-    // Best-effort flush of stdout. Channel reader has already drained
-    // up to its eof; nothing else owes us bytes.
-    boost::system::error_code cec;
-    stdinFd->cancel(cec);
-    signals->cancel(cec);
+    // Whatever ends the pump cancels the read of stdin first, on taskIO_.
+    const int code = exitFut.get();
     if (stdinFlags >= 0) ::fcntl(STDIN_FILENO, F_SETFL, stdinFlags);
     return code;
 #endif
