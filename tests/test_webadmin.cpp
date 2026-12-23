@@ -912,4 +912,15 @@ BOOST_AUTO_TEST_CASE(FileLookupWorksWithACapOfZero) {
   fs::remove_all(d, ec);
 }
 
+// The Host check takes each loopback address that the bind takes, and no name.
+BOOST_AUTO_TEST_CASE(TheHostCheckTakesEachLoopbackAddress) {
+  const std::string p = ":" + std::to_string(port);
+  for (const char* host : {"127.0.0.1", "127.0.0.2", "localhost", "[::1]"})
+    BOOST_CHECK_EQUAL(
+      httpReq(port, "GET", "/api/status", "", host + p).status, 200);
+  for (const char* host : {"evil.example", "127.0.0.1.evil.example", "10.0.0.5", "[fd00::5]"})
+    BOOST_CHECK_EQUAL(
+      httpReq(port, "GET", "/api/status", "", host + p).status, 403);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

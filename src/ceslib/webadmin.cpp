@@ -990,7 +990,10 @@ std::string hostOf(std::string host) {
 // Host was steered here by a hostile page (DNS rebinding).
 bool isLocalHostValue(const std::string& value) {
   const std::string host = hostOf(value);
-  return host == "127.0.0.1" || host == "localhost" || host == "::1";
+  if (host == "localhost") return true;
+  boost::system::error_code ec;   // each loopback address, as in WebAdmin::listen
+  const auto addr = boost::asio::ip::make_address(host, ec);
+  return !ec && addr.is_loopback();
 }
 
 // Is it an IP address? A page that uses DNS rebinding sends its own name, never
