@@ -1911,6 +1911,22 @@ int main(int argc, char* argv[]) {
     return 1;
   }
 
+  // Start in-process content-moderation agent if [agent] enabled = true. People can
+  // write files already, so it does not wait for the PoW engine.
+#ifdef CES_AGENT
+  std::unique_ptr<ces::agent::ContentMonitor> contentMonitor;
+  if (config.agent.enabled) {
+    contentMonitor = std::make_unique<ces::agent::ContentMonitor>(*server);
+    server->setContentMonitor(contentMonitor.get());
+    contentMonitor->start();
+  }
+#else
+  if (config.agent.enabled) {
+    LOGWARNING << "agent: [agent] is enabled in config, but this ces binary was "
+                  "built without --agent (build with ./build.sh --agent)";
+  }
+#endif
+
   if (optNoPowEngine) {
     LOGINFO << "ces will not create the PoW engine";
   } else {
@@ -1950,21 +1966,6 @@ int main(int argc, char* argv[]) {
       cesco.reset();
     }
   }
-
-  // Start in-process content-moderation agent if [agent] enabled = true.
-#ifdef CES_AGENT
-  std::unique_ptr<ces::agent::ContentMonitor> contentMonitor;
-  if (config.agent.enabled) {
-    contentMonitor = std::make_unique<ces::agent::ContentMonitor>(*server);
-    server->setContentMonitor(contentMonitor.get());
-    contentMonitor->start();
-  }
-#else
-  if (config.agent.enabled) {
-    LOGWARNING << "agent: [agent] is enabled in config, but this ces binary was "
-                  "built without --agent (build with ./build.sh --agent)";
-  }
-#endif
 
   // Start web dashboard if configured. Loopback only, no auth — reach it
   // over an SSH tunnel. Runs on its own io_context, like Cesco.

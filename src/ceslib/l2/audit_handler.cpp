@@ -2274,6 +2274,16 @@ void AuditHandler::serve(std::shared_ptr<minx::RudpStream> stream,
             return;
           }
 
+#ifdef CES_AGENT
+          // The agent has the rules and the releases of the operator. It starts a
+          // moment after the rpc port opens.
+          if (self->server_->_config().agent.enabled &&
+              !self->server_->contentMonitor()) {
+            reply->finish(CES_ERROR_DISABLED);
+            return;
+          }
+#endif
+
           // Reserve concurrency slot and verify not stopped BEFORE charging
           // feeQuery so rejected queue-full / shutdown callers burn nothing.
           {

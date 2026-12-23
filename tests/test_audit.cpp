@@ -1205,6 +1205,32 @@ BOOST_AUTO_TEST_CASE(AgentContentMonitorIntegrationAndSha256RuleSync) {
   fx.server->setContentMonitor(nullptr);
 }
 
+// The agent has the releases and the rules of the operator. The rpc port opens
+// before it starts, so an audit in between is refused and costs nothing.
+BOOST_AUTO_TEST_CASE(AnAuditNeedsTheAgentOfTheConfig) {
+  AuditFixture fx([](CesConfig& cfg) {
+    cfg.agent.enabled = true;
+    cfg.agent.baseUrl.clear();
+  });
+  fx.putFile(fx.aliceKey, "/p/essay.txt", "a political opinion");
+  const auto balance = [&] {
+    return fx.server->_l2ProgramAccountBalanceSync(fx.bobKey.getPublicKeyAsHash());
+  };
+  const std::string script =
+      "audit.submit(audit.read('/p/essay.txt'), {mode = 'stage0'})";
+  const int64_t before = balance();
+  uint8_t rc = CES_OK;
+  fx.runViaWire(fx.bobKey, script, &rc);
+  CES_CHECK_RC_EQ(rc, CES_ERROR_DISABLED);
+  BOOST_CHECK_EQUAL(balance(), before);
+
+  agent::ContentMonitor mon(*fx.server);
+  fx.server->setContentMonitor(&mon);
+  fx.runViaWire(fx.bobKey, script, &rc);
+  CES_CHECK_OK(rc);
+  fx.server->setContentMonitor(nullptr);
+}
+
 BOOST_AUTO_TEST_CASE(AgentMultimodalVisionEncodesDecryptedPngAsDataUri) {
   AuditFixture fx([](CesConfig& cfg) {
     cfg.audit.enableLlm = true;
