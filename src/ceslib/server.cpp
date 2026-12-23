@@ -2304,6 +2304,10 @@ void CesServer::dispatchSigned(const SockAddr& addr, const MinxMessage& msg,
   // which would otherwise skip the nonce check and let the op replay.
   if (req.reqNonce == CES_NONCELESS && !noncelessOk)
     return;
+  // 0 is for calls inside the server. It uses up no number, so each copy of
+  // such a request would run.
+  if (req.reqNonce == 0)
+    return;
 
   // Verify server ID to prevent cross-server replay
   HashPrefix myId = Account::getMapKey(serverKeyPair_.getPublicKeyAsHash());

@@ -927,4 +927,32 @@ BOOST_AUTO_TEST_CASE(ALargePageOfAccountsGetsAReply) {
   BOOST_CHECK_EQUAL(priceOfPage(23), price);
 }
 
+// The answer that gives a client its number has no signature. Somebody on the path can
+// make the next number 0. A request with that number never runs, and no copy of it does.
+BOOST_AUTO_TEST_CASE(ARequestWithTheNumberZeroNeverRuns) {
+  KeyPair alice(KeyAlgo::ED25519), shop(KeyAlgo::ED25519);
+  const minx::Hash ak = alice.getPublicKeyAsHash(), sk = shop.getPublicKeyAsHash();
+  server->_brr(ak, 1'000'000);
+  server->_brr(sk, 5000);
+  server->_drainLogic();
+  const minx::SockAddr addr(boost::asio::ip::address_v6::loopback(), 40000);
+  CesTransfer req;
+  req.originId = ak;
+  req.serverId = Account::getMapKey(server->_serverKeyPair().getPublicKeyAsHash());
+  req.destKey = sk;
+  req.amount = 5000;
+  const auto send = [&](uint32_t number) {
+    req.reqNonce = number;
+    server->incomingMessage(addr, minx::MinxMessage{0, 0, 0, req.toBytes(alice)});
+    server->_drainLogic();
+  };
+  for (int i = 0; i < 10; ++i) send(0);
+  BOOST_CHECK_EQUAL(server->_balanceOf(sk), 5000);
+  BOOST_CHECK_EQUAL(server->_balanceOf(ak), 1'000'000);
+
+  // The right number works.
+  send(1);
+  BOOST_CHECK_EQUAL(server->_balanceOf(sk), 10000);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

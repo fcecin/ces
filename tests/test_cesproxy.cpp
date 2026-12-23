@@ -284,7 +284,7 @@ BOOST_AUTO_TEST_CASE(SignedTransferThroughProxy) {
   ces::CesTransfer req;
   req.originId = fundedKey.getPublicKeyAsHash();
   req.serverId = ces::Account::getMapKey(info.skey);
-  req.reqNonce = 0;
+  req.reqNonce = 1;
   req.destKey = destKey.getPublicKeyAsHash();
   req.amount = 1000;
   auto cesBytes = req.toBytes(fundedKey);
@@ -538,7 +538,7 @@ BOOST_AUTO_TEST_CASE(SignedAssetCreateThroughProxy) {
   req.assetId = assetId;
   req.content = content;
   req.amount = 10; // 10 days
-  req.reqNonce = 0;
+  req.reqNonce = 1;
   req.price = 0;
   auto cesBytes = req.toBytes(fundedKey);
 
@@ -623,7 +623,7 @@ BOOST_AUTO_TEST_CASE(SignedQueryAccountThroughProxy) {
   ces::CesQueryAccount req;
   req.originId = fundedKey.getPublicKeyAsHash();
   req.serverId = ces::Account::getMapKey(info.skey);
-  req.reqNonce = 0;
+  req.reqNonce = 1;
   req.queryId = Account::getMapKey(fundedKey.getPublicKeyAsHash());
   req.items = 0;
   auto cesBytes = req.toBytes(fundedKey);

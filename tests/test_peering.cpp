@@ -1382,6 +1382,7 @@ BOOST_FIXTURE_TEST_CASE(AnUnsignedAnswerGoesWhereItsTicketWent, CesFixture) {
   signedOne.originId = clientKey.getPublicKeyAsHash();
   signedOne.serverId = Account::getMapKey(server->_serverKeyPair().getPublicKeyAsHash());
   signedOne.queryId = getMyId();
+  signedOne.reqNonce = 1;
   server->incomingMessage(me, minx::MinxMessage{0, 1, 0, signedOne.toBytes(clientKey)});
   BOOST_CHECK_EQUAL(answers(me, ticket()), 1u);
   ticket();
@@ -1442,6 +1443,7 @@ BOOST_FIXTURE_TEST_CASE(AVerifiedPeerPassesTheSpamFilter, CesFixture) {
   query.originId = clientKey.getPublicKeyAsHash();
   query.serverId = Account::getMapKey(server->_serverKeyPair().getPublicKeyAsHash());
   query.queryId = getMyId();
+  query.reqNonce = 1;
   const minx::Bytes question = query.toBytes(clientKey);
   const auto served = [&](const minx::SockAddr& from) {
     const uint64_t n = server->getTxCount();
@@ -1473,6 +1475,7 @@ BOOST_FIXTURE_TEST_CASE(ABusyAddressBlockKeepsItsService, CesFixture) {
   query.originId = clientKey.getPublicKeyAsHash();
   query.serverId = Account::getMapKey(server->_serverKeyPair().getPublicKeyAsHash());
   query.queryId = getMyId();
+  query.reqNonce = 1;
   const uint64_t n = server->getTxCount();
   server->incomingMessage(from, minx::MinxMessage{0, 1, 0, query.toBytes(clientKey)});
   server->_drainLogic();
