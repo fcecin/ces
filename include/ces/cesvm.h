@@ -10,7 +10,7 @@
  *
  * Programs are invoked via CES_RUN_ASSET. The caller provides:
  *   - Asset key (which program to run)
- *   - Credit budget (max credits to burn)
+ *   - Gas budget (the most raw units to burn; 1 credit = PRICE_UNIT raw units)
  *   - Input data (arbitrary bytes, available to the program)
  *
  * The program runs on the logic strand, serialized with all other
@@ -69,7 +69,7 @@
  *
  * Preloaded io locations (read-only context, set before execution):
  *   io[752]        = input length (bytes)
- *   io[754]        = initial budget (credits)
+ *   io[754]        = initial budget (raw units)
  *   io[755]        = start time (microseconds since epoch)
  *   io[756..759]   = caller public key (32 bytes)
  *   io[760..763]   = self asset key (32 bytes; all-zero = alias program:
@@ -325,7 +325,7 @@ enum CesVMSyscall : uint64_t {
   // SYS_REFILL — top up this run's gas budget past the free grant, funded by
   // the caller account (used by account hooks: the trigger spends its own
   // account's money to do work bigger than the free grant, e.g. write
-  // history). io[4] = requested gas credits. Returns the amount actually
+  // history). io[4] = requested gas in raw units. Returns the amount actually
   // granted in R (0 if refill is disabled or the sidecar ceiling / balance is
   // exhausted); never aborts. The caller is charged post-run for gas consumed
   // past the free grant, outside the undo log so a crash still pays for the
@@ -607,7 +607,7 @@ static constexpr uint64_t CESVM_MAX_HOSTV_ARGS = 16;
 //
 //     io[752]        = input length (bytes, preloaded)
 //     io[753]        = output length (bytes, program writes this)
-//     io[754]        = initial budget (credits, preloaded)
+//     io[754]        = initial budget (raw units, preloaded)
 //     io[755]        = start time (microseconds since epoch, preloaded)
 //     io[756..759]   = caller public key (32 bytes = 4 cells, preloaded)
 //     io[760..763]   = self asset key (32 bytes = 4 cells, preloaded)

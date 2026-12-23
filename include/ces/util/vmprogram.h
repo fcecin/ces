@@ -618,7 +618,7 @@ public:
   // SYS_TRANSFER — transfer credits from caller to dest.
   struct TransferArgs {
     VmVal destKeyPtr;  // io[4] — cell index of a 32-byte hash
-    VmVal amount;      // io[5] — uint64 credits
+    VmVal amount;      // io[5] — uint64 raw units (1 credit = PRICE_UNIT)
   };
   VmProgram& sysTransfer(TransferArgs a);
 
@@ -646,7 +646,7 @@ public:
   VmProgram& sysWithdraw(WithdrawArgs a);
 
   // SYS_REFILL — grow this run's gas budget past the free grant, funded by the
-  // caller account (account hooks). amount = requested gas credits; the amount
+  // caller account (account hooks). amount = requested gas in raw units; the amount
   // actually granted lands in R. Non-aborting (grants 0 if refill is off or
   // the ceiling/balance is exhausted), so read R to see how much you got.
   using RefillArgs = DepositArgs;

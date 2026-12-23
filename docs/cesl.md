@@ -31,7 +31,7 @@ cd lang
 A cesl program is bytecode stored in an asset. Anyone who can sign a
 `CES_RUN_ASSET` op can run it, supplying:
 
-- a gas **budget** (credits, prepaid; the unspent part is refunded),
+- a gas **budget** (raw units, prepaid; the unspent part is refunded),
 - an **allowance** (a cap on how much of the caller's balance the
   program may spend through syscalls; default unlimited),
 - up to 1024 bytes of **input**.

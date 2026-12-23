@@ -41,7 +41,8 @@
  *
  *   .alloc dest 4
  *       mov dest, caller_key, 4     ; dest = caller pubkey
- *       hostxv TRANSFER, dest, 100  ; send 100 credits back to caller
+ *       hostxv TRANSFER, dest, 100  ; send 100 raw units back to caller
+ *                                   ; (1 credit = 100000000 raw units)
  *       set output_len, 8
  *       set output, [r]
  *       term
