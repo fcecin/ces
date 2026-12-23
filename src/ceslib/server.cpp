@@ -5467,9 +5467,18 @@ void CesServer::incomingProveWork(const SockAddr& addr,
       actualBeneficiaryFullKey = acc.data().getKey(mapKey);
       // A transfer can name a key that nobody has, with the first 8 bytes of
       // another one. The work of the miner does not go to such an account.
-      if (acc.balance() < 0 || actualBeneficiaryFullKey != msg.ckey)
+      if (actualBeneficiaryFullKey != msg.ckey)
         return;
-      acc.credit(creditAmount);
+      if (acc.balance() < 0) {
+        // Anybody can open a bill on this key. The work of its owner makes it an
+        // account, at the price of a new one.
+        if (creditAmount <= cfg_.feeAccount)
+          return;
+        creditAmount = std::min<uint64_t>(creditAmount - cfg_.feeAccount, BALANCE_MAX);
+        acc.settlePayment(creditAmount);
+      } else {
+        acc.credit(creditAmount);
+      }
     }
 
     tpsInc();

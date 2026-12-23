@@ -96,6 +96,33 @@ BOOST_AUTO_TEST_CASE(SignedOpOnUnsettledPaymentAccountDoesNotDeleteIt) {
   BOOST_CHECK_EQUAL(n, 6);      // pre-fix: 0
 }
 
+// A bill on the key of a person who mines does not take the work: a solution opens
+// the account, as it does for a key with no account.
+BOOST_AUTO_TEST_CASE(ASolutionOpensAnAccountThatHasABill) {
+  KeyPair paula;
+  const minx::Hash pk = paula.getPublicKeyAsHash();
+  int64_t left = 0;
+  CES_REQUIRE_OK(client->createPayment(pk, 1, 255, left));
+  server->_drainLogic();
+  BOOST_REQUIRE_EQUAL(server->_balanceOf(pk), -1);
+  const int64_t total = server->_getTotalCredits();
+
+  const minx::SockAddr addr(boost::asio::ip::address_v6::loopback(), 40000);
+  const minx::MinxProveWork pow{0, 0, 0, pk, {}, 0, 0, {}, {}};
+  const int64_t mint = (int64_t(1) << 19) * 1000;   // difficulty 20
+  server->incomingProveWork(addr, pow, 20);
+  server->_drainLogic();
+  const int64_t opened = mint - static_cast<int64_t>(BASE_FEE_ACCOUNT);
+  BOOST_CHECK_EQUAL(server->_balanceOf(pk), opened);
+  BOOST_CHECK_EQUAL(server->_nonceOf(pk), 0u);
+  BOOST_CHECK_EQUAL(server->_getTotalCredits(), total + opened);
+
+  // The next solution is a normal credit.
+  server->incomingProveWork(addr, pow, 20);
+  server->_drainLogic();
+  BOOST_CHECK_EQUAL(server->_balanceOf(pk), opened + mint);
+}
+
 // The creator of a bill pays the fees, and not the amount. The settlement moves the
 // amount from the payer to the bill, and no credits vanish.
 BOOST_AUTO_TEST_CASE(TheCreatorPaysOnlyTheFees) {
