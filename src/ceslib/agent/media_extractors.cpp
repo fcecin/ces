@@ -13,11 +13,14 @@
 #include <chrono>
 #include <cmath>
 #include <csignal>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <fstream>
+#include <limits>
 #include <poll.h>
+#include <span>
 #include <sstream>
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -403,6 +406,9 @@ ces::Bytes resizeImageWithFfmpeg(const ToolCapabilities& tools,
   return jpeg;
 }
 
+namespace {
+
+// The pictures of a GIF, counted up to 2.
 int gifPictures(const ces::Bytes& gif) {
   const size_t n = gif.size();
   if (n < 13) return 0;
@@ -432,6 +438,87 @@ int gifPictures(const ces::Bytes& gif) {
   return pictures;
 }
 
+bool isAnimatedPng(const ces::Bytes& png) {
+  bool animated = false;
+  for (size_t p = 8; p + 12 <= png.size();) {
+    const auto size = ces::Buffer::peek<uint32_t>(png.data() + p);
+    const std::string_view type(reinterpret_cast<const char*>(png.data()) + p + 4, 4);
+    if (type == "acTL") animated = true;
+    if (type == "IDAT" && !animated) return false;   // a later acTL does not count
+    if (type == "fdAT") return animated;
+    if (size > png.size() - p - 12) return false;
+    p += size_t{12} + size;
+  }
+  return false;
+}
+
+struct WebpPicture {
+  std::span<const uint8_t> size;     // its width and its height
+  std::span<const uint8_t> chunks;
+  uint32_t ms;
+};
+
+// The pictures of an animated WebP. A still one has none here.
+std::vector<WebpPicture> webpPictures(const ces::Bytes& webp) {
+  std::vector<WebpPicture> out;
+  std::span<const uint8_t> left(webp);
+  left = left.subspan(std::min<size_t>(12, left.size()));
+  while (left.size() >= 8) {
+    const std::string_view type(reinterpret_cast<const char*>(left.data()), 4);
+    const size_t size =
+        std::min<size_t>(ces::Buffer::peekLE<uint32_t>(left.data() + 4), left.size() - 8);
+    const auto body = left.subspan(8, size);
+    if (type == "ANMF" && size > 16) {
+      const uint32_t ms = body[12] | body[13] << 8 | body[14] << 16;
+      out.push_back({body.subspan(6, 6), body.subspan(16), ms > 10 ? ms : 100});
+    }
+    left = left.subspan(std::min(left.size(), 8 + size + (size & 1)));
+  }
+  return out;
+}
+
+// ffmpeg reads no animated WebP. This gives at most six of its pictures, evenly spaced
+// over its length, each one as a WebP of its own, which ffmpeg reads as a video.
+ces::Bytes splitWebp(const ces::Bytes& webp) {
+  const std::vector<WebpPicture> pictures = webpPictures(webp);
+  uint64_t length = 0;
+  for (const WebpPicture& pic : pictures) length += pic.ms;
+  ces::Bytes out;
+  const auto chunk = [&out](std::string_view type, size_t size) {
+    out.insert(out.end(), type.begin(), type.end());
+    ces::Buffer::putLE<uint32_t>(out, static_cast<uint32_t>(size));
+  };
+  uint64_t end = 0;
+  uint64_t next = 0;   // the next one is at this sixth of the length
+  for (const WebpPicture& pic : pictures) {
+    end += pic.ms;
+    if (pictures.size() > 6) {
+      if (next * length >= end * 6) continue;
+      while (next * length < end * 6) ++next;
+    }
+    const size_t odd = pic.chunks.size() & 1;
+    const bool alpha = std::memcmp(pic.chunks.data(), "ALPH", 4) == 0;
+    chunk("RIFF", 4 + (alpha ? 18 : 0) + pic.chunks.size() + odd);
+    out.insert(out.end(), {'W', 'E', 'B', 'P'});
+    if (alpha) {
+      chunk("VP8X", 10);
+      out.insert(out.end(), {0x10, 0, 0, 0});
+      out.insert(out.end(), pic.size.begin(), pic.size.end());
+    }
+    out.insert(out.end(), pic.chunks.begin(), pic.chunks.end());
+    out.insert(out.end(), odd, 0);
+  }
+  return out;
+}
+
+}  // namespace
+
+bool isAnimation(const std::string& fileKind, const ces::Bytes& data) {
+  if (fileKind == "gif") return gifPictures(data) > 1;
+  if (fileKind == "png") return isAnimatedPng(data);
+  return fileKind == "webp" && webpPictures(data).size() > 1;
+}
+
 VideoExtractResult extractVideoContactSheet(const ToolCapabilities& tools,
                                             const ces::Bytes& videoBytes,
                                             const std::string& fileKind) {
@@ -451,37 +538,45 @@ VideoExtractResult extractVideoContactSheet(const ToolCapabilities& tools,
   }
   auto inPath = tmp.dir / (std::string("in") + extForKind(fileKind));
   auto sheetPath = tmp.dir / "sheet.jpg";
-  if (!writeBytesFile(inPath, videoBytes)) {
+  if (!writeBytesFile(inPath, fileKind == "webp" ? splitWebp(videoBytes) : videoBytes)) {
     out.error = "write temp video failed";
     return out;
   }
 
-  double dur = 0.0;
+  // The time of each picture. The length in the header can be wrong, and the recording
+  // of a browser has none.
+  size_t pictures = 0;
+  double start = std::numeric_limits<double>::infinity(), end = -start;
   if (!tools.ffprobe.empty()) {
-    std::vector<std::string> pargs = {
-        "-v", "error", "-show_entries", "format=duration",
-        "-of", "default=noprint_wrappers=1:nokey=1", inPath.string()};
-    auto pr = runSandboxedTool(tools.ffprobe, pargs, 6000, 256);
-    if (pr.launched && !pr.timedOut && pr.exitCode == 0 && !pr.out.empty()) {
-      std::string s(pr.out.begin(), pr.out.end());
-      dur = std::atof(s.c_str());
-      if (!std::isfinite(dur) || dur < 0.0 || dur > 86400.0) dur = 0.0;
+    const std::vector<std::string> pargs = {
+        "-v", "error", "-select_streams", "v:0",
+        "-show_entries", "packet=dts_time,duration_time",
+        "-of", "csv=p=0", inPath.string()};
+    const auto pr = runSandboxedTool(tools.ffprobe, pargs, 6000, 8u * 1024 * 1024);
+    std::istringstream lines(std::string(pr.out.begin(), pr.out.end()));
+    for (std::string line; std::getline(lines, line);) {
+      double at = 0.0, length = 0.0;
+      if (std::sscanf(line.c_str(), "%lf,%lf", &at, &length) > 0) {
+        start = std::min(start, at);
+        end = std::max(end, at + length);
+      }
+      ++pictures;
     }
   }
-  out.durationSec = dur;
+  if (end > start) out.durationSec = end - start;
 
   // Six pictures over the whole length, also of a clip that is shorter than a second.
-  double fps = dur > 0.0 ? (6.0 / dur) : 2.0;
-  if (fps < 0.005) fps = 0.005;
-  if (fps > 1000.0) fps = 1000.0;
   std::ostringstream vf;
-  vf << "fps=" << fps
-     << ",scale=512:340:force_original_aspect_ratio=decrease,"
-        "pad=512:340:(ow-iw)/2:(oh-ih)/2:black,tile=3x2:nb_frames=6";
+  if (pictures == 0 || pictures > 6)
+    vf << "fps="
+       << (out.durationSec > 0.0 ? std::min(6.0 / out.durationSec, 1000.0) : 2.0) << ",";
+  vf << "scale=512:340:force_original_aspect_ratio=decrease,"
+        "pad=512:340:(ow-iw)/2:(oh-ih)/2:black:eval=frame,tile=3x2:nb_frames=6";
 
   std::vector<std::string> args = {
       "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
       "-threads", "2",            "-filter_threads", "2",
+      "-reinit_filter", "0",      // a new size of the pictures does not end the sheet
       "-i",       inPath.string(), "-an",      "-sn",
       "-vf",      vf.str(),        "-frames:v", "1",
       "-q:v",     "4",             sheetPath.string()};
@@ -490,7 +585,7 @@ VideoExtractResult extractVideoContactSheet(const ToolCapabilities& tools,
   if (r.launched && !r.timedOut && r.exitCode == 0 &&
       readBytesFile(sheetPath, out.contactSheetJpeg, 4u * 1024 * 1024)) {
     out.ok = true;
-    out.frameCount = 6;
+    out.frameCount = pictures == 0 ? 6 : std::min<size_t>(pictures, 6);
     return out;
   }
 

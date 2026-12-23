@@ -1277,7 +1277,7 @@ bool ContentMonitor::scanImage(const ScanCtx& ctx, const Stage0Result& s0,
   }
   // The first picture of an animation says nothing about the others, so check
   // it as a video. When that fails, go on with the first picture.
-  if (s0.fileKind == "gif" && tools_.hasFfmpeg() && gifPictures(data) > 1 &&
+  if (tools_.hasFfmpeg() && isAnimation(s0.fileKind, data) &&
       scanVideo(ctx, s0, data, rec) && rec.stage != "error") {
     return true;
   }

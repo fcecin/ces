@@ -1778,38 +1778,130 @@ BOOST_AUTO_TEST_CASE(AnAnimatedGifIsCounted) {
   const std::string delay("!\xf9\x04\x01\x00\x00\x00\x00", 8);
   const std::string picture(
       ",\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02" "D\x01\x00", 15);
-  auto count = [&](const std::string& s) {
-    return gifPictures(ces::Bytes(s.begin(), s.end()));
+  auto moves = [&](const std::string& s) {
+    return isAnimation("gif", ces::Bytes(s.begin(), s.end()));
   };
-  BOOST_CHECK_EQUAL(count(head + delay + picture + ";"), 1);
-  BOOST_CHECK_EQUAL(count(head + delay + picture + delay + picture + ";"), 2);
-  BOOST_CHECK_EQUAL(count(head + picture + picture + ";"), 2);
+  BOOST_CHECK(!moves(head + delay + picture + ";"));
+  BOOST_CHECK(moves(head + delay + picture + delay + picture + ";"));
+  BOOST_CHECK(moves(head + picture + picture + ";"));
   // A cut file and a text are no animation, and stay inside their bytes.
-  BOOST_CHECK_EQUAL(count(head + delay + picture.substr(0, 5)), 1);
-  BOOST_CHECK_EQUAL(count("GIF8 is only a text here"), 0);
-  BOOST_CHECK_EQUAL(count("GIF"), 0);
+  BOOST_CHECK(!moves(head + delay + picture.substr(0, 5)));
+  BOOST_CHECK(!moves("GIF8 is only a text here"));
+  BOOST_CHECK(!moves("GIF"));
 }
 
-// The sheet of an animation of a tenth of a second has six pictures too, so it shows a
-// bad picture that comes after a good one.
-BOOST_AUTO_TEST_CASE(AShortAnimationIsSeenInFull) {
+BOOST_AUTO_TEST_CASE(AnAnimatedPngIsFound) {
   using namespace ces::agent;
-  // They stand for ffprobe and ffmpeg. The sheet is the command line.
-  const auto dir = makeUniqueTempDir("ces_agent_short_");
-  const auto script = [&](const char* name, const char* text) {
+  const auto chunk = [](const std::string& type, const std::string& body) {
+    ces::Bytes size;
+    ces::Buffer::put<uint32_t>(size, static_cast<uint32_t>(body.size()));
+    return std::string(size.begin(), size.end()) + type + body + "crc.";
+  };
+  const auto moves = [](const std::string& s) {
+    const std::string png = "\x89PNG\r\n\x1a\n" + s;
+    return isAnimation("png", ces::Bytes(png.begin(), png.end()));
+  };
+  const std::string head = chunk("IHDR", std::string(13, 'h'));
+  const std::string control = chunk("acTL", std::string(8, 'c'));
+  const std::string first = chunk("IDAT", "first picture");
+  const std::string second = chunk("fcTL", std::string(26, 'f')) + chunk("fdAT", "second one");
+  const std::string end = chunk("IEND", "");
+  BOOST_CHECK(moves(head + control + first + second + end));
+  BOOST_CHECK(!moves(head + first + end));
+  BOOST_CHECK(!moves(head + control + first + end));
+  // Every program shows only the first picture of this one.
+  BOOST_CHECK(!moves(head + first + control + second + end));
+  // A cut one, and one with a wrong size.
+  BOOST_CHECK(!moves(head + control + first.substr(0, 10)));
+  BOOST_CHECK(!moves("\xff\xff\xff\xffIDAT"));
+  BOOST_CHECK(!moves(""));
+}
+
+// They stand for ffprobe and ffmpeg.
+struct FakeTools {
+  fs::path dir = makeUniqueTempDir("ces_agent_tools_");
+  ces::agent::ToolCapabilities tools;
+  FakeTools(const char* ffprobe, const char* ffmpeg) {
+    tools.ffprobe = script("ffprobe", ffprobe);
+    tools.ffmpeg = script("ffmpeg", ffmpeg);
+  }
+  ~FakeTools() { fs::remove_all(dir); }
+  std::string script(const char* name, const char* text) const {
     const auto p = dir / name;
     std::ofstream(p) << "#!/bin/sh\n" << text << "\n";
     fs::permissions(p, fs::owner_all);
     return p.string();
+  }
+  std::string sheetOf(const std::string& kind, const std::string& file) const {
+    const auto sheet = ces::agent::extractVideoContactSheet(
+        tools, ces::Bytes(file.begin(), file.end()), kind);
+    BOOST_REQUIRE(sheet.ok);
+    return {sheet.contactSheetJpeg.begin(), sheet.contactSheetJpeg.end()};
+  }
+};
+
+// The sheet has six pictures over the whole length. The length is the one of the
+// pictures: the header of a recording of a browser has none, and another one can lie.
+BOOST_AUTO_TEST_CASE(ASheetShowsTheWholeLength) {
+  const char* const commandLine = "for out; do :; done; echo \"$*\" > \"$out\"";
+  const auto lineOf = [&](const char* packets) {
+    return FakeTools(packets, commandLine).sheetOf("webm", "a video");
   };
-  ToolCapabilities tools;
-  tools.ffprobe = script("ffprobe", "echo 0.100000");
-  tools.ffmpeg = script("ffmpeg", "for out; do :; done; echo \"$*\" > \"$out\"");
-  const auto sheet = extractVideoContactSheet(tools, ces::Bytes(1), "gif");
-  BOOST_REQUIRE(sheet.ok);
-  const std::string line(sheet.contactSheetJpeg.begin(), sheet.contactSheetJpeg.end());
-  BOOST_CHECK_MESSAGE(line.find("fps=60,") != std::string::npos, line);
-  fs::remove_all(dir);
+  // A tenth of a second, 20 seconds, and an hour.
+  std::string line = lineOf("for i in 0 1 2 3 4 5 6 7 8 9; do echo 0.0$i,0.01; done");
+  BOOST_CHECK_MESSAGE(line.find("-vf fps=60,") != std::string::npos, line);
+  line = lineOf("echo 5.0,0.1; for i in 0 1 2 3 4 5 6 7 8 9; do echo N/A,N/A; done; echo 24.9,0.1");
+  BOOST_CHECK_MESSAGE(line.find("-vf fps=0.3,") != std::string::npos, line);
+  line = lineOf("for i in 0 1 2 3 4 5 6 7 8 9; do echo $((i * 400)),0.1; done");
+  BOOST_CHECK_MESSAGE(line.find("-vf fps=0.00166") != std::string::npos, line);
+  // The second picture is there for a moment only.
+  line = lineOf("echo 0.0,60.0; echo 60.0,0.1");
+  BOOST_CHECK_MESSAGE(line.find("-vf scale=") != std::string::npos, line);
+}
+
+// ffmpeg gets the pictures of an animated WebP as still ones, six at most.
+BOOST_AUTO_TEST_CASE(AnAnimatedWebpIsCutIntoPictures) {
+  using namespace ces::agent;
+  const auto le = [](uint32_t v, int bytes) {
+    std::string out;
+    for (int i = 0; i < bytes; ++i) out += static_cast<char>(v >> (8 * i));
+    return out;
+  };
+  const auto chunk = [&](const std::string& type, const std::string& body) {
+    return type + le(static_cast<uint32_t>(body.size()), 4) + body;
+  };
+  const std::string size = le(319, 3) + le(239, 3);
+  const auto picture = [&](const std::string& chunks, uint32_t ms) {
+    return chunk("ANMF", std::string(6, '\0') + size + le(ms, 3) + '\0' + chunks);
+  };
+  const auto webp = [&](const std::string& chunks) { return chunk("RIFF", "WEBP" + chunks); };
+  const std::string head = chunk("VP8X", '\2' + std::string(9, '\0')) + chunk("ANIM", "colour");
+  const auto vp8 = [&](int i) { return chunk("VP8 ", "picture " + std::to_string(100 + i) + " "); };
+  const auto moves = [](const std::string& s) {
+    return isAnimation("webp", ces::Bytes(s.begin(), s.end()));
+  };
+  const FakeTools copy("echo", "for a; do [ \"$p\" = -i ] && in=$a; p=$a; done; cp \"$in\" \"$a\"");
+
+  const std::string two = webp(head + picture(vp8(0), 60000) + picture(vp8(1), 100));
+  BOOST_CHECK(moves(two));
+  BOOST_CHECK_EQUAL(copy.sheetOf("webp", two), webp(vp8(0)) + webp(vp8(1)));
+
+  std::string many = head;
+  for (int i = 0; i < 100; ++i) many += picture(vp8(i), 0);
+  std::string six;
+  for (int i : {0, 16, 33, 50, 66, 83}) six += webp(vp8(i));
+  BOOST_CHECK_EQUAL(copy.sheetOf("webp", webp(many)), six);
+
+  const std::string clear = chunk("ALPH", "clear ") + vp8(2);
+  BOOST_CHECK_EQUAL(
+      copy.sheetOf("webp", webp(head + picture(vp8(0), 50) + picture(clear, 50))),
+      webp(vp8(0)) + webp(chunk("VP8X", '\x10' + std::string(3, '\0') + size) + clear));
+
+  BOOST_CHECK(!moves(webp(vp8(0))));
+  BOOST_CHECK(!moves(webp(head + picture(vp8(0), 50))));
+  // Cut files and wrong sizes stay inside their bytes.
+  for (size_t n = 0; n < two.size(); ++n) moves(two.substr(0, n));
+  BOOST_CHECK(!moves("RIFF\xff\xff\xff\xffWEBPANMF\xff\xff\xff\xff"));
 }
 
 // A path rests after its check, and longer before its next call of the model. The
