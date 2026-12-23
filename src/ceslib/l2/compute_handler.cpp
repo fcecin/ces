@@ -3845,6 +3845,7 @@ void handleWorkerFrame(std::shared_ptr<WorkerProc> w) {
     uint32_t count = ces::Buffer::peek<uint32_t>(payload + 8);
     w->rssBytes = workerRss;
     w->lastStatsMonoUs = nowMono;
+    H.workerReports_.fetch_add(1);
     const uint8_t* p = payload + 12;
     size_t rem = payloadLen - 12;
     for (uint32_t i = 0; i < count && rem >= 24; ++i, p += 24, rem -= 24) {
@@ -6110,6 +6111,27 @@ bool ComputeHandler::testInstanceConnected(uint64_t pid) {
     auto it = instances_.find(pid);
     return it != instances_.end() && instConnected(*it->second);
   });
+}
+
+void ComputeHandler::testSetIdleCheckEvery(std::chrono::milliseconds every) {
+  runSync(server_->_rpcTaskIOExecutor(), [&] {
+    idleCheckEvery_ = every;
+    scheduleNextIdleCheck(*this);
+  });
+}
+
+void ComputeHandler::testMakeIdle(uint64_t pid, bool check) {
+  runSync(server_->_rpcTaskIOExecutor(), [&] {
+    auto it = instances_.find(pid);
+    if (it == instances_.end()) return;
+    it->second->lastActiveUs =
+      getMicrosSinceEpoch() - uint64_t(it->second->idleSleepS) * 1'000'000ULL;
+    if (check) idleCheckTick(*this);
+  });
+}
+
+size_t ComputeHandler::testWaitingStarts() {
+  return runSync(server_->_rpcTaskIOExecutor(), [&] { return pendingWakes_.size(); });
 }
 
 size_t ComputeHandler::testOpenCalls() {

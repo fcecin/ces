@@ -323,6 +323,23 @@ public:
   // sent before then is dropped (the lane is lossy), so a test waits for
   // this instead of sleeping for a guessed time. Any thread.
   bool testInstanceConnected(uint64_t pid);
+  // The service `pid` was idle for its whole idle time. An idle check runs now, and
+  // hibernates it if nothing keeps it. Any thread.
+  void testMakeIdle(uint64_t pid, bool check = true);
+  // The time between two idle checks, from now on. Any thread.
+  void testSetIdleCheckEvery(std::chrono::milliseconds every);
+  // The services that wait for a start or for the end of their on_sleep(). Any thread.
+  std::size_t testWaitingStarts();
+  // The workers that start from now on report each `report`. A start of a micro
+  // service that still runs its top after `slowStart` counts as done.
+  void testSetWorkerTimes(std::chrono::milliseconds report,
+                          std::chrono::milliseconds slowStart) {
+    workerReportMs_ = static_cast<uint32_t>(report.count());
+    slowStartMs_ = static_cast<uint32_t>(slowStart.count());
+  }
+  // The reports of all workers that came so far. Each has the memory and the CPU
+  // time of its programs. Any thread.
+  uint64_t testWorkerReports() const { return workerReports_.load(); }
   // The paid calls that nobody settled yet, and the ones that the program of `pid`
   // runs. Any thread.
   std::size_t testOpenCalls();
@@ -411,6 +428,10 @@ public:
   uint64_t watchdogRunUs_ = 0;
   uint64_t watchdogFromUs_ = 0;
   uint64_t workerStatsTimeoutUs_ = 10'000'000;
+  std::atomic<uint64_t> workerReports_{0};
+  uint32_t workerReportMs_ = 500;
+  uint32_t slowStartMs_ = 5000;
+  std::chrono::milliseconds idleCheckEvery_{1000};
   std::string resolvedWorkerBinary_;
   std::atomic<uint64_t> poolMemUsedBytes_{0};
   std::atomic<uint64_t> effectiveMemBudgetBytes_{0};
