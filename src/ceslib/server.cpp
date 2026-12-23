@@ -296,7 +296,7 @@ static inline uint8_t checkAssetOwnerAuth(const Asset& asset,
                                            const minx::Hash& selfAssetKey) {
   const auto& owner = asset.getOwnerId();
   if (isAssetOwned(asset.getBalance())) {
-    if (owner != Account::getMapKey(selfAssetKey))
+    if (owner != managedOwnerId(selfAssetKey))
       return CES_ERROR_NOT_OWNER;
   } else {
     // An asset with no owner is not the one of a run that acts for nobody.
@@ -814,8 +814,7 @@ public:
     bool immut = isAssetImmutable(days);
     uint32_t storeDays = 1u + assetDays(days);
     if (storeDays > 0x0FFF) storeDays = 0x0FFF;
-    HashPrefix bootOwner = Account::getMapKey(this->selfAssetKey);
-    Asset newAsset(bootOwner, content,
+    Asset newAsset(managedOwnerId(this->selfAssetKey), content,
                    assetBalance(static_cast<uint16_t>(storeDays), priv,
                                 /*aowned=*/true, immut,
                                 isAssetOwnerPays(days)), 0);
@@ -1179,13 +1178,18 @@ private:
              : server_.accounts_->find(programOwnerPrefix_);
   }
 
-  // An asset that keeps the asset-owned flag in the hands of an account belongs
-  // to each program whose key starts with the 8 bytes of the account.
+  // A managed asset leaves its program for an account. For the id of another
+  // program it stays asset-owned. A program that names itself by the first 8
+  // bytes of its key keeps the asset.
   void setAssetOwner(Asset& asset, const HashPrefix& newOwner) {
+    const bool toAccount =
+      newOwner == caller_ || newOwner == programOwnerPrefix_ ||
+      server_.accounts_->find(newOwner) != server_.accounts_->end();
+    if (!toAccount && isAssetOwned(asset.getBalance()) &&
+        newOwner == getHashPrefix(this->selfAssetKey))
+      return;
     asset.setOwnerId(newOwner);
-    if (newOwner == caller_ || newOwner == programOwnerPrefix_ ||
-        server_.accounts_->find(newOwner) != server_.accounts_->end())
-      asset.leaveProgram();
+    if (toAccount) asset.leaveProgram();
   }
 
   // Owner-pays spends the credits of the caller after the run, outside its

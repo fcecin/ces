@@ -51,9 +51,8 @@ struct Asset {
   }
   HashPrefix getOwnerId() const { return ownerId_; }
 
-  // The account that a program in this asset acts for, or none. An asset that
-  // owns another one is only the first 8 bytes of a key, and anyone can take
-  // the ones of an account.
+  // The account that a program in this asset acts for, or none. The owner of a
+  // managed asset is a program (managedOwnerId) and no account.
   HashPrefix principal() const {
     return isAssetOwned(balance_) || isForeign() ? HashPrefix{} : ownerId_;
   }

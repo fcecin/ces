@@ -2974,7 +2974,7 @@ BOOST_FIXTURE_TEST_CASE(DualAuthPrivateAssetCrossOwner, CesFixture) {
 
 BOOST_FIXTURE_TEST_CASE(ManagedAssetCreatedByVM, CesFixture) {
   // Program creates a managed asset. The created asset should be
-  // owned by the program's asset prefix (not the runner's account).
+  // owned by the program (not the runner's account).
 
   // Data asset key (the managed asset to be created)
   minx::Hash managedKey;
@@ -3019,14 +3019,68 @@ BOOST_FIXTURE_TEST_CASE(ManagedAssetCreatedByVM, CesFixture) {
   rc = client->queryAsset(managedKey, owner, content, balance, price);
   BOOST_REQUIRE_EQUAL(rc, CES_OK);
 
-  // Owner should be the program asset's prefix, not the runner's
-  HashPrefix programPrefix = Account::getMapKey(programAsset);
+  // Owner should be the id of the program, not the runner's prefix
   HashPrefix runnerPrefix = Account::getMapKey(clientKey.getPublicKeyAsHash());
-  BOOST_TEST_MESSAGE("Managed asset owner matches program prefix: " << (owner == programPrefix));
-  BOOST_TEST_MESSAGE("Managed asset owner matches runner prefix:  " << (owner == runnerPrefix));
-  BOOST_CHECK(owner == programPrefix);
+  BOOST_CHECK(owner == managedOwnerId(programAsset));
   BOOST_CHECK(owner != runnerPrefix);
   BOOST_CHECK(isAssetOwned(balance));
+}
+
+// Anyone can make a program whose key has the first 8 bytes of another one. It
+// gets no power over the assets that the other one manages.
+BOOST_FIXTURE_TEST_CASE(AManagedAssetIsClosedToAKeyWithTheSameStart, CesFixture) {
+  // Input: the key of the asset (cells 0..3), then its content.
+  VmProgram maker;
+  maker.sysCreateAssetManaged({.keyPtr = Imm(CESVM_IO_INPUT),
+                               .contentPtr = Imm(CESVM_IO_INPUT + 4),
+                               .days = Imm(10)});
+  maker.sysUpdateAssetMeta({.keyPtr = Imm(CESVM_IO_INPUT),
+                            .newOwnerPtr = Imm(CESVM_IO_SELF_KEY), .newPrice = Imm(7)});
+  maker.sysUpdateAsset({.keyPtr = Imm(CESVM_IO_INPUT),
+                        .contentPtr = Imm(CESVM_IO_INPUT + 4)});
+  maker.term();
+  VmProgram thief;                       // it reports the status of each call
+  const uint64_t out = CESVM_IO_OUTPUT;
+  thief.hostv(SYS_UPDATE_ASSET, {Imm(CESVM_IO_INPUT), Imm(CESVM_IO_INPUT + 4)});
+  thief.set(Imm(out), Ref(CESVM_CELL_S));
+  thief.hostv(SYS_UPDATE_ASSET_META,
+              {Imm(CESVM_IO_INPUT), Imm(CESVM_IO_CALLER_KEY), Imm(1)});
+  thief.set(Imm(out + 1), Ref(CESVM_CELL_S));
+  thief.hostv(SYS_GIVE_ASSET, {Imm(CESVM_IO_INPUT), Imm(CESVM_IO_CALLER_KEY)});
+  thief.set(Imm(out + 2), Ref(CESVM_CELL_S));
+  thief.set(Imm(CESVM_IO_OUTPUT_LEN), Imm(24));
+  thief.term();
+
+  minx::Hash makerKey, thiefKey, state;
+  makerKey.fill(0x61);
+  thiefKey = makerKey;
+  thiefKey[8] = 0x62;                    // the same first 8 bytes
+  state.fill(0x63);
+  CES_REQUIRE_OK(client->createAsset(makerKey, maker.buildBootBlock(), 30));
+  CES_REQUIRE_OK(client->createAsset(thiefKey, thief.buildBootBlock(), 30));
+  ces::Bytes output;
+  const auto run = [&](const minx::Hash& program, uint8_t fill) {
+    ces::Bytes input(state.begin(), state.end());
+    input.resize(input.size() + sizeof(AssetData), fill);
+    uint64_t vmError = 0, budgetUsed = 0;
+    CES_REQUIRE_OK(client->runAsset(program, 1'000'000'000, input, vmError,
+                                    budgetUsed, output, true));
+    BOOST_REQUIRE_EQUAL(vmError, static_cast<uint64_t>(CESVM_OK));
+  };
+  run(makerKey, 1);
+  run(thiefKey, 2);
+  BOOST_REQUIRE_EQUAL(output.size(), 24u);
+  for (size_t call = 0; call < 3; ++call)
+    BOOST_CHECK_EQUAL(int(output[call * 8]), int(CES_ERROR_NOT_OWNER));
+
+  HashPrefix owner;
+  AssetData content;
+  uint16_t balance = 0;
+  uint32_t price = 0;
+  CES_REQUIRE_OK(client->queryAsset(state, owner, content, balance, price));
+  BOOST_CHECK(owner == managedOwnerId(makerKey));
+  BOOST_CHECK_EQUAL(int(content[0]), 1);
+  BOOST_CHECK_EQUAL(price, 7u);
 }
 
 BOOST_FIXTURE_TEST_CASE(ManagedAssetWriteByOwningProgram, CesFixture) {

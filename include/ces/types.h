@@ -444,7 +444,8 @@ inline const char* errorString(uint8_t code) {
 // ---- Asset balance (days + flag bits) ----
 // The uint16_t balance field encodes:
 //   bit 15    = private (hide content from unauthorized queries)
-//   bit 14    = asset-owned (owner field is an asset key prefix, not an account prefix)
+//   bit 14    = asset-owned (the owner field is the managedOwnerId of a program,
+//               not an account prefix)
 //   bit 13    = immutable (content/value cannot be changed; once set, cannot be unset)
 //   bit 12    = owner-pays (daily rent auto-funds from the owner account once the
 //               prepaid days run out; a 0-day owner-pays asset stays alive while

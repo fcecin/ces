@@ -268,12 +268,12 @@ update of the asset (`cesh asset update`).
 | `create_asset(key, content, days)` | |
 | `create_asset_random(content, days, key_out)` | |
 | `create_asset_range(count, days, key_out)` | atomic N account-owned cells at a random prefix; cell 0 holds `count` |
-| `create_asset_managed(key, content, days)` | caller pays, program owns |
+| `create_asset_managed(key, content, days)` | caller pays, program owns. The owner id that `read_asset` gives is the first 8 bytes of the SHA-256 of the key of the program |
 | `update_asset(key, content)` | |
 | `update_asset_meta(key, owner, price)` | price in whole credits, 0 = not for sale |
 | `fund_asset(key, days)` | |
 | `buy_asset(key, max_price)` | allowance-bound; max_price in raw units |
-| `give_asset(key, owner)` | |
+| `give_asset(key, owner)` | owner: the first 8 bytes of the key of an account. A managed asset can also go to another program: give the owner id of that program |
 | `hash(ptr, len, out)` | SHA-256, byte length |
 | `verify_sig(ptr, len, sig, pubkey)` | yields 1/0 |
 | `cross_transfer(dest, amt, server)` | server: the `host:port` of a peer as text, at most 63 bytes, with a zero byte after it. Give the region one cell more than the text needs. Without the zero byte the text goes on into the next cells, and no peer has that name |
@@ -287,6 +287,12 @@ update of the asset (`cesh asset update`).
 | `load_code_alias(id)` | append an alias's inline code area to the code space; yields the code offset |
 | `schedule_alias(id, budget, allowance, in_ptr, in_len, time_us)` | future run of an alias's inline program |
 | `l2_call(service, value, blob, blob_len, followup, budget, tag)` | paid call into a service, for example `builtin:compute`; `service` points to the first 8 bytes of the SHA-256 of its name, `followup` to the 32-byte key of a program that runs with the result (all zeros for none); allowance-bound |
+
+The owner of an asset does not show who wrote it. Anyone can make an asset with a
+key that they choose, and give it to your account or to your program. So do not
+trust an asset only because your program is its owner. Make the assets of the
+state when you deploy the program. Or let the program take random keys, and keep
+them in an asset that you made.
 
 Each builtin dispatches with abort-on-error semantics: a failing
 syscall halts the run (`CESVM_ABORT`) and rolls back. Each also has a

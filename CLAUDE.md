@@ -118,7 +118,7 @@ Account (map key = first 8 bytes of the raw pubkey, not a hash of it; a key-tail
 No type field, no role flags: the sign of balance and the nonce value carry the only state distinction.
 
 Asset (map key = full 32-byte hash):
-- `owner` is the account or asset prefix that controls the cell.
+- `owner` is the account prefix that controls the cell. For an asset that a program made for itself (`SYS_CREATE_ASSET_MANAGED`) it is `managedOwnerId`, the first 8 bytes of the SHA-256 of the program's asset key: anyone can take a key with the same first 8 bytes.
 - `balance` encodes days-remaining (rent) plus flag bits: immutable, asset-owned, private.
 - `price` non-zero means any signer can `CES_BUY_ASSET` for that amount.
 - `content` is ~210 bytes of arbitrary user bytes.

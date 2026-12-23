@@ -1006,6 +1006,46 @@ BOOST_AUTO_TEST_CASE(VmTransfer_SurvivesWALReplay) {
   fs::remove_all(pDir, ec);
 }
 
+// An older version named the program of a managed asset by the first 8 bytes of
+// its key. A load gives the asset the id of the whole key, and writes it down.
+BOOST_AUTO_TEST_CASE(AnOldManagedAssetKeepsItsProgram) {
+  fs::path dir = makeUniqueTempDir("ces_old_managed");
+  minx::Hash program, twin, held, shared, current;
+  program.fill(0x21);
+  twin.fill(0x22);
+  held.fill(0x24);
+  shared.fill(0x25);
+  current.fill(0x26);
+  const auto withTheSameStart = [](minx::Hash key) { key[31] ^= 1; return key; };
+  const auto put = [](Assets& assets, const minx::Hash& key, const HashPrefix& owner,
+                      bool managed) {
+    assets->update(key, Asset(owner, AssetData{}, assetBalance(5, false, managed), 7));
+  };
+  {
+    Assets assets(dir.string(), 16, 1);
+    for (const auto& key : {program, twin, withTheSameStart(twin)})
+      put(assets, key, HashPrefix{1}, false);
+    put(assets, held, getHashPrefix(program), true);
+    put(assets, shared, getHashPrefix(twin), true);
+    put(assets, current, managedOwnerId(program), true);
+    assets.flushLog(true);
+  }
+  for (int start = 0; start < 2; ++start) {
+    Assets assets(dir.string(), 16, 1);
+    BOOST_CHECK(assets.get(held).getOwnerId() == managedOwnerId(program));
+    BOOST_CHECK_EQUAL(assets.get(held).getPrice(), 7u);
+    BOOST_CHECK(isAssetOwned(assets.get(held).getBalance()));
+    BOOST_CHECK(assets.get(current).getOwnerId() == managedOwnerId(program));
+    // Two assets have the start of this owner, so nobody gets it.
+    BOOST_CHECK(assets.get(shared).getOwnerId() == getHashPrefix(twin));
+    // A key that comes later with the same start changes nothing.
+    put(assets, withTheSameStart(program), HashPrefix{1}, false);
+    assets.flushLog(true);
+  }
+  boost::system::error_code ec;
+  fs::remove_all(dir, ec);
+}
+
 // SYS_CREATE_ASSET inside a VM run must survive WAL replay — the created cell
 // is emplaced in-memory only, so today it vanishes on an unclean restart.
 BOOST_AUTO_TEST_CASE(VmCreateAsset_SurvivesWALReplay) {

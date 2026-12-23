@@ -11,6 +11,10 @@
 
 namespace ces {
 
+// The owner id of the assets that a program manages. It is a hash of the whole
+// key, because anyone can make an asset whose key has the same first 8 bytes.
+HashPrefix managedOwnerId(const minx::Hash& programKey);
+
 class Assets {
 public:
   using AssetStore = logkv::Store<boost::unordered_flat_map, minx::Hash, Asset>;
@@ -68,6 +72,8 @@ public:
 
 private:
   friend struct ActiveAsset;
+
+  void convertOldOwnerIds();
 
   AssetStore store_;
   TableLog log_;
