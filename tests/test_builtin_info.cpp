@@ -60,6 +60,9 @@ struct BuiltinInfoFixture {
     client->start(0);
     client->setKey(clientKey);
     client->connect();
+    // The boot work gives the files of /s/ their credits.
+    if (server->_rpcBoundPort() != 0)
+      runSync(server->_rpcTaskIOExecutor(), [] {});
     server->_drainLogic();
   }
 
