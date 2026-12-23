@@ -117,9 +117,10 @@ int main(int argc, char** argv) {
                             const ces::AssetData& block) {
         std::ofstream f(fs::path(bundleDir) / name,
                         std::ios::binary | std::ios::trunc);
-        if (!f) throw std::runtime_error("cannot write " + name);
         f.write(reinterpret_cast<const char*>(block.data()),
                 static_cast<std::streamsize>(block.size()));
+        f.close();   // a small file goes out here, so a full disk shows only now
+        if (!f) throw std::runtime_error("cannot write " + name);
       };
       std::string manifest;
       manifest += "# cesc bundle for " + inPath + " (" +
@@ -149,8 +150,9 @@ int main(int argc, char** argv) {
       manifest += "boot - boot.bin\n";
       std::ofstream mf(fs::path(bundleDir) / "manifest.txt",
                        std::ios::trunc);
-      if (!mf) throw std::runtime_error("cannot write manifest.txt");
       mf << manifest;
+      mf.close();
+      if (!mf) throw std::runtime_error("cannot write manifest.txt");
       std::cout << "wrote bundle to " << bundleDir << " ("
                 << code.size() << " bytes";
       if (b.chunks.empty()) {
@@ -186,8 +188,10 @@ int main(int argc, char** argv) {
   }
 
   if (hex) {
-    std::cout << ces::bytesToHex({code.data(), code.size()}) << "\n";
-    return 0;
+    std::cout << ces::bytesToHex({code.data(), code.size()}) << std::endl;
+    if (std::cout) return 0;
+    std::cerr << "cesc: cannot write the output\n";
+    return 1;
   }
 
   if (outPath.empty()) {
@@ -196,13 +200,13 @@ int main(int argc, char** argv) {
               ".bin";
   }
   std::ofstream out(outPath, std::ios::binary | std::ios::trunc);
+  out.write(reinterpret_cast<const char*>(code.data()),
+            static_cast<std::streamsize>(code.size()));
+  out.close();
   if (!out) {
     std::cerr << "cesc: cannot write " << outPath << "\n";
     return 1;
   }
-  out.write(reinterpret_cast<const char*>(code.data()),
-            static_cast<std::streamsize>(code.size()));
-  out.close();
   std::cout << "wrote " << outPath << " (" << rawSize << " bytes"
             << (boot ? ", padded to 210-byte boot block"
                 : alias ? ", padded to the alias inline code area" : "")

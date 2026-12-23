@@ -219,4 +219,25 @@ BOOST_AUTO_TEST_CASE(AReusedBlockWithFewDaysGivesAWarning) {
   assertContains(dep.out, "prepaid days left");
 }
 
+// /dev/full opens and takes no byte, as a full disk. cesc fails for each file that
+// it writes, and does not say that it wrote it.
+BOOST_AUTO_TEST_CASE(CescFailsOnAFullDisk) {
+  if (!fs::exists("/dev/full")) return;   // not on this system
+  { std::ofstream(tempDir / "big.cesl") << kBigSource; }
+  const auto fails = [&](const std::string& args, const std::string& what) {
+    auto r = runShell(inTempDir(cescBin + " big.cesl " + args));
+    BOOST_CHECK_EQUAL(r.exitCode, 1);
+    assertContains(r.out, "cannot write " + what);
+    assertNotContains(r.out, "wrote");
+  };
+  fails("-o /dev/full", "/dev/full");
+  fails("--hex > /dev/full", "the output");
+  for (const std::string file : {"chunk_00.bin", "table_00.bin", "boot.bin", "manifest.txt"}) {
+    const fs::path dir = tempDir / ("full_" + file);
+    fs::create_directories(dir);
+    fs::create_symlink("/dev/full", dir / file);
+    fails("--bundle full_" + file, file);
+  }
+}
+
 BOOST_AUTO_TEST_SUITE_END()
