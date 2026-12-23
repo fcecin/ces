@@ -1445,6 +1445,23 @@ BOOST_AUTO_TEST_CASE(ContentMonitorDataAndControlPlaneSeparation) {
     BOOST_CHECK_EQUAL(wMon.scanFileNow("/p/long_wide.txt").actionTaken, "quarantine");
   }
 
+  // The last rule of a long policy reaches the model.
+  {
+    ContentMonitorConfig lCfg = cfg;
+    lCfg.workDir = (dir / "long_policy").string();
+    ContentMonitor lMon(lCfg, bk);
+    lMon._testSetTools(ToolCapabilities{});
+    std::string policy = buildDefaultPolicy(lCfg);
+    for (int i = 0; i < 100; ++i)
+      policy += "- Rule number " + std::to_string(i) + " of this server, one line of text.\n";
+    policy += "- LAST_RULE_OF_THE_POLICY\n";
+    BOOST_REQUIRE_GT(policy.size(), 4096u);
+    BOOST_REQUIRE(lMon.handleCommand("save_policy", policy)["ok"].as_bool());
+    bk.files["/p/long_policy.txt"] = {"some text for the long policy", 0};
+    lMon.scanFileNow("/p/long_policy.txt");
+    BOOST_CHECK(bk.lastThinkBody.find("LAST_RULE_OF_THE_POLICY") != std::string::npos);
+  }
+
   fs::remove_all(dir);
 }
 
