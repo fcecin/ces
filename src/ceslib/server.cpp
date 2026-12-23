@@ -7116,6 +7116,7 @@ CesServer::FanoutPlan CesServer::computeGossipFanout(uint64_t budget,
     for (const auto& p : peerTable_) {
       if (!p.reachable || p.declaredAddress.empty()) continue;
       if (p.ckey == excludeKey) continue;
+      if (p.bannedUntil != 0 && minx::getSecsSinceEpoch() < p.bannedUntil) continue;
       uint64_t cap = p.ourBalanceThere >= 0
                        ? static_cast<uint64_t>(p.ourBalanceThere)
                        : std::numeric_limits<uint64_t>::max();
@@ -8968,6 +8969,11 @@ void CesServer::peerMinerLoop() {
         continue;
       }
 
+      // A banned peer that is not pinned gets no work, because its entry goes when the ban
+      // ends. The probe above goes on, because a cross-transfer reads `reachable`.
+      if (!peer.pinned && peer.bannedUntil != 0 &&
+          minx::getSecsSinceEpoch() < peer.bannedUntil)
+        continue;
       // Outbound needs a valid reserve reading; inbound is self-measured.
       if (peer.outbound && peer.ourBalanceThere < 0) continue;
       // A peer that takes no work keeps the full gap for ever. As the choice of

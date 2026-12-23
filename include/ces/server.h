@@ -278,7 +278,8 @@ struct CesConfig {
   int peerMinerIntervalSecs = DEFAULT_PEER_MINER_INTERVAL_SECS;
   // Grief/ban: an extension raises a peer's grief via ces.grief_peer; at the
   // threshold the C++ side bans it for peerBanSecs (hidden from ces.peers(),
-  // refused at bind, not dialed, not re-added). 0 threshold disables the ban.
+  // refused at bind, not dialed, not re-added, no gossip to it, and no mining for
+  // it unless it is pinned). 0 threshold disables the ban.
   uint32_t peerGriefBanThreshold = DEFAULT_PEER_GRIEF_BAN_THRESHOLD;
   uint64_t peerBanSecs = DEFAULT_PEER_BAN_SECS;
   // Peer-table size: peers persisted to disk and exposed to ces.peers(). The in-memory
@@ -2721,8 +2722,9 @@ private:
     // per point) while the peer is well-behaved, so a one-off does not accumulate; only a
     // sustained pattern outruns the decay. At peerGriefBanThreshold the C++ side bans the
     // peer until bannedUntil: hidden from ces.peers(), refused at the bind gate, not
-    // dialed, not re-added. A banned peer's grief never decays; when the ban expires the
-    // maintenance pass removes the peer outright (it re-enters fresh if it returns).
+    // dialed, not re-added, no gossip to it, and no mining for it unless it is pinned. A
+    // banned peer's grief never decays; when the ban expires the maintenance pass removes
+    // the peer outright (it re-enters fresh if it returns).
     uint32_t grief = 0;
     uint64_t bannedUntil = 0;   // unix seconds; 0 = not banned
     uint64_t lastDecayTime = 0; // unix seconds; decay clock, reset on each grief increment

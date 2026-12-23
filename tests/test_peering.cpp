@@ -2739,6 +2739,51 @@ BOOST_AUTO_TEST_CASE(ANewBanHoldsAfterTheOldOneEnded) {
   bfs::remove_all(dir, ec);
 }
 
+// The miner does no more work for a banned peer that an extension found. It still looks if
+// the peer is reachable. A peer of the operator keeps its reserve over a ban.
+BOOST_AUTO_TEST_CASE(NoWorkForABannedPeer) {
+  // Who gets the work of the first cycle: b = the banned peer, o = the other one.
+  const auto firstWork = [](bool pinned) {
+    bfs::path dir = makeUniqueTempDir("ces_ban_work");
+    minx::Hash priv; priv.fill(0xDB);
+    CesConfig cfg = makePeeringConfig(dir, priv);
+    cfg.peerTarget = 1'000'000;
+    cfg.peerMinerIntervalSecs = 3600;   // one cycle
+    constexpr int kAlways = 1'000'000;
+    MinedPeer banned(1, kAlways), other(1, kAlways);   // each one says that it has an engine
+    const minx::Hash key = banned.kp.getPublicKeyAsHash();
+    const std::string atBanned = "127.0.0.1:" + std::to_string(banned.port);
+    std::string who;   // the miner writes it
+    auto srv = std::make_unique<CesServer>(cfg);
+    srv->_testSetPeerMine([&](const std::string& at, int difficulty,
+                              const std::map<std::string, std::string>&) {
+      who += at == atBanned ? 'b' : 'o';
+      return MineResult{true, 1000ull << (difficulty - 1), minx::MINX_SOLUTION_SPENT,
+                        difficulty};
+    });
+    // Both need the same work. More inbound work puts the banned one first.
+    const auto add = [&](const MinedPeer& p, uint64_t inbound) {
+      const std::string at = "127.0.0.1:" + std::to_string(p.port);
+      srv->_upsertPeerForTest(p.kp.getPublicKeyAsHash(), at, inbound);
+      srv->_addOutboundPeer(p.kp.getPublicKeyAsHash(), at, pinned);
+    };
+    add(banned, 2000);
+    add(other, 1000);
+    srv->banPeer(key);
+    BOOST_REQUIRE(srv->start(0) > 0);
+    srv->startPeerMiner();
+    BOOST_REQUIRE(minerRan(srv));
+    srv->stop();
+    BOOST_CHECK(srv->_isPeerReachable(key));
+    srv.reset();
+    boost::system::error_code ec;
+    bfs::remove_all(dir, ec);
+    return who;
+  };
+  BOOST_CHECK_EQUAL(firstWork(/*pinned=*/false), "o");
+  BOOST_CHECK_EQUAL(firstWork(/*pinned=*/true), "b");
+}
+
 // A key that the operator removed stays refused over a restart, until he takes it back.
 BOOST_AUTO_TEST_CASE(ARemovedPeerStaysRefused) {
   bfs::path dir = makeUniqueTempDir("ces_refused");

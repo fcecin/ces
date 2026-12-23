@@ -724,4 +724,28 @@ BOOST_AUTO_TEST_CASE(AnUnpaidCopyDoesNotBlockThePaidOne) {
   bfs::remove_all(dir, ec);
 }
 
+// A banned peer gets no gossip, and so no credits for one.
+BOOST_AUTO_TEST_CASE(ABannedPeerGetsNoGossip) {
+  blog::init();
+  auto dir = makeUniqueTempDir("ces_gossip_ban");
+  minx::Hash priv;
+  priv.fill(0x9E);
+  CesServer srv(makeGossipConfig(dir, priv));
+  BOOST_REQUIRE(srv.start(0) > 0);
+  ces::KeyPair good, bad;
+  srv._markPeerReachable(good.getPublicKeyAsHash(), "localhost:1");
+  srv._markPeerReachable(bad.getPublicKeyAsHash(), "localhost:2");
+  // Each leg gets at most what this server has at the peer.
+  srv._testCompletePeering(good.getPublicKeyAsHash(), 1'000, 1);
+  srv._testCompletePeering(bad.getPublicKeyAsHash(), 1'000, 1);
+
+  const ces::Bytes text{'h', 'i'};
+  BOOST_CHECK_EQUAL(srv.originateGossip(text, 100'000, Hash{}), 2'000u);
+  srv.banPeer(bad.getPublicKeyAsHash());
+  BOOST_CHECK_EQUAL(srv.originateGossip(text, 100'000, Hash{}), 1'000u);
+  srv.stop();
+  boost::system::error_code ec;
+  bfs::remove_all(dir, ec);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
