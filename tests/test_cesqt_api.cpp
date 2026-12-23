@@ -678,6 +678,31 @@ BOOST_AUTO_TEST_CASE(ANewSiteGetsItsFirstCredit) {
   BOOST_CHECK_EQUAL(before - server->_balanceOf(fundedKey.getPublicKeyAsHash()), 100'000'000);
 }
 
+// A page that waits for its server does not stop the window.
+BOOST_AUTO_TEST_CASE(AServerThatIsAwayDoesNotStopTheWindow) {
+  namespace ip = boost::asio::ip;
+  boost::asio::io_context io;
+  ip::udp::socket silent(io, ip::udp::endpoint(ip::address_v4::loopback(), 0));
+  const fs::path dir = tempDir / "away";
+  fs::create_directories(dir);
+  std::ofstream((dir / "wallet").string())
+    << "00" << originKey.getPrivateKeyHexStr() << " " << testOrigin << "\n";
+  std::ofstream((dir / "config.json").string())
+    << "{\"currentServer\":\"127.0.0.1:" << silent.local_endpoint().port() << "\"}";
+  const uint16_t port = static_cast<uint16_t>(rpcPort + 5000);
+  const fs::path log = tempDir / "away.log";
+  const pid_t pid = startCesqt(cesqtBin, dir, port, log);
+  BOOST_CHECK_MESSAGE(waitServes(log, port, testOrigin), logOf(log));
+
+  OpenRequest page(port, testOrigin, "queryBalance");
+  const std::string code = run("curl -s -o /dev/null -w '%{http_code}' -m 3 -X OPTIONS http://localhost:" +
+                               std::to_string(port) + "/ -H 'Origin: " + testOrigin + "'").out;
+  const bool waits = !page.answered();
+  kill(pid, SIGKILL);
+  BOOST_CHECK(waits);
+  BOOST_CHECK_EQUAL(code, "204");
+}
+
 // The program ends in order while a request still waits for its answer.
 BOOST_AUTO_TEST_CASE(AnEndDuringARequestIsNoCrash) {
   namespace ip = boost::asio::ip;

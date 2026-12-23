@@ -20,7 +20,14 @@
 RpcServer::RpcServer(RpcWalletBridge bridge, ConsoleWidget* console,
                      bool autoApprove, QObject* parent)
   : QObject(parent), bridge_(std::move(bridge)), console_(console),
-    autoApprove_(autoApprove) {}
+    autoApprove_(autoApprove) {
+  pool_.setMaxThreadCount(1);
+}
+
+bool RpcServer::endRequests(int ms) {
+  pool_.clear();
+  return pool_.waitForDone(ms);
+}
 
 bool RpcServer::start(uint16_t port) {
   server_ = new QTcpServer(this);
@@ -126,12 +133,18 @@ void RpcServer::onReadyRead() {
     return;
   }
 
-  auto result = dispatch(rpcReq, keyIndex);
-  result["id"] = id;
-  result["jsonrpc"] = "2.0";
-
-  sendResponse(socket, 200,
-    QJsonDocument(result).toJson(QJsonDocument::Compact), req.origin);
+  const Site site{keyIndex, bridge_.keyPair(keyIndex),
+                  QString::fromStdString(bridge_.label(keyIndex)),
+                  bridge_.currentServer()};
+  pool_.start([this, rpcReq, site, id, origin = req.origin, socket] {
+    auto result = dispatch(rpcReq, site);
+    result["id"] = id;
+    result["jsonrpc"] = "2.0";
+    const QByteArray body = QJsonDocument(result).toJson(QJsonDocument::Compact);
+    QMetaObject::invokeMethod(this, [this, socket, body, origin] {
+      if (socket) sendResponse(socket, 200, body, origin);  // else the page is gone
+    }, Qt::QueuedConnection);
+  });
 }
 
 void RpcServer::onDisconnected() {
@@ -297,7 +310,7 @@ int RpcServer::resolveOrigin(const QString& origin) {
   return idx;
 }
 
-QJsonObject RpcServer::dispatch(const QJsonObject& request, int keyIndex) {
+QJsonObject RpcServer::dispatch(const QJsonObject& request, const Site& site) {
   QString method = request.value("method").toString();
   auto params = request.value("params").toObject();
 
@@ -307,9 +320,9 @@ QJsonObject RpcServer::dispatch(const QJsonObject& request, int keyIndex) {
 
   if (method == "getAccount") {
     return QJsonObject{{"result", QJsonObject{
-      {"publicKey", QString::fromStdString(bridge_.pubKeyHex(keyIndex))},
-      {"index", keyIndex},
-      {"label", QString::fromStdString(bridge_.label(keyIndex))}
+      {"publicKey", QString::fromStdString(site.key.getPublicKeyHexStr())},
+      {"index", site.keyIndex},
+      {"label", site.label}
     }}};
   }
 
@@ -319,7 +332,7 @@ QJsonObject RpcServer::dispatch(const QJsonObject& request, int keyIndex) {
     if (assetKey.isEmpty())
       return errorResult(-32602, "Missing 'key' parameter");
 
-    QString server = bridge_.currentServer();
+    const QString& server = site.server;
     if (server.isEmpty())
       return errorResult(-32000, "No current server configured");
 
@@ -379,7 +392,7 @@ QJsonObject RpcServer::dispatch(const QJsonObject& request, int keyIndex) {
     if (!readWhole(params, "days", UINT16_MAX, days))
       return errorResult(-32602, "'days' must be a whole number");
 
-    return executeOnServer(keyIndex, [&](ces::CesClient& client) {
+    return executeOnServer(site, [&](ces::CesClient& client) {
       minx::Hash aid = parseAssetKey(assetKey);
       ces::AssetData ad = contentFromText(content);
 
@@ -398,7 +411,7 @@ QJsonObject RpcServer::dispatch(const QJsonObject& request, int keyIndex) {
     if (!readWhole(params, "days", UINT16_MAX, days))
       return errorResult(-32602, "'days' must be a whole number");
 
-    return executeOnServer(keyIndex, [&](ces::CesClient& client) {
+    return executeOnServer(site, [&](ces::CesClient& client) {
       minx::Hash aid = parseAssetKey(assetKey);
 
       uint8_t rc = client.fundAsset(aid, static_cast<uint16_t>(days));
@@ -417,7 +430,7 @@ QJsonObject RpcServer::dispatch(const QJsonObject& request, int keyIndex) {
 
     uint64_t intAmount = toUnits(amount);
 
-    return executeOnServer(keyIndex, [&](ces::CesClient& client) {
+    return executeOnServer(site, [&](ces::CesClient& client) {
       minx::Hash destKey;
       if (dest.size() == 64)
         minx::stringToHash(destKey, dest.toStdString());
@@ -453,10 +466,10 @@ QJsonObject RpcServer::dispatch(const QJsonObject& request, int keyIndex) {
     if (!readWhole(params, "price", UINT32_MAX, price))
       return errorResult(-32602, "'price' must be a whole number of credits");
 
-    return executeOnServer(keyIndex, [&](ces::CesClient& client) {
+    return executeOnServer(site, [&](ces::CesClient& client) {
       minx::Hash aid = parseAssetKey(assetKey);
       ces::AssetData ad = contentFromText(content);
-      ces::HashPrefix owner = ces::Account::getMapKey(bridge_.keyPair(keyIndex).getPublicKeyAsHash());
+      ces::HashPrefix owner = ces::Account::getMapKey(site.key.getPublicKeyAsHash());
       uint8_t rc = client.updateAsset(aid, owner, ad, static_cast<uint32_t>(price));
       if (rc == ces::CES_OK) return QJsonObject{{"result", "ok"}};
       return errorResult(-32000, ces::errorString(rc));
@@ -469,7 +482,7 @@ QJsonObject RpcServer::dispatch(const QJsonObject& request, int keyIndex) {
     if (assetKey.isEmpty() || content.isEmpty())
       return errorResult(-32602, "Missing 'key' or 'content' parameter");
 
-    return executeOnServer(keyIndex, [&](ces::CesClient& client) {
+    return executeOnServer(site, [&](ces::CesClient& client) {
       minx::Hash aid = parseAssetKey(assetKey);
       ces::AssetData ad = contentFromText(content);
       uint8_t rc = client.updateAssetFast(aid, ad);
@@ -486,9 +499,9 @@ QJsonObject RpcServer::dispatch(const QJsonObject& request, int keyIndex) {
     if (!readWhole(params, "price", UINT32_MAX, price))
       return errorResult(-32602, "'price' must be a whole number of credits");
 
-    return executeOnServer(keyIndex, [&](ces::CesClient& client) {
+    return executeOnServer(site, [&](ces::CesClient& client) {
       minx::Hash aid = parseAssetKey(assetKey);
-      ces::HashPrefix owner = ces::Account::getMapKey(bridge_.keyPair(keyIndex).getPublicKeyAsHash());
+      ces::HashPrefix owner = ces::Account::getMapKey(site.key.getPublicKeyAsHash());
       uint8_t rc = client.updateAssetMeta(aid, owner, static_cast<uint32_t>(price));
       if (rc == ces::CES_OK) return QJsonObject{{"result", "ok"}};
       return errorResult(-32000, ces::errorString(rc));
@@ -503,7 +516,7 @@ QJsonObject RpcServer::dispatch(const QJsonObject& request, int keyIndex) {
 
     uint64_t intPrice = toUnits(maxPrice);
 
-    return executeOnServer(keyIndex, [&](ces::CesClient& client) {
+    return executeOnServer(site, [&](ces::CesClient& client) {
       minx::Hash aid = parseAssetKey(assetKey);
       uint8_t rc = client.buyAsset(aid, intPrice);
       if (rc == ces::CES_OK) return QJsonObject{{"result", "ok"}};
@@ -517,7 +530,7 @@ QJsonObject RpcServer::dispatch(const QJsonObject& request, int keyIndex) {
     if (assetKey.isEmpty() || newOwner.isEmpty())
       return errorResult(-32602, "Missing 'key' or 'newOwner' parameter");
 
-    return executeOnServer(keyIndex, [&](ces::CesClient& client) {
+    return executeOnServer(site, [&](ces::CesClient& client) {
       minx::Hash aid = parseAssetKey(assetKey);
       minx::Hash ownerKey;
       minx::stringToHash(ownerKey, newOwner.toStdString());
@@ -537,7 +550,7 @@ QJsonObject RpcServer::dispatch(const QJsonObject& request, int keyIndex) {
 
     uint64_t intAmount = toUnits(amount);
 
-    return executeOnServer(keyIndex, [&](ces::CesClient& client) {
+    return executeOnServer(site, [&](ces::CesClient& client) {
       minx::Hash destKey;
       minx::stringToHash(destKey, dest.toStdString());
       int64_t newBal = 0;
@@ -554,9 +567,9 @@ QJsonObject RpcServer::dispatch(const QJsonObject& request, int keyIndex) {
 
   if (method == "queryBalance") {
     // Query the app's own account balance
-    return executeOnServer(keyIndex, [&](ces::CesClient& client) {
+    return executeOnServer(site, [&](ces::CesClient& client) {
       ces::HashPrefix myId = ces::Account::getMapKey(
-        bridge_.keyPair(keyIndex).getPublicKeyAsHash());
+        site.key.getPublicKeyAsHash());
       int64_t balance = 0;
       uint32_t nonce = 0;
       const uint8_t rc = client.queryAccount(myId, balance, nonce);
@@ -593,9 +606,9 @@ QJsonObject RpcServer::errorResult(int code, const std::string& msg) {
 }
 
 QJsonObject RpcServer::executeOnServer(
-    int keyIndex,
+    const Site& site,
     std::function<QJsonObject(ces::CesClient&)> fn) {
-  QString server = bridge_.currentServer();
+  const QString& server = site.server;
   if (server.isEmpty())
     return errorResult(-32000, "No current server configured");
 
@@ -603,8 +616,7 @@ QJsonObject RpcServer::executeOnServer(
     auto probe = ces::Resolver::probe(server.toStdString());
     auto clientPtr = probe.makeClient(false);
     auto& client = *clientPtr;
-    ces::KeyPair kp = bridge_.keyPair(keyIndex);
-    client.setKey(kp);
+    client.setKey(site.key);
     client.start(0);
     if (!probe.connect(client)) {
       client.stop();

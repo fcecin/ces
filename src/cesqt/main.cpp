@@ -4384,9 +4384,6 @@ public:
       return keyManager_->wallet().generate(1, ces::KeyAlgo::ED25519, l);
     };
     bridge.keyPair = [this](int i) { return keyManager_->wallet().keyPair(i); };
-    bridge.pubKeyHex = [this](int i) {
-      return keyManager_->wallet().keyPair(i).getPublicKeyHexStr();
-    };
     bridge.label = [this](int i) { return keyManager_->wallet().label(i); };
     bridge.saveAndRefresh = [this]() { return keyManager_->saveAndRefresh(); };
     bridge.removeKey = [this](int i) {
@@ -4436,7 +4433,7 @@ public:
     const QDeadlineTimer end(cesqt_timing::kWorkerJoinTimeoutMs);
     for (auto* t : findChildren<QThread*>())
       if (!t->wait(end)) return false;
-    return true;
+    return !rpcServer_ || rpcServer_->endRequests(static_cast<int>(end.remainingTime()));
   }
 
 protected:

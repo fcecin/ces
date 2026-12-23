@@ -21,6 +21,7 @@
 #include <QJsonDocument>
 #include <QList>
 #include <QSet>
+#include <QThreadPool>
 #include <functional>
 #include <string>
 
@@ -44,8 +45,6 @@ struct RpcWalletBridge {
   std::function<int(const std::string& label)> generateKey;
   // Get KeyPair at index.
   std::function<ces::KeyPair(int index)> keyPair;
-  // Get public key hex at index.
-  std::function<std::string(int index)> pubKeyHex;
   // Get label at index.
   std::function<std::string(int index)> label;
   // Save wallet and refresh UI. False when the wallet was not saved.
@@ -69,6 +68,10 @@ public:
   bool start(uint16_t port = DEFAULT_PORT);
   void stop();
 
+  // Drop the requests that did not start, and wait for the one that runs. False when
+  // it still runs after `ms`.
+  bool endRequests(int ms);
+
 private slots:
   void onNewConnection();
   void onReadyRead();
@@ -91,10 +94,21 @@ private:
   // May block on a modal dialog for new origins.
   int resolveOrigin(const QString& origin);
 
-  QJsonObject dispatch(const QJsonObject& request, int keyIndex);
+  // What a request needs from the wallet and the settings, copied on the thread of the
+  // window.
+  struct Site {
+    int keyIndex;
+    ces::KeyPair key;
+    QString label;
+    QString server;
+  };
+
+  // These run on the thread of pool_. They are static, so they cannot touch the wallet
+  // or the window.
+  static QJsonObject dispatch(const QJsonObject& request, const Site& site);
   static minx::Hash parseAssetKey(const QString& key);
   static QJsonObject errorResult(int code, const std::string& msg);
-  QJsonObject executeOnServer(int keyIndex,
+  static QJsonObject executeOnServer(const Site& site,
     std::function<QJsonObject(ces::CesClient&)> fn);
 
   void log(const QString& msg);
@@ -107,4 +121,7 @@ private:
   bool autoApprove_;
   // Sites that the person does not want to be asked about, until cesqt ends.
   QSet<QString> blocked_;
+  // One thread, so the requests go to the server in the order in which they came. A
+  // server that is away takes 9 seconds for each, and the window must not wait for that.
+  QThreadPool pool_;
 };
