@@ -99,6 +99,30 @@ BOOST_AUTO_TEST_CASE(RefusesNonLoopbackBindWithoutOverride) {
   t.join();
 }
 
+// web_allow_public opens the dashboard on the network address. A request that names
+// the host by its IP address works. A name is still refused.
+BOOST_AUTO_TEST_CASE(ThePublicOverrideServesAnIpHost) {
+  boost::asio::io_context webIo;
+  auto work = boost::asio::make_work_guard(webIo);
+  std::thread t([&] { webIo.run(); });
+  {
+    ces::WebAdmin web(webIo, *server);
+    BOOST_REQUIRE(web.listen("0.0.0.0", 0, /*allowPublic=*/true));
+    const auto status = [&](const std::string& host) {
+      return httpReq(web.boundPort(), "GET", "/api/status", "",
+                     host + ":" + std::to_string(web.boundPort())).status;
+    };
+    BOOST_CHECK_EQUAL(status("10.0.0.5"), 200);
+    BOOST_CHECK_EQUAL(status("[fd00::5]"), 200);
+    BOOST_CHECK_EQUAL(status("evil.example"), 403);
+    web.stop();
+  }
+  webIo.stop();
+  t.join();
+  // The dashboard of the fixture is on loopback, so it refuses the address.
+  BOOST_CHECK_EQUAL(httpReq(port, "GET", "/api/status", "", "10.0.0.5").status, 403);
+}
+
 BOOST_AUTO_TEST_CASE(ServesDashboardHtml) {
   auto r = httpReq(port, "GET", "/");
   BOOST_CHECK_EQUAL(r.status, 200);

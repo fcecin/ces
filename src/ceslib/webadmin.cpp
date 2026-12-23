@@ -968,17 +968,31 @@ std::string headerValue(const std::string& head, const std::string& nameLower) {
   return out;
 }
 
-// Is a Host-header value (optionally :port) a loopback name? The dashboard is
-// a loopback-only, no-auth server reached through an SSH tunnel; a browser
-// carrying any other Host was steered here by a hostile page (DNS rebinding).
-bool isLocalHostValue(std::string host) {
-  // strip :port ("[::1]:8080" keeps the brackets)
-  auto colon = host.rfind(':');
+// The host of a Host-header value, with no port and no brackets.
+std::string hostOf(std::string host) {
+  const auto colon = host.rfind(':');
   if (colon != std::string::npos && host.find(']', colon) == std::string::npos)
     host = host.substr(0, colon);
+  if (host.size() >= 2 && host.front() == '[' && host.back() == ']')
+    host = host.substr(1, host.size() - 2);
   for (auto& ch : host) ch = static_cast<char>(::tolower(ch));
-  return host == "127.0.0.1" || host == "localhost" || host == "[::1]" ||
-         host == "::1";
+  return host;
+}
+
+// Is a Host-header value a loopback name? The dashboard is a loopback-only,
+// no-auth server reached through an SSH tunnel; a browser carrying any other
+// Host was steered here by a hostile page (DNS rebinding).
+bool isLocalHostValue(const std::string& value) {
+  const std::string host = hostOf(value);
+  return host == "127.0.0.1" || host == "localhost" || host == "::1";
+}
+
+// Is it an IP address? A page that uses DNS rebinding sends its own name, never
+// an address. So a dashboard with a public bind takes an address.
+bool isIpHostValue(const std::string& value) {
+  boost::system::error_code ec;
+  boost::asio::ip::make_address(hostOf(value), ec);
+  return !ec;
 }
 
 // Is an Origin header value this dashboard's own origin? Browsers attach
@@ -1083,7 +1097,8 @@ void WebAdminSession::handleRequest() {
   {
     std::string head = request_.substr(0, headerEnd_);
     std::string host = headerValue(head, "host");
-    if (!host.empty() && !isLocalHostValue(host)) {
+    if (!host.empty() && !isLocalHostValue(host) &&
+        !(admin_.isPublic() && isIpHostValue(host))) {
       respond(403, "text/plain", "forbidden: non-local Host");
       return;
     }
@@ -2039,6 +2054,7 @@ bool WebAdmin::listen(const std::string& bindAddr, uint16_t port,
                   "controls the server (web_allow_public override in effect)"
                << SVAR(bindAddr);
   }
+  public_ = !addr.is_loopback();
   try {
     boost::asio::ip::tcp::endpoint ep(addr, port);
     acceptor_ = std::make_unique<boost::asio::ip::tcp::acceptor>(io_);

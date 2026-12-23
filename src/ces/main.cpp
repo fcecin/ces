@@ -228,7 +228,8 @@ gossip_fanout_degree = )" << DEFAULT_GOSSIP_FANOUT_DEGREE << R"(
 # tail, and the server-info "hello" banner. 0 = disabled (default).
 # web_port = 0
 # web_bind = ")" << DEFAULT_WEB_BIND << R"("
-# web_allow_public = false   # allow a web_bind that is not loopback
+# web_allow_public = false   # allow a web_bind that is not loopback. A browser then
+#                            # opens it by its IP address. A host name gets 403.
 
 # Dedicated MINX/RUDP UDP port for CesPlex -- the gateway for the ENTIRE
 # L2 stack (file / lua / compute / peer mesh) plus the SYS_RPC syscall.

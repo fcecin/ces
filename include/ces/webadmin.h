@@ -168,6 +168,10 @@ public:
   // listening.
   uint16_t boundPort() const { return boundPort_; }
 
+  // The bind address is not loopback, by the choice of the operator
+  // (web_allow_public). A request can then name the host by its IP address.
+  bool isPublic() const { return public_; }
+
   // Test hook: the pause between two status pushes. Set it before a client connects.
   void _testSetStatusEvery(std::chrono::milliseconds every) { statusEvery_ = every; }
 
@@ -206,6 +210,7 @@ private:
   CesServer& server_;
   std::unique_ptr<boost::asio::ip::tcp::acceptor> acceptor_;
   uint16_t boundPort_ = 0;
+  bool public_ = false;   // set in listen(), before the first accept
   bool logSinkInstalled_ = false;
 
   // WS state (guarded by wsMu_ so multi-threaded webIO contexts stay safe).
